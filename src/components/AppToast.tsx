@@ -3,7 +3,7 @@ import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import Animated, { FadeInUp, FadeOutUp } from 'react-native-reanimated';
+import Animated, { FadeInUp, FadeOutUp, useReducedMotion } from 'react-native-reanimated';
 
 import { colors, layout, metrics, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
 import { LiquidGlassBezel } from './LiquidGlassBezel';
@@ -39,6 +39,7 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 
 export function AppToastProvider({ children }: { children: ReactNode }) {
   const insets = useSafeAreaInsets();
+  const reducedMotion = useReducedMotion();
   const [toast, setToast] = useState<ToastState | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -91,8 +92,8 @@ export function AppToastProvider({ children }: { children: ReactNode }) {
       {toast ? (
         <View pointerEvents="box-none" style={[styles.host, { top: insets.top + spacing[4] }]}>
           <Animated.View
-            entering={FadeInUp.duration(300).springify()}
-            exiting={FadeOutUp.duration(200)}
+            entering={reducedMotion ? undefined : FadeInUp.duration(300).springify()}
+            exiting={reducedMotion ? undefined : FadeOutUp.duration(200)}
             style={[styles.toastShadow, toast.kind === 'undo' ? styles.undoToast : null]}
           >
             <View style={styles.toastMask}>
@@ -137,7 +138,7 @@ function inferToastTone(options: Pick<ToastOptions, 'kind' | 'message' | 'tone'>
   if (/跳过|部分|注意|没有|未/.test(options.message)) {
     return 'warning';
   }
-  if (/成功|完成|已保存|已导入|已生成|已更新|已重命名|已选择|已同步|已创建|连接可用|已恢复|已删除|已处理/.test(options.message)) {
+  if (/成功|完成|已保存|已导入|已生成|已更新|已重命名|已选择|已同步|已创建|连接可用|已恢复|已删除|已处理|已复制|已逆序/.test(options.message)) {
     return 'success';
   }
   return 'neutral';

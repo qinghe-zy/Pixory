@@ -251,10 +251,19 @@ export async function setVoiceReplyEnabledForAll(
   enabled: boolean
 ): Promise<number> {
   const db = await initDatabase(space);
-  const rows = await db.getAllAsync<{ id: string; im_settings_json: string | null }>(
-    'SELECT id, im_settings_json FROM ai_threads;'
+  const rows = await db.getAllAsync<{
+    id: string;
+    im_settings_json: string | null;
+    isHidden: number | null;
+  }>(
+    `SELECT id, im_settings_json, COALESCE(im_hidden_from_list, 0) AS isHidden
+     FROM ai_threads
+     WHERE space = ?
+       AND chat_mode = 'im'
+       AND archivedAt IS NULL;`,
+    [space]
   );
-  let updatedCount = 0;
+  let visibleUpdatedCount = 0;
   await db.withTransactionAsync(async () => {
     for (const row of rows) {
       let parsedSettings: Record<string, any> = {};
@@ -268,21 +277,29 @@ export async function setVoiceReplyEnabledForAll(
         'UPDATE ai_threads SET im_settings_json = ? WHERE id = ?;',
         [JSON.stringify(parsedSettings), row.id]
       );
-      updatedCount++;
+      if (!row.isHidden) {
+        visibleUpdatedCount++;
+      }
     }
-    // 同步批量更新 voice_bindings 中的所有伴聊会话开关，确保状态绝对统一
+    // 同步批量更新 voice_bindings 中当前空间伴聊会话的开关，确保状态绝对统一
     try {
       await db.runAsync(
         `UPDATE voice_bindings
          SET voice_bubble_enabled = ?, updated_at = ?
-         WHERE scope_type = 'thread_im';`,
-        [enabled ? 1 : 0, new Date().toISOString()]
+         WHERE scope_type = 'thread_im'
+           AND scope_id IN (
+             SELECT id FROM ai_threads
+             WHERE space = ?
+               AND chat_mode = 'im'
+               AND archivedAt IS NULL
+           );`,
+        [enabled ? 1 : 0, new Date().toISOString(), space]
       );
     } catch {
       // 容错降级
     }
   });
-  return updatedCount;
+  return visibleUpdatedCount;
 }
 
 export async function updateRoleAvatar(

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import { Image, type ImageContentFit, type ImageProps, type ImageStyle } from 'expo-image';
 import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
@@ -14,16 +14,18 @@ export interface SecureImageProps {
   blurRadius?: number;
   contentFit?: ImageContentFit;
   decodeFormat?: ImageProps['decodeFormat'];
+  decodeTargetSize?: { width: number; height: number } | null;
   onError?: ImageProps['onError'];
   onLoad?: ImageProps['onLoad'];
   placeholder?: ImageProps['placeholder'];
   priority?: ImageProps['priority'];
   recyclingKey?: string;
+  contentPosition?: ImageProps['contentPosition'];
   style?: StyleProp<ImageStyle>;
   transition?: ImageProps['transition'];
 }
 
-export function SecureImage({
+export const SecureImage = memo(function SecureImage({
   uri,
   space,
   accessibilityLabel,
@@ -31,22 +33,64 @@ export function SecureImage({
   blurRadius,
   contentFit = 'cover',
   decodeFormat,
+  decodeTargetSize,
   onError,
   onLoad,
   placeholder,
   priority,
   recyclingKey,
+  contentPosition,
   style,
   transition,
 }: SecureImageProps) {
-  const [failedUri, setFailedUri] = React.useState<string | null>(null);
+  const [failedUri, setFailedUri] = useState<string | null>(null);
   const trimmedUri = uri?.trim() ?? '';
   const isFailed = !trimmedUri || failedUri === trimmedUri;
 
-  if (isFailed) {
+  useEffect(() => {
+    setFailedUri((prev) => (prev && prev !== trimmedUri ? null : prev));
+  }, [space, trimmedUri]);
+
+  const decodeWidth =
+    decodeTargetSize && Number.isFinite(decodeTargetSize.width) && decodeTargetSize.width > 0
+      ? Math.max(1, Math.floor(decodeTargetSize.width))
+      : undefined;
+  const decodeHeight =
+    decodeTargetSize && Number.isFinite(decodeTargetSize.height) && decodeTargetSize.height > 0
+      ? Math.max(1, Math.floor(decodeTargetSize.height))
+      : undefined;
+
+  const source = useMemo(
+    () =>
+      trimmedUri
+        ? decodeWidth && decodeHeight
+          ? { uri: trimmedUri, width: decodeWidth, height: decodeHeight }
+          : { uri: trimmedUri }
+        : undefined,
+    [decodeHeight, decodeWidth, trimmedUri],
+  );
+
+  const handleError = useCallback<NonNullable<ImageProps['onError']>>(
+    (event) => {
+      setFailedUri(trimmedUri);
+      onError?.(event);
+    },
+    [onError, trimmedUri],
+  );
+
+  const handleLoad = useCallback<NonNullable<ImageProps['onLoad']>>(
+    (event) => {
+      setFailedUri((prev) => (prev !== null ? null : prev));
+      onLoad?.(event);
+    },
+    [onLoad],
+  );
+
+  if (isFailed || !source) {
     return (
       <View
         accessibilityLabel={accessibilityLabel}
+        accessibilityRole="image"
         style={[styles.fallbackContainer, style as StyleProp<ViewStyle>]}
       >
         <Ionicons color={colors.text.secondary} name="image-outline" size={metrics.iconSizeMd} />
@@ -57,25 +101,24 @@ export function SecureImage({
   return (
     <Image
       accessibilityLabel={accessibilityLabel}
+      accessibilityRole="image"
       allowDownscaling={allowDownscaling}
       blurRadius={blurRadius}
       cachePolicy={space === 'personal' ? 'memory' : 'disk'}
       contentFit={contentFit}
       decodeFormat={decodeFormat}
-      onError={(event) => {
-        setFailedUri(trimmedUri);
-        onError?.(event);
-      }}
-      onLoad={onLoad}
+      onError={handleError}
+      onLoad={handleLoad}
       placeholder={placeholder}
       priority={priority}
       recyclingKey={recyclingKey}
-      source={{ uri: trimmedUri }}
+      contentPosition={contentPosition}
+      source={source}
       style={style}
       transition={transition}
     />
   );
-}
+});
 
 const styles = StyleSheet.create({
   fallbackContainer: {

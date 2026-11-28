@@ -77,6 +77,12 @@ export const STABLE_INTERACTIVE_GIFT_POLICY = [
   '在对话正文中请全心投入角色扮演与真实在场交流，严禁提及任何底层机制、模型名词或破坏沉浸感。',
 ].join('\n');
 
+export const STABLE_INTERACTIVE_GIFT_POLICY_AGENT_DOC = [
+  '输出约定：优先保持自然流畅、富有温度的角色对话与情感陪伴，严禁任何机械化、说教感或与角色无关的客服技术套话。',
+  '当用户明确要求制作交互式网页、可视化图表、小游戏、SVG 图形或正规文档时，请优先调用工具交付（交互视图调用 artifact_create / artifact_patch，结构化文档调用 doc_create / doc_batch_patch），禁止仅用纯文本替代完整工件。若工具返回参数错误或被截断，必须精简结构并修正参数重新调用工具直至返回成功；若当前轮次工具不可用或已被系统收敛禁用，而用户明确要求交付交互视图/图形，请直接在正文中输出单一完整闭合的 ```html <!DOCTYPE html> ... ```（或 ```svg）自包含代码块完成交付；在未完成工具调用且未输出完整可执行代码块前，严禁在正文中假装卡片或文档已经生成。',
+  '若在普通对话中临时内联简单代码片段则保持克制，严禁在日常闲聊中主动输出冗长源码或提及任何底层机制、模型名词。',
+].join('\n');
+
 function frameRoleInstruction(prompt: string, weight: AiRoleInstructionWeight = 'default'): string {
   const trimmed = prompt.trim();
   if (!trimmed) {
@@ -512,6 +518,7 @@ export function buildNormalChatPrompt(input: {
   materialSnippets?: Array<{ refId: string; label: string; text: string }>;
   pinnedLoreSnapshot?: string | null;
   attachmentPromptContext?: string | null;
+  agentDocumentToolsActive?: boolean;
   userMessage: string;
 }): BuiltPrompt {
   const resolvedRoleContext = resolveRolePromptContext(input.roleCardContext);
@@ -522,7 +529,9 @@ export function buildNormalChatPrompt(input: {
   const stableSummarySnapshot = (input.stableSummarySnapshot ?? input.summarySegments ?? '').trim();
 
   const stableBlocks = [
-    block('stable_app_policy', STABLE_INTERACTIVE_GIFT_POLICY, true),
+    input.agentDocumentToolsActive
+      ? block('stable_app_policy', STABLE_INTERACTIVE_GIFT_POLICY_AGENT_DOC, true)
+      : block('stable_app_policy', STABLE_INTERACTIVE_GIFT_POLICY, true),
     block('stable_role', frameRoleInstruction([
       baseRolePrompt,
       useRoleplayFrame ? SILLYTAVERN_IMMERSIVE_ROLEPLAY_FRAME : '',
@@ -582,6 +591,7 @@ export function buildMaterialBoundPrompt(input: {
   snippets: Array<{ refId: string; label: string; text: string }>;
   pinnedLoreSnapshot?: string | null;
   attachmentPromptContext?: string | null;
+  agentDocumentToolsActive?: boolean;
   userMessage: string;
 }): BuiltPrompt {
   const resolvedRoleContext = resolveRolePromptContext(input.roleCardContext);
@@ -595,7 +605,9 @@ export function buildMaterialBoundPrompt(input: {
   ].filter(Boolean).join('\n\n');
   const stableSummarySnapshot = (input.stableSummarySnapshot ?? input.summarySegments ?? '').trim();
   const stableBlocks = [
-    block('stable_app_policy', STABLE_INTERACTIVE_GIFT_POLICY, true),
+    input.agentDocumentToolsActive
+      ? block('stable_app_policy', STABLE_INTERACTIVE_GIFT_POLICY_AGENT_DOC, true)
+      : block('stable_app_policy', STABLE_INTERACTIVE_GIFT_POLICY, true),
     block('stable_role', frameRoleInstruction([
       baseRolePrompt,
       useRoleplayFrame ? SILLYTAVERN_IMMERSIVE_ROLEPLAY_FRAME : '',
@@ -624,7 +636,7 @@ export function buildMaterialBoundPrompt(input: {
     block('current_user_message', [
       ['用户问题：', input.userMessage].join('\n'),
       buildNextReplyNudge({
-        hasMaterialContext: true,
+        hasMaterialContext: Boolean(retrievalContext),
         postHistoryInstruction: buildPostHistoryInstruction(resolvedRoleContext),
         replyPreference: input.replyPreference,
       }),

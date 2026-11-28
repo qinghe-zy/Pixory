@@ -267,6 +267,26 @@ export function detectStandaloneArtifactCandidate(
         lineCount,
       };
     }
+
+    // 路径 D：显式 html/htm/xhtml 围栏下的纯 HTML+CSS 数据信息卡/对比卡片（含闭合 <style> 与结构容器，无需 <script> 或 <!DOCTYPE>）
+    if (lang === 'html' || lang === 'htm' || lang === 'xhtml') {
+      const hasClosedStyle = /<style\b[\s\S]*?<\/style>/i.test(trimmed);
+      const hasStructuredContainer = /<(?:div|section|article|main|table|header)\b[\s\S]*?<\/(?:div|section|article|main|table|header)>/i.test(trimmed);
+      if (hasClosedStyle && hasStructuredContainer && lineCount >= 12 && trimmed.length >= 200) {
+        const titleMatch = trimmed.match(/<title>([^<]+)<\/title>/i);
+        const hMatch = trimmed.match(/<h[1-3][^>]*>([^<]+)<\/h[1-3]>/i);
+        const title =
+          (titleMatch?.[1]?.trim()) ||
+          (hMatch?.[1]?.trim() && hMatch[1].trim().length <= 24 ? hMatch[1].trim() : '') ||
+          'HTML5 可视化卡片';
+        return {
+          code: trimmed,
+          language: 'html',
+          title,
+          lineCount,
+        };
+      }
+    }
   }
 
   return null;
@@ -318,10 +338,14 @@ export function sniffCodeBlockInStream(
   );
 
   const isFullHtmlHeader = /^<!doctype\s+html\b|^<html\b/i.test(withoutLeadingComments);
+  const isStyledHtmlCardHeader =
+    (lang === 'html' || lang === 'htm' || lang === 'xhtml') &&
+    /^(?:<style\b|<(?:div|section|article|main)\b[^>]*>\s*(?:<style\b|<(?:div|header|h[1-6])\b))/i.test(withoutLeadingComments) &&
+    /<style\b/i.test(trimmed);
   const isFullSvgHeader = /^<svg\b[^>]*?(?:viewBox|xmlns)/i.test(withoutLeadingComments);
 
-  // 如果开头不是 <!DOCTYPE html> / <html> / <svg viewBox...>，说明是局部教学代码（如 <div> / <style>）
-  if (!isFullHtmlHeader && !isFullSvgHeader) {
+  // 如果开头不是 <!DOCTYPE html> / <html> / HTML+CSS卡片头 / <svg viewBox...>，说明是局部教学代码
+  if (!isFullHtmlHeader && !isStyledHtmlCardHeader && !isFullSvgHeader) {
     return { status: 'normal_codeblock', lineCount };
   }
 

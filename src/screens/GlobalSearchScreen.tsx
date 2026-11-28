@@ -16,10 +16,13 @@ import { AppDialog } from '../components/AppDialog';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { ParallaxLightSweep } from '../components/ParallaxLightSweep';
 import { ScreenScaffold } from '../components/ScreenScaffold';
+import { SearchStyleTagCard } from '../components/SearchStyleTagCard';
 import { groupRepository, imageRepository, ipRepository, runWithDatabaseSpace, tagRepository, settingsRepository, type GlobalGroupListItem, type ImageListItem, type IpListItem, type PixorySpace, type TagUsageItem } from '../database';
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { SecureImage } from '../components/SecureImage';
 import { MediaCountMeta } from '../components/MediaCountMeta';
+import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { formatDuration } from '../utils/formatters';
 import {
   addSearchHistoryItem,
   clearSearchHistory,
@@ -41,6 +44,7 @@ interface GlobalSearchScreenProps {
   onOpenIp: (ipId: number) => void;
   onOpenGroup: (ipId: number, groupId: number) => void;
   onOpenTag: (tagId: number) => void;
+  onOpenImage?: (imageId: number, context: ImageViewerContext) => void;
   onOpenImageDetail: (imageId: number) => void;
   onOpenThread?: (threadId: string, messageId?: string) => void;
   onOpenRoleCard?: (roleCardId: string) => void;
@@ -67,6 +71,7 @@ export function GlobalSearchScreen({
   onOpenIp,
   onOpenGroup,
   onOpenTag,
+  onOpenImage,
   onOpenImageDetail,
   onOpenThread,
   onOpenRoleCard,
@@ -424,7 +429,33 @@ export function GlobalSearchScreen({
                 )}
                 {/* 5. Images */}
                 {(activeFilter === 'all' || activeFilter === 'image') && images.length > 0 && (
-                  <ImageSection items={images} totalCount={counts.images} onOpen={onOpenImageDetail} query={debouncedKeyword} space={space} activeFilter={activeFilter} onViewMore={() => setActiveFilter('image')} />
+                  <ImageSection
+                    items={images}
+                    totalCount={counts.images}
+                    onOpen={(asset: ImageListItem) => {
+                      if (asset.mediaType === 'video') {
+                        onOpenImageDetail(asset.id);
+                        return;
+                      }
+                      if (onOpenImage) {
+                        const matchedImageIds = images
+                          .filter((item) => item.mediaType === 'image')
+                          .map((item) => item.id);
+                        onOpenImage(asset.id, {
+                          type: 'image-scope',
+                          imageIds: matchedImageIds.length > 0 ? matchedImageIds : [asset.id],
+                          label: debouncedKeyword ? `搜索 · ${debouncedKeyword}` : '搜索结果',
+                          space,
+                        });
+                        return;
+                      }
+                      onOpenImageDetail(asset.id);
+                    }}
+                    query={debouncedKeyword}
+                    space={space}
+                    activeFilter={activeFilter}
+                    onViewMore={() => setActiveFilter('image')}
+                  />
                 )}
                 {/* 6. Threads */}
                 {(activeFilter === 'all' || activeFilter === 'thread') && threads.length > 0 && (
@@ -705,6 +736,24 @@ function GroupSection({ items, totalCount, onOpen, query, space, activeFilter, o
   );
 }
 
+function resolveAssetFormatBadge(item: ImageListItem): string {
+  const mime = item.mimeType?.toLowerCase() ?? '';
+  if (item.mediaType === 'video') {
+    if (mime.includes('quicktime')) return 'MOV';
+    if (mime.includes('webm')) return 'WEBM';
+    if (mime.includes('matroska') || mime.includes('mkv')) return 'MKV';
+    const ext = item.originalFilename?.split('.').pop()?.trim().toUpperCase();
+    return ext && ext.length <= 4 ? ext : 'MP4';
+  }
+  if (mime.includes('jpeg') || mime.includes('jpg')) return 'JPG';
+  if (mime.includes('png')) return 'PNG';
+  if (mime.includes('webp')) return 'WEBP';
+  if (mime.includes('gif')) return 'GIF';
+  if (mime.includes('heic') || mime.includes('heif')) return 'HEIC';
+  const ext = item.originalFilename?.split('.').pop()?.trim().toUpperCase();
+  return ext && ext.length <= 4 ? ext : 'IMG';
+}
+
 function TagSection({ items, totalCount, onOpen, query, activeFilter, onViewMore }: any) {
   const isAllFilter = activeFilter === 'all';
   const displayItems = isAllFilter ? items.slice(0, 10) : items;
@@ -715,11 +764,21 @@ function TagSection({ items, totalCount, onOpen, query, activeFilter, onViewMore
       <SectionHeader title="标签" subtitle="TAGS · 自定义分类元数据" />
       <View style={protoStyles.tagFlow}>
         {displayItems.map((item: any) => (
-          <Pressable key={item.id} onPress={() => onOpen(item.id)} style={protoStyles.tagPill}>
-            <Text style={protoStyles.tagHash}>#</Text>
-            <HighlightedText text={item.name} keyword={query} style={protoStyles.tagText} highlightWrapperStyle={protoStyles.highlightBox} />
-            <View style={protoStyles.tagCountBox}><Text style={protoStyles.tagCountText}>{item.imageCount}</Text></View>
-          </Pressable>
+          <SearchStyleTagCard
+            key={item.id}
+            count={item.imageCount}
+            labelNode={
+              <HighlightedText
+                text={item.name}
+                keyword={query}
+                style={protoStyles.tagText}
+                highlightWrapperStyle={protoStyles.highlightBox}
+              />
+            }
+            name={item.name}
+            onPress={() => onOpen(item.id)}
+            variant="pill"
+          />
         ))}
       </View>
       {hasMore && (
@@ -740,20 +799,39 @@ function ImageSection({ items, totalCount, onOpen, query, space, activeFilter, o
     <View style={protoStyles.sectionWrapper}>
       <SectionHeader title="图片 / 素材" subtitle="ASSETS · 视觉切片" />
       <View style={protoStyles.grid2Col}>
-        {displayItems.map((item: any) => (
-          <Pressable key={item.id} onPress={() => onOpen(item.id)} style={protoStyles.imageCard}>
-            <View style={protoStyles.imageBox}>
-              <SecureImage uri={item.thumbnailFileUri} space={space} style={StyleSheet.absoluteFill} contentFit="cover" />
-              <View style={protoStyles.imageTypeBadge}>
-                <Text style={protoStyles.imageTypeBadgeText}>{item.mediaType === 'video' ? 'MP4' : 'PNG'}</Text>
+        {displayItems.map((item: ImageListItem) => {
+          const isVideo = item.mediaType === 'video';
+          const previewUri = item.coverThumbnailFileUri ?? item.thumbnailFileUri ?? item.originalFileUri;
+          const formatBadge = resolveAssetFormatBadge(item);
+          return (
+            <Pressable key={item.id} onPress={() => onOpen(item)} style={protoStyles.imageCard}>
+              <View style={protoStyles.imageBox}>
+                {previewUri ? (
+                  <SecureImage uri={previewUri} space={space} style={StyleSheet.absoluteFill} contentFit="cover" />
+                ) : (
+                  <View style={protoStyles.imageFallback}>
+                    <Ionicons color={htmlColors.outline} name={isVideo ? 'videocam-outline' : 'image-outline'} size={24} />
+                  </View>
+                )}
+                <View style={protoStyles.imageTypeBadge}>
+                  <Text style={protoStyles.imageTypeBadgeText}>{formatBadge}</Text>
+                </View>
+                {isVideo ? (
+                  <View style={protoStyles.videoDurationBadge}>
+                    <Ionicons color="#FFFFFF" name="play" size={10} />
+                    <Text style={protoStyles.videoDurationText}>{formatDuration(item.durationMs)}</Text>
+                  </View>
+                ) : null}
               </View>
-            </View>
-            <View style={protoStyles.imageInfo}>
-              <HighlightedText text={item.originalFilename || `素材_${item.id}`} keyword={query} style={protoStyles.imageTitle} highlightWrapperStyle={protoStyles.highlightBox} />
-              <Text style={protoStyles.imageSub}>{item.width}×{item.height}</Text>
-            </View>
-          </Pressable>
-        ))}
+              <View style={protoStyles.imageInfo}>
+                <HighlightedText text={item.originalFilename || `素材_${item.id}`} keyword={query} style={protoStyles.imageTitle} highlightWrapperStyle={protoStyles.highlightBox} />
+                <Text style={protoStyles.imageSub}>
+                  {isVideo && item.durationMs ? `${formatDuration(item.durationMs)} · ${item.width}×${item.height}` : `${item.width}×${item.height}`}
+                </Text>
+              </View>
+            </Pressable>
+          );
+        })}
       </View>
       {hasMore && (
         <Pressable style={({ pressed }) => [newStyles.expandBtn, pressed && newStyles.pressedBtn]} onPress={onViewMore}>
@@ -1268,6 +1346,29 @@ const protoStyles = StyleSheet.create({
     fontSize: 9,
     color: htmlColors.onSurface,
     fontWeight: '500',
+  },
+  imageFallback: {
+    alignItems: 'center',
+    flex: 1,
+    justifyContent: 'center',
+  },
+  videoDurationBadge: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(15, 17, 21, 0.76)',
+    borderRadius: 999,
+    bottom: 6,
+    flexDirection: 'row',
+    gap: 3,
+    left: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    position: 'absolute',
+  },
+  videoDurationText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '600',
   },
   imageInfo: {
     padding: 4,

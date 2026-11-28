@@ -17,6 +17,21 @@ interface UsePagedScreenLoadOptions<TItem, TMeta> {
   formatError?: (error: unknown) => string;
   onLoadMoreError?: (error: unknown) => void;
   deferUntilInteractions?: boolean;
+  deferDelayMs?: number;
+  minSkeletonDurationMs?: number;
+  enabled?: boolean;
+}
+
+export function computeRemainingSkeletonMs(
+  startedAtMs: number,
+  nowMs: number,
+  minSkeletonDurationMs?: number,
+): number {
+  if (!minSkeletonDurationMs || !Number.isFinite(minSkeletonDurationMs) || minSkeletonDurationMs <= 0) {
+    return 0;
+  }
+  const elapsed = Math.max(0, nowMs - startedAtMs);
+  return Math.max(0, Math.ceil(minSkeletonDurationMs - elapsed));
 }
 
 interface PagedScreenData<TItem, TMeta> {
@@ -83,6 +98,7 @@ export function usePagedScreenLoad<TItem, TMeta>(
   const gateRef = useRef(createPagedRequestGate(options.requestKey));
   const isMountedRef = useRef(true);
   const loadingMoreRef = useRef(false);
+  const enabled = options.enabled ?? true;
   const [reloadKey, setReloadKey] = useState(0);
   // peek without LRU-touch on render; touch in effect only
   const [data, setData] = useState<PagedScreenData<TItem, TMeta>>(() => {
@@ -100,8 +116,11 @@ export function usePagedScreenLoad<TItem, TMeta>(
   });
   const dataRef = useRef(data);
   const [isLoading, setIsLoading] = useState(!peekPagedScreenCacheEntry(options.requestKey));
+  const isLoadingRef = useRef(isLoading);
+  isLoadingRef.current = isLoading;
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [pageZeroVersion, setPageZeroVersion] = useState(0);
 
   loaderRef.current = loader;
   optionsRef.current = options;
@@ -118,6 +137,22 @@ export function usePagedScreenLoad<TItem, TMeta>(
   useEffect(() => {
     const gate = gateRef.current;
     gate.syncRequestKey(options.requestKey);
+    if (!enabled) {
+      gate.invalidate();
+      loadingMoreRef.current = false;
+      setIsLoadingMore(false);
+      setIsLoading(true);
+      setErrorMessage(null);
+      const pendingData: PagedScreenData<TItem, TMeta> = {
+        requestKey: options.requestKey,
+        items: [],
+        hasMore: false,
+        meta: optionsRef.current.initialMeta,
+      };
+      dataRef.current = pendingData;
+      setData(pendingData);
+      return;
+    }
     const request = gate.beginRequest();
     loadingMoreRef.current = false;
     setIsLoadingMore(false);
@@ -137,25 +172,78 @@ export function usePagedScreenLoad<TItem, TMeta>(
     }
 
     let interactionHandle: ReturnType<typeof InteractionManager.runAfterInteractions> | null = null;
+    let deferTimer: ReturnType<typeof setTimeout> | null = null;
+    let skeletonTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelPendingWait: (() => void) | null = null;
+    const isColdLoad = !currentCached;
+    const coldLoadStartedAt = Date.now();
+    const deferDelayMs = Math.max(0, optionsRef.current.deferDelayMs ?? 0);
+    const minSkeletonDurationMs = Math.max(0, optionsRef.current.minSkeletonDurationMs ?? 0);
 
     const run = async () => {
       try {
         let next: PagedLoadResult<TItem, TMeta>;
         if (optionsRef.current.deferUntilInteractions) {
           next = await new Promise<PagedLoadResult<TItem, TMeta>>((resolve, reject) => {
+            cancelPendingWait = () => reject(new Error('cancelled'));
             interactionHandle = InteractionManager.runAfterInteractions(() => {
               if (!isMountedRef.current || !gate.isCurrent(request)) {
+                cancelPendingWait = null;
                 reject(new Error('cancelled'));
                 return;
               }
-              loaderRef.current(0, optionsRef.current.initialMeta).then(resolve).catch(reject);
+              const invokeLoader = () => {
+                cancelPendingWait = null;
+                if (!isMountedRef.current || !gate.isCurrent(request)) {
+                  reject(new Error('cancelled'));
+                  return;
+                }
+                loaderRef.current(0, optionsRef.current.initialMeta).then(resolve).catch(reject);
+              };
+              if (isColdLoad && deferDelayMs > 0) {
+                deferTimer = setTimeout(() => {
+                  deferTimer = null;
+                  invokeLoader();
+                }, deferDelayMs);
+              } else {
+                invokeLoader();
+              }
             });
           });
+        } else if (isColdLoad && deferDelayMs > 0) {
+          await new Promise<void>((resolve, reject) => {
+            cancelPendingWait = () => reject(new Error('cancelled'));
+            deferTimer = setTimeout(() => {
+              deferTimer = null;
+              cancelPendingWait = null;
+              resolve();
+            }, deferDelayMs);
+          });
+          if (!isMountedRef.current || !gate.isCurrent(request)) {
+            return;
+          }
+          next = await loaderRef.current(0, optionsRef.current.initialMeta);
         } else {
           next = await loaderRef.current(0, optionsRef.current.initialMeta);
         }
         if (!isMountedRef.current || !gate.isCurrent(request)) {
           return;
+        }
+        if (isColdLoad && minSkeletonDurationMs > 0) {
+          const remainingMs = computeRemainingSkeletonMs(coldLoadStartedAt, Date.now(), minSkeletonDurationMs);
+          if (remainingMs > 0) {
+            await new Promise<void>((resolve, reject) => {
+              cancelPendingWait = () => reject(new Error('cancelled'));
+              skeletonTimer = setTimeout(() => {
+                skeletonTimer = null;
+                cancelPendingWait = null;
+                resolve();
+              }, remainingMs);
+            });
+            if (!isMountedRef.current || !gate.isCurrent(request)) {
+              return;
+            }
+          }
         }
         const nextData: PagedScreenData<TItem, TMeta> = {
           requestKey: request.requestKey,
@@ -167,6 +255,7 @@ export function usePagedScreenLoad<TItem, TMeta>(
         dataRef.current = nextData;
         setPagedScreenCacheEntry(request.requestKey, nextData);
         setData(nextData);
+        setPageZeroVersion((v) => v + 1);
       } catch (error) {
         if (error instanceof Error && error.message === 'cancelled') {
           return;
@@ -193,16 +282,28 @@ export function usePagedScreenLoad<TItem, TMeta>(
     void run();
     return () => {
       interactionHandle?.cancel();
+      if (deferTimer !== null) {
+        clearTimeout(deferTimer);
+      }
+      if (skeletonTimer !== null) {
+        clearTimeout(skeletonTimer);
+      }
+      if (cancelPendingWait) {
+        const cancel = cancelPendingWait;
+        cancelPendingWait = null;
+        cancel();
+      }
       gate.invalidate();
     };
-  }, [options.requestKey, reloadKey]);
+  }, [enabled, options.requestKey, reloadKey]);
 
   const loadMore = useCallback(() => {
     const currentOptions = optionsRef.current;
     const currentData = dataRef.current;
     if (
+      !(currentOptions.enabled ?? true) ||
       loadingMoreRef.current ||
-      isLoading ||
+      isLoadingRef.current ||
       currentData.requestKey !== currentOptions.requestKey ||
       !currentData.hasMore
     ) {
@@ -247,7 +348,7 @@ export function usePagedScreenLoad<TItem, TMeta>(
         }
       }
     })();
-  }, [isLoading]);
+  }, []);
 
   const reload = useCallback(() => {
     gateRef.current.invalidate();
@@ -261,9 +362,10 @@ export function usePagedScreenLoad<TItem, TMeta>(
     hasMore: isCurrentRequest ? data.hasMore : false,
     meta: isCurrentRequest ? data.meta : options.initialMeta,
     totalCount: isCurrentRequest ? data.totalCount : undefined,
-    isLoading: isCurrentRequest ? isLoading : true,
+    isLoading: !enabled || isCurrentRequest ? isLoading : true,
     isLoadingMore: isCurrentRequest ? isLoadingMore : false,
-    errorMessage: isCurrentRequest ? errorMessage : null,
+    errorMessage: !enabled ? null : isCurrentRequest ? errorMessage : null,
+    pageZeroVersion,
     loadMore,
     reload,
     setData,

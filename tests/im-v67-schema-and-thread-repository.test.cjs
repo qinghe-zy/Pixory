@@ -14,7 +14,7 @@ test('IM V67 schema and repository policy verification', async (t) => {
   const repoContent = fs.readFileSync(repoPath, 'utf8');
 
   await t.test('schema.ts defines DATABASE_VERSION >= 67 and MIGRATION_STATEMENTS_V67', () => {
-    assert.match(schemaContent, /export const DATABASE_VERSION = (6[7-9]|7[0-9]);/);
+    assert.match(schemaContent, /export const DATABASE_VERSION = (6[7-9]|[78][0-9]);/);
     assert.match(schemaContent, /export const MIGRATION_STATEMENTS_V67/);
     assert.match(schemaContent, /ALTER TABLE ai_threads ADD COLUMN chat_mode TEXT NOT NULL DEFAULT 'standard';/);
     assert.match(schemaContent, /idx_ai_threads_unique_im_role/);

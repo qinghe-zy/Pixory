@@ -295,7 +295,7 @@ export function ImChatSettingsDrawer({
         <Pressable accessibilityLabel="专属记忆簿" onPress={() => setMemoryModalOpen(true)} style={({ pressed }) => [styles.diaryCard, pressed && styles.rowPressed]}>
           <View style={styles.diaryLeft}>
             <View style={[styles.diaryIconBox, { backgroundColor: '#FEF3C7' }]}>
-              <Ionicons color="#D97706" name="sparkles" size={19} />
+              <Ionicons color="#D97706" name="book-outline" size={19} />
             </View>
             <View style={styles.diaryTextBox}>
               <View style={styles.diaryTitleRow}>

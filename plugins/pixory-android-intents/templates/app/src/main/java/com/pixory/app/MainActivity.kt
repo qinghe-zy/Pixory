@@ -47,34 +47,77 @@ open class MainActivity : ReactActivity() {
   override fun onPause() {
     super.onPause()
     isActivityPaused = true
-    updatePrivacyBlurOverlay(hasFocus = false)
+    updatePrivacyBlurOverlay()
   }
 
   override fun onResume() {
     super.onResume()
     isActivityPaused = false
-    updatePrivacyBlurOverlay(hasFocus = hasWindowFocus())
-  }
-
-  override fun onWindowFocusChanged(hasFocus: Boolean) {
-    super.onWindowFocusChanged(hasFocus)
-    updatePrivacyBlurOverlay(hasFocus = hasFocus)
+    updatePrivacyBlurOverlay()
   }
 
   fun setPersonalRecentsBlurEnabled(enabled: Boolean) {
     sPersonalRecentsBlurEnabled = enabled
     runOnUiThread {
-      updatePrivacyBlurOverlay(hasFocus = hasWindowFocus())
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        setRecentsScreenshotEnabled(!enabled)
+      }
+      if (enabled) {
+        ensurePrivacyBlurOverlay()
+      }
+      updatePrivacyBlurOverlay()
     }
   }
 
-  private fun updatePrivacyBlurOverlay(hasFocus: Boolean) {
+  private fun ensurePrivacyBlurOverlay(): FrameLayout? {
+    if (this is PixoryShareActivity) {
+      return null
+    }
+    val existing = privacyBlurOverlay
+    if (existing != null) {
+      return existing
+    }
+    val decorView = window?.decorView as? ViewGroup ?: return null
+    val overlay = FrameLayout(this).apply {
+      // 100% opaque privacy curtain shown strictly while activity is paused / in Recents.
+      setBackgroundColor(Color.rgb(246, 247, 249))
+      elevation = Float.MAX_VALUE
+      visibility = View.GONE
+      isClickable = false
+      isFocusable = false
+      val label = TextView(context).apply {
+        text = "Pixory 隐私空间已保护"
+        textSize = 15f
+        setTextColor(Color.rgb(42, 48, 60))
+        gravity = Gravity.CENTER
+      }
+      addView(
+        label,
+        FrameLayout.LayoutParams(
+          FrameLayout.LayoutParams.WRAP_CONTENT,
+          FrameLayout.LayoutParams.WRAP_CONTENT,
+          Gravity.CENTER
+        )
+      )
+    }
+    decorView.addView(
+      overlay,
+      ViewGroup.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT
+      )
+    )
+    privacyBlurOverlay = overlay
+    return overlay
+  }
+
+  private fun updatePrivacyBlurOverlay() {
     if (this is PixoryShareActivity) {
       return
     }
-    val shouldBlur = sPersonalRecentsBlurEnabled && (isActivityPaused || !hasFocus)
+    // Only shield when leaving foreground (onPause / task switcher), never on foreground Modal focus loss.
+    val shouldBlur = sPersonalRecentsBlurEnabled && isActivityPaused
     val contentView = findViewById<View>(android.R.id.content)
-    val decorView = window?.decorView as? ViewGroup
 
     if (shouldBlur) {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && contentView != null) {
@@ -82,41 +125,11 @@ open class MainActivity : ReactActivity() {
           RenderEffect.createBlurEffect(48f, 48f, Shader.TileMode.CLAMP)
         )
       }
-      if (decorView != null && privacyBlurOverlay == null) {
-        val overlay = FrameLayout(this).apply {
-          // Android 12+ 使用半透明磨砂层配合 RenderEffect；低版本使用高不透明度遮罩
-          setBackgroundColor(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-              Color.argb(130, 245, 247, 250)
-            } else {
-              Color.argb(245, 245, 247, 250)
-            }
-          )
-          isClickable = false
-          isFocusable = false
-          val label = TextView(context).apply {
-            text = "Pixory 隐私空间已保护"
-            textSize = 15f
-            setTextColor(Color.rgb(60, 68, 82))
-            gravity = Gravity.CENTER
-          }
-          addView(
-            label,
-            FrameLayout.LayoutParams(
-              FrameLayout.LayoutParams.WRAP_CONTENT,
-              FrameLayout.LayoutParams.WRAP_CONTENT,
-              Gravity.CENTER
-            )
-          )
-        }
-        decorView.addView(
-          overlay,
-          ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-          )
-        )
-        privacyBlurOverlay = overlay
+      val overlay = ensurePrivacyBlurOverlay()
+      if (overlay != null) {
+        overlay.visibility = View.VISIBLE
+        overlay.bringToFront()
+        overlay.invalidate()
       }
     } else {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && contentView != null) {
@@ -124,8 +137,11 @@ open class MainActivity : ReactActivity() {
       }
       val existing = privacyBlurOverlay
       if (existing != null) {
-        (existing.parent as? ViewGroup)?.removeView(existing)
-        privacyBlurOverlay = null
+        existing.visibility = View.GONE
+        if (!sPersonalRecentsBlurEnabled) {
+          (existing.parent as? ViewGroup)?.removeView(existing)
+          privacyBlurOverlay = null
+        }
       }
     }
   }

@@ -1,6 +1,6 @@
 export const DATABASE_NAME = 'pixory.sqlite';
 export const PERSONAL_DATABASE_NAME = 'pixory_personal.sqlite';
-export const DATABASE_VERSION = 76;
+export const DATABASE_VERSION = 82;
 
 export const MIGRATION_STATEMENTS_V1 = `
 CREATE TABLE IF NOT EXISTS ips (
@@ -411,6 +411,7 @@ CREATE TABLE IF NOT EXISTS ai_threads (
   roleCardId TEXT,
   roleSnapshotJson TEXT NOT NULL DEFAULT '{}',
   thinkingDisabled INTEGER NOT NULL DEFAULT 0,
+  webSearchEnabled INTEGER NOT NULL DEFAULT 1,
   systemPrompt TEXT NOT NULL DEFAULT '',
   materialRulesSnapshot TEXT,
   pinnedLoreSnapshot TEXT,
@@ -2627,4 +2628,151 @@ ALTER TABLE ai_threads ADD COLUMN pinnedLoreSnapshot TEXT;
 export const MIGRATION_STATEMENTS_V76 = `
 ALTER TABLE ips ADD COLUMN sortOrder INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_ips_sort_order ON ips(sortOrder);
+`;
+
+export const MIGRATION_STATEMENTS_V77 = `
+CREATE TABLE IF NOT EXISTS ai_agent_runs (
+  id TEXT PRIMARY KEY NOT NULL,
+  space TEXT NOT NULL CHECK (space IN ('normal', 'personal')),
+  messageId TEXT NOT NULL,
+  versionIndex INTEGER NOT NULL DEFAULT 1,
+  threadId TEXT NOT NULL,
+  generationId TEXT,
+  profileId TEXT NOT NULL,
+  schemaVersion INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL,
+  taintLevel INTEGER NOT NULL DEFAULT 0,
+  toolSetHash TEXT,
+  stepsJson TEXT NOT NULL DEFAULT '[]',
+  citationsJson TEXT NOT NULL DEFAULT '[]',
+  artifactsJson TEXT NOT NULL DEFAULT '[]',
+  pendingApprovalJson TEXT,
+  usageJson TEXT NOT NULL DEFAULT '{}',
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL,
+  completedAt TEXT,
+  FOREIGN KEY (messageId) REFERENCES ai_messages(id) ON DELETE CASCADE,
+  FOREIGN KEY (threadId) REFERENCES ai_threads(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_ai_agent_runs_message
+  ON ai_agent_runs(messageId);
+CREATE INDEX IF NOT EXISTS idx_ai_agent_runs_thread_status
+  ON ai_agent_runs(threadId, status);
+
+CREATE TABLE IF NOT EXISTS ai_agent_tool_intents (
+  runId TEXT NOT NULL,
+  callId TEXT NOT NULL,
+  toolId TEXT NOT NULL,
+  argsHash TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  resultDigest TEXT,
+  updatedAt TEXT NOT NULL,
+  PRIMARY KEY (runId, callId),
+  FOREIGN KEY (runId) REFERENCES ai_agent_runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS ai_thread_state_cards (
+  id TEXT PRIMARY KEY NOT NULL,
+  threadId TEXT NOT NULL,
+  branchRouteHash TEXT NOT NULL,
+  lineageVersion INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  stateJson TEXT NOT NULL,
+  sourceMessageVersionHash TEXT NOT NULL,
+  tokenEstimate INTEGER NOT NULL DEFAULT 0,
+  version INTEGER NOT NULL DEFAULT 1,
+  updatedAt TEXT NOT NULL,
+  UNIQUE (threadId, branchRouteHash, lineageVersion, kind),
+  FOREIGN KEY (threadId) REFERENCES ai_threads(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS agent_plugin_configs (
+  pluginId TEXT PRIMARY KEY NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  schemaVersion INTEGER NOT NULL DEFAULT 1,
+  settingsJson TEXT NOT NULL DEFAULT '{}',
+  updatedAt TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_mcp_servers (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  lan INTEGER NOT NULL DEFAULT 0,
+  toolsDigest TEXT,
+  enabledToolsJson TEXT NOT NULL DEFAULT '[]',
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_tool_grants (
+  pluginId TEXT NOT NULL,
+  toolId TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  expiresAt TEXT,
+  createdAt TEXT NOT NULL,
+  PRIMARY KEY (pluginId, toolId, scope)
+);
+`;
+
+export const MIGRATION_STATEMENTS_V78 = `
+ALTER TABLE ai_threads ADD COLUMN cacheAnchorMessageId TEXT;
+`;
+
+export const MIGRATION_STATEMENTS_V79 = `
+ALTER TABLE ai_companion_memories ADD COLUMN available_from_epoch INTEGER DEFAULT 0;
+ALTER TABLE ai_companion_memories ADD COLUMN source_thread_id TEXT DEFAULT NULL;
+CREATE INDEX IF NOT EXISTS idx_memories_role_thread_epoch ON ai_companion_memories(role_card_id, space, source_thread_id, available_from_epoch);
+
+CREATE TABLE IF NOT EXISTS ai_im_turn_telemetry (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id TEXT NOT NULL,
+  space TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL,
+  latency_ms INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_im_telemetry_thread_created ON ai_im_turn_telemetry(thread_id, space, created_at DESC);
+`;
+
+export const MIGRATION_STATEMENTS_V80 = `
+ALTER TABLE ai_threads ADD COLUMN webSearchEnabled INTEGER NOT NULL DEFAULT 1;
+`;
+
+export const MIGRATION_STATEMENTS_V81 = `
+ALTER TABLE image_assets ADD COLUMN dominantHex TEXT;
+ALTER TABLE image_assets ADD COLUMN dominantHue REAL;
+CREATE INDEX IF NOT EXISTS idx_image_assets_dominant_hue ON image_assets(dominantHue);
+`;
+
+export const MIGRATION_STATEMENTS_V82 = `
+ALTER TABLE image_assets ADD COLUMN dominantL REAL;
+ALTER TABLE image_assets ADD COLUMN dominantS REAL;
+ALTER TABLE image_assets ADD COLUMN dominantOkHue REAL;
+ALTER TABLE image_assets ADD COLUMN paletteVec TEXT;
+ALTER TABLE image_assets ADD COLUMN paletteJson TEXT;
+ALTER TABLE image_assets ADD COLUMN visualPHash TEXT;
+ALTER TABLE image_assets ADD COLUMN visualPHashFlip TEXT;
+ALTER TABLE image_assets ADD COLUMN visualCldL TEXT;
+ALTER TABLE image_assets ADD COLUMN visualCldAb TEXT;
+ALTER TABLE image_assets ADD COLUMN visualMiniEhd TEXT;
+ALTER TABLE image_assets ADD COLUMN visualFeaturesVersion INTEGER;
+CREATE TABLE IF NOT EXISTS image_palettes (
+  imageAssetId INTEGER NOT NULL,
+  slot INTEGER NOT NULL,
+  hueBucket TEXT NOT NULL,
+  l REAL NOT NULL,
+  s REAL NOT NULL,
+  weight REAL NOT NULL,
+  PRIMARY KEY (imageAssetId, slot),
+  FOREIGN KEY (imageAssetId) REFERENCES image_assets(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_image_palettes_bucket_weight ON image_palettes(hueBucket, weight DESC, imageAssetId);
+CREATE INDEX IF NOT EXISTS idx_image_assets_visual_features_version ON image_assets(visualFeaturesVersion);
 `;

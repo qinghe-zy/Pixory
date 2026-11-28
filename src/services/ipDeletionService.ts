@@ -6,6 +6,11 @@ export interface SoftDeleteIpResult {
   imageDeletedCount: number;
 }
 
+export interface RestoreDeletedIpResult {
+  ipRestoredCount: number;
+  imageRestoredCount: number;
+}
+
 export interface PermanentDeleteIpFileFailure {
   imageId: number;
   fileUri: string;
@@ -24,6 +29,10 @@ export interface PermanentDeleteIpResult {
 
 export async function softDeleteIpToTrash(ipId: number, space: PixorySpace = 'normal'): Promise<SoftDeleteIpResult> {
   return runWithDatabaseSpace(space, (db) => ipRepository.softDeleteById(db, ipId));
+}
+
+export async function restoreDeletedIpFromTrash(ipId: number, space: PixorySpace = 'normal'): Promise<RestoreDeletedIpResult> {
+  return runWithDatabaseSpace(space, (db) => ipRepository.restoreWithAssetsById(db, ipId));
 }
 
 export async function permanentlyDeleteIp(ipId: number, space: PixorySpace = 'normal'): Promise<PermanentDeleteIpResult> {

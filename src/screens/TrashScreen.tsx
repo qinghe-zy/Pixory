@@ -1,30 +1,43 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useCallback, useMemo, useRef, useState } from 'react';
-import { FlatList, Pressable, ScrollView, StyleSheet, Text, View, type NativeSyntheticEvent, type NativeScrollEvent } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Pressable, StyleSheet, Text, View, type NativeSyntheticEvent, type NativeScrollEvent } from 'react-native';
+import { GestureDetector } from 'react-native-gesture-handler';
+import { useSharedValue } from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppActionSheet } from '../components/AppActionSheet';
 import { AppDialog } from '../components/AppDialog';
-import { GalleryNormalHeader, GalleryCompactHeader, galleryHeaderStyles, GridIcon, JustifiedIcon, useCompactHeaderAnimation } from '../components/GalleryHeaders';
-import Animated, { useSharedValue, useAnimatedStyle, interpolate, Extrapolation } from 'react-native-reanimated';
+import { useToast } from '../components/AppToast';
+import { DeletedIpTrashSection } from '../components/DeletedIpTrashSection';
+import {
+  GalleryCompactHeader,
+  GalleryNormalHeader,
+  GalleryStatusBarShield,
+  galleryHeaderStyles,
+  useCompactHeaderAnimation,
+} from '../components/GalleryHeaders';
+import {
+  GallerySelectionModeActions,
+  GallerySelectTriggerButton,
+} from '../components/GallerySelectionActions';
+import { GallerySkeleton } from '../components/GallerySkeleton';
+import { IpRail } from '../components/IpRail';
 import { PageStateBlock } from '../components/PageStateBlock';
+import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
 import { PrimaryButton } from '../components/PrimaryButton';
 import { ScreenScaffold } from '../components/ScreenScaffold';
-import { IpRail } from '../components/IpRail';
 import { SecureImage } from '../components/SecureImage';
-import { VirtualizedAssetCollection } from '../components/VirtualizedAssetCollection';
-import { imageRepository, ipRepository, runWithDatabaseSpace, type ImageListItem, type IpRecord, type PixorySpace } from '../database';
-import { colors, layout, radius, rhythm, spacing, typography } from '../design/tokens';
-import { useScreenLoad } from '../hooks/useScreenLoad';
-import { useMediaCursorCollection } from '../hooks/useMediaCursorCollection';
-import { clearTrash, clearTrashItems, TRASH_RETENTION_DAYS } from '../services/trashService';
-import { formatDateTime, formatDuration, formatFileSize } from '../utils/formatters';
-import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
-import { useToast } from '../components/AppToast';
-import { useAssetListPreferences } from '../services/assetListPreferences';
 import { ThumbnailTile } from '../components/ThumbnailTile';
-import { componentTokens } from '../design/tokens';
-import { protoColors } from '../components/OrganizeShared';
-import { globalScrollState } from '../utils/scrollState';
+import { VirtualizedAssetCollection } from '../components/VirtualizedAssetCollection';
+import { imageRepository, ipRepository, runWithDatabaseSpace, type DeletedIpTrashItem, type ImageListItem, type IpRecord, type PixorySpace } from '../database';
+import { colors, componentTokens, layout, radius, spacing, typography } from '../design/tokens';
+import { useGalleryTileLongPress } from '../hooks/useGalleryTileLongPress';
+import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
+import { useMediaCursorCollection } from '../hooks/useMediaCursorCollection';
+import { useScreenLoad } from '../hooks/useScreenLoad';
+import { permanentlyDeleteIp, restoreDeletedIpFromTrash } from '../services/ipDeletionService';
+import { clearTrash, clearTrashItems, TRASH_RETENTION_DAYS } from '../services/trashService';
+import { DEFAULT_GALLERY_DENSITY_STATE, type GalleryDensityState } from '../utils/galleryDensityPolicy';
+import { formatDateTime, formatDuration, formatFileSize } from '../utils/formatters';
 
 interface TrashScreenProps {
   space: PixorySpace;
@@ -33,39 +46,53 @@ interface TrashScreenProps {
   onChanged: () => void;
   storageMode?: boolean;
   titleSlot?: React.ReactNode;
-  onOpenImage?: (imageId: number) => void;
+  onOpenImage?: (imageId: number, activeIpId?: number | null) => void;
 }
+
+const TRASH_VIEW_MODE = 'grid' as const;
+const TRASH_DENSITY_STATE: GalleryDensityState = {
+  ...DEFAULT_GALLERY_DENSITY_STATE,
+  grid: 4,
+};
+const TRASH_CARD_PRESENTATION = 'pure' as const;
 
 export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMode = false, titleSlot, onOpenImage }: TrashScreenProps) {
   const { showToast } = useToast();
-  const { viewMode, setViewMode } = useAssetListPreferences(space, 'createdAtDesc');
+  const insets = useSafeAreaInsets();
   const [activeIpId, setActiveIpId] = useState<number | null>(null);
+  const excludeDeletedIpAssets = activeIpId == null;
 
   const [isClearDialogVisible, setIsClearDialogVisible] = useState(false);
   const [isClearSelectedDialogVisible, setIsClearSelectedDialogVisible] = useState(false);
-  const listRef = useRef<FlatList<ImageListItem> | null>(null);
+  const [pendingRestoreIp, setPendingRestoreIp] = useState<DeletedIpTrashItem | null>(null);
+  const [pendingDeleteIp, setPendingDeleteIp] = useState<DeletedIpTrashItem | null>(null);
+  const [busyIpId, setBusyIpId] = useState<number | null>(null);
+  const listRef = useRef<any>(null);
   const { data, isLoading, errorMessage, reload } = useScreenLoad<{
     ips: IpRecord[];
+    deletedIps: DeletedIpTrashItem[];
     summary: { count: number; totalBytes: number };
   }>(
     async () => {
-      const [ips, summary] = await runWithDatabaseSpace(space, (db) => Promise.all([
+      const [ips, deletedIps, summary] = await runWithDatabaseSpace(space, (db) => Promise.all([
         ipRepository.findAllIncludingDeleted(db),
+        ipRepository.findDeletedLibraryItems(db),
         imageRepository.getFilteredStorageSummary(db, {
           deletedOnly: true,
+          excludeDeletedIpAssets,
           ipId: activeIpId ?? undefined,
           mediaType: 'all',
         }),
       ]));
-      return { ips, summary };
+      return { ips, deletedIps, summary };
     },
-    ['TrashScreen', activeIpId, refreshToken, space],
+    ['TrashScreen', activeIpId, excludeDeletedIpAssets, refreshToken, space],
     {
       formatError: (error) => {
         const message = error instanceof Error ? error.message : '未知错误';
         return `读取回收站失败：${message}`;
       },
-      initialData: { ips: [], summary: { count: 0, totalBytes: 0 } },
+      initialData: { ips: [], deletedIps: [], summary: { count: 0, totalBytes: 0 } },
     }
   );
   const storageSortMode = storageMode ? 'fileSizeDesc' : 'deletedAtDesc';
@@ -73,16 +100,18 @@ export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMod
     formatError: (loadError) => `读取回收站失败：${loadError instanceof Error ? loadError.message : '未知错误'}`,
     request: {
       deletedOnly: true,
+      excludeDeletedIpAssets,
       ipId: activeIpId ?? undefined,
       mediaType: 'all',
       orderBy: storageSortMode,
     },
-    requestKey: JSON.stringify([space, activeIpId, refreshToken, storageSortMode]),
+    requestKey: JSON.stringify([space, activeIpId, excludeDeletedIpAssets, refreshToken, storageSortMode]),
     space,
   });
   const images = media.items;
   const visibleImages = images;
   const ips = data?.ips ?? [];
+  const deletedIps = data?.deletedIps ?? [];
   const trashBytes = data?.summary.totalBytes ?? 0;
   const trashCount = data?.summary.count ?? 0;
   const combinedLoading = isLoading || media.isLoading;
@@ -91,7 +120,10 @@ export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMod
     reload();
     media.reload();
   };
-  const multiSelect = useImageMultiSelect(useMemo(() => visibleImages.map((image) => image.id), [visibleImages]));
+  const multiSelect = useImageMultiSelect(
+    useMemo(() => visibleImages.map((image) => image.id), [visibleImages]),
+    { preserveSelection: media.isLoading },
+  );
   const selectedImages = useMemo(
     () => visibleImages.filter((image) => multiSelect.selectedImageIds.includes(image.id)),
     [visibleImages, multiSelect.selectedImageIds]
@@ -152,6 +184,15 @@ export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMod
           return;
         }
 
+        const ipDeletedCount = result.ipDeletedCount ?? 0;
+        if (result.databaseDeletedCount === 0 && ipDeletedCount > 0) {
+          showToast(`已永久清理 ${ipDeletedCount} 个已删除 IP`);
+          return;
+        }
+        if (ipDeletedCount > 0) {
+          showToast(`已永久删除 ${result.databaseDeletedCount} 张素材和 ${ipDeletedCount} 个 IP，清理 ${result.fileDeletedCount} 个文件`);
+          return;
+        }
         showToast(`已永久删除 ${result.databaseDeletedCount} 张，清理 ${result.fileDeletedCount} 个文件`);
       } catch (error) {
         const message = error instanceof Error ? error.message : '未知错误';
@@ -181,10 +222,89 @@ export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMod
     })();
   }
 
+  function confirmRestoreIp() {
+    if (!pendingRestoreIp || busyIpId !== null) {
+      return;
+    }
+    const targetIp = pendingRestoreIp;
+    setPendingRestoreIp(null);
+    setBusyIpId(targetIp.id);
+    void (async () => {
+      try {
+        const result = await restoreDeletedIpFromTrash(targetIp.id, space);
+        if (result.ipRestoredCount === 0) {
+          throw new Error('未找到可恢复的 IP 记录。');
+        }
+        if (activeIpId === targetIp.id) {
+          setActiveIpId(null);
+        }
+        multiSelect.clearSelection();
+        onChanged();
+        reloadAll();
+        showToast(
+          result.imageRestoredCount > 0
+            ? `已恢复「${targetIp.name}」及 ${result.imageRestoredCount} 项素材`
+            : `已恢复空 IP「${targetIp.name}」`
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '未知错误';
+        showToast(`恢复 IP 失败：${message}`);
+      } finally {
+        setBusyIpId(null);
+      }
+    })();
+  }
+
+  function confirmPermanentDeleteIp() {
+    if (!pendingDeleteIp || busyIpId !== null) {
+      return;
+    }
+    const targetIp = pendingDeleteIp;
+    setPendingDeleteIp(null);
+    setBusyIpId(targetIp.id);
+    void (async () => {
+      try {
+        const result = await permanentlyDeleteIp(targetIp.id, space);
+        if (result.ipDeletedCount === 0) {
+          throw new Error('未找到该 IP 记录。');
+        }
+        if (activeIpId === targetIp.id) {
+          setActiveIpId(null);
+        }
+        multiSelect.clearSelection();
+        onChanged();
+        reloadAll();
+        if (result.fileFailures.length > 0) {
+          showToast(`已永久删除「${targetIp.name}」，${result.fileFailures.length} 个文件需核验`);
+          return;
+        }
+        showToast(`已永久删除「${targetIp.name}」及 ${result.imageDeletedCount} 项素材`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '未知错误';
+        showToast(`永久删除失败：${message}`);
+      } finally {
+        setBusyIpId(null);
+      }
+    })();
+  }
+
+  const clearSelectionRef = useRef(multiSelect.clearSelection);
+  clearSelectionRef.current = multiSelect.clearSelection;
+
+  const handleSelectIpRail = useCallback((ipId: number | null) => {
+    clearSelectionRef.current();
+    setActiveIpId(ipId);
+  }, []);
+
+  const handleToggleDeletedIpFilter = useCallback((ipId: number) => {
+    clearSelectionRef.current();
+    setActiveIpId((current) => (current === ipId ? null : ipId));
+  }, []);
+
   const scrollY = useSharedValue(0);
   const scrollOffsetRef = useRef(0);
-  const { compactHeaderStyle, compactAnimatedProps } = useCompactHeaderAnimation(scrollY, {
-    threshold: [10, 30],
+  const { compactHeaderStyle, compactAnimatedProps, heroStyle, heroAnimatedProps } = useCompactHeaderAnimation(scrollY, {
+    threshold: [75, 105],
     translateYRange: [-5, 0],
   });
 
@@ -194,70 +314,187 @@ export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMod
     scrollOffsetRef.current = y;
   }, [scrollY]);
 
-  const rightAction = (
+  const hasAnyTrash = trashCount > 0 || deletedIps.length > 0;
+  const headerCount = activeIpId == null && trashCount === 0 && deletedIps.length > 0
+    ? deletedIps.length
+    : trashCount;
+  const headerCountUnit = activeIpId == null && deletedIps.length > 0
+    ? (trashCount === 0 ? '个 IP' : `张素材 · ${deletedIps.length} IP`)
+    : (storageMode && trashBytes > 0 ? `张素材 · ${formatFileSize(trashBytes)}` : '张素材');
+
+  const clearAction = hasAnyTrash ? (
+    <Pressable
+      accessibilityLabel="清空回收站"
+      accessibilityRole="button"
+      hitSlop={8}
+      onPress={() => setIsClearDialogVisible(true)}
+      style={galleryHeaderStyles.dangerPillButton}
+    >
+      <Text style={galleryHeaderStyles.dangerPillText}>清空</Text>
+    </Pressable>
+  ) : undefined;
+
+  const topRightActions = multiSelect.isSelectionMode ? (
+    <GallerySelectionModeActions
+      allSelected={multiSelect.allSelected}
+      compact={false}
+      onComplete={multiSelect.clearSelection}
+      onToggleSelectAll={multiSelect.toggleSelectAll}
+      selectAllDisabled={visibleImages.length === 0}
+    />
+  ) : (visibleImages.length > 0 || clearAction) ? (
     <>
-      <Pressable onPress={() => setViewMode(viewMode === 'grid' ? 'justified' : viewMode === 'justified' ? 'detail' : 'grid')} style={galleryHeaderStyles.densityToggle}>
-        <View style={[galleryHeaderStyles.densityIconButton, viewMode === 'grid' && galleryHeaderStyles.densityIconButtonActive]}><GridIcon color={viewMode === 'grid' ? '#111827' : '#9CA3AF'} /></View>
-        <View style={[galleryHeaderStyles.densityIconButton, viewMode === 'justified' && galleryHeaderStyles.densityIconButtonActive]}><JustifiedIcon color={viewMode === 'justified' ? '#111827' : '#9CA3AF'} /></View>
-        <View style={[galleryHeaderStyles.densityIconButton, viewMode === 'detail' && galleryHeaderStyles.densityIconButtonActive]}>
-           <Ionicons color={viewMode === 'detail' ? '#111827' : '#9CA3AF'} name="list-outline" size={14} />
-        </View>
-      </Pressable>
-      {trashCount > 0 && (
-        <Pressable onPress={() => setIsClearDialogVisible(true)} style={galleryHeaderStyles.dangerPillButton}>
-          <Text style={galleryHeaderStyles.dangerPillText}>清空</Text>
-        </Pressable>
-      )}
+      {visibleImages.length > 0 ? (
+        <GallerySelectTriggerButton
+          onPress={() => multiSelect.enterSelection()}
+        />
+      ) : null}
+      {clearAction}
     </>
-  );
+  ) : undefined;
+
+  const compactRightActions = multiSelect.isSelectionMode ? (
+    <GallerySelectionModeActions
+      allSelected={multiSelect.allSelected}
+      compact={true}
+      onComplete={multiSelect.clearSelection}
+      onToggleSelectAll={multiSelect.toggleSelectAll}
+      selectAllDisabled={visibleImages.length === 0}
+    />
+  ) : (visibleImages.length > 0 || clearAction) ? (
+    <>
+      {visibleImages.length > 0 ? (
+        <GallerySelectTriggerButton
+          compact={true}
+          onPress={() => multiSelect.enterSelection()}
+        />
+      ) : null}
+      {clearAction}
+    </>
+  ) : undefined;
 
   const headerComponent = (
-    <GalleryNormalHeader
-      title={titleSlot ? '' : '回收站'}
-      topLeftActions={titleSlot}
-      count={trashCount}
-      topRightActions={rightAction}
-      middleContent={
-        <IpRail
-          ips={ips}
-          selectedIpId={activeIpId}
-          onSelectIp={setActiveIpId}
-          style={{ marginHorizontal: -layout.pagePaddingHorizontal }}
-          railId="globalTrash"
-        />
-      }
-      bottomContent={
-        storageMode ? (
-          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <Text style={{ fontSize: 13, fontWeight: '500', color: '#6B7280' }}>占用空间：{formatFileSize(trashBytes)}</Text>
-          </View>
-        ) : undefined
-      }
-    />
+    <View>
+      <GalleryNormalHeader
+        title={titleSlot ? '' : '回收站'}
+        onBack={onBack}
+        animatedStyle={heroStyle}
+        animatedProps={heroAnimatedProps}
+        topLeftActions={titleSlot}
+        count={headerCount}
+        countUnit={headerCountUnit}
+        topRightActions={topRightActions}
+        middleContent={
+          <IpRail
+            ips={ips}
+            selectedIpId={activeIpId}
+            onSelectIp={handleSelectIpRail}
+            style={{ flex: 1, marginHorizontal: -layout.pagePaddingHorizontal }}
+            railId="globalTrash"
+          />
+        }
+      />
+      <DeletedIpTrashSection
+        busyIpId={busyIpId}
+        ips={deletedIps}
+        onPermanentDeleteIp={setPendingDeleteIp}
+        onRestoreIp={setPendingRestoreIp}
+        onSelectIp={handleToggleDeletedIpFilter}
+        retentionDays={TRASH_RETENTION_DAYS}
+        selectedIpId={activeIpId}
+        space={space}
+      />
+    </View>
   );
   const footer = multiSelect.isSelectionMode ? (
-    <View style={styles.footerPanel}>
-      <Text style={styles.footerTitle}>已选择 {selectedImages.length} 张</Text>
-      <PrimaryButton label="批量恢复" onPress={handleRestoreSelected} />
-      <PrimaryButton label="彻底清理所选" onPress={() => setIsClearSelectedDialogVisible(true)} variant="outline" />
-      <PrimaryButton label="取消选择" onPress={multiSelect.clearSelection} variant="ghost" />
+    <View style={[styles.footerPanel, { paddingBottom: Math.max(insets.bottom, 12) }]}>
+      <View style={styles.footerHeaderRow}>
+        <Text style={styles.footerTitle}>已选择 {selectedImages.length} 项</Text>
+        <GallerySelectionModeActions
+          allSelected={multiSelect.allSelected}
+          compact={true}
+          onComplete={multiSelect.clearSelection}
+          onToggleSelectAll={multiSelect.toggleSelectAll}
+          selectAllDisabled={visibleImages.length === 0}
+        />
+      </View>
+      <View style={styles.footerActionRow}>
+        <View style={styles.footerActionGrow}>
+          <PrimaryButton disabled={selectedImages.length === 0} label="恢复所选" onPress={handleRestoreSelected} tone="dark" />
+        </View>
+        <View style={styles.footerActionGrow}>
+          <PrimaryButton disabled={selectedImages.length === 0} label="彻底删除" onPress={() => setIsClearSelectedDialogVisible(true)} variant="outline" />
+        </View>
+      </View>
     </View>
   ) : undefined;
 
+  const handleOpenTrashAsset = useCallback(
+    (imageId: number) => {
+      if (multiSelect.isSelectionMode) {
+        multiSelect.toggleSelection(imageId);
+      } else if (onOpenImage) {
+        onOpenImage(imageId, activeIpId);
+      }
+    },
+    [activeIpId, multiSelect, onOpenImage],
+  );
+
+  const trashResetKey = `${activeIpId ?? 'all'}-${excludeDeletedIpAssets ? 'standalone' : 'scoped'}-${storageSortMode}`;
+
+  useEffect(() => {
+    scrollOffsetRef.current = 0;
+    scrollY.value = 0;
+  }, [scrollY, trashResetKey]);
+
+  const handleTrashLongPress = useCallback(
+    (imageId: number) => {
+      if (multiSelect.isSelectionMode) {
+        multiSelect.toggleSelection(imageId);
+      } else {
+        multiSelect.enterSelection(imageId);
+      }
+    },
+    [multiSelect],
+  );
+
+  const showFallbackStateHeader = Boolean(combinedError);
+
   return (
-    <>
+    <View style={{ flex: 1 }}>
       <ScreenScaffold
-        contentContainerStyle={{ paddingHorizontal: 0, paddingTop: 0, paddingBottom: 0, gap: 0, flex: 1 }} backgroundColor="#FFFFFF" decorativeTitle={titleSlot ? undefined : "Trash"} footer={footer} onBack={onBack} showHeader={false} fullScreen={true}>
-        <GalleryCompactHeader
-          title={titleSlot ? '' : "回收站"}
-          centerSlot={titleSlot}
-          count={trashCount}
-          space={space}
-          onBack={onBack}
-          animatedStyle={compactHeaderStyle}
-          animatedProps={compactAnimatedProps}
-          rightActions={rightAction}
-        />
+        contentContainerStyle={{ paddingHorizontal: 0, paddingTop: 0, paddingBottom: 0, gap: 0, flex: 1 }}
+        backgroundColor="#FFFFFF"
+        decorativeTitle={titleSlot ? undefined : 'Trash'}
+        footer={footer}
+        footerNaked={true}
+        onBack={onBack}
+        showHeader={false}
+        fullScreen={true}
+      >
+        {!showFallbackStateHeader ? <GalleryStatusBarShield /> : null}
+        {showFallbackStateHeader ? (
+          <GalleryCompactHeader
+            title={titleSlot ? '' : '回收站'}
+            centerSlot={titleSlot}
+            count={headerCount}
+            space={space}
+            onBack={onBack}
+            rightActions={compactRightActions}
+            staticMode={true}
+          />
+        ) : (
+          <GalleryCompactHeader
+            title={titleSlot ? '' : '回收站'}
+            centerSlot={titleSlot}
+            count={headerCount}
+            space={space}
+            onBack={onBack}
+            animatedStyle={compactHeaderStyle}
+            animatedProps={compactAnimatedProps}
+            rightActions={compactRightActions}
+          />
+        )}
         <PageStateBlock
           emptyActionLabel={undefined}
           emptyDescription=""
@@ -269,17 +506,27 @@ export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMod
           onRetry={reloadAll}
         >
         <VirtualizedAssetCollection
+          cardPresentation={TRASH_CARD_PRESENTATION}
+          contentContainerStyle={{ paddingBottom: (multiSelect.isSelectionMode ? 112 : spacing[4]) + insets.bottom }}
+          densityState={TRASH_DENSITY_STATE}
+          enablePinchDensity={false}
           headerComponent={headerComponent}
           emptyComponent={
-            (combinedLoading || images.length === 0) ? (
+            (combinedLoading || (images.length === 0 && !deletedIps.some((ip) => activeIpId == null || ip.id === activeIpId))) ? (
               <PageStateBlock
                 emptyActionLabel={undefined}
-                emptyDescription="当前没有处于软删除状态的图片或视频。"
+                emptyDescription="当前没有处于软删除状态的 IP、图片或视频。"
                 emptyIconName="trash-outline"
                 emptyTitle="回收站是空的"
                 errorMessage={null}
-                isEmpty={!combinedLoading && images.length === 0}
+                isEmpty={!combinedLoading && images.length === 0 && !deletedIps.some((ip) => activeIpId == null || ip.id === activeIpId)}
                 loading={combinedLoading}
+                loadingComponent={
+                  <GallerySkeleton
+                    columns={4}
+                    viewMode={TRASH_VIEW_MODE}
+                  />
+                }
                 loadingDescription="本地回收站索引读取完成后，这里会展示已软删除图片和视频。"
                 loadingTitle="正在读取回收站"
                 onRetry={reloadAll}
@@ -288,87 +535,51 @@ export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMod
               </PageStateBlock>
             ) : undefined
           }
+          isSelectionMode={multiSelect.isSelectionMode}
+          datasetResetKey={trashResetKey}
+          onChangeSelectedIds={multiSelect.setSelectedImageIds}
           onScroll={handleScroll}
           scrollOffsetRef={scrollOffsetRef}
+          scrollY={scrollY}
+          scrubberBottomInset={(multiSelect.isSelectionMode ? 116 : 24) + insets.bottom}
+          scrubberSortOrder={storageSortMode}
+          selectableMediaTypes={['image', 'video']}
+          selectedIds={multiSelect.selectedImageIds}
           images={visibleImages}
           isLoadingMore={media.isLoadingMore}
           listRef={listRef}
           onEndReached={media.loadMore}
-          renderAsset={(image, index, fillCell) => viewMode === 'detail' ? (
-            <Pressable
-              onLongPress={() => {
-                if (globalScrollState.isScrolling) return;
-                multiSelect.enterSelection(image.id);
-              }}
-              onPress={() => {
-                if (multiSelect.isSelectionMode) {
-                  multiSelect.toggleSelection(image.id);
-                } else if (onOpenImage) {
-                  onOpenImage(image.id);
-                }
-              }}
-              style={({ pressed }) => [styles.itemCard, multiSelect.selectedImageIds.includes(image.id) ? styles.selectedItem : null, pressed && styles.pressed]}
-            >
-              <View style={styles.previewWrap}>
-                {image.thumbnailFileUri ? (
-                  <SecureImage contentFit="cover" space={space} style={styles.previewImage} uri={image.thumbnailFileUri} />
-                ) : (
-                  <View style={styles.previewFallback}>
-                    <Ionicons color={colors.text.secondary} name={image.mediaType === 'video' ? 'videocam-outline' : 'image-outline'} size={22} />
-                  </View>
-                )}
-                {image.mediaType === 'video' ? (
-                  <View style={styles.mediaBadge}>
-                    <Ionicons color={colors.text.inverse} name="play" size={10} />
-                    <Text style={styles.mediaBadgeText}>{formatDuration(image.durationMs)}</Text>
-                  </View>
-                ) : null}
-                <View style={styles.remainingBadge}>
-                  <Text style={styles.remainingText}>{getTrashStatusLabel(image.deletedAt)}</Text>
-                </View>
-              </View>
-              <View style={styles.itemBody}>
-                <Text numberOfLines={2} style={styles.itemTitle}>
-                  {image.originalFilename}
-                </Text>
-                <Text style={styles.itemMeta}>
-                  {formatFileSize(image.fileSize)} · {image.deletedAt ? formatDateTime(image.deletedAt) : '未知时间'}
-                </Text>
-                <Pressable onPress={() => handleRestore(image.id)} style={({ pressed }) => [styles.restoreChip, pressed && styles.pressed]}>
-                  <Text style={styles.restoreText}>恢复</Text>
-                </Pressable>
-              </View>
-            </Pressable>
-          ) : (
+          renderAsset={(image, index, fillCell, renderCtx) => (
             <ThumbnailTile
-              aspectRatio={viewMode === 'justified' ? 'auto' : componentTokens.thumbnail.squareAspectRatio}
+              aspectRatio={fillCell ? 'auto' : renderCtx?.aspectRatio ?? componentTokens.thumbnail.squareAspectRatio}
+              cardPresentation={renderCtx?.cardPresentation ?? TRASH_CARD_PRESENTATION}
               containerStyle={fillCell ? { flex: 1, minHeight: 0 } : undefined}
+              densityTokens={renderCtx?.densityTokens}
               image={image}
+              imageHeight={renderCtx?.imageHeight}
               index={index}
-              onLongPress={() => multiSelect.enterSelection(image.id)}
-              onPress={() => {
-                if (multiSelect.isSelectionMode) {
-                  multiSelect.toggleSelection(image.id);
-                } else if (onOpenImage) {
-                  onOpenImage(image.id);
-                }
-              }}
+              isTallOverflow={renderCtx?.isTallOverflow}
+              onLongPress={handleTrashLongPress}
+              onPress={handleOpenTrashAsset}
               selected={multiSelect.selectedImageIds.includes(image.id)}
-              isSelectionMode={multiSelect.isSelectionMode || multiSelect.selectedImageIds.length > 0}
+              isSelectionMode={multiSelect.isSelectionMode}
               space={space}
             />
           )}
-          viewMode={viewMode}
+          viewMode={TRASH_VIEW_MODE}
         />
       </PageStateBlock>
     </ScreenScaffold>
+    <PersonalStealthCurtain space={space} />
 
     <AppDialog
       danger
-      message="清空后会永久删除回收站中的原图、缩略图和数据库记录，这个操作不可撤销。"
+      message="清空后会永久删除回收站中的已删除 IP、原图、缩略图和数据库记录，这个操作不可撤销。"
       onClose={() => setIsClearDialogVisible(false)}
       onPrimary={confirmClearTrash}
+      presentation={space === 'personal' ? 'portal' : 'modal'}
       primaryLabel="永久删除"
+      space={space}
       title="确认清空回收站"
       visible={isClearDialogVisible}
     />
@@ -377,11 +588,105 @@ export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMod
       message={`将永久删除所选 ${selectedImages.length} 个素材的数据库记录和 Pixory 私有文件。此操作不可撤销。`}
       onClose={() => setIsClearSelectedDialogVisible(false)}
       onPrimary={confirmClearSelected}
+      presentation={space === 'personal' ? 'portal' : 'modal'}
       primaryLabel="彻底清理"
+      space={space}
       title="彻底清理所选"
       visible={isClearSelectedDialogVisible}
     />
-    </>
+    <AppDialog
+      message={
+        pendingRestoreIp
+          ? pendingRestoreIp.imageCount + pendingRestoreIp.videoCount > 0
+            ? `将恢复「${pendingRestoreIp.name}」及随其一起移入回收站的 ${pendingRestoreIp.imageCount + pendingRestoreIp.videoCount} 项素材与原有分组结构。`
+            : `将把空 IP「${pendingRestoreIp.name}」恢复到首页资产库。`
+          : ''
+      }
+      onClose={() => setPendingRestoreIp(null)}
+      onPrimary={confirmRestoreIp}
+      presentation={space === 'personal' ? 'portal' : 'modal'}
+      primaryLabel="恢复整套 IP"
+      space={space}
+      title="恢复完整 IP"
+      visible={Boolean(pendingRestoreIp)}
+    />
+    <AppDialog
+      danger
+      message={
+        pendingDeleteIp
+          ? `将永久删除「${pendingDeleteIp.name}」及其关联素材记录、分组、导入批次，并清理 Pixory 私有存储中的原图与缩略图。此操作不可恢复。`
+          : ''
+      }
+      onClose={() => setPendingDeleteIp(null)}
+      onPrimary={confirmPermanentDeleteIp}
+      presentation={space === 'personal' ? 'portal' : 'modal'}
+      primaryLabel="永久删除"
+      space={space}
+      title="永久删除 IP"
+      visible={Boolean(pendingDeleteIp)}
+    />
+    </View>
+  );
+}
+
+function TrashDetailCard({
+  image,
+  isSelected,
+  onLongPress,
+  onPress,
+  onRestore,
+  space,
+}: {
+  image: ImageListItem;
+  isSelected: boolean;
+  onLongPress: (imageId: number) => void;
+  onPress: (imageId: number) => void;
+  onRestore: (imageId: number) => void;
+  space: PixorySpace;
+}) {
+  const { longPressGesture, handlePress } = useGalleryTileLongPress({
+    itemId: image.id,
+    onLongPress,
+    onPress,
+  });
+
+  return (
+    <GestureDetector gesture={longPressGesture}>
+      <Pressable
+        onPress={handlePress}
+        style={({ pressed }) => [styles.itemCard, isSelected ? styles.selectedItem : null, pressed && styles.pressed]}
+      >
+        <View style={styles.previewWrap}>
+          {image.thumbnailFileUri ? (
+            <SecureImage contentFit="cover" space={space} style={styles.previewImage} uri={image.thumbnailFileUri} />
+          ) : (
+            <View style={styles.previewFallback}>
+              <Ionicons color={colors.text.secondary} name={image.mediaType === 'video' ? 'videocam-outline' : 'image-outline'} size={22} />
+            </View>
+          )}
+          {image.mediaType === 'video' ? (
+            <View style={styles.mediaBadge}>
+              <Ionicons color={colors.text.inverse} name="play" size={10} />
+              <Text style={styles.mediaBadgeText}>{formatDuration(image.durationMs)}</Text>
+            </View>
+          ) : null}
+          <View style={styles.remainingBadge}>
+            <Text style={styles.remainingText}>{getTrashStatusLabel(image.deletedAt)}</Text>
+          </View>
+        </View>
+        <View style={styles.itemBody}>
+          <Text numberOfLines={2} style={styles.itemTitle}>
+            {image.originalFilename}
+          </Text>
+          <Text style={styles.itemMeta}>
+            {formatFileSize(image.fileSize)} · {image.deletedAt ? formatDateTime(image.deletedAt) : '未知时间'}
+          </Text>
+          <Pressable onPress={() => onRestore(image.id)} style={({ pressed }) => [styles.restoreChip, pressed && styles.pressed]}>
+            <Text style={styles.restoreText}>恢复</Text>
+          </Pressable>
+        </View>
+      </Pressable>
+    </GestureDetector>
   );
 }
 
@@ -401,98 +706,20 @@ function getTrashStatusLabel(deletedAt: string | null) {
 }
 
 const styles = StyleSheet.create({
-  ipRail: {
-    gap: 6,
-    paddingVertical: 2,
+  storageBadge: {
     alignItems: 'center',
-    paddingHorizontal: layout.pagePaddingHorizontal,
-  },
-  ipPill: {
-    height: 28,
-    paddingHorizontal: 12,
-    borderRadius: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  ipPillActive: {
-    backgroundColor: protoColors.primary,
-  },
-  ipPillInactive: {
-    backgroundColor: protoColors.surfaceContainerLowest,
-    borderColor: 'rgba(196,199,199,0.3)',
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  ipPillDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: protoColors.primary,
-  },
-  ipPillText: {
-    fontFamily: typography.family.base,
-    fontSize: 11,
-    lineHeight: 14,
-    letterSpacing: 0.66,
-    fontWeight: '600',
-  },
-  ipPillTextActive: {
-    color: protoColors.onPrimary,
-  },
-  ipPillTextInactive: {
-    color: protoColors.onSurface,
-  },
-  notice: {
-    alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: spacing[2],
-    paddingHorizontal: spacing[3],
-    paddingVertical: spacing[2],
-  },
-  subtitle: {
-    ...typography.textStyles.caption,
-    color: colors.primary.active,
-    flex: 1,
-    minWidth: 0,
-  },
-  list: {
-    gap: rhythm.listCardGap,
-  },
-  storageNotice: {
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: colors.background.surface,
+    backgroundColor: colors.background.soft,
     borderColor: colors.border.subtle,
     borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
-    minHeight: 30,
+    flexShrink: 1,
+    height: 32,
     justifyContent: 'center',
     paddingHorizontal: spacing[3],
   },
-  storageNoticeTitle: {
+  storageBadgeText: {
     ...typography.textStyles.caption,
-    color: colors.text.title,
-    fontWeight: '700',
-  },
-  filterButton: {
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: spacing[1],
-    minHeight: 32,
-    paddingHorizontal: spacing[3],
-  },
-  filterText: {
-    ...typography.textStyles.caption,
-    color: colors.text.body,
+    color: colors.text.secondary,
     fontWeight: '600',
   },
   itemCard: {
@@ -571,16 +798,6 @@ const styles = StyleSheet.create({
     ...typography.textStyles.micro,
     color: colors.text.secondary,
   },
-  clearButton: {
-    alignItems: 'center',
-    backgroundColor: colors.background.surface,
-    borderColor: colors.border.default,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    height: 44,
-    justifyContent: 'center',
-    width: 44,
-  },
   pressed: {
     opacity: 0.82,
   },
@@ -599,7 +816,24 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   footerPanel: {
+    backgroundColor: 'rgba(250, 250, 250, 0.96)',
+    borderTopColor: colors.border.subtle,
+    borderTopWidth: StyleSheet.hairlineWidth,
     gap: spacing[2],
+    paddingHorizontal: layout.pagePaddingHorizontal,
+    paddingTop: spacing[3],
+  },
+  footerHeaderRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  footerActionRow: {
+    flexDirection: 'row',
+    gap: spacing[2],
+  },
+  footerActionGrow: {
+    flex: 1,
   },
   footerTitle: {
     ...typography.textStyles.bodyStrong,

@@ -248,17 +248,21 @@ export function AiMaterialListScreen({ space, knowledgeBaseId, threadId, ownerTy
     }
   }
 
-  function renderMaterialRow(item: AiDocumentRecord, itemThreadId?: string) {
+  function renderMaterialRow(item: AiDocumentRecord, compactOrThreadId?: boolean | string, itemThreadId?: string) {
+    const threadIdVal = typeof compactOrThreadId === 'string' ? compactOrThreadId : itemThreadId;
+    const effectiveThreadId = threadIdVal ?? threadId ?? (item.ownerType === 'thread' ? item.ownerId : undefined);
     const { charCount, isInjected } = getDocCharCountAndInjected(item);
     const isShort = charCount > 0 && charCount < 2500;
     const pinState: 'red' | 'gray' | 'none' = isInjected ? 'red' : isShort ? 'gray' : 'none';
+    const isSelected = selectedIds.includes(item.id);
 
     return (
-      <View key={item.id} style={styles.materialRowWrap}>
+      <View key={item.id} style={[styles.materialRowWrap, isSelected && styles.selectedRow]}>
         <DocumentBubbleCard
           charCount={charCount}
-          flatStyle
           fullWidth
+          localUri={item.localUri}
+          mimeType={item.mimeType}
           onLongPress={() => {
             if (globalScrollState.isScrolling) return;
             toggleSelected(item.id);
@@ -270,16 +274,18 @@ export function AiMaterialListScreen({ space, knowledgeBaseId, threadId, ownerTy
             }
             onOpenDocument(item.id, item.title);
           }}
-          onPressPin={() => void handleTogglePin(item, itemThreadId)}
+          onPressPin={() => void handleTogglePin(item, effectiveThreadId)}
+          originalFilename={item.originalFilename}
           pinState={pinState}
           selectionState={
             selectedIds.length > 0
-              ? selectedIds.includes(item.id)
+              ? isSelected
                 ? 'selected'
                 : 'unselected'
               : 'none'
           }
           sizeBytes={item.fileSize ?? undefined}
+          sourceType={item.sourceType}
           title={item.title}
         />
         {item.parserStatus === 'failed' ? (
@@ -399,7 +405,7 @@ export function AiMaterialListScreen({ space, knowledgeBaseId, threadId, ownerTy
                 </View>
                 <View style={styles.groupCardsWrap}>
                   {group.materials.map((material) =>
-                    renderMaterialRow(material, group.ownerType === 'thread' ? group.ownerId : undefined)
+                    renderMaterialRow(material, true)
                   )}
                 </View>
                 {group.materialCount > group.materials.length ? (
@@ -465,8 +471,14 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: rhythm.entryCardGap,
   },
+  list: {
+    gap: rhythm.listCardGap,
+  },
   fullBleedList: {
+    paddingHorizontal: 16,
+    paddingTop: 8,
     paddingBottom: 40,
+    gap: rhythm.listCardGap,
   },
   listHeaderWrap: {
     paddingHorizontal: 16,
@@ -482,14 +494,21 @@ const styles = StyleSheet.create({
   },
   materialRowWrap: {
     width: '100%',
+    marginVertical: 3,
+    borderRadius: 6,
   },
   selectedRow: {
     backgroundColor: aiLightColors.card,
     borderColor: aiLightColors.primary,
+    borderRadius: 6,
   },
   failedRow: {
     backgroundColor: '#FEF2F2',
-    paddingHorizontal: 16,
+    marginTop: 4,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#FECACA',
+    paddingHorizontal: 14,
     paddingVertical: 8,
     flexDirection: 'row',
     alignItems: 'center',
@@ -543,6 +562,9 @@ const styles = StyleSheet.create({
   },
   groupCardsWrap: {
     width: '100%',
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    gap: rhythm.listCardGap,
   },
   previewNote: {
     fontSize: 12,

@@ -122,7 +122,8 @@ test('reasoning tail integrates with visible message state and thinking expanded
   assert.match(screen, /options\?\.forceRender/);
   assert.match(screen, /recomputeVisibleStreamingTailForCurrentScroll\(\{\s*forceRender:/);
   assert.match(screen, /streamingTailStateRef\.current\.messageId === messageId/);
-  assert.match(screen, /const streamingRendererActive = Boolean\(streamingIdentity\) && generating && message\.id === activeAssistantId && !streamingReadModeActive/);
+  assert.match(screen, /const streamingReadModeActive = hasPendingStreamingReadBuffer\(\) && message\.status === 'generating'/);
+  assert.match(screen, /const streamingMountActive = Boolean\(streamingIdentity\) && generating && message\.id === activeAssistantId/);
   assert.match(screen, /const restoreLiveStreamingAtBottom = useCallback/);
   assert.match(screen, /if \(!canRestoreLiveStreamingAtBottom\(\)\) \{\s*return false;\s*\}/);
   assert.match(screen, /allowGeneratingPayoff: true/);
@@ -333,26 +334,18 @@ test('tail continuation replay uses a dedicated assistant content shell without 
   assert.doesNotMatch(shell, /favorite|versionControl|citation/i);
 });
 
-test('replayed reasoning stays on the thinking surface instead of assistant body chrome', () => {
+test('reasoning keeps unified AiThinkingBlock rendering without detached caption mutation', () => {
   const chat = read('src/screens/AiChatScreen.tsx');
-  const segment = read('src/components/ai/AiStreamingTailMessageSegment.tsx');
-  const continuation = read('src/components/ai/AiStreamingTailContinuationBubble.tsx');
-  const measured = read('src/components/ai/AiMeasuredStreamBlock.tsx');
   const bubble = read('src/components/ai/AiMessageBubble.tsx');
+  const streamText = read('src/components/ai/AiStreamingMessageText.tsx');
 
-  assert.match(segment, /const lane = blocks\[0\]\?\.lane \?\? ["']content["']/);
-  assert.match(segment, /if \(lane === ["']reasoning["']\)/);
-  assert.match(segment, /styles\.reasoningRow/);
-  assert.match(segment, /insetMode=["']thinking["']/);
-  assert.match(continuation, /group\.lane === ["']reasoning["']/);
-  assert.match(continuation, /insetMode=["']thinking["']/);
-  assert.match(measured, /insetMode\?: ["']bubble["'] \| ["']thinking["']/);
-  assert.match(measured, /measurementSignatureRef/);
-  assert.match(measured, /block\.raw/);
-  assert.match(measured, /block\.finalized/);
-  assert.match(measured, /measuredViewRef/);
-  assert.match(measured, /\.measure\(/);
-  assert.match(measured, /\[measurementSignature/);
+  assert.match(chat, /const ACTIVE_DETACHED_TAIL_LANES:\s*\("content"\s*\|\s*"reasoning"\)\[\]\s*=\s*\["content"\]/);
+  assert.doesNotMatch(chat, /const activeLanes:\s*\("content"\s*\|\s*"reasoning"\)\[\]\s*=\s*is(?:Thinking)?Expanded/);
+  assert.doesNotMatch(chat, /const activeTailLanes:\s*\("content"\s*\|\s*"reasoning"\)\[\]\s*=\s*isThinkingExpanded/);
+  assert.match(chat, /streaming=\{streamingMountActive\}/);
+  assert.match(chat, /streamingReadFrozen=\{streamingReadModeActive\}/);
+  assert.match(bubble, /readFrozen=\{streamingReadFrozen\}/);
+  assert.match(streamText, /readFrozen\?: boolean/);
   assert.match(
     chat,
     /segment\.blockRange\.lane === ["']content["'] &&\s*Boolean\(tailState\.frozenContent\.trim\(\)\)/,

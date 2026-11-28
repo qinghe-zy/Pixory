@@ -1,6 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
 import {
-  Modal,
   View,
   Text,
   Pressable,
@@ -13,6 +12,7 @@ import {
   PanResponder,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { InWindowModal as Modal } from '../../../components/InWindowModal';
 import * as Haptics from 'expo-haptics';
 import type { PixorySpace } from '../../../database';
 import { SecureImage } from '../../../components/SecureImage';

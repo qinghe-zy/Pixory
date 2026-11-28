@@ -1,5 +1,5 @@
 import { clearAiThreadMessages } from '../ai/aiChatService';
-import { SYSTEM_ASSISTANT_THREAD_ID } from '../ai/systemAssistant/capabilityProfile';
+import { FILE_TRANSFER_THREAD_ID, SYSTEM_ASSISTANT_THREAD_ID } from '../ai/systemAssistant/capabilityProfile';
 import { Ionicons } from "@expo/vector-icons";
 import { Image as ExpoImage } from "expo-image";
 import * as Clipboard from "expo-clipboard";
@@ -8,6 +8,7 @@ const AI_SYSTEM_AVATAR = require('../../assets/ai_system_avatar.png');
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -26,6 +27,7 @@ import {
   FlatList,
   InteractionManager,
   Keyboard,
+  Linking,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   type NativeTouchEvent,
@@ -39,10 +41,10 @@ import {
   ViewToken,
   View,
   ToastAndroid,
-  Modal,
   Dimensions,
   Image,
 } from 'react-native';
+import { InWindowModal as Modal } from "../components/InWindowModal";
 import * as Haptics from 'expo-haptics';
 import { asrService } from '../voice/asrService';
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -84,7 +86,7 @@ import { AiComprehensiveRecordDrawer } from "../components/ai/AiComprehensiveRec
 import { AiPushScaleDrawerStage } from "../components/ai/AiPushScaleDrawerStage";
 import { AiChatGuideOverlay, type AiChatGuideStep, type GuideHighlightRect } from "../components/ai/AiChatGuideOverlay";
 import { AiChatNoKeyBanner } from "../components/ai/AiChatNoKeyBanner";
-import { SystemAssistantTaskCard } from "../components/ai/SystemAssistantTaskCard";
+import { SystemAssistantTaskCard, shouldRenderSystemTaskCard } from "../components/ai/SystemAssistantTaskCard";
 import { useSystemAssistantAdapter } from "./useSystemAssistantAdapter";
 import type { SystemTaskSnapshot } from "../ai/systemAssistant/systemAssistantTypes";
 import { AiSessionConfigScreen } from "./AiSessionConfigScreen";
@@ -124,6 +126,58 @@ import { AiStreamingTailMessageSegment } from "../components/ai/AiStreamingTailM
 import { SecureImage } from "../components/SecureImage";
 import { AiScrollToLatestButton } from "../components/ai/AiScrollToLatestButton";
 import { AiSandboxViewerModal } from "../components/common/AiSandboxViewerModal";
+import {
+  AgentApprovalBottomSheet,
+  AgentIcon,
+  AgentPluginDrawer,
+  AgentQueueDock,
+  AgentSearchResultsSheet,
+  AgentSourcesSheet,
+  AgentStepDetailSheet,
+  enqueueAgentMessage,
+  getAgentRunSnapshot,
+  removeQueuedAgentMessage,
+  resolveCitationIconName,
+  setAgentQueuePaused,
+  shiftNextQueuedAgentMessage,
+  subscribeAgentRunKey,
+  updateQueuedAgentMessage,
+  useAgentQueue,
+  type QueuedAgentMessage,
+} from "../components/agent";
+import {
+  UnifiedBottomSheet,
+  UnifiedDialog,
+} from "../components/unified";
+import type {
+  AgentApprovalDecision,
+  AgentApprovalRequest,
+  AgentArtifactRef,
+  AgentCitation,
+  AgentQuestionAnswer,
+  AgentRunSnapshot,
+  AgentStep,
+} from "../agent-core/kernel/types";
+import type { RegisteredPluginInfo } from "../agent-core/kernel/cordisKernel";
+import type { ArtifactStoreAdapter } from "../services/agent/host/agentHostPorts";
+import {
+  ensureAgentSpaceBooted,
+  getAgentRuntimeContainer,
+  getQuestionCoordinator,
+  hydrateAgentRunsForMessages,
+  isAgentEnabledForSpace,
+  pauseAgentThreadForBackground,
+  resolveAgentApproval,
+  resumeAgentThreadFromBackground,
+  retractPendingSteer,
+  saveAgentPluginSecret,
+  saveAgentPluginSettings,
+  setAgentEnabledForSpace,
+  setAgentPluginEnabled,
+  steerAgentTurn,
+  undoAgentSystemStep,
+} from "../ai/agentChatBridge";
+import { getVfsStorageDriver } from "../services/agent/vfs/vfsStorageDriver";
 import { ImDocumentMinimalViewer } from "../components/document/ImDocumentMinimalViewer";
 import { exportDocumentToShare } from "../im/utils/documentExport";
 import { applySearchReplacePatch, extractArtifactTitle } from "../services/sandbox/sandboxAssembler";
@@ -199,6 +253,7 @@ import {
   publishStreamingMessage,
   type AiStreamingMessageIdentity,
 } from "../ai/aiStreamingMessageStore";
+import { clearStreamingIdentityWatermarks } from "../hooks/streamingWatermarkStore";
 import {
   groupPromotedStreamingTailBlocks,
   type AiStreamingTailContinuationGroup,
@@ -322,6 +377,8 @@ import {
 } from "../ai/aiThreadRouteSnapshotService";
 import { subscribeAiThreadPresentation } from "../ai/aiThreadPresentationEvents";
 import {
+  getCachedAiWebSearchDefaultEnabled,
+  setAiWebSearchDefaultEnabledPreference,
   useAiSidebarSpatialPresetPreference,
   useAiSidebarStylePreference,
 } from "../services/aiChatPreferences";
@@ -342,6 +399,8 @@ const USER_SCROLL_IDLE_TIMEOUT_MS = 150;
 const SHRINK_DEBOUNCE_MS = 150;
 const SHRINK_STABLE_DELAY_MS = 200;
 const RETAIN_RECONCILE_WINDOW_MS = 350;
+// Reasoning remains inside unified AiThinkingBlock and is never sliced into Detached Tail caption rows.
+const ACTIVE_DETACHED_TAIL_LANES: ("content" | "reasoning")[] = ["content"];
 const CHAT_MESSAGE_PAGE_SIZE = 60;
 const COMPOSER_ENTRANCE_DURATION_MS = 500;
 const COMPOSER_FOCUS_VISIBILITY_DELAYS_MS = [80, 260];
@@ -985,6 +1044,7 @@ interface AiChatScreenProps {
   contextTitle?: string;
   boundIpId?: number;
   boundKnowledgeBaseId?: string;
+  initialAttachments?: AiComposerAttachment[];
   composerEntranceKey?: string;
   composerEntranceReason?: ComposerEntranceReason;
   includeIpDocuments?: boolean;
@@ -1012,7 +1072,7 @@ interface AiChatScreenProps {
     onCurrentThreadDeleted: (threadId: string) => void;
   onOpenDiary: (diaryId: string, versionId?: string) => void;
   onOpenDream: (dreamId: string) => void;
-  onStartChatWithRole?: (roleCardId: string) => void;
+  onStartChatWithRole?: (roleCardId: string) => Promise<void> | void;
   onNewChat: () => void;
   onNavigateToGlobalRoute?: (route: string, params: Record<string, string | number>) => void;
   onNavigateToCreateIp?: () => void;
@@ -1020,7 +1080,8 @@ interface AiChatScreenProps {
   onNavigateToStorageUsage?: () => void;
   onNavigateToTrash?: () => void;
   onNavigateToIpDetail?: (ipId: number) => void;
-  onNavigateToPersonalSpaceLock?: () => void;
+  onNavigateToPersonalSpaceLock?: () => boolean | void;
+  canLockPersonalSpace?: () => boolean;
   onOpenThread: (thread: AiThreadHistoryItem) => void;
   onOpenSource: (
     documentId: string,
@@ -1033,12 +1094,86 @@ interface AiChatScreenProps {
   onThreadTitleChange?: (title: string) => void;
 }
 
+const AiChatMessageListFooter = memo(function AiChatMessageListFooter({
+  thinkingAnchorSpacerHeight,
+  errorBannerMessage,
+  onRetryFooter,
+  hasEarlierMessages,
+  onLoadEarlierMessages,
+}: {
+  thinkingAnchorSpacerHeight: number;
+  errorBannerMessage: string | null;
+  onRetryFooter?: () => void;
+  hasEarlierMessages: boolean;
+  onLoadEarlierMessages: () => void;
+}) {
+  return (
+    <>
+      {thinkingAnchorSpacerHeight > 0 ? (
+        <View style={{ height: thinkingAnchorSpacerHeight }} />
+      ) : null}
+      {errorBannerMessage ? (
+        <AiChatErrorBanner
+          message={errorBannerMessage}
+          onRetry={onRetryFooter}
+        />
+      ) : null}
+      {hasEarlierMessages ? (
+        <Pressable
+          accessibilityLabel="加载更早消息"
+          accessibilityRole="button"
+          onPress={onLoadEarlierMessages}
+          style={({ pressed }) => [
+            styles.loadEarlierButton,
+            pressed && styles.pressed,
+          ]}
+        >
+          <Ionicons
+            color={aiLightColors.muted}
+            name="chevron-up"
+            size={15}
+          />
+          <Text style={styles.loadEarlierText}>加载更早消息</Text>
+        </Pressable>
+      ) : null}
+    </>
+  );
+});
+
+const AiChatSystemTaskHeader = memo(function AiChatSystemTaskHeader({
+  visible,
+  onContinue,
+}: {
+  visible: boolean;
+  onContinue: () => void;
+}) {
+  if (!visible) return null;
+  return (
+    <View style={styles.systemTaskEndedRow}>
+      <Text style={styles.systemTaskEndedMutedText}>任务已结束</Text>
+      <Pressable
+        accessibilityLabel="继续任务"
+        accessibilityRole="button"
+        hitSlop={spacing[2]}
+        onPress={onContinue}
+        style={({ pressed }) => [
+          styles.systemTaskEndedAction,
+          pressed && styles.pressed,
+        ]}
+      >
+        <Text style={styles.systemTaskEndedActionText}>[继续任务]</Text>
+      </Pressable>
+    </View>
+  );
+});
+
 export function AiChatScreen({
   space,
   contextType,
   contextTitle,
   boundIpId,
   boundKnowledgeBaseId,
+  initialAttachments,
   composerEntranceKey,
   composerEntranceReason = "replace_current",
   includeIpDocuments = false,
@@ -1071,6 +1206,7 @@ export function AiChatScreen({
   onNavigateToTrash,
   onNavigateToIpDetail,
   onNavigateToPersonalSpaceLock,
+  canLockPersonalSpace,
   onOpenThread,
   onOpenSource,
   onOpenIpSource,
@@ -1135,6 +1271,7 @@ export function AiChatScreen({
   const isPushScaleSidebarRef = useRef(true);
   const isMultiSelectModeRef = useRef(false);
   const isComposerGestureActiveRef = useRef(false);
+  const isTaskCardInteractionActiveRef = useRef(false);
 
   // Right-swipe opens the left record drawer; left-swipe opens the right config drawer (classic mode; push_scale is handled interactively by AiPushScaleDrawerStage).
   const swipeDrawerPanResponder = useRef(
@@ -1143,6 +1280,7 @@ export function AiChatScreen({
         !isPushScaleSidebarRef.current &&
         !isMultiSelectModeRef.current &&
         !isComposerGestureActiveRef.current &&
+        !isTaskCardInteractionActiveRef.current &&
         Math.abs(gs.dx) > DRAWER_SWIPE_ACTIVATION_DISTANCE &&
         Math.abs(gs.dx) > Math.abs(gs.dy) * DRAWER_SWIPE_HORIZONTAL_RATIO,
       onPanResponderRelease: (_evt, gs) => {
@@ -1174,6 +1312,7 @@ export function AiChatScreen({
   const userScrolledAwayFromBottomRef = useRef(false);
   const bottomLockedRef = useRef(true);
   const isUserDraggingRef = useRef(false);
+  const isTouchActiveRef = useRef(false);
   const isMomentumScrollingRef = useRef(false);
   const [dynamicDecelerationRate, setDynamicDecelerationRate] = useState<number | 'normal' | 'fast'>(
     Platform.OS === 'android' ? 0.995 : 'normal',
@@ -1545,18 +1684,19 @@ export function AiChatScreen({
   const [replyAssistLoading, setReplyAssistLoading] = useState(false);
   const [replyAssistError, setReplyAssistError] = useState<string | null>(null);
   const updateStreamingLockStateSnapshot = useCallback((offsetY: number) => {
-    if (thinkingHeaderReadingRef.current) return;
     const atBottom = offsetY <= MESSAGE_STREAM_FOLLOW_THRESHOLD;
     const nearBottom = offsetY <= STICK_TO_BOTTOM_OFFSET_PX;
-    if (!hasPendingStreamingReadBuffer()) {
+    if (!hasPendingStreamingReadBuffer() && !thinkingHeaderReadingRef.current) {
       bottomLockedRef.current = atBottom;
+    } else if (!atBottom) {
+      bottomLockedRef.current = false;
     }
-    isNearBottomRef.current = nearBottom;
-    escapedFromLockRef.current = !nearBottom;
+    isNearBottomRef.current = atBottom || (nearBottom && messageTouchDirectionRef.current !== 'away_from_latest');
+    escapedFromLockRef.current = !atBottom;
     streamingTailPerfDebug.recordLockState({
       atBottom,
       escapedFromLock: escapedFromLockRef.current,
-      nearBottom,
+      nearBottom: isNearBottomRef.current,
       });
   }, []);
 
@@ -1587,18 +1727,11 @@ export function AiChatScreen({
     if (tailState.status === "idle") {
       return syncTailViewportPolicy(0);
     }
-    const thinkingDefaultExpanded = false;
-    const isExpanded =
-      !isSystemAssistantRef.current &&
-      (tailState.messageId
-        ? (thinkingExpandedByMessageIdRef.current.get(tailState.messageId) ??
-            thinkingDefaultExpanded)
-        : thinkingDefaultExpanded);
-    const activeLanes: ("content" | "reasoning")[] = isExpanded
-      ? ["content", "reasoning"]
-      : ["content"];
     return syncTailViewportPolicy(
-      calculateEffectiveTotalReservedHeight(tailState, activeLanes),
+      calculateEffectiveTotalReservedHeight(
+        tailState,
+        ACTIVE_DETACHED_TAIL_LANES,
+      ),
     );
   }, [syncTailViewportPolicy]);
 
@@ -1618,9 +1751,7 @@ export function AiChatScreen({
               thinkingDefaultExpanded)
           : thinkingDefaultExpanded);
 
-      const activeLanes: ("content" | "reasoning")[] = isExpanded
-        ? ["content", "reasoning"]
-        : ["content"];
+      const activeLanes = ACTIVE_DETACHED_TAIL_LANES;
       const effectiveReservedHeight = calculateEffectiveTotalReservedHeight(
         tailState,
         activeLanes,
@@ -1764,7 +1895,12 @@ export function AiChatScreen({
 
         if (
           reconcileAllowFollowLatestRef.current &&
+          !isTouchActiveRef.current &&
+          !isUserDraggingRef.current &&
+          !isMomentumScrollingRef.current &&
           !thinkingHeaderReadingRef.current &&
+          !userScrolledAwayFromBottomRef.current &&
+          messageScrollOffsetRef.current <= MESSAGE_STREAM_FOLLOW_THRESHOLD &&
           (bottomLockedRef.current || isNearBottomRef.current) &&
           !hasPendingStreamingReadBuffer()
         ) {
@@ -1912,6 +2048,8 @@ export function AiChatScreen({
     title?: string;
     artifactId?: string;
     messageId?: string;
+    cspPolicy?: string;
+    initialTab?: 'preview' | 'code';
   } | null>(null);
 
   const [docViewerState, setDocViewerState] = useState<{
@@ -1936,8 +2074,8 @@ export function AiChatScreen({
   }, [activeTweakArtifact]);
 
   const handleOpenSandbox = useCallback(
-    (params: { code: string; language?: string; title?: string; messageId?: string }) => {
-      const artId = params.messageId ? `art_${params.messageId.slice(0, 12)}` : `art_${Date.now().toString(36)}`;
+    (params: { code: string; language?: string; title?: string; artifactId?: string; messageId?: string; cspPolicy?: string; initialTab?: 'preview' | 'code' }) => {
+      const artId = params.artifactId || (params.messageId ? `art_${params.messageId.slice(0, 12)}` : `art_${Date.now().toString(36)}`);
       setSandboxViewerState({
         visible: true,
         code: params.code,
@@ -1945,6 +2083,8 @@ export function AiChatScreen({
         title: params.title || extractArtifactTitle(params.code, params.language),
         artifactId: artId,
         messageId: params.messageId,
+        cspPolicy: params.cspPolicy,
+        initialTab: params.initialTab,
       });
     },
     []
@@ -2338,6 +2478,27 @@ export function AiChatScreen({
   const [pendingAttachments, setPendingAttachments] = useState<
     AiComposerAttachment[]
   >([]);
+  const appliedInitialAttachmentsKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialAttachments || initialAttachments.length === 0) {
+      return;
+    }
+    const applyKey = `${composerEntranceKey ?? 'default'}:${initialAttachments.map((item) => item.id).join(',')}`;
+    if (appliedInitialAttachmentsKeyRef.current === applyKey) {
+      return;
+    }
+    appliedInitialAttachmentsKeyRef.current = applyKey;
+    setPendingAttachments((current) => {
+      const existingIds = new Set(current.map((item) => item.id));
+      const next = [...current];
+      for (const item of initialAttachments) {
+        if (!existingIds.has(item.id)) {
+          next.push(item);
+        }
+      }
+      return next.slice(0, 6);
+    });
+  }, [composerEntranceKey, initialAttachments]);
   const [assistantReplyTarget, setAssistantReplyTarget] = useState<{
     messageId: string;
   } | null>(null);
@@ -2421,8 +2582,153 @@ export function AiChatScreen({
   const [newChatFeedbackVisible, setNewChatFeedbackVisible] = useState(false);
   const [recordDrawerVisible, setRecordDrawerVisible] = useState(false);
   const [configDrawerVisible, setConfigDrawerVisible] = useState(false);
+  const [agentDrawerVisible, setAgentDrawerVisible] = useState(false);
+  const [agentEnabled, setAgentEnabled] = useState(true);
+  const [agentPlugins, setAgentPlugins] = useState<RegisteredPluginInfo[]>([]);
+  const [webSearchEnabled, setWebSearchEnabled] = useState(() =>
+    getCachedAiWebSearchDefaultEnabled(space),
+  );
+  const webSearchEnabledRef = useRef(webSearchEnabled);
+  webSearchEnabledRef.current = webSearchEnabled;
+
+  useEffect(() => {
+    let cancelled = false;
+    const targetThreadId = activeThreadId ?? threadId ?? null;
+    if (!targetThreadId) {
+      const cached = getCachedAiWebSearchDefaultEnabled(space);
+      webSearchEnabledRef.current = cached;
+      setWebSearchEnabled(cached);
+      void runWithDatabaseSpace(space, (db) =>
+        settingsRepository.getAiWebSearchDefaultEnabled(db),
+      )
+        .then((val) => {
+          if (cancelled) return;
+          webSearchEnabledRef.current = val;
+          setWebSearchEnabled(val);
+        })
+        .catch(() => undefined);
+      return () => {
+        cancelled = true;
+      };
+    }
+    void runWithDatabaseSpace(space, (db) =>
+      aiThreadRepository.findThreadById(db, targetThreadId),
+    )
+      .then((found) => {
+        if (cancelled) return;
+        const nextVal = found ? found.webSearchEnabled : getCachedAiWebSearchDefaultEnabled(space);
+        webSearchEnabledRef.current = nextVal;
+        setWebSearchEnabled(nextVal);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeThreadId, space, threadId]);
+
+  const handleToggleWebSearch = useCallback(() => {
+    const next = !webSearchEnabledRef.current;
+    webSearchEnabledRef.current = next;
+    setWebSearchEnabled(next);
+    setAiWebSearchDefaultEnabledPreference(space, next);
+    const targetThreadId = activeThreadIdRef.current;
+    if (targetThreadId) {
+      void runWithDatabaseSpace(space, (db) =>
+        aiThreadRepository.updateThread(db, targetThreadId, {
+          webSearchEnabled: next,
+        }),
+      ).catch(() => undefined);
+    }
+  }, [space]);
+  const [pendingExternalCitation, setPendingExternalCitation] = useState<{
+    citation: AgentCitation;
+    host: string;
+  } | null>(null);
+  const [localCitationPreview, setLocalCitationPreview] = useState<AgentCitation | null>(null);
+  const [sourcesSheetState, setSourcesSheetState] = useState<{
+    visible: boolean;
+    citations: AgentCitation[];
+    initialCitationId?: string | null;
+  }>({ visible: false, citations: [], initialCitationId: null });
+  const [inspectedStep, setInspectedStep] = useState<AgentStep | null>(null);
+  const [inspectedStepContext, setInspectedStepContext] = useState<{
+    messageId: string;
+    runId?: string;
+    versionIndex?: number | null;
+  } | null>(null);
+  const [inspectedStepCitations, setInspectedStepCitations] = useState<AgentCitation[] | undefined>(undefined);
+  const [activeApprovalRequest, setActiveApprovalRequest] = useState<AgentApprovalRequest | null>(null);
+  const dismissedApprovalIdsRef = useRef<Set<string>>(new Set());
+  const [thinkingAnchorSpacerHeight, setThinkingAnchorSpacerHeight] = useState(0);
+  const thinkingAnchorSpacerRef = useRef(0);
+  const committedSpacerHeightRef = useRef(0);
+  const lastContentSizeHeightRef = useRef(0);
+  const uncommittedLayoutDeltaRef = useRef(0);
+  const pendingThinkingAnchorOffsetRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setActiveApprovalRequest(null);
+    dismissedApprovalIdsRef.current.clear();
+    thinkingAnchorSpacerRef.current = 0;
+    committedSpacerHeightRef.current = 0;
+    lastContentSizeHeightRef.current = 0;
+    uncommittedLayoutDeltaRef.current = 0;
+    pendingThinkingAnchorOffsetRef.current = null;
+    setThinkingAnchorSpacerHeight(0);
+  }, [activeThreadId]);
+
+  const handleInspectAgentStep = useCallback(
+    (step: AgentStep, targetMessage?: AiMessageWithCitations) => {
+      setInspectedStep(step);
+      const stepVersionIndex = targetMessage
+        ? (targetMessage.versionIndex ?? targetMessage.branchVersionIndex ?? null)
+        : null;
+      const snap = targetMessage
+        ? getAgentRunSnapshot(
+            space,
+            targetMessage.id,
+            stepVersionIndex,
+          )
+        : null;
+      setInspectedStepContext(
+        targetMessage
+          ? {
+              messageId: targetMessage.id,
+              runId: snap?.id,
+              versionIndex: stepVersionIndex,
+            }
+          : null,
+      );
+      const fallbackList: AgentCitation[] | undefined =
+        step.citations?.length
+          ? step.citations
+          : snap?.citations?.length
+            ? snap.citations
+            : targetMessage?.citations?.map((c) => ({
+                id: c.id,
+                sourceType: 'web' as const,
+                url: typeof c.locator?.url === 'string' ? c.locator.url : '',
+                title: c.label || (typeof c.locator?.title === 'string' ? c.locator.title : ''),
+                snippet: typeof c.locator?.snippet === 'string' ? c.locator.snippet : undefined,
+                siteName: typeof c.locator?.siteName === 'string' ? c.locator.siteName : undefined,
+              }));
+      setInspectedStepCitations(fallbackList);
+    },
+    [space],
+  );
+  const [agentNoticeDialog, setAgentNoticeDialog] = useState<{
+    title: string;
+    message: string;
+  } | null>(null);
+  const currentQueueThreadId = activeThreadId ?? threadId;
+  const agentQueue = useAgentQueue(space, currentQueueThreadId);
+  const userStoppedGenerationRef = useRef(false);
+  const wasGeneratingQueueRef = useRef(false);
   const handleComposerGestureActiveChange = useCallback((active: boolean) => {
     isComposerGestureActiveRef.current = active;
+  }, []);
+  const handleSystemTaskCardInteractionChange = useCallback((active: boolean) => {
+    isTaskCardInteractionActiveRef.current = active;
   }, []);
   const [sidebarStyleMode] = useAiSidebarStylePreference(space);
   const [sidebarSpatialPreset] = useAiSidebarSpatialPresetPreference(space);
@@ -2544,6 +2850,296 @@ export function AiChatScreen({
       setRegeneratingDreamGroupIds(new Set(regeneratingGroupIds));
     }
   }, [persistedCurrentBranchScopes, space]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void ensureAgentSpaceBooted(space)
+      .then((container) => {
+        if (cancelled) return;
+        setAgentEnabled(isAgentEnabledForSpace(space));
+        setAgentPlugins(container.listPlugins(space));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [space]);
+
+  const handleOpenAgentDrawer = useCallback(async () => {
+    try {
+      const container = await ensureAgentSpaceBooted(space);
+      setAgentEnabled(isAgentEnabledForSpace(space));
+      setAgentPlugins(container.listPlugins(space));
+      setAgentDrawerVisible(true);
+    } catch (err) {
+      setAgentNoticeDialog({
+        title: '加载插件失败',
+        message: err instanceof Error ? err.message : '无法加载智能体与插件列表',
+      });
+    }
+  }, [space]);
+
+  const handleToggleAgentEnabled = useCallback(
+    async (enabled: boolean) => {
+      await setAgentEnabledForSpace(space, enabled);
+      setAgentEnabled(enabled);
+    },
+    [space],
+  );
+
+  const handleToggleAgentPlugin = useCallback(
+    async (pluginId: string, enabled: boolean) => {
+      const nextPlugins = await setAgentPluginEnabled(space, pluginId, enabled);
+      setAgentPlugins(nextPlugins);
+    },
+    [space],
+  );
+
+  const handleSaveAgentPluginSettings = useCallback(
+    async (pluginId: string, settings: Record<string, unknown>) => {
+      const nextPlugins = await saveAgentPluginSettings(space, pluginId, settings);
+      setAgentPlugins(nextPlugins);
+    },
+    [space],
+  );
+
+  const handleSaveAgentPluginSecret = useCallback(
+    async (pluginId: string, field: string, value: string) => {
+      await saveAgentPluginSecret(space, pluginId, field, value);
+    },
+    [space],
+  );
+
+  const handleResolveAgentApproval = useCallback(
+    (approvalId: string, decision: AgentApprovalDecision) => {
+      resolveAgentApproval(space, approvalId, decision);
+    },
+    [space],
+  );
+
+  const handleSubmitAgentQuestion = useCallback(
+    (questionId: string, answers: AgentQuestionAnswer[]) => {
+      try {
+        const container = getAgentRuntimeContainer();
+        const coordinator = container.getQuestionCoordinator(space);
+        coordinator.submitAnswers({ questionId, space, answers });
+      } catch (err) {
+        void err;
+      }
+    },
+    [space],
+  );
+
+  const handleSkipAgentQuestion = useCallback(
+    (questionId: string) => {
+      try {
+        const container = getAgentRuntimeContainer();
+        const coordinator = container.getQuestionCoordinator(space);
+        coordinator.skipQuestion({ questionId, space });
+      } catch (err) {
+        void err;
+      }
+    },
+    [space],
+  );
+
+  const handleUndoAgentStep = useCallback(
+    (undoToken: Record<string, unknown>) => undoAgentSystemStep(space, undoToken),
+    [space],
+  );
+
+  const handleOpenAgentCitation = useCallback((citation: AgentCitation) => {
+    if (citation.url && /^https?:\/\//i.test(citation.url)) {
+      let host = citation.domain || '';
+      if (!host) {
+        try {
+          host = new URL(citation.url).hostname.replace(/^www\./, '');
+        } catch {
+          host = citation.url;
+        }
+      }
+      setPendingExternalCitation({ citation, host });
+      return;
+    }
+    setLocalCitationPreview(citation);
+  }, []);
+
+  const resolveAgentArtifactPayload = useCallback(
+    async (
+      artifact: AgentArtifactRef,
+      targetMessage?: AiMessageWithCitations | null,
+    ): Promise<{ content: string; cspPolicy?: string; language?: string }> => {
+      let content = '';
+      let cspPolicy =
+        artifact.metadata &&
+        artifact.metadata.tainted === true &&
+        typeof artifact.metadata.cspPolicy === 'string'
+          ? artifact.metadata.cspPolicy
+          : undefined;
+      let language =
+        artifact.metadata && typeof artifact.metadata.language === 'string'
+          ? artifact.metadata.language
+          : artifact.kind === 'sandbox_svg'
+            ? 'svg'
+            : artifact.kind === 'sandbox_html'
+              ? 'html'
+              : undefined;
+
+      if (artifact.metadata && typeof artifact.metadata.code === 'string' && artifact.metadata.code) {
+        content = artifact.metadata.code;
+      } else if (
+        artifact.metadata &&
+        typeof artifact.metadata.content === 'string' &&
+        artifact.metadata.content
+      ) {
+        content = artifact.metadata.content;
+      }
+
+      if (!content) {
+        try {
+          const container = await ensureAgentSpaceBooted(space);
+          const kernel = container.getKernel(space);
+          const store = kernel.getService('agent.artifactStore') as ArtifactStoreAdapter | undefined;
+          if (store?.get) {
+            const item = await store.get(space, artifact.id);
+            if (item?.code) {
+              content = item.code;
+            }
+            if (!cspPolicy && item?.tainted && item.cspPolicy) {
+              cspPolicy = item.cspPolicy;
+            }
+            if (!language && item?.language) {
+              language = item.language;
+            }
+          }
+        } catch (err) {
+          void err;
+        }
+      }
+
+      const lowerUri = (artifact.uri || '').toLowerCase();
+      const isBinaryUri = lowerUri.endsWith('.docx') || lowerUri.endsWith('.pdf');
+      if (!content && artifact.uri && !isBinaryUri) {
+        try {
+          const driver = getVfsStorageDriver();
+          const text = await driver.readText(artifact.uri);
+          if (text) content = text;
+        } catch (err) {
+          void err;
+        }
+      }
+
+      if (!content && targetMessage) {
+        const snap = getAgentRunSnapshot(
+          space,
+          targetMessage.id,
+          targetMessage.versionIndex ?? targetMessage.branchVersionIndex,
+        );
+        for (const step of snap?.steps ?? []) {
+          if (
+            (step.toolName === 'artifact_create' || step.toolName === 'doc_create') &&
+            step.argsRaw
+          ) {
+            try {
+              const args = JSON.parse(step.argsRaw) as Record<string, unknown>;
+              const candidate =
+                typeof args.code === 'string'
+                  ? args.code
+                  : typeof args.content === 'string'
+                    ? args.content
+                    : '';
+              if (candidate) {
+                content = candidate;
+                break;
+              }
+            } catch {
+              // ignore unparseable args
+            }
+          }
+        }
+      }
+
+      return { content, cspPolicy, language };
+    },
+    [space],
+  );
+
+  const handlePreviewAgentArtifact = useCallback(
+    async (artifact: AgentArtifactRef, targetMessage: AiMessageWithCitations) => {
+      const resolved = await resolveAgentArtifactPayload(artifact, targetMessage);
+      if (artifact.kind === 'sandbox_html' || artifact.kind === 'sandbox_svg') {
+        handleOpenSandbox({
+          code: resolved.content || `<p>未能读取到工件 ${artifact.title} 的源码正文 (${artifact.id})</p>`,
+          language: resolved.language || (artifact.kind === 'sandbox_svg' ? 'svg' : 'html'),
+          title: artifact.title,
+          artifactId: artifact.id,
+          cspPolicy: resolved.cspPolicy,
+          messageId: targetMessage.id,
+        });
+      } else {
+        setDocViewerState({
+          visible: true,
+          title: artifact.title,
+          uri: artifact.uri,
+          content: resolved.content,
+          mode: 'clean',
+        });
+      }
+    },
+    [handleOpenSandbox, resolveAgentArtifactPayload],
+  );
+
+  const handleRetryAgentRun = useCallback(
+    (targetMessage: AiMessageWithCitations) => {
+      const snap = getAgentRunSnapshot(
+        space,
+        targetMessage.id,
+        targetMessage.versionIndex ?? targetMessage.branchVersionIndex,
+      );
+      const resumable =
+        snap &&
+        (snap.interrupted || snap.status === 'aborted') &&
+        snap.steps.length > 0
+          ? snap
+          : undefined;
+      void handleRegenerate(targetMessage.id, resumable);
+    },
+    [handleRegenerate, space],
+  );
+
+  const handleExportAgentArtifact = useCallback(
+    async (artifact: AgentArtifactRef, targetMessage?: AiMessageWithCitations) => {
+      const resolved = await resolveAgentArtifactPayload(artifact, targetMessage);
+      const explicitExt =
+        artifact.kind === 'sandbox_html'
+          ? 'html'
+          : artifact.kind === 'sandbox_svg'
+            ? 'svg'
+            : undefined;
+      if (!resolved.content && !artifact.uri) {
+        setAgentNoticeDialog({
+          title: '导出失败',
+          message: `未能读取到「${artifact.title || '未命名工件'}」的本地文件内容。`,
+        });
+        return;
+      }
+      try {
+        await exportDocumentToShare({
+          title: artifact.title,
+          uri: artifact.uri,
+          content: resolved.content || undefined,
+          extension: explicitExt,
+          mimeType: artifact.mimeType,
+        });
+      } catch (err) {
+        setAgentNoticeDialog({
+          title: '导出失败',
+          message: err instanceof Error ? err.message : '文件导出异常，请稍后重试。',
+        });
+      }
+    },
+    [resolveAgentArtifactPayload],
+  );
 
   useEffect(() => {
     let disposed = false;
@@ -2722,6 +3318,7 @@ export function AiChatScreen({
       createIp: onNavigateToCreateIp, importImages: onNavigateToImportImages,
       ipDetail: onNavigateToIpDetail, storage: onNavigateToStorageUsage,
       trash: onNavigateToTrash, lockPersonal: onNavigateToPersonalSpaceLock,
+      canLockPersonal: canLockPersonalSpace,
       global: onNavigateToGlobalRoute,
     },
     canContinue: () => !generating && !aiGenerationManager.getActiveTaskForThread(space, 'pixory-system-assistant'),
@@ -2739,14 +3336,39 @@ export function AiChatScreen({
   });
 
   const systemAssistantTasksSignature = isSystemAssistant ? Object.values(systemAssistant.tasks).map(t => `${t.taskId}:${t.status}:${t.updatedAt}`).join(',') : '';
+  const renderableSystemTaskSignature = isSystemAssistant
+    ? Object.values(systemAssistant.tasks)
+        .filter(t => shouldRenderSystemTaskCard(t))
+        .map(t => `${t.taskId}:${t.status}:${t.updatedAt}`)
+        .join(',')
+    : '';
+  const systemAssistantIpsSignature = isSystemAssistant ? systemAssistant.ips.map(ip => `${ip.id}:${ip.name}`).join(',') : '';
 
-  const refreshSystemAssistantTask = (assistantMessageId?: string | null) => {
-    if (!isSystemAssistant) return;
-    const targetId = assistantMessageId ?? activeAssistantIdRef.current ?? activeAssistantId;
+  const refreshSystemTaskRef = useRef(systemAssistant.refreshTask);
+  refreshSystemTaskRef.current = systemAssistant.refreshTask;
+  const refreshSystemTasksRef = useRef(systemAssistant.refreshTasks);
+  refreshSystemTasksRef.current = systemAssistant.refreshTasks;
+
+  const refreshSystemAssistantTask = useCallback((assistantMessageId?: string | null) => {
+    if (!isSystemAssistantRef.current) return;
+    const targetId = assistantMessageId === undefined
+      ? (activeAssistantIdRef.current ?? null)
+      : assistantMessageId;
     if (targetId) {
-      void systemAssistant.refreshTask(targetId);
+      void refreshSystemTaskRef.current(targetId);
+    } else {
+      void refreshSystemTasksRef.current();
     }
-  };
+  }, []);
+
+  const wasGeneratingForSystemRef = useRef(generating);
+  useEffect(() => {
+    const wasGenerating = wasGeneratingForSystemRef.current;
+    wasGeneratingForSystemRef.current = generating;
+    if (wasGenerating && !generating && isSystemAssistant) {
+      refreshSystemAssistantTask(null);
+    }
+  }, [generating, isSystemAssistant, refreshSystemAssistantTask]);
 
   function getSelectedMessageVersionIndex(
     messageId: string,
@@ -2985,7 +3607,7 @@ export function AiChatScreen({
       });
       const systemTask = isSystemAssistant ? systemAssistant.tasks[message.id] : null;
       const isLatestOrGenerating = message.versionIndex === message.versionTotal || message.versionIndex === 0 || message.status === 'generating';
-      if (systemTask && isLatestOrGenerating) {
+      if (systemTask && isLatestOrGenerating && shouldRenderSystemTaskCard(systemTask)) {
         nextVisibleMessageItems.push({ type: 'systemTask', id: systemTask.taskId, task: systemTask });
       }
       previousMessage = message;
@@ -3002,16 +3624,7 @@ export function AiChatScreen({
       (tailState.status === "detached" || tailState.status === "completed") &&
       tailState.generationId
     ) {
-      const isThinkingExpanded =
-        !isSystemAssistantRef.current &&
-        (tailState.messageId
-          ? Boolean(
-              thinkingExpandedByMessageIdRef.current.get(tailState.messageId),
-            )
-          : false);
-      const activeLanes: ("content" | "reasoning")[] = isThinkingExpanded
-        ? ["content", "reasoning"]
-        : ["content"];
+      const activeLanes = ACTIVE_DETACHED_TAIL_LANES;
       const hiddenTailHeight = calculateRemainingStreamingTailHeight(
         tailState,
         activeLanes,
@@ -3060,6 +3673,15 @@ export function AiChatScreen({
             messageId: tailState.messageId ?? "",
             type: "streamTailSpacer",
           });
+        }
+      }
+      if (tailState.messageId) {
+        const tailTaskIdx = nextInvertedMessageItems.findIndex(
+          (item) => item.type === 'systemTask' && item.task.assistantMessageId === tailState.messageId,
+        );
+        if (tailTaskIdx > 0) {
+          const [tailTaskItem] = nextInvertedMessageItems.splice(tailTaskIdx, 1);
+          nextInvertedMessageItems.unshift(tailTaskItem);
         }
       }
     }
@@ -3358,6 +3980,7 @@ export function AiChatScreen({
     const identity = activeStreamingIdentityRef.current;
     if (identity) {
       clearStreamingMessage(identity);
+      clearStreamingIdentityWatermarks(identity);
     }
     activeStreamingIdentityRef.current = null;
   }
@@ -3367,6 +3990,7 @@ export function AiChatScreen({
       return;
     }
     clearStreamingMessage(identity);
+    clearStreamingIdentityWatermarks(identity);
     if (
       activeStreamingIdentityRef.current?.generationId ===
         identity.generationId &&
@@ -3891,6 +4515,7 @@ export function AiChatScreen({
     isNearBottomRef.current = true;
     escapedFromLockRef.current = false;
     isUserDraggingRef.current = false;
+    isTouchActiveRef.current = false;
     isMomentumScrollingRef.current = false;
     messageScrollOffsetRef.current = 0;
     previousMessageScrollOffsetRef.current = 0;
@@ -3956,6 +4581,10 @@ export function AiChatScreen({
 
   const handleMessageTouchStart = useCallback(
     (event: NativeSyntheticEvent<NativeTouchEvent>) => {
+      isTouchActiveRef.current = true;
+      clearLatestJumpTimeouts();
+      clearComposerFocusVisibilityTimeouts();
+      reconcileAllowFollowLatestRef.current = false;
       if (Platform.OS === 'android') {
         setDynamicDecelerationRate((prev) => (prev !== 0.995 ? 0.995 : prev));
       }
@@ -3978,12 +4607,25 @@ export function AiChatScreen({
   );
 
   const resetMessageTouchGesture = useCallback(() => {
+    isTouchActiveRef.current = false;
     messageTouchStartYRef.current = null;
     messageTouchDirectionRef.current = 'undetermined';
   }, []);
 
   const handleMessageListContentSizeChange = useCallback((_: number, contentHeight: number) => {
     messageContentHeightRef.current = Math.max(0, Math.round(contentHeight));
+    lastContentSizeHeightRef.current = messageContentHeightRef.current;
+    committedSpacerHeightRef.current = thinkingAnchorSpacerRef.current;
+    uncommittedLayoutDeltaRef.current = 0;
+    if (pendingThinkingAnchorOffsetRef.current !== null && messageViewportHeightRef.current > 0) {
+      const maxOffset = Math.max(0, messageContentHeightRef.current - messageViewportHeightRef.current);
+      const targetOffset = Math.min(maxOffset, Math.max(0, pendingThinkingAnchorOffsetRef.current));
+      pendingThinkingAnchorOffsetRef.current = null;
+      nativeMessageScrollOffsetRef.current = targetOffset;
+      messageScrollOffsetRef.current = targetOffset;
+      previousMessageScrollOffsetRef.current = targetOffset;
+      messageListRef.current?.scrollToOffset({ animated: false, offset: targetOffset });
+    }
     recordBlankScreenIncidentIfNeeded();
     if (!isInitialMessageLoading && invertedMessageItems.length === 0 && activeThreadIdRef.current) {
       recordDiagnosticIncident({ id: `blank_${space}_${Date.now()}`, space, incidentType: 'message_list_empty', severity: 'error', fingerprint: `message_list_empty:${activeThreadIdRef.current}`, occurredAtUtc: new Date().toISOString(), traceId: diagnosticTraceIdRef.current, generationId: activeStreamingIdentityRef.current?.generationId, payload: { state: { generating, isMessageListReady }, metrics: { messageCount: 0 }, anomalies: ['message_list_empty'] } });
@@ -4013,23 +4655,63 @@ export function AiChatScreen({
     }
   }, [invertedMessageItems.length, isInitialMessageLoading, isMessageListReady, space]);
 
+  const resetThinkingAnchorSpacerIfNeeded = useCallback((offsetY: number) => {
+    if (offsetY <= 2 && thinkingAnchorSpacerRef.current > 0) {
+      thinkingAnchorSpacerRef.current = 0;
+      pendingThinkingAnchorOffsetRef.current = null;
+      setThinkingAnchorSpacerHeight(0);
+    }
+  }, []);
+
   // prettier-ignore
   const handleMessageScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { contentOffset } = event.nativeEvent;
+    const offsetDelta = contentOffset.y - previousMessageScrollOffsetRef.current;
     nativeMessageScrollOffsetRef.current = contentOffset.y;
-    scrollingTowardLatestRef.current =
-      contentOffset.y <= previousMessageScrollOffsetRef.current;
+    scrollingTowardLatestRef.current = offsetDelta <= 0;
     previousMessageScrollOffsetRef.current = contentOffset.y;
     messageScrollOffsetRef.current = contentOffset.y;
-    if (thinkingHeaderReadingRef.current && !isUserDraggingRef.current) {
+    if (
+      thinkingHeaderReadingRef.current &&
+      contentOffset.y <= MESSAGE_SAFE_FLUSH_OFFSET &&
+      (messageTouchDirectionRef.current === 'toward_latest' ||
+        !isUserDraggingRef.current) &&
+      offsetDelta < 0
+    ) {
+      thinkingHeaderReadingRef.current = null;
+    }
+    if (thinkingHeaderReadingRef.current && !isUserDraggingRef.current && !isTouchActiveRef.current) {
       setScrollToLatestVisible(shouldShowScrollToLatest(contentOffset.y));
       return;
     }
-    lastUserScrollAtRef.current = Date.now();
+    if (!isUserDraggingRef.current && !isTouchActiveRef.current) {
+      resetThinkingAnchorSpacerIfNeeded(contentOffset.y);
+    }
+    if (
+      isUserDraggingRef.current ||
+      isTouchActiveRef.current ||
+      isMomentumScrollingRef.current
+    ) {
+      lastUserScrollAtRef.current = Date.now();
+    }
     updateStreamingLockStateSnapshot(contentOffset.y);
     syncTailViewportPolicyForCurrentTailState();
-    userScrolledAwayFromBottomRef.current = !isNearBottomRef.current;
-    if (shouldReattachToLatest({ direction: messageTouchDirectionRef.current, offsetY: contentOffset.y })) {
+    if (messageTouchDirectionRef.current === 'away_from_latest') {
+      bottomLockedRef.current = false;
+      userScrolledAwayFromBottomRef.current = true;
+      allowFullShrinkSettlementRef.current = false;
+    } else {
+      userScrolledAwayFromBottomRef.current = !isNearBottomRef.current;
+    }
+    if (
+      shouldReattachToLatest({
+        direction: messageTouchDirectionRef.current,
+        offsetY: contentOffset.y,
+        isDragging: isUserDraggingRef.current || isTouchActiveRef.current,
+        isThinkingReadingPaused: Boolean(thinkingHeaderReadingRef.current),
+        offsetDelta,
+      })
+    ) {
       resetMessageTouchGesture();
       followLatestMessage(false);
       return;
@@ -4037,12 +4719,17 @@ export function AiChatScreen({
     const nextShowScrollToLatest = shouldShowScrollToLatest(contentOffset.y);
     setScrollToLatestVisible(nextShowScrollToLatest);
     scheduleStreamingTailReconcile("scroll");
-  }, [followLatestMessage, resetMessageTouchGesture, scheduleStreamingTailReconcile, syncTailViewportPolicyForCurrentTailState, updateStreamingLockStateSnapshot]);
+  }, [followLatestMessage, resetMessageTouchGesture, resetThinkingAnchorSpacerIfNeeded, scheduleStreamingTailReconcile, syncTailViewportPolicyForCurrentTailState, updateStreamingLockStateSnapshot]);
 
   const queueFollowLatestMessageAfterLayout = useCallback(
     (animated = false) => {
       requestAnimationFrame(() => {
-        if (!screenMountedRef.current) {
+        if (
+          !screenMountedRef.current ||
+          isTouchActiveRef.current ||
+          isUserDraggingRef.current ||
+          userScrolledAwayFromBottomRef.current
+        ) {
           return;
         }
         followLatestMessage(animated);
@@ -4053,11 +4740,27 @@ export function AiChatScreen({
 
   const preserveThinkingHeaderAnchor = useCallback((offsetDelta: number) => {
     if (!screenMountedRef.current || !Number.isFinite(offsetDelta)) return;
-    const maxScrollOffset = Math.max(0, messageContentHeightRef.current - messageViewportHeightRef.current);
-    if (maxScrollOffset <= 0) {
-      return;
+    uncommittedLayoutDeltaRef.current += offsetDelta;
+    const desiredOffset = Math.max(0, nativeMessageScrollOffsetRef.current + offsetDelta);
+    if (offsetDelta < 0) {
+      resetThinkingAnchorSpacerIfNeeded(desiredOffset);
     }
-    const offset = Math.min(maxScrollOffset, Math.max(0, nativeMessageScrollOffsetRef.current + offsetDelta));
+    const viewportH = Math.max(1, messageViewportHeightRef.current);
+    const uncommittedSpacer = Math.max(0, thinkingAnchorSpacerRef.current - committedSpacerHeightRef.current);
+    const projectedContentHeight = Math.max(
+      messageContentHeightRef.current,
+      lastContentSizeHeightRef.current + uncommittedLayoutDeltaRef.current + uncommittedSpacer,
+    );
+    const effectiveMaxOffset = Math.max(0, projectedContentHeight - viewportH);
+    const needsSpacerExpansion = desiredOffset > effectiveMaxOffset;
+    if (needsSpacerExpansion) {
+      const extraSpacer = (desiredOffset - effectiveMaxOffset) + viewportH;
+      const neededSpacer = thinkingAnchorSpacerRef.current + extraSpacer;
+      thinkingAnchorSpacerRef.current = neededSpacer;
+      setThinkingAnchorSpacerHeight(neededSpacer);
+      pendingThinkingAnchorOffsetRef.current = desiredOffset;
+    }
+    const offset = Math.min(effectiveMaxOffset, desiredOffset);
     nativeMessageScrollOffsetRef.current = offset;
     messageScrollOffsetRef.current = offset;
     previousMessageScrollOffsetRef.current = offset;
@@ -4067,13 +4770,27 @@ export function AiChatScreen({
       setScrollToLatestVisible(shouldShowScrollToLatest(offset));
     }
     messageListRef.current?.scrollToOffset({ animated: false, offset });
-  }, [updateStreamingLockStateSnapshot]);
+    if (!needsSpacerExpansion) {
+      requestAnimationFrame(() => {
+        if (screenMountedRef.current && pendingThinkingAnchorOffsetRef.current === null) {
+          messageListRef.current?.scrollToOffset({ animated: false, offset });
+        }
+      });
+    }
+  }, [resetThinkingAnchorSpacerIfNeeded, updateStreamingLockStateSnapshot]);
 
   useEffect(() => {
-    if (isSystemAssistant && isNearBottomRef.current) {
-      queueFollowLatestMessageAfterLayout(true);
+    if (!isSystemAssistant) return;
+    if (isNearBottomRef.current || !userScrolledAwayFromBottomRef.current) {
+      queueFollowLatestMessageAfterLayout(false);
     }
-  }, [systemAssistantTasksSignature, isSystemAssistant, queueFollowLatestMessageAfterLayout]);
+  }, [
+    systemAssistantTasksSignature,
+    renderableSystemTaskSignature,
+    systemAssistantIpsSignature,
+    isSystemAssistant,
+    queueFollowLatestMessageAfterLayout,
+  ]);
 
   function clearLatestJumpTimeouts() {
     latestJumpTimeoutsRef.current.forEach((timeout) => clearTimeout(timeout));
@@ -4088,7 +4805,12 @@ export function AiChatScreen({
     ACTIVE_LATEST_JUMP_RETRY_DELAYS_MS.forEach((delay) => {
       latestJumpTimeoutsRef.current.push(
         setTimeout(() => {
-          if (!screenMountedRef.current) {
+          if (
+            !screenMountedRef.current ||
+            isTouchActiveRef.current ||
+            isUserDraggingRef.current ||
+            userScrolledAwayFromBottomRef.current
+          ) {
             return;
           }
           markIntentionalLatestJump();
@@ -4678,6 +5400,12 @@ export function AiChatScreen({
       // prettier-ignore
       const renderedMessages = preserveLiveStreamingMessages(forceToLatest ? nextMessages : preserveReadModeFrozenMessages(nextMessages));
       replaceMessages(renderedMessages);
+      const assistantIds = renderedMessages
+        .filter((m) => m.role === 'assistant')
+        .map((m) => ({ id: m.id, versionIndex: m.versionIndex ?? m.branchVersionIndex }));
+      if (assistantIds.length > 0) {
+        void hydrateAgentRunsForMessages(space, assistantIds);
+      }
       void reloadContinuityMilestones(targetThreadId);
     },
     [reloadContinuityMilestones, space],
@@ -4815,6 +5543,8 @@ export function AiChatScreen({
         streamingTailPerfDebug.incrementDetachedPatchCount();
         bottomLockedRef.current = false;
         const targetBubbleWidth = getStreamingBubbleWidth();
+        const wasReadBufferActive = streamingReadBufferActiveRef.current;
+        let didForceTailRender = false;
         streamingReadBufferActiveRef.current = true;
         hasBufferedStreamingUpdateRef.current = true;
         freezeVisibleStreamingMessage(patch.id);
@@ -4871,10 +5601,14 @@ export function AiChatScreen({
           if (nextTailState !== currentTailState) {
             streamingTailStateRef.current = nextTailState;
             forceUpdateTailState();
+            didForceTailRender = true;
             scheduleStreamingTailReconcile("detached-patch", {
               forceRender: true,
             });
           }
+        }
+        if (!wasReadBufferActive && !didForceTailRender) {
+          forceUpdateTailState();
         }
 
         syncScrollToLatestVisibility();
@@ -4913,6 +5647,12 @@ export function AiChatScreen({
         olderMessageCursorRef.current = page.olderCursor;
         setHasEarlierMessages(page.hasEarlierMessages);
         replaceMessages(mergedMessages);
+        const pageAssistantIds = page.messages
+          .filter((m) => m.role === 'assistant')
+          .map((m) => ({ id: m.id, versionIndex: m.versionIndex ?? m.branchVersionIndex }));
+        if (pageAssistantIds.length > 0) {
+          void hydrateAgentRunsForMessages(space, pageAssistantIds);
+        }
         recordDiagnosticEvent({ eventType: "chat_history_page_completed", space, traceId: diagnosticTraceIdRef.current, durationMs: Date.now() - startedAt, payload: { loadedCount: page.messages.length, totalCount: mergedMessages.length, hasEarlierMessages: page.hasEarlierMessages } });
 
         if (page.messages.length > 0) {
@@ -5058,6 +5798,8 @@ export function AiChatScreen({
         bottomLockedRef.current ||
         messageScrollOffsetRef.current <= MESSAGE_SAFE_FLUSH_OFFSET;
 
+      const wasReadBufferActive = streamingReadBufferActiveRef.current;
+      const wasTailNonIdle = streamingTailStateRef.current.status !== "idle";
       streamingReadBufferActiveRef.current = false;
       bufferedStreamingPatchRef.current = null;
       pendingFinalReloadRef.current = false;
@@ -5099,9 +5841,32 @@ export function AiChatScreen({
       if (shouldResetTailAfterFlush) {
         resetStreamingTailOccupancy();
       }
+      if (
+        wasReadBufferActive &&
+        !bufferedPatch &&
+        !(shouldResetTailAfterFlush && wasTailNonIdle)
+      ) {
+        forceUpdateTailState();
+      }
       if (shouldReloadFinal && targetThreadId) {
-        await reloadMessages(targetThreadId, followLatest);
-        if (!screenMountedRef.current || spaceRef.current !== space || !isCurrentStream(targetThreadId, flushGeneration)) return;
+        const terminalBufferedApplied = Boolean(
+          bufferedPatch &&
+          (bufferedPatch.status === "completed" ||
+            bufferedPatch.status === "failed" ||
+            bufferedPatch.status === "stopped") &&
+          messagesRef.current.some((message) => message.id === bufferedPatch.id),
+        );
+        const shouldSkipFinalMessageReload =
+          terminalBufferedApplied &&
+          targetThreadId !== SYSTEM_ASSISTANT_THREAD_ID &&
+          !activeDiaryRoleCardIdRef.current;
+        if (!shouldSkipFinalMessageReload) {
+          await reloadMessages(targetThreadId, followLatest);
+          if (!screenMountedRef.current || spaceRef.current !== space || !isCurrentStream(targetThreadId, flushGeneration)) return;
+        }
+        if (targetThreadId === SYSTEM_ASSISTANT_THREAD_ID) {
+          refreshSystemAssistantTask(bufferedPatch?.id ?? null);
+        }
         await reloadContinuityMilestones(targetThreadId);
         await reloadMemoryCaptures(targetThreadId);
         if (!screenMountedRef.current || spaceRef.current !== space || !isCurrentStream(targetThreadId, flushGeneration)) return;
@@ -5112,6 +5877,7 @@ export function AiChatScreen({
       applyStreamingMessagePatch,
       followLatestMessage,
       maybeSettleStreamingTailShrinkDebt,
+      refreshSystemAssistantTask,
       reloadContinuityMilestones,
       reloadMemoryCaptures,
       reloadMessages,
@@ -5122,6 +5888,7 @@ export function AiChatScreen({
   const canRestoreLiveStreamingAtBottom = useCallback(() => {
     if (
       nativeMessageScrollOffsetRef.current > MESSAGE_SAFE_FLUSH_OFFSET ||
+      isTouchActiveRef.current ||
       isUserDraggingRef.current ||
       isMomentumScrollingRef.current ||
       Date.now() - lastUserScrollAtRef.current < USER_SCROLL_IDLE_TIMEOUT_MS
@@ -5129,14 +5896,7 @@ export function AiChatScreen({
       return false;
     }
     const tailState = streamingTailStateRef.current;
-    const isThinkingExpanded =
-      !isSystemAssistantRef.current &&
-      (tailState.messageId
-        ? Boolean(thinkingExpandedByMessageIdRef.current.get(tailState.messageId))
-        : false);
-    const activeLanes: ("reasoning" | "content")[] = isThinkingExpanded
-      ? ["reasoning", "content"]
-      : ["content"];
+    const activeLanes = ACTIVE_DETACHED_TAIL_LANES;
     const activeBlocks = tailState.blocks.filter((block) =>
       activeLanes.includes(block.lane),
     );
@@ -5158,6 +5918,7 @@ export function AiChatScreen({
     const tailState = streamingTailStateRef.current;
     if (
       nativeMessageScrollOffsetRef.current <= MESSAGE_SAFE_FLUSH_OFFSET &&
+      !isTouchActiveRef.current &&
       !isUserDraggingRef.current &&
       !isMomentumScrollingRef.current &&
       Date.now() - lastUserScrollAtRef.current >= USER_SCROLL_IDLE_TIMEOUT_MS &&
@@ -5202,16 +5963,7 @@ export function AiChatScreen({
       return true;
     }
     const tailState = streamingTailStateRef.current;
-    const isThinkingExpanded =
-      !isSystemAssistantRef.current &&
-      (tailState.messageId
-        ? Boolean(
-            thinkingExpandedByMessageIdRef.current.get(tailState.messageId),
-          )
-        : false);
-    const activeLanes: ("reasoning" | "content")[] = isThinkingExpanded
-      ? ["reasoning", "content"]
-      : ["content"];
+    const activeLanes = ACTIVE_DETACHED_TAIL_LANES;
     const activeBlocks = tailState.blocks.filter((block) =>
       activeLanes.includes(block.lane),
     );
@@ -5263,10 +6015,12 @@ export function AiChatScreen({
 
   const handleMessageScrollBeginDrag = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      clearLatestJumpTimeouts();
+      clearComposerFocusVisibilityTimeouts();
+      reconcileAllowFollowLatestRef.current = false;
       dragStartYRef.current = event.nativeEvent.contentOffset.y;
       dragStartTimeRef.current = Date.now();
       wasCruisingAtDragStartRef.current = isMomentumScrollingRef.current;
-      thinkingHeaderReadingRef.current = null;
       nativeMessageScrollOffsetRef.current = event.nativeEvent.contentOffset.y;
       isUserDraggingRef.current = true;
       lastUserScrollAtRef.current = Date.now();
@@ -5295,15 +6049,20 @@ export function AiChatScreen({
         return;
       }
       isUserDraggingRef.current = false;
+      resetThinkingAnchorSpacerIfNeeded(nativeMessageScrollOffsetRef.current);
       scheduleStreamingTailReconcile("scroll-settled", {
-        allowFollowLatest: bottomLockedRef.current || isNearBottomRef.current,
+        allowFollowLatest:
+          !isTouchActiveRef.current &&
+          !isUserDraggingRef.current &&
+          !thinkingHeaderReadingRef.current &&
+          bottomLockedRef.current,
         retainWindow: true,
       });
       if (nativeMessageScrollOffsetRef.current <= MESSAGE_SAFE_FLUSH_OFFSET) {
         requestStreamingTailCommit();
       }
     }, USER_SCROLL_IDLE_TIMEOUT_MS);
-  }, [requestStreamingTailCommit, scheduleStreamingTailReconcile]);
+  }, [requestStreamingTailCommit, resetThinkingAnchorSpacerIfNeeded, scheduleStreamingTailReconcile]);
 
   const handleMessageMomentumScrollBegin = useCallback(() => {
     isMomentumScrollingRef.current = true;
@@ -5344,6 +6103,7 @@ export function AiChatScreen({
       syncTailViewportPolicyForCurrentTailState();
       const hasPendingBufferedFlush = hasBufferedStreamingUpdateRef.current || pendingFinalReloadRef.current;
       if (event.nativeEvent.contentOffset.y <= MESSAGE_SAFE_FLUSH_OFFSET) {
+        thinkingHeaderReadingRef.current = null;
         bottomLockedRef.current = true;
         isNearBottomRef.current = true;
         escapedFromLockRef.current = false;
@@ -5351,6 +6111,7 @@ export function AiChatScreen({
         isUserDraggingRef.current = false;
         previousMessageScrollOffsetRef.current = 0;
         scrollingTowardLatestRef.current = true;
+        resetThinkingAnchorSpacerIfNeeded(offsetY);
         if (!hasPendingBufferedFlush) {
           syncScrollToLatestVisibility(offsetY);
           markScrollGestureSettled();
@@ -5366,6 +6127,7 @@ export function AiChatScreen({
     [
       markScrollGestureSettled,
       requestStreamingTailCommit,
+      resetThinkingAnchorSpacerIfNeeded,
       syncTailViewportPolicyForCurrentTailState,
       updateStreamingLockStateSnapshot,
     ],
@@ -5377,9 +6139,10 @@ export function AiChatScreen({
       if (Platform.OS === 'android') {
         setDynamicDecelerationRate((prev) => (prev !== 0.995 ? 0.995 : prev));
       }
+      resetThinkingAnchorSpacerIfNeeded(event.nativeEvent.contentOffset.y);
       handleMessageScrollEnd(event);
     },
-    [handleMessageScrollEnd],
+    [handleMessageScrollEnd, resetThinkingAnchorSpacerIfNeeded],
   );
 
   useEffect(() => {
@@ -5391,22 +6154,17 @@ export function AiChatScreen({
     ) {
       return;
     }
-    const intervalMs = Math.max(
-      34,
-      Math.ceil(1000 / tailViewportPolicy.targetDetachedFps),
-    );
-    const intervalId = setInterval(() => {
+    const rafId = requestAnimationFrame(() => {
       scheduleStreamingTailReconcile("detached-fast-path");
-    }, intervalMs);
+    });
     return () => {
-      clearInterval(intervalId);
+      cancelAnimationFrame(rafId);
     };
   }, [
     generating,
     scheduleStreamingTailReconcile,
     streamingTailVersion,
     tailViewportPolicy.hotZone,
-    tailViewportPolicy.targetDetachedFps,
   ]);
 
   const tailReplayReadinessActive =
@@ -5558,6 +6316,12 @@ export function AiChatScreen({
           setHasEarlierMessages(prefetched.hasEarlierMessages);
           setMessageLoadError(null);
           replaceMessages(prefetched.messages);
+          const prefetchedAssistants = prefetched.messages
+            .filter((m) => m.role === 'assistant')
+            .map((m) => ({ id: m.id, versionIndex: m.versionIndex ?? m.branchVersionIndex }));
+          if (prefetchedAssistants.length > 0) {
+            void hydrateAgentRunsForMessages(space, prefetchedAssistants);
+          }
           setIsInitialMessageLoading(false);
           if (prefetched.messages.length === 0) {
             setIsMessageListReady(true);
@@ -5599,6 +6363,43 @@ export function AiChatScreen({
   useEffect(() => {
     visibleMessagesRef.current = visibleMessages;
   }, [visibleMessages]);
+
+  const lastVisibleMessage = visibleMessages[visibleMessages.length - 1];
+  const approvalWatchMessageId =
+    lastVisibleMessage?.role === 'assistant' ? lastVisibleMessage.id : null;
+  const approvalWatchVersionIndex =
+    lastVisibleMessage?.role === 'assistant'
+      ? (lastVisibleMessage.versionIndex ?? lastVisibleMessage.branchVersionIndex ?? null)
+      : null;
+
+  useEffect(() => {
+    if (!activeThreadId || !approvalWatchMessageId) {
+      setActiveApprovalRequest((prev) => (prev ? null : prev));
+      return;
+    }
+    const syncPendingApproval = () => {
+      const snap = getAgentRunSnapshot(
+        space,
+        approvalWatchMessageId,
+        approvalWatchVersionIndex,
+      );
+      const pending = snap?.pendingApproval;
+      if (pending && pending.status === 'waiting_approval') {
+        if (!dismissedApprovalIdsRef.current.has(pending.id)) {
+          setActiveApprovalRequest(pending);
+        }
+      } else {
+        setActiveApprovalRequest((prev) => (prev ? null : prev));
+      }
+    };
+    syncPendingApproval();
+    return subscribeAgentRunKey(
+      space,
+      approvalWatchMessageId,
+      syncPendingApproval,
+      approvalWatchVersionIndex,
+    );
+  }, [activeThreadId, space, approvalWatchMessageId, approvalWatchVersionIndex]);
 
   useEffect(() => {
     const favoriteKeys = assistantFavoriteKeyState.keys;
@@ -5658,6 +6459,7 @@ export function AiChatScreen({
     );
     generationSubscriptionRef.current = unsubscribe;
     setGenerating(true);
+    activeAssistantIdRef.current = activeTask.assistantMessageId;
     setActiveAssistantId(activeTask.assistantMessageId);
     return () => {
       if (
@@ -5920,6 +6722,9 @@ export function AiChatScreen({
       appActiveRef.current = state === "active";
       setAppIsActive(state === "active");
       if (state === 'active') {
+        if (spaceRef.current === 'normal' && activeThreadIdRef.current) {
+          resumeAgentThreadFromBackground('normal', activeThreadIdRef.current);
+        }
         const shouldSkipPickerReload = suppressNextAppStateReloadRef.current;
         suppressNextAppStateReloadRef.current = false;
         const targetThreadId = activeThreadIdRef.current;
@@ -5939,13 +6744,22 @@ export function AiChatScreen({
                   limitOverride: Math.max(CHAT_MESSAGE_PAGE_SIZE, messagesRef.current.length),
                 });
               }
+              if (targetThreadId === SYSTEM_ASSISTANT_THREAD_ID) {
+                refreshSystemAssistantTask(null);
+              }
             })().catch(() => undefined);
+          }
+          if (targetThreadId === SYSTEM_ASSISTANT_THREAD_ID) {
+            refreshSystemAssistantTask(null);
           }
         }
         void reloadRoleDiaries().catch(() => undefined);
         scheduleCompanionMaintenance({ delayMs: 0, space: spaceRef.current });
       }
       if (state !== 'active') {
+        if (state === 'background' && spaceRef.current === 'normal' && activeThreadIdRef.current) {
+          pauseAgentThreadForBackground('normal', activeThreadIdRef.current);
+        }
         voiceSessionActiveRef.current = false;
         voiceCancelledRef.current = true;
         void cancelSpeechRecognition().catch(() => undefined);
@@ -5954,7 +6768,7 @@ export function AiChatScreen({
       }
     });
     return () => subscription.remove();
-  }, [reloadRoleDiaries, space, flushBufferedStreamingState, reloadMessages, scheduleStreamingTailReconcile]);
+  }, [reloadRoleDiaries, space, flushBufferedStreamingState, reloadMessages, scheduleStreamingTailReconcile, refreshSystemAssistantTask]);
 
   useEffect(() => {
     screenMountedRef.current = true;
@@ -6109,6 +6923,7 @@ export function AiChatScreen({
       includeIpDocuments,
       space,
       title: resolvedContextTitle,
+      webSearchEnabled: webSearchEnabledRef.current,
     });
     if (!screenMountedRef.current) {
       return null;
@@ -6312,6 +7127,18 @@ export function AiChatScreen({
     }
   }
 
+  const handleCloseIpPicker = useCallback(() => {
+    setIsIpPickerOpen(false);
+  }, []);
+
+  const selectedIpImageUris = useMemo(
+    () =>
+      pendingAttachments
+        .filter((attachment) => attachment.kind === "image")
+        .map((attachment) => attachment.uri),
+    [pendingAttachments],
+  );
+
   const handleToggleIpImage = useCallback(
     (asset: IpImageItem) => {
       if (asset.uri) {
@@ -6423,8 +7250,12 @@ export function AiChatScreen({
     if (!content.trim()) {
       return;
     }
-    await Clipboard.setStringAsync(content);
-    setErrorMessage(null);
+    try {
+      await Clipboard.setStringAsync(content);
+      setErrorMessage(null);
+    } catch {
+      setErrorMessage("复制失败，请稍后重试");
+    }
   }
 
   function abortReplyAssistRequest() {
@@ -6856,16 +7687,21 @@ export function AiChatScreen({
     }
   }
 
-  async function handleSend() {
-    if (stt.isListening) {
-      stt.cancelVoiceInput();
-    }
+  async function dispatchSendMessage({
+    typedText,
+    attachments,
+    clearComposer,
+    resumeFromRun,
+  }: {
+    typedText: string;
+    attachments: typeof pendingAttachments;
+    clearComposer: boolean;
+    resumeFromRun?: AgentRunSnapshot;
+  }) {
     const sendPressedAt = new Date().toISOString();
-    const typedText = composerText.trim();
     const diaryCommandRequested = isDiaryCreationRequest(typedText);
-    const attachments = pendingAttachments;
     let content = buildChatMessageContent(typedText, attachments);
-    if (activeTweakArtifact) {
+    if (clearComposer && activeTweakArtifact) {
       const dynamicSection = buildSandboxDynamicPromptSection({
         activeArtifact: activeTweakArtifact,
         userMessage: typedText,
@@ -6874,10 +7710,11 @@ export function AiChatScreen({
         content = `${content}\n\n<active_artifact_context>\n${dynamicSection}\n</active_artifact_context>`;
       }
     }
-    const replyTarget = assistantReplyTarget;
-    if ((!typedText && !attachments.length) || generating) {
+    const replyTarget = clearComposer ? assistantReplyTarget : null;
+    if (!typedText && !attachments.length) {
       return;
     }
+    userStoppedGenerationRef.current = false;
     setDiaryCommandHint(false);
     const actionToken = beginGenerationAction();
     if (!actionToken) {
@@ -6910,11 +7747,13 @@ export function AiChatScreen({
     try {
       markIntentionalLatestJump();
       await flushBufferedStreamingState({ followLatest: false });
-      setComposerText("");
-      setComposerClearSignal((current) => current + 1);
-      void clearComposerDraft(draftThreadKey);
-      setPendingAttachments([]);
-      setIsIpPickerOpen(false);
+      if (clearComposer) {
+        setComposerText("");
+        setComposerClearSignal((current) => current + 1);
+        void clearComposerDraft(draftThreadKey);
+        setPendingAttachments([]);
+        setIsIpPickerOpen(false);
+      }
       setGenerating(true);
       setErrorMessage(null);
       // Frame 0: immediate optimistic user bubble render
@@ -6925,7 +7764,7 @@ export function AiChatScreen({
         return next;
       });
       scheduleIntentionalLatestJump(false);
-      nextThreadId = await ensureThread({ preserveComposerDraft: false });
+      nextThreadId = await ensureThread({ preserveComposerDraft: !clearComposer });
       if (!nextThreadId || !screenMountedRef.current) {
         rollbackOptimisticSend();
         return;
@@ -6994,6 +7833,7 @@ export function AiChatScreen({
             },
             threadId: targetThreadId,
             userMessageId,
+            webSearchEnabled: agentEnabled && webSearchEnabledRef.current,
           })
         : (() => {
             return aiGenerationManager.startSendUserMessage({
@@ -7001,6 +7841,8 @@ export function AiChatScreen({
               branchRootMessageId: activeBranch?.branchRootMessageId,
               branchVersionIndex: activeBranch?.branchVersionIndex,
               resetContext: shouldResetContext,
+              resumeFromRun,
+              webSearchEnabled: agentEnabled && webSearchEnabled,
               content,
               sendPressedAt,
               space,
@@ -7020,8 +7862,10 @@ export function AiChatScreen({
     } catch (error) {
       if (!streamUnsubscribe) {
         rollbackOptimisticSend();
-        setComposerText(typedText);
-        setPendingAttachments(attachments);
+        if (clearComposer) {
+          setComposerText(typedText);
+          setPendingAttachments(attachments);
+        }
       }
       if (
         !screenMountedRef.current ||
@@ -7050,6 +7894,80 @@ export function AiChatScreen({
         }
       }
     }
+  }
+
+  async function handleSend() {
+    if (stt.isListening) {
+      stt.cancelVoiceInput();
+    }
+    const typedText = composerText.trim();
+    const attachments = pendingAttachments;
+    if (!typedText && !attachments.length) {
+      return;
+    }
+
+    if (generating) {
+      const currentAssistantId = activeAssistantIdRef.current ?? activeAssistantId;
+      const activeRunSnap = currentAssistantId
+        ? getAgentRunSnapshot(space, currentAssistantId)
+        : null;
+      if (
+        activeRunSnap?.pendingQuestion &&
+        activeRunSnap.pendingQuestion.status === 'pending' &&
+        typedText
+      ) {
+        getQuestionCoordinator(space).submitAnswers({
+          questionId: activeRunSnap.pendingQuestion.id,
+          space,
+          answers: [
+            {
+              questionIndex: 0,
+              selectedOptions: [],
+              customAnswer: typedText,
+            },
+          ],
+        });
+        setComposerText("");
+        setComposerClearSignal((current) => current + 1);
+        void clearComposerDraft(draftThreadKey);
+        return;
+      }
+      const queueTargetThreadId = activeThreadIdRef.current ?? threadId;
+      if (queueTargetThreadId && typedText) {
+        enqueueAgentMessage(space, queueTargetThreadId, typedText, { unpause: true });
+        setComposerText("");
+        setComposerClearSignal((current) => current + 1);
+        void clearComposerDraft(draftThreadKey);
+      }
+      return;
+    }
+
+    let resumeFromRun: AgentRunSnapshot | undefined;
+    if (
+      attachments.length === 0 &&
+      /^(继续|接着|continue|go on|resume)[。！!.]*$/i.test(typedText)
+    ) {
+      const latestAssistant = [...visibleMessages]
+        .reverse()
+        .find((m) => m.role === 'assistant');
+      if (latestAssistant) {
+        const snap = getAgentRunSnapshot(
+          space,
+          latestAssistant.id,
+          latestAssistant.versionIndex ?? latestAssistant.branchVersionIndex,
+        );
+        if (snap && (snap.interrupted || snap.status === 'aborted') && snap.steps.length > 0) {
+          resumeFromRun = snap;
+        }
+      }
+    }
+
+    await dispatchSendMessage({
+      typedText,
+      attachments,
+      clearComposer: true,
+      resumeFromRun,
+    });
   }
 
   async function handleSubmitInlineRewrite(
@@ -7085,6 +8003,7 @@ export function AiChatScreen({
         content,
         sendPressedAt,
         space,
+        webSearchEnabled: agentEnabled && webSearchEnabledRef.current,
         subscriber: {
           ...subscriber,
           onCreated: ({
@@ -7153,17 +8072,97 @@ export function AiChatScreen({
     if (reloadAfterStop && screenMountedRef.current) {
       await reloadMessages(targetThreadId);
     }
+    if (targetThreadId === SYSTEM_ASSISTANT_THREAD_ID && screenMountedRef.current) {
+      refreshSystemAssistantTask(targetAssistantId ?? null);
+    }
   }
 
   async function handleStop() {
+    userStoppedGenerationRef.current = true;
+    const queueTargetThreadId = activeThreadIdRef.current ?? threadId;
+    if (queueTargetThreadId) {
+      setAgentQueuePaused(space, queueTargetThreadId, true);
+    }
     await stopCurrentGeneration({ reloadAfterStop: true });
   }
 
-  async function handleRegenerate(messageId?: string) {
+  useEffect(() => {
+    const wasGenerating = wasGeneratingQueueRef.current;
+    wasGeneratingQueueRef.current = generating;
+    if (!wasGenerating || generating) {
+      return;
+    }
+    const wasUserStopped = userStoppedGenerationRef.current;
+    userStoppedGenerationRef.current = false;
+    const queueTargetThreadId = activeThreadIdRef.current ?? threadId;
+    if (wasUserStopped || !queueTargetThreadId || !screenMountedRef.current) {
+      return;
+    }
+    const nextItem = shiftNextQueuedAgentMessage(space, queueTargetThreadId);
+    if (nextItem) {
+      void dispatchSendMessage({
+        typedText: nextItem.text,
+        attachments: [],
+        clearComposer: false,
+      });
+    }
+  }, [generating, space, threadId]);
+
+  const handleQueueEditItem = useCallback(
+    (item: QueuedAgentMessage, nextText: string) => {
+      const targetId = activeThreadIdRef.current ?? threadId;
+      if (!targetId) return;
+      if (item.status === 'steering') {
+        retractPendingSteer(space, targetId, item.id);
+      }
+      updateQueuedAgentMessage(space, targetId, item.id, nextText);
+    },
+    [space, threadId],
+  );
+
+  const handleQueueSteerOrSendItem = useCallback(
+    (item: QueuedAgentMessage) => {
+      const targetId = activeThreadIdRef.current ?? threadId;
+      if (!targetId) return;
+      if (generating) {
+        const res = steerAgentTurn(space, targetId, item.text, { messageId: item.id });
+        if (res.accepted && res.mode === 'next-step') {
+          removeQueuedAgentMessage(space, targetId, item.id);
+          return;
+        }
+      }
+      setAgentQueuePaused(space, targetId, false);
+      removeQueuedAgentMessage(space, targetId, item.id);
+      void dispatchSendMessage({
+        typedText: item.text,
+        attachments: [],
+        clearComposer: false,
+      });
+    },
+    [generating, space, threadId],
+  );
+
+  const handleQueueDeleteItem = useCallback(
+    (item: QueuedAgentMessage) => {
+      const targetId = activeThreadIdRef.current ?? threadId;
+      if (!targetId) return;
+      if (item.status === 'steering') {
+        retractPendingSteer(space, targetId, item.id);
+      }
+      removeQueuedAgentMessage(space, targetId, item.id);
+    },
+    [space, threadId],
+  );
+
+  async function handleRegenerate(
+    messageId?: string,
+    resumeFromRun?: AgentRunSnapshot,
+  ) {
     const targetMessageId = messageId ?? latestAssistantMessage?.id;
     if (!targetMessageId || !activeThreadId) {
       return;
     }
+    userStoppedGenerationRef.current = false;
     const targetThreadId = activeThreadId;
     const actionToken = beginGenerationAction();
     if (!actionToken) {
@@ -7173,6 +8172,7 @@ export function AiChatScreen({
       targetThreadId,
       targetMessageId,
       actionToken,
+      resumeFromRun,
     );
   }
 
@@ -7180,6 +8180,7 @@ export function AiChatScreen({
     targetThreadId: string,
     targetMessageId: string,
     actionToken: number,
+    resumeFromRun?: AgentRunSnapshot,
   ) {
     const sendPressedAt = new Date().toISOString();
     let streamUnsubscribe: (() => void) | null = null;
@@ -7199,10 +8200,12 @@ export function AiChatScreen({
       const managedGeneration =
         aiGenerationManager.startRegenerateAssistantMessage({
           assistantMessageId: targetMessageId,
+          resumeFromRun,
           sendPressedAt,
           space,
           subscriber,
           threadId: targetThreadId,
+          webSearchEnabled: agentEnabled && webSearchEnabledRef.current,
         });
       streamUnsubscribe = managedGeneration.unsubscribe;
       generationSubscriptionRef.current = managedGeneration.unsubscribe;
@@ -7305,6 +8308,7 @@ export function AiChatScreen({
             },
           },
           threadId: targetThreadId,
+          webSearchEnabled: agentEnabled && webSearchEnabledRef.current,
         });
       streamUnsubscribe = managedGeneration.unsubscribe;
       generationSubscriptionRef.current = managedGeneration.unsubscribe;
@@ -7366,6 +8370,7 @@ export function AiChatScreen({
           assistantMessageId: messageId,
           sendPressedAt,
           space,
+          webSearchEnabled: agentEnabled && webSearchEnabledRef.current,
           subscriber: {
             ...subscriber,
             onCreated: ({
@@ -8102,6 +9107,100 @@ export function AiChatScreen({
     }
   }
 
+  const handleToggleMessageFavoriteRef = useRef(handleToggleMessageFavorite);
+  handleToggleMessageFavoriteRef.current = handleToggleMessageFavorite;
+  const copyMessageContentRef = useRef(copyMessageContent);
+  copyMessageContentRef.current = copyMessageContent;
+  const handleRegenerateRef = useRef(handleRegenerate);
+  handleRegenerateRef.current = handleRegenerate;
+  const handleSubmitInlineRewriteRef = useRef(handleSubmitInlineRewrite);
+  handleSubmitInlineRewriteRef.current = handleSubmitInlineRewrite;
+
+  const handleOpenBubbleDocument = useCallback(
+    (target: { uri?: string; title?: string; content?: string | Uint8Array; mode?: 'clean' | 'diff' }) => {
+      if (
+        target.uri &&
+        resolveAttachmentKind(undefined, target.title ?? "", target.uri, {
+          includeSvg: true,
+        }) === "image"
+      ) {
+        setPreviewImageUri(target.uri);
+        return;
+      }
+      setDocViewerState({
+        visible: true,
+        title: target.title,
+        uri: target.uri,
+        content: target.content,
+        mode: target.mode,
+      });
+    },
+    [],
+  );
+
+  const handleBubbleAttachmentPress = useCallback(
+    (attachment: NonNullable<AiMessageWithCitations['attachments']>[number]) => {
+      if (
+        attachment.localUri &&
+        (attachment.kind === "image" ||
+          resolveAttachmentKind(
+            attachment.mimeType,
+            attachment.name,
+            attachment.localUri,
+            { includeSvg: true },
+          ) === "image")
+      ) {
+        setPreviewImageUri(attachment.localUri);
+        return;
+      }
+      if (attachment.kind === "document") {
+        if (attachment.documentId) {
+          onOpenSource(attachment.documentId, attachment.name);
+        } else if (attachment.localUri) {
+          setDocViewerState({
+            visible: true,
+            title: attachment.name,
+            uri: attachment.localUri,
+            content: "",
+            mode: "clean",
+          });
+        }
+      }
+    },
+    [onOpenSource],
+  );
+
+  const handleBubbleToggleFavorite = useCallback((targetMessage: AiMessageWithCitations) => {
+    void handleToggleMessageFavoriteRef.current(targetMessage);
+  }, []);
+
+  const handleBubbleCopy = useCallback((targetMessage: AiMessageWithCitations) => {
+    void copyMessageContentRef.current(targetMessage);
+  }, []);
+
+  const handleRequestOpenApproval = useCallback((req: AgentApprovalRequest) => {
+    setActiveApprovalRequest(req);
+  }, []);
+
+  const handleOpenAgentSources = useCallback(
+    (citations: AgentCitation[], focused?: AgentCitation) => {
+      setSourcesSheetState({
+        visible: true,
+        citations,
+        initialCitationId: focused?.id ?? null,
+      });
+    },
+    [],
+  );
+
+  const handleBubbleRegenerate = useCallback((messageId: string) => {
+    void handleRegenerateRef.current(messageId);
+  }, []);
+
+  const handleBubbleSubmitEdit = useCallback((messageId: string, content: string) => {
+    void handleSubmitInlineRewriteRef.current(messageId, content);
+  }, []);
+
   const messageKeyExtractor = useCallback(
     (item: VisibleMessageItem) =>
       item.type === "messageSegment" || item.type === "tailDebtSpacer"
@@ -8115,18 +9214,26 @@ export function AiChatScreen({
       if (item.type === 'systemTask') {
         return (
           <View style={styles.messageItemRowSpacing}>
-            <SystemAssistantTaskCard task={item.task} ips={systemAssistant.ips} disabled={generating && item.task.status !== 'planning'}
+            <SystemAssistantTaskCard task={item.task} ips={systemAssistant.ips}
+              disabled={['executing', 'undoing'].includes(item.task.status)}
               onSelectIp={ipId => { void systemAssistant.runtime?.resolveInput(item.task.assistantMessageId, ipId); }}
               onConfirm={() => { void systemAssistant.runtime?.approve(item.task.assistantMessageId); }}
               onCancel={() => { void systemAssistant.runtime?.cancel(item.task.assistantMessageId); }}
               onRetry={() => {
-                if (!item.task.action || item.task.action.type === 'role-draft') void handleRegenerate(item.task.assistantMessageId);
+                if (!item.task.action || item.task.action.type === 'role-draft') handleBubbleRegenerate(item.task.assistantMessageId);
                 else void systemAssistant.runtime?.retry(item.task.assistantMessageId);
               }}
               onUndo={() => { void systemAssistant.runtime?.undo(item.task.assistantMessageId); }}
               onCreateIp={() => onNavigateToCreateIp?.()}
               onOpenRole={roleCardId => onNavigateToGlobalRoute?.('ai-role-card-detail', { roleCardId })}
-              onStartChat={roleCardId => onStartChatWithRole?.(roleCardId)} />
+              onStartChat={onStartChatWithRole ? async (roleCardId) => {
+                try {
+                  await onStartChatWithRole(roleCardId);
+                } catch (error) {
+                  setErrorMessage(error instanceof Error && error.message.trim() ? error.message.trim() : '无法开启角色对话，请重试。');
+                }
+              } : undefined}
+              onTouchInteractionChange={handleSystemTaskCardInteractionChange} />
           </View>
         );
       }
@@ -8276,22 +9383,17 @@ export function AiChatScreen({
       const streamingIdentity = activeStreamingIdentity?.messageId === message.id ? activeStreamingIdentity : null;
       // prettier-ignore
       const streamingReadModeActive = hasPendingStreamingReadBuffer() && message.status === 'generating';
-      // prettier-ignore
-      const streamingRendererActive = Boolean(streamingIdentity) && generating && message.id === activeAssistantId && !streamingReadModeActive;
+      // Keep live streaming subtrees mounted during detached read mode so returning to latest never replays from char 0.
+      const streamingMountActive = Boolean(streamingIdentity) && generating && message.id === activeAssistantId;
       const activeTailState = streamingTailStateRef.current;
       const singleBubbleTailMessage =
         singleBubbleTailReplayEnabled &&
         activeTailState.messageId === message.id &&
         activeTailState.status !== "idle";
-      const isThinkingExpanded =
-        !isSystemAssistant &&
-        Boolean(thinkingExpandedByMessageIdRef.current.get(message.id));
       const thinkingExpected = Boolean(
         thinkingExpectedByMessageIdRef.current.get(message.id),
       );
-      const activeTailLanes: ("content" | "reasoning")[] = isThinkingExpanded
-        ? ["content", "reasoning"]
-        : ["content"];
+      const activeTailLanes = ACTIVE_DETACHED_TAIL_LANES;
       const activeTailPromotedBlockCount = singleBubbleTailMessage
         ? activeTailState.blocks.filter(
             (block) =>
@@ -8400,52 +9502,8 @@ export function AiChatScreen({
               onPinDocument={handlePinDocument}
               onUnpinDocument={handleUnpinDocument}
               onOpenDocumentActionSheet={handleOpenDocumentActionSheet}
-              onOpenDocument={(target) => {
-                if (
-                  target.uri &&
-                  resolveAttachmentKind(undefined, target.title ?? "", target.uri, {
-                    includeSvg: true,
-                  }) === "image"
-                ) {
-                  setPreviewImageUri(target.uri);
-                  return;
-                }
-                setDocViewerState({
-                  visible: true,
-                  title: target.title,
-                  uri: target.uri,
-                  content: target.content,
-                  mode: target.mode,
-                });
-              }}
-              onAttachmentPress={(attachment) => {
-                if (
-                  attachment.localUri &&
-                  (attachment.kind === "image" ||
-                    resolveAttachmentKind(
-                      attachment.mimeType,
-                      attachment.name,
-                      attachment.localUri,
-                      { includeSvg: true },
-                    ) === "image")
-                ) {
-                  setPreviewImageUri(attachment.localUri);
-                  return;
-                }
-                if (attachment.kind === "document") {
-                  if (attachment.documentId) {
-                    onOpenSource(attachment.documentId, attachment.name);
-                  } else if (attachment.localUri) {
-                    setDocViewerState({
-                      visible: true,
-                      title: attachment.name,
-                      uri: attachment.localUri,
-                      content: "",
-                      mode: "clean",
-                    });
-                  }
-                }
-              }}
+              onOpenDocument={handleOpenBubbleDocument}
+              onAttachmentPress={handleBubbleAttachmentPress}
               pendingActionMessageId={pendingMessageActionId}
               replyActionMode={replyActionModeByMessageId.get(message.id)}
               showAvatar={item.showAvatar}
@@ -8454,44 +9512,56 @@ export function AiChatScreen({
               space={space}
               onOpenSandbox={handleOpenSandbox}
               onRequestTweak={handleRequestTweak}
-              onToggleFavorite={(targetMessage) => {
-                void handleToggleMessageFavorite(targetMessage);
-              }}
-              streaming={streamingRendererActive}
+              onToggleFavorite={handleBubbleToggleFavorite}
+              streaming={streamingMountActive}
+              streamingReadFrozen={streamingReadModeActive}
               streamingIdentity={streamingIdentity}
               thinkingExpected={thinkingExpected}
               // prettier-ignore
               thinkingDefaultExpanded={thinkingExpandedByMessageIdRef.current.get(message.id) ?? false}
-              onThinkingHeaderAnchorShift={preserveThinkingHeaderAnchor}
               onAnchorShift={preserveThinkingHeaderAnchor}
-              onCopy={(targetMessage) => {
-                void copyMessageContent(targetMessage);
-              }}
+              onCopy={handleBubbleCopy}
               onCancelEdit={cancelInlineEdit}
               onContinue={handleContinueAssistantMessage}
               onContinueReply={handleContinueAssistantReply}
               onReplyToAssistant={handleReplyToAssistant}
               onEditUser={handleEditUserMessage}
               onOpenCitation={openCitation}
+              onResolveAgentApproval={handleResolveAgentApproval}
+              onRequestOpenApproval={handleRequestOpenApproval}
+              onSubmitAgentQuestion={handleSubmitAgentQuestion}
+              onSkipAgentQuestion={handleSkipAgentQuestion}
+              onUndoAgentStep={handleUndoAgentStep}
+              onOpenAgentCitation={handleOpenAgentCitation}
+              onOpenAgentSources={handleOpenAgentSources}
+              onInspectAgentStep={handleInspectAgentStep}
+              onPreviewAgentArtifact={handlePreviewAgentArtifact}
+              onExportAgentArtifact={handleExportAgentArtifact}
+              onRetryAgentRun={handleRetryAgentRun}
               onLongPress={handleMessageLongPress}
               isPlayingVoice={activeVoicePlaybackId === message.id}
               isLoadingVoice={synthesizingVoiceMessageId === message.id}
               onToggleVoiceSpeak={handleToggleVoiceSpeak}
-              onRegenerate={(messageId) => {
-                void handleRegenerate(messageId);
-              }}
+              onRegenerate={handleBubbleRegenerate}
               onSelectVersion={handleSelectMessageVersion}
-              onSubmitEdit={(messageId, content) => {
-                void handleSubmitInlineRewrite(messageId, content);
-              }}
+              onSubmitEdit={handleBubbleSubmitEdit}
               onThinkingExpandedChange={(messageId, expanded) => {
                 clearLatestJumpTimeouts();
                 clearComposerFocusVisibilityTimeouts();
                 thinkingExpandedByMessageIdRef.current.set(messageId, expanded);
-                // Reading a header pauses auto-follow without swapping live text for detached replay.
-                thinkingHeaderReadingRef.current = expanded
-                  ? messageId
-                  : (thinkingHeaderReadingRef.current === messageId ? null : thinkingHeaderReadingRef.current);
+                const atLiveBottomStreaming =
+                  nativeMessageScrollOffsetRef.current <= MESSAGE_SAFE_FLUSH_OFFSET &&
+                  generating &&
+                  messageId === activeAssistantId;
+                // Only pause auto-follow when user expands while scrolled away from live bottom;
+                // at live bottom the thinking timeline expands smoothly inline above the composer.
+                thinkingHeaderReadingRef.current =
+                  expanded && !atLiveBottomStreaming
+                    ? messageId
+                    : (thinkingHeaderReadingRef.current === messageId ? null : thinkingHeaderReadingRef.current);
+                if (!expanded) {
+                  resetThinkingAnchorSpacerIfNeeded(nativeMessageScrollOffsetRef.current);
+                }
                 const sameTailMessage =
                   streamingTailStateRef.current.messageId === messageId &&
                   streamingTailStateRef.current.status !== "idle";
@@ -8536,9 +9606,10 @@ export function AiChatScreen({
       systemAssistant.tasks,
       onNavigateToGlobalRoute,
       onNavigateToCreateIp,
+      onStartChatWithRole,
+      handleSystemTaskCardInteractionChange,
       participantAppearance,
       cancelInlineEdit,
-      copyMessageContent,
       editingUserMessageId,
       favoritePendingByKey,
       favoriteStateByKey,
@@ -8549,15 +9620,22 @@ export function AiChatScreen({
       handleContinueAssistantMessage,
       handleContinueAssistantReply,
       handleReplyToAssistant,
-      handleRegenerate,
-      handleSubmitInlineRewrite,
+      handleOpenBubbleDocument,
+      handleBubbleAttachmentPress,
+      handleBubbleToggleFavorite,
+      handleBubbleCopy,
+      handleRequestOpenApproval,
+      handleOpenAgentSources,
+      handleInspectAgentStep,
+      handleBubbleRegenerate,
+      handleBubbleSubmitEdit,
       handleSelectMessageVersion,
-      handleToggleMessageFavorite,
       latestVisibleMessageId,
       memoryCapturesBySourceMessageId,
       openCitation,
       pendingMessageActionId,
       preserveThinkingHeaderAnchor,
+      resetThinkingAnchorSpacerIfNeeded,
       replyActionModeByMessageId,
       searchHighlightMessageId,
       singleBubbleTailReplayEnabled,
@@ -8581,6 +9659,75 @@ export function AiChatScreen({
     ],
   );
 
+  const footerErrorBannerMessage = errorMessage ?? messageLoadError ?? null;
+  const canRetryFooter = Boolean(
+    (messageLoadError && activeThreadId) ||
+      latestAssistantMessage?.status === "failed",
+  );
+  const handleRetryFooter = useCallback(() => {
+    if (messageLoadError && activeThreadId) {
+      void reloadMessages(activeThreadId, { forceToLatest: true });
+      return;
+    }
+    if (latestAssistantMessage?.status === "failed") {
+      void handleRegenerateRef.current(latestAssistantMessage.id);
+    }
+  }, [
+    activeThreadId,
+    latestAssistantMessage?.id,
+    latestAssistantMessage?.status,
+    messageLoadError,
+    reloadMessages,
+  ]);
+  const messageListFooterElement = useMemo(
+    () => (
+      <AiChatMessageListFooter
+        errorBannerMessage={footerErrorBannerMessage}
+        hasEarlierMessages={hasEarlierMessages}
+        onLoadEarlierMessages={loadEarlierMessages}
+        onRetryFooter={canRetryFooter ? handleRetryFooter : undefined}
+        thinkingAnchorSpacerHeight={thinkingAnchorSpacerHeight}
+      />
+    ),
+    [
+      canRetryFooter,
+      footerErrorBannerMessage,
+      handleRetryFooter,
+      hasEarlierMessages,
+      loadEarlierMessages,
+      thinkingAnchorSpacerHeight,
+    ],
+  );
+  const latestSystemTaskCreatedAt =
+    isSystemAssistant && visibleMessages.length > 0
+      ? visibleMessages[visibleMessages.length - 1].createdAt
+      : null;
+  const isSystemTaskEnded = useMemo(() => {
+    if (!isSystemAssistant || !latestSystemTaskCreatedAt) return false;
+    const latestTime = new Date(latestSystemTaskCreatedAt).getTime();
+    return (
+      nowForSystemTask - latestTime > 10 * 60 * 1000 &&
+      latestTime > systemTaskContinuedTime
+    );
+  }, [
+    isSystemAssistant,
+    latestSystemTaskCreatedAt,
+    nowForSystemTask,
+    systemTaskContinuedTime,
+  ]);
+  const handleContinueSystemTask = useCallback(() => {
+    setSystemTaskContinuedTime(Date.now());
+  }, []);
+  const systemTaskHeaderElement = useMemo(
+    () => (
+      <AiChatSystemTaskHeader
+        onContinue={handleContinueSystemTask}
+        visible={isSystemTaskEnded}
+      />
+    ),
+    [handleContinueSystemTask, isSystemTaskEnded],
+  );
+
   const messageListExtraData = useMemo(
     () => ({
       activeVoicePlaybackId,
@@ -8590,6 +9737,9 @@ export function AiChatScreen({
       favoriteStateByKey,
       isMultiSelectMode,
       selectedMessageIds,
+      generating,
+      systemAssistantTasksSignature,
+      systemAssistantIpsSignature,
     }),
     [
       activeVoicePlaybackId,
@@ -8599,6 +9749,9 @@ export function AiChatScreen({
       favoriteStateByKey,
       isMultiSelectMode,
       selectedMessageIds,
+      generating,
+      systemAssistantTasksSignature,
+      systemAssistantIpsSignature,
     ],
   );
 
@@ -8697,29 +9850,59 @@ export function AiChatScreen({
                   </Text>
                 </Pressable>
               ) : !isSystemAssistant ? (
-                <Pressable
-                  accessibilityLabel="会话设置"
-                  accessibilityRole="button"
-                  onPress={() => void handleOpenSessionConfig()}
-                  style={({ pressed }) => [
-                    styles.iconBtn,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Ionicons color={aiLightColors.ink} name="ellipsis-horizontal" size={22} />
-                </Pressable>
+                <>
+                  <Pressable
+                    accessibilityLabel="智能体与插件"
+                    accessibilityRole="button"
+                    onPress={() => void handleOpenAgentDrawer()}
+                    style={({ pressed }) => [styles.iconBtn, pressed && styles.pressed]}
+                  >
+                    <AgentIcon
+                      color={agentEnabled ? aiLightColors.primaryActive : aiLightColors.ink}
+                      name="plugin"
+                      size={20}
+                      strokeWidth={1.3}
+                    />
+                  </Pressable>
+                  <Pressable
+                    accessibilityLabel="会话设置"
+                    accessibilityRole="button"
+                    onPress={() => void handleOpenSessionConfig()}
+                    style={({ pressed }) => [
+                      styles.iconBtn,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Ionicons color={aiLightColors.ink} name="ellipsis-horizontal" size={22} />
+                  </Pressable>
+                </>
               ) : (
-                <Pressable
-                  accessibilityLabel="清空聊天记录"
-                  accessibilityRole="button"
-                  onPress={() => void handleClearSystemChat()}
-                  style={({ pressed }) => [
-                    styles.iconBtn,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Ionicons color={aiLightColors.ink} name="trash-outline" size={22} />
-                </Pressable>
+                <>
+                  <Pressable
+                    accessibilityLabel="智能体与插件"
+                    accessibilityRole="button"
+                    onPress={() => void handleOpenAgentDrawer()}
+                    style={({ pressed }) => [styles.iconBtn, pressed && styles.pressed]}
+                  >
+                    <AgentIcon
+                      color={agentEnabled ? aiLightColors.primaryActive : aiLightColors.ink}
+                      name="plugin"
+                      size={20}
+                      strokeWidth={1.3}
+                    />
+                  </Pressable>
+                  <Pressable
+                    accessibilityLabel="清空聊天记录"
+                    accessibilityRole="button"
+                    onPress={() => void handleClearSystemChat()}
+                    style={({ pressed }) => [
+                      styles.iconBtn,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Ionicons color={aiLightColors.ink} name="trash-outline" size={22} />
+                  </Pressable>
+                </>
               )}
             </View>
           </View>
@@ -8771,41 +9954,7 @@ export function AiChatScreen({
                 removeClippedSubviews={tailListRemoveClippedSubviews}
                 updateCellsBatchingPeriod={tailListUpdateCellsBatchingPeriod}
                 windowSize={tailListWindowSize}
-                ListFooterComponent={
-                  <>
-                    {errorMessage || messageLoadError ? (
-                      <AiChatErrorBanner
-                        message={errorMessage ?? messageLoadError ?? ""}
-                        onRetry={
-                          messageLoadError && activeThreadId
-                            ? () => void reloadMessages(activeThreadId, { forceToLatest: true })
-                            : latestAssistantMessage?.status === "failed"
-                            ? () =>
-                                void handleRegenerate(latestAssistantMessage.id)
-                            : undefined
-                        }
-                      />
-                    ) : null}
-                    {hasEarlierMessages ? (
-                      <Pressable
-                        accessibilityLabel="加载更早消息"
-                        accessibilityRole="button"
-                        onPress={loadEarlierMessages}
-                        style={({ pressed }) => [
-                          styles.loadEarlierButton,
-                          pressed && styles.pressed,
-                        ]}
-                      >
-                        <Ionicons
-                          color={aiLightColors.muted}
-                          name="chevron-up"
-                          size={15}
-                        />
-                        <Text style={styles.loadEarlierText}>加载更早消息</Text>
-                      </Pressable>
-                    ) : null}
-                  </>
-                }
+                ListFooterComponent={messageListFooterElement}
                 onScrollBeginDrag={handleMessageScrollBeginDrag}
                 onScroll={handleMessageScroll}
                 onMomentumScrollBegin={handleMessageMomentumScrollBegin}
@@ -8818,24 +9967,7 @@ export function AiChatScreen({
                 onTouchMove={handleMessageTouchMove}
                 onTouchStart={handleMessageTouchStart}
                 renderItem={renderMessageItem}
-                ListHeaderComponent={
-                  (() => {
-                    if (!isSystemAssistant || visibleMessages.length === 0) return null;
-                    const latestMsg = visibleMessages[visibleMessages.length - 1];
-                    const latestTime = new Date(latestMsg.createdAt).getTime();
-                    const isEnded = nowForSystemTask - latestTime > 10 * 60 * 1000 && latestTime > systemTaskContinuedTime;
-                    if (!isEnded) return null;
-
-                    return (
-                      <View style={{ padding: 12, alignItems: 'center', flexDirection: 'row', justifyContent: 'center' }}>
-                        <Text style={{ color: aiLightColors.muted, fontSize: 12 }}>任务已结束</Text>
-                        <Pressable onPress={() => setSystemTaskContinuedTime(Date.now())} style={{ marginLeft: 8 }}>
-                          <Text style={{ color: aiLightColors.primaryActive, fontSize: 12 }}>[继续任务]</Text>
-                        </Pressable>
-                      </View>
-                    );
-                  })()
-                }
+                ListHeaderComponent={systemTaskHeaderElement}
                 scrollEventThrottle={16}
                 showsVerticalScrollIndicator={false}
                 style={styles.messageScroller}
@@ -9069,13 +10201,25 @@ export function AiChatScreen({
                   </Pressable>
                 </View>
               ) : null}
+              {!editingUserMessageId ? (
+                <AgentQueueDock
+                  items={agentQueue.items}
+                  onDeleteItem={handleQueueDeleteItem}
+                  onEditItem={handleQueueEditItem}
+                  onSteerOrSendItem={handleQueueSteerOrSendItem}
+                  paused={agentQueue.paused}
+                />
+              ) : null}
               <AiChatComposer
                 attachments={pendingAttachments}
                 clearSignal={composerClearSignal}
                 generating={generating}
                 modelIconBrand={isSystemAssistant ? undefined : modelIconBrand}
+                onToggleWebSearch={handleToggleWebSearch}
+                showWebSearchToggle={agentEnabled}
                 space={space}
                 voiceAvailable={true}
+                webSearchEnabled={webSearchEnabled}
                 onAddDocumentAttachment={() => void pickChatDocuments()}
                 onAddImageAttachment={() => void pickChatImages()}
                 onChangeText={setComposerText}
@@ -9096,7 +10240,7 @@ export function AiChatScreen({
                 replyAssistDisabled={
                   generating || !canOpenReplyAssist(visibleMessages)
                 }
-                hasBoundIp={Boolean(effectiveIpId)}
+                hasBoundIp={effectiveIpId != null}
                 onSelectIpImages={() => {
                   Keyboard.dismiss();
                   setIsIpPickerOpen((current) => !current);
@@ -9122,18 +10266,14 @@ export function AiChatScreen({
                 voiceMode={voiceMode}
                 voiceState={stt.voiceState}
               />
-              {effectiveIpId ? (
-                <AiIpImagePickerPanel
-                  ipId={effectiveIpId}
-                  onClose={() => setIsIpPickerOpen(false)}
-                  onToggleImage={handleToggleIpImage}
-                  selectedUris={pendingAttachments
-                    .filter((a) => a.kind === "image")
-                    .map((a) => a.uri)}
-                  space={space}
-                  visible={isIpPickerOpen}
-                />
-              ) : null}
+              <AiIpImagePickerPanel
+                ipId={effectiveIpId ?? null}
+                onClose={handleCloseIpPicker}
+                onToggleImage={handleToggleIpImage}
+                selectedUris={selectedIpImageUris}
+                space={space}
+                visible={isIpPickerOpen}
+              />
               <View
                 pointerEvents="none"
                 style={styles.composerBottomMask}
@@ -9292,7 +10432,7 @@ export function AiChatScreen({
       {isPushScaleSidebar ? (
         <AiPushScaleDrawerStage
           canOpenRightDrawer={activeThreadId !== SYSTEM_ASSISTANT_THREAD_ID}
-          disableSwipeOpen={() => isComposerGestureActiveRef.current}
+          disableSwipeOpen={() => isComposerGestureActiveRef.current || isTaskCardInteractionActiveRef.current}
           leftDrawer={leftRecordDrawerNode}
           leftDrawerVisible={recordDrawerVisible}
           mainCardContentStyle={{ paddingBottom: mainBottomPadding }}
@@ -9463,7 +10603,9 @@ export function AiChatScreen({
       <AiSandboxViewerModal
         artifactId={sandboxViewerState?.artifactId}
         code={sandboxViewerState?.code || ''}
+        cspPolicy={sandboxViewerState?.cspPolicy}
         generating={generating}
+        initialTab={sandboxViewerState?.initialTab}
         language={sandboxViewerState?.language}
         messageId={sandboxViewerState?.messageId}
         onClose={() => setSandboxViewerState(null)}
@@ -9491,6 +10633,138 @@ export function AiChatScreen({
         }}
         visible={Boolean(docViewerState?.visible)}
       />
+      <AgentPluginDrawer
+        agentEnabled={agentEnabled}
+        onClose={() => setAgentDrawerVisible(false)}
+        onSavePluginSecret={handleSaveAgentPluginSecret}
+        onSavePluginSettings={handleSaveAgentPluginSettings}
+        onToggleAgentEnabled={handleToggleAgentEnabled}
+        onTogglePlugin={handleToggleAgentPlugin}
+        plugins={agentPlugins}
+        space={space}
+        visible={agentDrawerVisible}
+      />
+      <AgentSourcesSheet
+        citations={sourcesSheetState.citations}
+        initialCitationId={sourcesSheetState.initialCitationId}
+        onClose={() => setSourcesSheetState((prev) => ({ ...prev, visible: false }))}
+        onOpenCitation={(citation) => {
+          setSourcesSheetState((prev) => ({ ...prev, visible: false }));
+          handleOpenAgentCitation(citation);
+        }}
+        visible={sourcesSheetState.visible}
+      />
+      {(() => {
+        const isSearchStep = Boolean(
+          inspectedStep &&
+            (inspectedStep.kind === "native_search" ||
+              inspectedStep.toolName === "web_search" ||
+              inspectedStep.toolName === "web_fetch" ||
+              inspectedStep.toolName === "deepseek_web_search" ||
+              inspectedStep.toolName === "deepseek_read_url"),
+        );
+        return (
+          <>
+            <AgentSearchResultsSheet
+              fallbackCitations={inspectedStepCitations}
+              onClose={() => {
+                setInspectedStep(null);
+                setInspectedStepContext(null);
+                setInspectedStepCitations(undefined);
+              }}
+              onOpenCitation={(citation) => {
+                setInspectedStep(null);
+                setInspectedStepContext(null);
+                setInspectedStepCitations(undefined);
+                handleOpenAgentCitation(citation);
+              }}
+              step={isSearchStep ? inspectedStep : null}
+              visible={isSearchStep}
+            />
+            <AgentStepDetailSheet
+              messageId={inspectedStepContext?.messageId}
+              onClose={() => {
+                setInspectedStep(null);
+                setInspectedStepContext(null);
+              }}
+              runId={inspectedStepContext?.runId}
+              space={space}
+              step={isSearchStep ? null : inspectedStep}
+              versionIndex={inspectedStepContext?.versionIndex}
+              visible={Boolean(inspectedStep) && !isSearchStep}
+            />
+          </>
+        );
+      })()}
+      <AgentApprovalBottomSheet
+        onClose={() => {
+          if (activeApprovalRequest) {
+            dismissedApprovalIdsRef.current.add(activeApprovalRequest.id);
+          }
+          setActiveApprovalRequest(null);
+        }}
+        onResolve={handleResolveAgentApproval}
+        request={activeApprovalRequest}
+        visible={Boolean(activeApprovalRequest)}
+      />
+      <UnifiedDialog
+        confirmLabel="打开链接"
+        message={
+          pendingExternalCitation
+            ? `即将跳转至外部网站：${pendingExternalCitation.host}\n\n${pendingExternalCitation.citation.title || pendingExternalCitation.citation.url}`
+            : ''
+        }
+        onCancel={() => setPendingExternalCitation(null)}
+        onConfirm={() => {
+          const url = pendingExternalCitation?.citation.url;
+          setPendingExternalCitation(null);
+          if (url) {
+            void Linking.openURL(url).catch(() => undefined);
+          }
+        }}
+        title="确认访问外部来源"
+        visible={Boolean(pendingExternalCitation)}
+      />
+      <UnifiedDialog
+        confirmLabel="知道了"
+        hideCancel
+        message={agentNoticeDialog?.message}
+        onCancel={() => setAgentNoticeDialog(null)}
+        onConfirm={() => setAgentNoticeDialog(null)}
+        title={agentNoticeDialog?.title || '提示'}
+        visible={Boolean(agentNoticeDialog)}
+      />
+      <UnifiedBottomSheet
+        onClose={() => setLocalCitationPreview(null)}
+        title={localCitationPreview?.title || '参考来源详情'}
+        visible={Boolean(localCitationPreview)}
+      >
+        {localCitationPreview ? (
+          <View style={styles.citationPreviewBody}>
+            <View style={styles.citationPreviewMetaRow}>
+              <AgentIcon
+                color={colors.text.secondary}
+                name={resolveCitationIconName(localCitationPreview.sourceType)}
+                size={15}
+              />
+              <Text style={styles.citationPreviewType}>
+                {localCitationPreview.sourceType === 'knowledge'
+                  ? '知识库切片'
+                  : localCitationPreview.sourceType === 'memory'
+                    ? '本地记忆'
+                    : localCitationPreview.sourceType === 'document'
+                      ? '会话文档'
+                      : localCitationPreview.sourceType === 'mcp'
+                        ? '外部工具结果'
+                        : '引用摘要'}
+              </Text>
+            </View>
+            <Text selectable style={styles.citationPreviewText}>
+              {localCitationPreview.snippet || localCitationPreview.url || '暂无详细摘要内容'}
+            </Text>
+          </View>
+        ) : null}
+      </UnifiedBottomSheet>
       <ParallaxLightSweep
         active={showSweep && appIsActive}
         color1="#A7F3D0"
@@ -9611,6 +10885,10 @@ const styles = StyleSheet.create({
   diaryHintTouch: { alignItems: 'center', justifyContent: 'center', minHeight: metrics.minTouchSize },
   diaryHintAction: { ...typography.textStyles.caption, color: aiLightColors.primaryActive, marginLeft: spacing[2] },
   diaryHintDismiss: { ...typography.textStyles.caption, color: aiLightColors.muted, marginLeft: spacing[3] },
+  systemTaskEndedRow: { alignItems: "center", flexDirection: "row", justifyContent: "center", padding: spacing[3] },
+  systemTaskEndedMutedText: { ...typography.textStyles.caption, color: aiLightColors.muted },
+  systemTaskEndedAction: { marginLeft: spacing[2] },
+  systemTaskEndedActionText: { ...typography.textStyles.caption, color: aiLightColors.primaryActive },
   header: {
     alignItems: "center",
     borderBottomColor: aiLightColors.hairline,
@@ -9957,6 +11235,24 @@ const styles = StyleSheet.create({
   multiSelectActionBtnText: {
     ...typography.textStyles.body,
     fontWeight: '500',
+  },
+  citationPreviewBody: {
+    gap: spacing[3],
+  },
+  citationPreviewMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing[2],
+  },
+  citationPreviewType: {
+    ...typography.textStyles.caption,
+    color: colors.text.secondary,
+    fontWeight: '600',
+  },
+  citationPreviewText: {
+    ...typography.textStyles.body,
+    color: colors.text.body,
+    lineHeight: 22,
   },
 });
 

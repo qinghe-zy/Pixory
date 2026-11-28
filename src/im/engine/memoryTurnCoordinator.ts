@@ -12,19 +12,21 @@ import type {
   TurnMemoryIntentProfile,
 } from '../../core/memory/memoryTypes';
 import { retrieveRelevantMemories } from '../../core/memory/zeroVectorRetriever';
-import { peekThreadPendingDiaryHook } from '../repository/imThreadRepository';
+import { peekThreadPendingDiaryHook, updateImMessageImageDesc } from '../repository/imThreadRepository';
 import { imEpochRepository, type ImEpochStateRow } from '../repository/imEpochRepository';
+import { imTelemetryRepository } from '../repository/imTelemetryRepository';
 import type { ImMessage } from '../types';
 import {
   buildActiveArcLedgerNotice,
   ingestUserTurnCommitment,
+  touchActiveArcNotification,
 } from './activeArcLedgerService';
 import {
   buildTopicIndexCatalog,
   resolveBudgets,
   type ResolvedImBudgets,
 } from './imTokenBudgetController';
-import { parseMemoryNoteTags, parseMemoryRecallTag } from './imTagParser';
+import { parseImageDescTag, parseMemoryNoteTags, parseMemoryRecallTag } from './imTagParser';
 import {
   buildEffectiveRecallQuery,
   filterCooldownRecalledMemories,
@@ -65,6 +67,18 @@ export interface PostReplyMemoryParams {
   recalled: MemoryRecallCandidate[];
   fullRawResponse: string;
   alreadyExecutedRecallRound?: boolean;
+  lastUserMessage?: ImMessage | null;
+  telemetry?: {
+    turnId: string;
+    modelId: string;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    totalTokens?: number;
+    latencyMs: number;
+    createdAt?: number;
+  } | null;
 }
 
 export interface PostReplyMemorySettlement {
@@ -73,6 +87,8 @@ export interface PostReplyMemorySettlement {
   recallRoundRequested: boolean;
   recallQuery: string | null;
   secondaryRecalledMemories: MemoryRecallCandidate[];
+  imageDescBackfilled?: string | null;
+  telemetrySaved?: boolean;
 }
 
 /**
@@ -197,6 +213,8 @@ export async function prepareTurnMemoryContext(
           preloadedMemories: allL2Memories,
           prebuiltGraph: warmed?.graph,
           skipHitRecording: true,
+          currentThreadId: threadId,
+          currentEpochVersion: epochState?.epoch_version ?? 1,
         }).catch(() => [])
       : [];
 
@@ -263,6 +281,7 @@ export async function settlePostReplyMemorySignals(
 ): Promise<PostReplyMemorySettlement> {
   const {
     space,
+    threadId,
     roleCardId,
     recalled,
     fullRawResponse,
@@ -275,10 +294,43 @@ export async function settlePostReplyMemorySignals(
     recallRoundRequested: false,
     recallQuery: null,
     secondaryRecalledMemories: [],
+    imageDescBackfilled: null,
+    telemetrySaved: false,
   };
+
+  // 1. 遥测环形写入 (单条事务落盘并保持最多 500 行)
+  if (params.telemetry && threadId) {
+    await imTelemetryRepository
+      .recordTurnTelemetry(space, {
+        ...params.telemetry,
+        threadId,
+      })
+      .catch(() => {});
+    settlement.telemetrySaved = true;
+  }
+
+  // 2. 图像描述回填锁 (Write-Once 语义固化)
+  if (fullRawResponse) {
+    const imgDescTag = parseImageDescTag(fullRawResponse);
+    if (imgDescTag && params.lastUserMessage) {
+      const userMsg = params.lastUserMessage;
+      const isImage =
+        userMsg.type === 'image' ||
+        (userMsg.content && userMsg.content.startsWith('{"imageUri":'));
+      if (isImage) {
+        await updateImMessageImageDesc(space, userMsg.id, imgDescTag.desc).catch(() => {});
+        settlement.imageDescBackfilled = imgDescTag.desc;
+      }
+    }
+  }
 
   if (!roleCardId || !fullRawResponse) {
     return settlement;
+  }
+
+  // 3. 标记进行时承诺账本提醒完成，开启 24 小时冷却静音
+  if (typeof touchActiveArcNotification === 'function') {
+    void touchActiveArcNotification(roleCardId, space).catch(() => {});
   }
 
   if (recalled.length > 0 && typeof memoryRepository?.verifyAndRecordEchoHits === 'function') {
@@ -324,7 +376,7 @@ export async function settlePostReplyMemorySignals(
           scoreThreshold: 0.14,
           invokeMemoryModel: false,
         },
-        { skipHitRecording: true }
+        { skipHitRecording: true, currentThreadId: threadId }
       ).catch(() => []);
 
       settlement.secondaryRecalledMemories = secondary.filter(

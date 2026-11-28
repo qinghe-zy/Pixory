@@ -102,11 +102,11 @@ test('All list gallery screens bind animatedProps and pass paddingBottom: 0 on S
     'BatchManageImagesScreen must pass compactAnimatedProps to GalleryCompactHeader'
   );
 
-  // Verify GroupImagesScreen
+  // Verify GroupImagesScreen (pinned compact header + animated sticky title)
   assert.match(
     groupImagesSource,
-    /animatedProps=\{compactAnimatedProps\}/,
-    'GroupImagesScreen must pass compactAnimatedProps to GalleryCompactHeader'
+    /staticMode=\{true\}[\s\S]{0,200}GroupStickyHeaderTitle|GroupStickyHeaderTitle[\s\S]{0,200}animatedStyle/,
+    'GroupImagesScreen must pin GalleryCompactHeader and animate sticky GroupStickyHeaderTitle'
   );
   assert.match(
     groupImagesSource,

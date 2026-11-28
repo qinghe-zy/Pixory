@@ -5,11 +5,9 @@ import { loadSystemTask, saveSystemTask, saveSystemTaskInDatabase } from './syst
 import { publishSystemTask } from './systemAssistantEvents';
 import { withSystemTaskStep } from './systemAssistantRuntime';
 import type { SelectedIpContext, SystemAssistantAction, SystemTaskSnapshot } from './systemAssistantTypes';
-import { IP_SCOPED_SYSTEM_ROUTES } from './systemAssistantRegistry';
+import { IP_SCOPED_SYSTEM_ROUTES, isIpRequiredSystemRoute } from './systemAssistantRegistry';
 import { applySystemRoleDraft, retainSystemRoleDraft } from './systemAssistantRoleCreation';
 import { recoverSystemRouteFromCatalog } from '../../services/searchActionCatalog';
-
-const IP_REQUIRED_ROUTES = new Set(['ip-detail', 'import-images', 'import-batch-history']);
 
 const GENERIC_SYSTEM_WORDS = new Set(['素材', '图片', '照片', '相册', '图库', '项目', '企划', 'ip', '全部', '所有', '卡片', '卡']);
 
@@ -197,7 +195,7 @@ export async function ingestSystemAssistantAction(input: {
     return;
   }
   const needsIp = action.type === 'select_ip'
-    || (action.type === 'navigate' && (ambiguousIp || IP_REQUIRED_ROUTES.has(action.route) || Boolean(action.ipName) || Boolean(action.ipId)) && !task.selectedIp);
+    || (action.type === 'navigate' && (ambiguousIp || isIpRequiredSystemRoute(action.route) || Boolean(action.ipName) || Boolean(action.ipId)) && !task.selectedIp);
   task.requiresIp = needsIp || Boolean(task.selectedIp);
   await savePending(withSystemTaskStep(task, needsIp ? 'waiting_for_ip' : 'waiting_for_approval', needsIp ? '请选择目标 IP' : '等待确认'));
 }

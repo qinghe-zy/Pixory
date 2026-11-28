@@ -44,21 +44,27 @@ function parseTokenUsage(rawUsage: any): LlmTokenUsage | undefined {
       ? rawUsage.prompt_tokens
       : typeof rawUsage.input_tokens === 'number'
         ? rawUsage.input_tokens
-        : undefined;
+        : typeof rawUsage.promptTokenCount === 'number' // Gemini
+          ? rawUsage.promptTokenCount
+          : undefined;
 
   const completionTokens =
     typeof rawUsage.completion_tokens === 'number'
       ? rawUsage.completion_tokens
       : typeof rawUsage.output_tokens === 'number'
         ? rawUsage.output_tokens
-        : undefined;
+        : typeof rawUsage.candidatesTokenCount === 'number' // Gemini
+          ? rawUsage.candidatesTokenCount
+          : undefined;
 
   const totalTokens =
     typeof rawUsage.total_tokens === 'number'
       ? rawUsage.total_tokens
-      : promptTokens !== undefined && completionTokens !== undefined
-        ? promptTokens + completionTokens
-        : undefined;
+      : typeof rawUsage.totalTokenCount === 'number' // Gemini
+        ? rawUsage.totalTokenCount
+        : promptTokens !== undefined && completionTokens !== undefined
+          ? promptTokens + completionTokens
+          : undefined;
 
   const cachedPromptTokens =
     typeof rawUsage.prompt_cache_hit_tokens === 'number'
@@ -67,7 +73,16 @@ function parseTokenUsage(rawUsage: any): LlmTokenUsage | undefined {
         ? rawUsage.prompt_tokens_details.cached_tokens // OpenAI
         : typeof rawUsage.cache_read_input_tokens === 'number'
           ? rawUsage.cache_read_input_tokens // Anthropic
-          : undefined;
+          : typeof rawUsage.usageMetadata?.cachedContentTokenCount === 'number' // Gemini
+            ? rawUsage.usageMetadata.cachedContentTokenCount
+            : typeof rawUsage.cachedContentTokenCount === 'number' // Gemini direct
+              ? rawUsage.cachedContentTokenCount
+              : undefined;
+
+  const cacheCreationTokens =
+    typeof rawUsage.cache_creation_input_tokens === 'number' // Anthropic write
+      ? rawUsage.cache_creation_input_tokens
+      : undefined;
 
   const cacheHitRatio =
     promptTokens && promptTokens > 0 && cachedPromptTokens !== undefined
@@ -78,6 +93,7 @@ function parseTokenUsage(rawUsage: any): LlmTokenUsage | undefined {
     promptTokens,
     completionTokens,
     cachedPromptTokens,
+    cacheCreationTokens,
     totalTokens,
     cacheHitRatio,
   };
@@ -129,7 +145,7 @@ export function parseSseLine(line: string): { delta: string | null; reasoning?: 
       finishReason = 'stop';
     }
 
-    const usage = parseTokenUsage(json.usage || json.message?.usage);
+    const usage = parseTokenUsage(json.usage || json.message?.usage || json.usageMetadata);
     return { delta, reasoning, usage, isDone, finishReason };
   } catch {
     return { delta: null };
@@ -244,30 +260,45 @@ export function normalizeMessagesForTransport(
     }
   }
 
-  const normalizedMessages: LlmTransportMessage[] = [
-    ...leadingSystemMsgs,
-    ...alternatingRemainder,
-  ];
-
   if (protocol === 'anthropic') {
-    const systemPromptText = leadingSystemMsgs
-      .map((m) => (typeof m.content === 'string' ? m.content : ''))
-      .join('\n\n');
+    const anthropicSystem: Array<{ type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }> = [];
 
-    const anthropicSystem: Array<{ type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }> = systemPromptText
-      ? [
-          {
-            type: 'text',
-            text: systemPromptText,
-            cache_control: { type: 'ephemeral' },
-          },
-        ]
-      : [];
+    // Breakpoint 1: Layer 1 静态人设与协议
+    const l1 = leadingSystemMsgs[0];
+    const l1Text = typeof l1?.content === 'string' ? l1.content.trim() : '';
+    if (l1Text) {
+      anthropicSystem.push({
+        type: 'text',
+        text: l1Text,
+        cache_control: { type: 'ephemeral' },
+      });
+    }
 
-    const anthropicMessages = alternatingRemainder.map((m, idx, arr) => {
-      const isSecondCheckpoint = arr.length >= 4 && idx === arr.length - 2;
+    // Breakpoint 2: Layer 2 世代摘要与核心事实（仅当非空时 push，防 400 报错）
+    if (leadingSystemMsgs.length > 1) {
+      const remainingSystemText = leadingSystemMsgs
+        .slice(1)
+        .map((m) => (typeof m.content === 'string' ? m.content.trim() : ''))
+        .filter((t) => t.length > 0)
+        .join('\n\n');
+
+      if (remainingSystemText.length > 0) {
+        anthropicSystem.push({
+          type: 'text',
+          text: remainingSystemText,
+          cache_control: { type: 'ephemeral' },
+        });
+      }
+    }
+
+    // Breakpoint 3: 挂在历史视窗倒数第二条消息（即历史末尾），如只有单条用户消息则挂在该条用户消息末尾
+    const targetCheckpointIdx =
+      alternatingRemainder.length >= 2 ? alternatingRemainder.length - 2 : alternatingRemainder.length - 1;
+
+    const anthropicMessages = alternatingRemainder.map((m, idx) => {
+      const isThirdCheckpoint = idx === targetCheckpointIdx && targetCheckpointIdx >= 0;
       if (typeof m.content === 'string') {
-        if (isSecondCheckpoint) {
+        if (isThirdCheckpoint && m.content.trim().length > 0) {
           return {
             role: m.role,
             content: [
@@ -282,7 +313,7 @@ export function normalizeMessagesForTransport(
         return { role: m.role, content: m.content };
       }
       if (Array.isArray(m.content)) {
-        if (isSecondCheckpoint && m.content.length > 0) {
+        if (isThirdCheckpoint && m.content.length > 0) {
           const clonedParts = [...m.content];
           const lastPart = clonedParts[clonedParts.length - 1];
           clonedParts[clonedParts.length - 1] = {
@@ -297,11 +328,33 @@ export function normalizeMessagesForTransport(
     });
 
     return {
-      normalizedMessages,
+      normalizedMessages: [
+        ...leadingSystemMsgs,
+        ...alternatingRemainder,
+      ],
       anthropicSystem,
       anthropicMessages,
     };
   }
+
+  // 非 Claude 渠道（OpenAI / Gemini / DeepSeek 等网关）：若存在多个 leading system，安全合并为单条 system，防 400 错误
+  const mergedLeadingSystem: LlmTransportMessage[] = [];
+  if (leadingSystemMsgs.length > 1) {
+    const combinedSystemText = leadingSystemMsgs
+      .map((m) => (typeof m.content === 'string' ? m.content : ''))
+      .filter((t) => t.trim().length > 0)
+      .join('\n\n');
+    if (combinedSystemText.length > 0) {
+      mergedLeadingSystem.push({ role: 'system', content: combinedSystemText });
+    }
+  } else if (leadingSystemMsgs.length === 1) {
+    mergedLeadingSystem.push(leadingSystemMsgs[0]);
+  }
+
+  const normalizedMessages: LlmTransportMessage[] = [
+    ...mergedLeadingSystem,
+    ...alternatingRemainder,
+  ];
 
   return { normalizedMessages };
 }

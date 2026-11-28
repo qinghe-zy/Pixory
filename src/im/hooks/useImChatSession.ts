@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Image, LayoutAnimation, Share, Platform, ToastAndroid } from 'react-native';
+import { AppState, Image, LayoutAnimation, Share, Platform, ToastAndroid } from 'react-native';
 import { voiceService } from '../../voice/voiceService';
 import { asrService } from '../../voice/asrService';
 import { runWithDatabaseSpace } from '../../database';
@@ -379,6 +379,20 @@ export function useImChatSession({
       }
     };
   }, [hydrateSessionContext, space, roleCardId]);
+
+  useEffect(() => {
+    // 监听应用前后台切换：由后台切回前台时，自动清理可能被操作系统强杀遗留的超时 running 状态，前台无感自愈
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void imEpochRepository.cleanupAllStaleRunningCompaction(space, 45000).catch(() => {});
+      }
+    });
+    // 初次挂载时也安全执行一次兜底自愈
+    void imEpochRepository.cleanupAllStaleRunningCompaction(space, 45000).catch(() => {});
+    return () => {
+      sub?.remove?.();
+    };
+  }, [space]);
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<ImThreadSettings>) => {
@@ -1417,6 +1431,8 @@ export function useImChatSession({
         const voiceReplyEnabledForTurn = threadSettingsRef.current?.voiceReplyEnabled !== false;
         const shadowCompactor = createImEpochShadowCompactor({
           space,
+          threadId,
+          currentEpochVersion: epochState?.epoch_version ?? 1,
           roleCardId,
           rolePrompt,
           slots,
@@ -1440,7 +1456,11 @@ export function useImChatSession({
           contextHistory,
           shadowCompactor,
           coreFacts,
-          latestCatalogText
+          latestCatalogText,
+          {
+            modelId: effectiveModelId,
+            tier: 'hot_burst',
+          }
         );
         anchorMessageIdRef.current = lockstep.activeAnchorMessageId || undefined;
 
@@ -1644,6 +1664,8 @@ export function useImChatSession({
 
         let streamAttempts = 0;
         const maxStreamAttempts = 2;
+        let round1Usage: any = undefined;
+        const streamStartTime = Date.now();
         while (streamAttempts < maxStreamAttempts) {
           streamAttempts++;
           try {
@@ -1661,6 +1683,7 @@ export function useImChatSession({
               abortSignal: abortCtrl.signal,
               onUsage: (usage) => {
                 recordedRound1Usage = true;
+                round1Usage = usage;
                 imUsageTelemetry.recordTurnUsage(space, threadId, usage, effectiveModelId, lockstep.epochVersion);
               },
             });
@@ -1756,6 +1779,8 @@ export function useImChatSession({
 
         // 7.55. 模型主动记忆标签闭环结算：Echo Hit 验证 + [MEMORY_NOTE] 勘误落盘 + [MEMORY_RECALL] 单轮熔断静默二轮检索
         if (roleCardId && !abortCtrl.signal.aborted) {
+          const lastUserMsg = [...messagesRef.current].reverse().find((m) => m.role === 'user');
+          const streamLatencyMs = Math.max(0, Date.now() - streamStartTime);
           const memorySettlement = await settlePostReplyMemorySignals({
             space,
             roleCardId,
@@ -1763,6 +1788,19 @@ export function useImChatSession({
             recalled: recalled || [],
             fullRawResponse,
             alreadyExecutedRecallRound: false,
+            lastUserMessage: lastUserMsg,
+            telemetry: round1Usage
+              ? {
+                  turnId: lastUserMsg?.id || String(Date.now()),
+                  modelId: effectiveModelId,
+                  inputTokens: round1Usage.promptTokens ?? 0,
+                  outputTokens: round1Usage.completionTokens ?? 0,
+                  cacheReadTokens: round1Usage.cachedPromptTokens ?? 0,
+                  cacheWriteTokens: 0,
+                  totalTokens: (round1Usage.promptTokens ?? 0) + (round1Usage.completionTokens ?? 0),
+                  latencyMs: streamLatencyMs,
+                }
+              : undefined,
           });
 
           if (
@@ -1805,6 +1843,7 @@ export function useImChatSession({
               onThoughtCompleted: thoughtHandlers.onThoughtCompleted,
             });
             let followupRaw = '';
+            let round2Usage: any = undefined;
             try {
               const followupStream = streamClient.streamText(followupPayload, {
                 providerId: effectiveProviderId,
@@ -1818,6 +1857,7 @@ export function useImChatSession({
                 abortSignal: abortCtrl.signal,
                 onUsage: (usage) => {
                   recordedRound2Usage = true;
+                  round2Usage = usage;
                   imUsageTelemetry.recordTurnUsage(space, threadId, usage, effectiveModelId, lockstep.epochVersion);
                 },
               });
@@ -1847,6 +1887,19 @@ export function useImChatSession({
                   recalled: Array.from(settlement2CandidatesMap.values()),
                   fullRawResponse: followupRaw,
                   alreadyExecutedRecallRound: true,
+                  lastUserMessage: lastUserMsg,
+                  telemetry: round2Usage
+                    ? {
+                        turnId: `${lastUserMsg?.id || String(Date.now())}_r2`,
+                        modelId: effectiveModelId,
+                        inputTokens: round2Usage.promptTokens ?? 0,
+                        outputTokens: round2Usage.completionTokens ?? 0,
+                        cacheReadTokens: round2Usage.cachedPromptTokens ?? 0,
+                        cacheWriteTokens: 0,
+                        totalTokens: (round2Usage.promptTokens ?? 0) + (round2Usage.completionTokens ?? 0),
+                        latencyMs: Math.max(0, Date.now() - streamStartTime),
+                      }
+                    : undefined,
                 });
               }
             } catch {
@@ -2406,7 +2459,16 @@ export function useImChatSession({
       };
       await insertImMessage(space, msg);
       setMessages((prev) => [...prev, msg]);
-      void triggerAiResponse('我刚拍了张照片给你看~');
+
+      let base64: string | null = null;
+      try {
+        base64 = await FileSystem.readAsStringAsync(picked.uri, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+      } catch {
+        // 容错
+      }
+      void triggerAiResponse('我刚拍了张照片给你看~', base64);
     }
   };
 

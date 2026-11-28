@@ -3,7 +3,8 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
-import { Alert, findNodeHandle, InteractionManager, Platform, Pressable, ScrollView, StatusBar, StyleSheet, Text, TextInput, View, Animated, PanResponder, Dimensions, Keyboard, Modal } from 'react-native';
+import { Alert, findNodeHandle, InteractionManager, Platform, Pressable, ScrollView, StatusBar, StyleSheet, Text, TextInput, View, Animated, PanResponder, Dimensions, Keyboard } from 'react-native';
+import { InWindowModal as Modal } from '../components/InWindowModal';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
 import { SecureImage } from '../components/SecureImage';
@@ -270,6 +271,11 @@ export function AiSessionConfigScreen({
   const scrollViewRef = useRef<ScrollView | null>(null);
   const systemPromptFieldRef = useRef<View | null>(null);
   const settingsLoadedRef = useRef(false);
+  const reloadRequestIdRef = useRef(0);
+  const activeContextRef = useRef({ space, threadId });
+  activeContextRef.current = { space, threadId };
+  const loadedContextKeyRef = useRef<string | null>(null);
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const spaceLabel = space === 'personal' ? '私密空间' : '普通空间';
   const promptConfigured = systemPrompt.trim().length > 0;
   const promptSummary = promptConfigured ? `已配置 ${systemPrompt.trim().length} 字` : '未配置';
@@ -280,28 +286,50 @@ export function AiSessionConfigScreen({
   const sessionModelSelectionMode = selectedSessionModelKeys.length > 0;
   const selectedSessionModelProviderId = selectedSessionModelKeys[0]?.split(':')[0] ?? null;
 
+  const resetDraftStateForEmptyThread = useCallback(() => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    settingsLoadedRef.current = false;
+    loadedContextKeyRef.current = null;
+    setConfigLoaded(false);
+    setThreadTitle(fallbackThreadTitle);
+    setRenameValue(fallbackThreadTitle);
+    setSystemPrompt(getDefaultSystemPrompt(contextType));
+    setCurrentRoleCardId(null);
+    setRoleCardSummary('默认角色');
+    setBoundaryMode(contextType === 'normal' ? 'free' : 'prefer_material');
+    setAvatarEnabled(true);
+    setAvatarUri(null);
+    setCustomAvatar(false);
+    setAvatarPickerExpanded(false);
+    setUserAvatarEnabled(DEFAULT_AI_USER_AVATAR_ENABLED);
+    setRoleInstructionWeight('default');
+    setReplyPreference('auto');
+    setThinkingDisabled(false);
+    setDeepMemoryEnabled(false);
+    setContextHistoryRoundLimit(AI_CONTEXT_DEFAULTS.historyRoundLimit);
+    setLastMaintenanceError(null);
+    setMaintenanceStatus(null);
+    setSessionModelConfig(null);
+    setSessionBaseUrlDraft('');
+    setSessionApiKeyDraft('');
+    setManualSessionModelDraft('');
+    setThreadUsage(null);
+    setAdvancedPromptVisible(contextType !== 'normal');
+  }, [contextType, fallbackThreadTitle]);
+
   const reloadConfig = useCallback(async () => {
-    if (!threadId) {
-      setThreadTitle(fallbackThreadTitle);
-      setRenameValue(fallbackThreadTitle);
-      setSystemPrompt(getDefaultSystemPrompt(contextType));
-      setCurrentRoleCardId(null);
-      setUserAvatarEnabled(DEFAULT_AI_USER_AVATAR_ENABLED);
-      setRoleInstructionWeight('default');
-      setReplyPreference('auto');
-      setThinkingDisabled(false);
-      setDeepMemoryEnabled(false);
-      setContextHistoryRoundLimit(AI_CONTEXT_DEFAULTS.historyRoundLimit);
-      setLastMaintenanceError(null);
-      setMaintenanceStatus(null);
-      setSessionModelConfig(null);
-      setSessionBaseUrlDraft('');
-      setSessionApiKeyDraft('');
-      setManualSessionModelDraft('');
-      setThreadUsage(null);
-      setAdvancedPromptVisible(contextType !== 'normal');
+    const requestId = ++reloadRequestIdRef.current;
+    const capturedSpace = space;
+    const capturedThreadId = threadId;
+
+    if (!capturedThreadId) {
+      resetDraftStateForEmptyThread();
       return;
     }
+
     const [
       config,
       nextProfileAvatarUri,
@@ -310,17 +338,30 @@ export function AiSessionConfigScreen({
       nextSessionModelConfig,
       nextThreadUsage,
     ] = await Promise.all([
-      loadThreadSessionConfig(space, threadId),
-      runWithDatabaseSpace(space, (db) => settingsRepository.getProfileAvatarUri(db)),
-      runWithDatabaseSpace(space, (db) => settingsRepository.getProfileNickname(db)),
-      loadMemoryMaintenanceStatus(space, threadId),
-      loadThreadSessionModelConfig(space, threadId),
-      loadThreadAiUsageOverview(space, threadId),
+      loadThreadSessionConfig(capturedSpace, capturedThreadId),
+      runWithDatabaseSpace(capturedSpace, (db) => settingsRepository.getProfileAvatarUri(db)),
+      runWithDatabaseSpace(capturedSpace, (db) => settingsRepository.getProfileNickname(db)),
+      loadMemoryMaintenanceStatus(capturedSpace, capturedThreadId),
+      loadThreadSessionModelConfig(capturedSpace, capturedThreadId),
+      loadThreadAiUsageOverview(capturedSpace, capturedThreadId),
     ]);
+
+    // Guard against late async responses landing after the user switched to another thread or empty chat
+    if (
+      requestId !== reloadRequestIdRef.current ||
+      activeContextRef.current.space !== capturedSpace ||
+      activeContextRef.current.threadId !== capturedThreadId
+    ) {
+      return;
+    }
+
     if (!config) {
+      settingsLoadedRef.current = false;
+      loadedContextKeyRef.current = null;
       setStatus({ message: '没有找到当前会话。', tone: 'error' });
       return;
     }
+
     setThreadTitle(config.thread.title);
     setRenameValue(config.thread.title);
     setSystemPrompt(config.thread.systemPrompt);
@@ -348,15 +389,68 @@ export function AiSessionConfigScreen({
     setUserAvatarEnabled(config.userAvatarEnabled);
     setProfileAvatarUri(nextProfileAvatarUri);
     setProfileNickname(nextProfileNickname);
+    loadedContextKeyRef.current = `${capturedSpace}:${capturedThreadId}`;
     settingsLoadedRef.current = true;
     setConfigLoaded(true);
-  }, [contextType, fallbackThreadTitle, space, threadId]);
+  }, [contextType, resetDraftStateForEmptyThread, space, threadId]);
 
+  // Run context reset/hydration BEFORE auto-save effect in hook order so switching threads or opening an empty chat
+  // immediately clears previous thread avatar/role state and invalidates pending writes.
   useEffect(() => {
-    if (!threadId || !settingsLoadedRef.current) {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    settingsLoadedRef.current = false;
+    loadedContextKeyRef.current = null;
+
+    if (!threadId) {
+      void reloadConfig();
       return undefined;
     }
+
+    const interaction = InteractionManager.runAfterInteractions(() => {
+      void reloadConfig();
+    });
+    return () => interaction.cancel();
+  }, [reloadConfig, space, threadId]);
+
+  useEffect(() => {
+    if (!visible || !threadId) {
+      return undefined;
+    }
+    // Reanimated withSpring 运行在 UI 线程，延后 280ms 待展开弹簧落定后再静默复刷 SQLite，杜绝动画初段 JS 重渲染掉帧
     const timer = setTimeout(() => {
+      settingsLoadedRef.current = false;
+      loadedContextKeyRef.current = null;
+      void reloadConfig();
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [reloadConfig, threadId, visible]);
+
+  useEffect(() => {
+    const contextKey = threadId ? `${space}:${threadId}` : null;
+    if (
+      !threadId ||
+      !contextKey ||
+      !settingsLoadedRef.current ||
+      loadedContextKeyRef.current !== contextKey
+    ) {
+      return undefined;
+    }
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      if (
+        !settingsLoadedRef.current ||
+        loadedContextKeyRef.current !== contextKey ||
+        activeContextRef.current.space !== space ||
+        activeContextRef.current.threadId !== threadId
+      ) {
+        return;
+      }
       void updateAiThreadSessionConfig({
         avatarEnabled,
         avatarUri,
@@ -375,7 +469,12 @@ export function AiSessionConfigScreen({
         onSettingsChanged?.();
       }).catch(() => undefined);
     }, 450);
-    return () => clearTimeout(timer);
+    return () => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
   }, [
     avatarEnabled,
     avatarUri,
@@ -392,27 +491,6 @@ export function AiSessionConfigScreen({
     userAvatarEnabled,
     onSettingsChanged,
   ]);
-
-  // 借力后台空闲预热：当会话 threadId 变化时，在主界面交互空闲期预加载配置到内存，展开右抽屉时 0ms 直接命中内存
-  useEffect(() => {
-    settingsLoadedRef.current = false;
-    const interaction = InteractionManager.runAfterInteractions(() => {
-      void reloadConfig();
-    });
-    return () => interaction.cancel();
-  }, [reloadConfig]);
-
-  useEffect(() => {
-    if (visible) {
-      // Reanimated withSpring 运行在 UI 线程，延后 280ms 待展开弹簧落定后再静默复刷 SQLite，杜绝动画初段 JS 重渲染掉帧
-      const timer = setTimeout(() => {
-        settingsLoadedRef.current = false;
-        void reloadConfig();
-      }, 280);
-      return () => clearTimeout(timer);
-    }
-    return undefined;
-  }, [reloadConfig, visible]);
 
   const refreshVoiceSummary = useCallback(async () => {
     if (!threadId) return;
@@ -467,12 +545,15 @@ export function AiSessionConfigScreen({
       setStatus({ message: '请先进入一个会话后再保存设置。', tone: 'warning' });
       return false;
     }
+    const capturedSpace = space;
+    const capturedThreadId = threadId;
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
     setSaving(true);
     setStatus({ message: '正在保存会话设置...', tone: 'info', title: '保存中' });
     try {
-      if (!threadId) {
-        return false;
-      }
       const updated = await updateAiThreadSessionConfig({
         boundaryMode,
         avatarEnabled,
@@ -481,20 +562,31 @@ export function AiSessionConfigScreen({
         deepMemoryEnabled,
         replyPreference,
         roleInstructionWeight,
-        space,
+        space: capturedSpace,
         systemPrompt: systemPrompt.trim(),
         thinkingDisabled,
-        threadId,
+        threadId: capturedThreadId,
         userAvatarEnabled,
       });
       if (!updated) {
         throw new Error('没有找到当前会话，设置未保存。');
       }
+      if (
+        activeContextRef.current.space !== capturedSpace ||
+        activeContextRef.current.threadId !== capturedThreadId
+      ) {
+        return false;
+      }
       onSettingsChanged?.();
       setStatus({ message: '会话设置已保存。', tone: 'success', title: '设置已保存' });
       return true;
     } catch (error) {
-      setStatus({ message: error instanceof Error ? error.message : '保存失败', tone: 'error', title: '保存失败' });
+      if (
+        activeContextRef.current.space === capturedSpace &&
+        activeContextRef.current.threadId === capturedThreadId
+      ) {
+        setStatus({ message: error instanceof Error ? error.message : '保存失败', tone: 'error', title: '保存失败' });
+      }
       return false;
     } finally {
       setSaving(false);
@@ -699,26 +791,45 @@ export function AiSessionConfigScreen({
       setStatus({ message: '请先进入一个会话后再保存。', tone: 'warning' });
       return;
     }
+    const capturedSpace = space;
+    const capturedThreadId = threadId;
     setSaving(true);
     setStatus({ message: '正在保存角色卡...', tone: 'info', title: '保存中' });
     try {
       const newRoleCard = await saveRoleCard({
-        space,
+        space: capturedSpace,
         name: threadTitle || '自定义角色',
         prompt: systemPrompt || getDefaultSystemPrompt(contextType),
         avatarEnabled,
         avatarUri,
       });
+      if (
+        activeContextRef.current.space !== capturedSpace ||
+        activeContextRef.current.threadId !== capturedThreadId
+      ) {
+        return;
+      }
       await applyRoleCardToThread({
         roleCardId: newRoleCard.id,
-        space,
-        threadId,
+        space: capturedSpace,
+        threadId: capturedThreadId,
       });
+      if (
+        activeContextRef.current.space !== capturedSpace ||
+        activeContextRef.current.threadId !== capturedThreadId
+      ) {
+        return;
+      }
       setStatus({ message: '已保存为新角色卡并应用到当前会话。', tone: 'success', title: '保存成功' });
       await reloadConfig();
       onSettingsChanged?.();
     } catch (e) {
-      setStatus({ message: e instanceof Error ? e.message : '角色卡保存失败', tone: 'error', title: '保存失败' });
+      if (
+        activeContextRef.current.space === capturedSpace &&
+        activeContextRef.current.threadId === capturedThreadId
+      ) {
+        setStatus({ message: e instanceof Error ? e.message : '角色卡保存失败', tone: 'error', title: '保存失败' });
+      }
     } finally {
       setSaving(false);
     }

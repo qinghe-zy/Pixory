@@ -9,6 +9,7 @@ export interface SandboxIntentParams {
     version?: number;
   } | null;
   userMessage: string;
+  useAgentTools?: boolean;
 }
 
 const CREATE_INTENT_PATTERNS = [
@@ -63,6 +64,17 @@ export function buildSandboxDynamicPromptSection(params: SandboxIntentParams): s
   }
 
   if (track === 'create') {
+    if (params.useAgentTools) {
+      return [
+        `【交互式沙箱制品生成规范】`,
+        `对方希望你制作一个交互式小道具、小游戏或动态页面。`,
+        `要求：`,
+        `1. 优先调用 artifact_create 创建完整的单文件自包含 HTML/SVG 工件（title 简洁明确，language 为 html 或 svg）；`,
+        `2. 使用原生 Canvas、WebAudio、CSS 与 DOM，避免依赖外部 CDN；`,
+        `3. 适配移动端竖屏触摸操作；`,
+        `4. 调用完成后用温暖自然的口吻向对方介绍这个小礼物，无需重复输出整份源代码。`,
+      ].join('\n');
+    }
     return [
       `【交互式沙箱制品生成规范】`,
       `对方希望你制作一个交互式小道具、小游戏或动态页面。`,

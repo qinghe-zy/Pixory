@@ -5,6 +5,7 @@ import {
   imageRepository,
   ipRepository,
   runWithDatabaseSpace,
+  settingsRepository,
   tagRepository,
   type ImageListItem,
   type PixorySpace,
@@ -12,6 +13,9 @@ import {
 import { generateInternalFilename, getOriginalsDir, getThumbnailsDir, joinStoragePath, ensureLocalDirectory, copyLocalFile } from './fileStorageService';
 import { permanentlyDeleteIp } from './ipDeletionService';
 import { verifyPersonalPassword } from './personalSystemService';
+import { emitTaxonomyChanged } from '../taxonomy';
+import { buildPaletteSlots, parsePaletteJsonSwatches } from '../utils/oklabColor';
+import { invalidateVisualFeatureIndex } from './visualFeatureIndexService';
 
 export interface MoveIpBetweenSpacesResult {
   sourceSpace: PixorySpace;
@@ -45,6 +49,12 @@ export async function moveIpBetweenSpaces(params: {
       throw new Error('没有找到要迁移的 IP。');
     }
     const groups = await groupRepository.findByIpId(db, params.ipId);
+    const groupMoodboards = await Promise.all(
+      groups.map(async (group) => ({
+        groupId: group.id,
+        config: await settingsRepository.getCollectionMoodboardConfig(db, 'group', group.id),
+      }))
+    );
     const assets = await imageRepository.findByIpId(db, params.ipId, { includeDeleted: true, mediaType: 'all' });
     const relations = await Promise.all(
       assets.map(async (asset) => ({
@@ -53,7 +63,7 @@ export async function moveIpBetweenSpaces(params: {
         tagNames: (await tagRepository.findByImageId(db, asset.id)).map((tag) => tag.name),
       }))
     );
-    return { ip, groups, relations };
+    return { ip, groups, groupMoodboards, relations };
   });
 
   const fileCopies: Array<{ sourceUri: string; destinationUri: string }> = [];
@@ -133,6 +143,24 @@ export async function moveIpBetweenSpaces(params: {
           isFavorite: asset.isFavorite,
           note: asset.note,
           previewStatus: asset.previewStatus,
+          contentHash: asset.contentHash,
+          visualHash: asset.visualHash,
+          dominantHex: asset.dominantHex,
+          dominantHue: asset.dominantHue,
+          dominantL: asset.dominantL ?? null,
+          dominantS: asset.dominantS ?? null,
+          dominantOkHue: asset.dominantOkHue ?? null,
+          paletteVec: asset.paletteVec ?? null,
+          paletteJson: asset.paletteJson ?? null,
+          visualPHash: asset.visualPHash ?? null,
+          visualPHashFlip: asset.visualPHashFlip ?? null,
+          visualCldL: asset.visualCldL ?? null,
+          visualCldAb: asset.visualCldAb ?? null,
+          visualMiniEhd: asset.visualMiniEhd ?? null,
+          visualFeaturesVersion: asset.visualFeaturesVersion ?? null,
+          paletteSlots: asset.paletteJson
+            ? buildPaletteSlots(parsePaletteJsonSwatches(asset.paletteJson))
+            : undefined,
         });
         assetIdMap.set(asset.id, createdAsset.id);
 
@@ -154,6 +182,22 @@ export async function moveIpBetweenSpaces(params: {
         });
       }
 
+      for (const entry of sourceSnapshot.groupMoodboards) {
+        if (!entry.config) {
+          continue;
+        }
+        const targetGroupId = groupIdMap.get(entry.groupId);
+        if (!targetGroupId) {
+          continue;
+        }
+        await settingsRepository.setCollectionMoodboardConfig(db, 'group', targetGroupId, {
+          templateId: entry.config.templateId,
+          slotAssetIds: entry.config.slotAssetIds.map((assetId) =>
+            assetId != null ? (assetIdMap.get(assetId) ?? null) : null
+          ),
+        });
+      }
+
       const createdAssets = await imageRepository.findByIpId(db, targetIpId, { includeDeleted: true, mediaType: 'all' });
       if (createdAssets.length !== sourceSnapshot.relations.length) {
         throw new Error('目标空间资产数量校验失败，已停止迁移。');
@@ -161,6 +205,8 @@ export async function moveIpBetweenSpaces(params: {
     });
 
     await permanentlyDeleteIp(params.ipId, params.sourceSpace);
+    emitTaxonomyChanged(params.sourceSpace, 'all');
+    emitTaxonomyChanged(params.targetSpace, 'all');
 
     return {
       sourceSpace: params.sourceSpace,
@@ -171,6 +217,7 @@ export async function moveIpBetweenSpaces(params: {
       copiedFileCount,
     };
   } catch (error) {
+    invalidateVisualFeatureIndex(params.targetSpace);
     await cleanupCopiedFiles(fileCopies.map((item) => item.destinationUri));
     if (targetIpId > 0) {
       await permanentlyDeleteIp(targetIpId, params.targetSpace).catch(() => undefined);

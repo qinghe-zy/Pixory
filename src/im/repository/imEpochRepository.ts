@@ -1,15 +1,21 @@
 import { initDatabase, withScopedTransaction, type PixorySpace } from '../../database';
 
+export type CompactionStatus = 'idle' | 'running' | 'staged';
+
 export interface ImEpochStateRow {
   thread_id: string;
   space: PixorySpace;
   role_card_id: string;
   epoch_version: number;
+  compaction_status: CompactionStatus;
+  compaction_started_at: number | null;
+  compaction_job_id: string | null;
   active_anchor_msg_id: string | null;
   active_slot_json: string;
   active_summary_json: string;
   active_core_facts_json: string;
   active_catalog_text: string | null;
+  staged_target_anchor_id: string | null;
   staged_next_anchor_msg_id: string | null;
   staged_evict_end_msg_id: string | null;
   staged_slot_json: string | null;
@@ -27,11 +33,15 @@ CREATE TABLE IF NOT EXISTS ai_im_epoch_states (
   space TEXT NOT NULL,
   role_card_id TEXT NOT NULL,
   epoch_version INTEGER NOT NULL DEFAULT 1,
+  compaction_status TEXT NOT NULL DEFAULT 'idle',
+  compaction_started_at INTEGER DEFAULT NULL,
+  compaction_job_id TEXT DEFAULT NULL,
   active_anchor_msg_id TEXT DEFAULT NULL,
   active_slot_json TEXT DEFAULT '{}',
   active_summary_json TEXT DEFAULT '{}',
   active_core_facts_json TEXT DEFAULT '[]',
   active_catalog_text TEXT DEFAULT NULL,
+  staged_target_anchor_id TEXT DEFAULT NULL,
   staged_next_anchor_msg_id TEXT DEFAULT NULL,
   staged_evict_end_msg_id TEXT DEFAULT NULL,
   staged_slot_json TEXT DEFAULT NULL,
@@ -50,6 +60,18 @@ const initializedSpaces = new Set<string>();
 async function ensureTableInitialized(db: any, space: string) {
   if (!initializedSpaces.has(space)) {
     await db.execAsync(TABLE_CREATE_SQL);
+    try {
+      await db.execAsync("ALTER TABLE ai_im_epoch_states ADD COLUMN compaction_status TEXT NOT NULL DEFAULT 'idle';");
+    } catch {}
+    try {
+      await db.execAsync("ALTER TABLE ai_im_epoch_states ADD COLUMN compaction_started_at INTEGER DEFAULT NULL;");
+    } catch {}
+    try {
+      await db.execAsync("ALTER TABLE ai_im_epoch_states ADD COLUMN compaction_job_id TEXT DEFAULT NULL;");
+    } catch {}
+    try {
+      await db.execAsync("ALTER TABLE ai_im_epoch_states ADD COLUMN staged_target_anchor_id TEXT DEFAULT NULL;");
+    } catch {}
     try {
       await db.execAsync("ALTER TABLE ai_im_epoch_states ADD COLUMN active_core_facts_json TEXT DEFAULT '[]';");
     } catch {}
@@ -85,17 +107,24 @@ export const imEpochRepository = {
         await this.resetEpochOnRoleChange(space, threadId, roleCardId);
         return this.getOrCreateState(space, threadId, roleCardId);
       }
-      return existing;
+      return {
+        ...existing,
+        compaction_status: existing.compaction_status || 'idle',
+        compaction_started_at: existing.compaction_started_at ?? null,
+        compaction_job_id: existing.compaction_job_id ?? null,
+        staged_target_anchor_id: existing.staged_target_anchor_id ?? null,
+      };
     }
 
     const now = Date.now();
     await db.runAsync(
       `INSERT INTO ai_im_epoch_states (
         thread_id, space, role_card_id, epoch_version,
+        compaction_status, compaction_started_at, compaction_job_id,
         active_anchor_msg_id, active_slot_json, active_summary_json, active_core_facts_json, active_catalog_text,
-        staged_next_anchor_msg_id, staged_evict_end_msg_id, staged_slot_json, staged_summary_json, staged_core_facts_json, staged_catalog_text,
+        staged_target_anchor_id, staged_next_anchor_msg_id, staged_evict_end_msg_id, staged_slot_json, staged_summary_json, staged_core_facts_json, staged_catalog_text,
         evicted_up_to_turn, updated_at
-      ) VALUES (?, ?, ?, 1, NULL, '{}', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, -1, ?);`,
+      ) VALUES (?, ?, ?, 1, 'idle', NULL, NULL, NULL, '{}', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, -1, ?);`,
       [threadId, space, roleCardId || 'default', now]
     );
 
@@ -104,11 +133,15 @@ export const imEpochRepository = {
       space,
       role_card_id: roleCardId || 'default',
       epoch_version: 1,
+      compaction_status: 'idle',
+      compaction_started_at: null,
+      compaction_job_id: null,
       active_anchor_msg_id: null,
       active_slot_json: '{}',
       active_summary_json: '{}',
       active_core_facts_json: '[]',
       active_catalog_text: null,
+      staged_target_anchor_id: null,
       staged_next_anchor_msg_id: null,
       staged_evict_end_msg_id: null,
       staged_slot_json: null,
@@ -160,6 +193,147 @@ export const imEpochRepository = {
        WHERE thread_id = ? AND space = ?;`,
       [catalogText ?? '', Date.now(), threadId, space]
     );
+  },
+
+  /**
+   * 原子获取提炼锁 (CAS)，支持 45s 超时重入抢占
+   */
+  async tryAcquireCompactionLock(
+    space: PixorySpace,
+    threadId: string,
+    jobId: string,
+    now: number = Date.now()
+  ): Promise<boolean> {
+    const db = await initDatabase(space);
+    await ensureTableInitialized(db, space);
+    const timeoutThreshold = now - 45000;
+    const result = await db.runAsync(
+      `UPDATE ai_im_epoch_states
+       SET compaction_status = 'running',
+           compaction_started_at = ?,
+           compaction_job_id = ?,
+           updated_at = ?
+       WHERE thread_id = ? AND space = ?
+         AND (
+           compaction_status = 'idle'
+           OR (compaction_status = 'running' AND (compaction_started_at IS NULL OR compaction_started_at < ?))
+         );`,
+      [now, jobId, now, threadId, space, timeoutThreshold]
+    );
+    return (result?.changes ?? 0) > 0;
+  },
+
+  /**
+   * 阶段 1：提炼成功，写入 staged_* 并跃迁为 'staged' 状态
+   * 严格校验 job_id 与 running 状态
+   */
+  async saveStagedCompactionResult(params: {
+    space: PixorySpace;
+    threadId: string;
+    jobId: string;
+    targetAnchorId: string;
+    nextAnchorMsgId: string;
+    evictEndMsgId: string;
+    slotJson: string;
+    summaryJson: string;
+    coreFactsJson?: string | null;
+    catalogText?: string | null;
+  }): Promise<boolean> {
+    const db = await initDatabase(params.space);
+    await ensureTableInitialized(db, params.space);
+    const now = Date.now();
+    const result = await db.runAsync(
+      `UPDATE ai_im_epoch_states
+       SET compaction_status = 'staged',
+           staged_target_anchor_id = ?,
+           staged_next_anchor_msg_id = ?,
+           staged_evict_end_msg_id = ?,
+           staged_slot_json = ?,
+           staged_summary_json = ?,
+           staged_core_facts_json = ?,
+           staged_catalog_text = ?,
+           updated_at = ?
+       WHERE thread_id = ? AND space = ?
+         AND compaction_status = 'running'
+         AND compaction_job_id = ?;`,
+      [
+        params.targetAnchorId,
+        params.nextAnchorMsgId,
+        params.evictEndMsgId,
+        params.slotJson,
+        params.summaryJson,
+        params.coreFactsJson ?? null,
+        params.catalogText ?? null,
+        now,
+        params.threadId,
+        params.space,
+        params.jobId,
+      ]
+    );
+    return (result?.changes ?? 0) > 0;
+  },
+
+  /**
+   * 提炼失败或被取消时释放锁，重置回 'idle'
+   */
+  async releaseCompactionLock(space: PixorySpace, threadId: string, jobId: string): Promise<void> {
+    const db = await initDatabase(space);
+    await ensureTableInitialized(db, space);
+    await db.runAsync(
+      `UPDATE ai_im_epoch_states
+       SET compaction_status = 'idle',
+           compaction_started_at = NULL,
+           compaction_job_id = NULL,
+           updated_at = ?
+       WHERE thread_id = ? AND space = ?
+         AND compaction_status = 'running'
+         AND compaction_job_id = ?;`,
+      [Date.now(), threadId, space, jobId]
+    );
+  },
+
+  /**
+   * 当 staged 目标锚点失效（如回滚/删消息）时，将状态退回 idle 并清空 staged 字段
+   */
+  async resetStagedToIdle(space: PixorySpace, threadId: string): Promise<void> {
+    const db = await initDatabase(space);
+    await ensureTableInitialized(db, space);
+    await db.runAsync(
+      `UPDATE ai_im_epoch_states
+       SET compaction_status = 'idle',
+           compaction_started_at = NULL,
+           compaction_job_id = NULL,
+           staged_target_anchor_id = NULL,
+           staged_next_anchor_msg_id = NULL,
+           staged_evict_end_msg_id = NULL,
+           staged_slot_json = NULL,
+           staged_summary_json = NULL,
+           staged_core_facts_json = NULL,
+           staged_catalog_text = NULL,
+           updated_at = ?
+       WHERE thread_id = ? AND space = ? AND compaction_status = 'staged';`,
+      [Date.now(), threadId, space]
+    );
+  },
+
+  /**
+   * 前台唤醒自愈：将所有超时的 running 状态（或 AppState 唤醒时所有残留 running）重置为 idle
+   */
+  async cleanupAllStaleRunningCompaction(space: PixorySpace, timeoutMs: number = 45000): Promise<number> {
+    const db = await initDatabase(space);
+    await ensureTableInitialized(db, space);
+    const threshold = Date.now() - timeoutMs;
+    const result = await db.runAsync(
+      `UPDATE ai_im_epoch_states
+       SET compaction_status = 'idle',
+           compaction_started_at = NULL,
+           compaction_job_id = NULL,
+           updated_at = ?
+       WHERE compaction_status = 'running'
+         AND (compaction_started_at IS NULL OR compaction_started_at < ?);`,
+      [Date.now(), threshold]
+    );
+    return result?.changes ?? 0;
   },
 
   /**
@@ -231,12 +405,16 @@ export const imEpochRepository = {
              active_summary_json = COALESCE(staged_summary_json, active_summary_json),
              active_core_facts_json = COALESCE(staged_core_facts_json, active_core_facts_json),
              active_catalog_text = COALESCE(staged_catalog_text, active_catalog_text),
+             staged_target_anchor_id = NULL,
              staged_next_anchor_msg_id = NULL,
              staged_evict_end_msg_id = NULL,
              staged_slot_json = NULL,
              staged_summary_json = NULL,
              staged_core_facts_json = NULL,
              staged_catalog_text = NULL,
+             compaction_status = 'idle',
+             compaction_started_at = NULL,
+             compaction_job_id = NULL,
              evicted_up_to_turn = ?,
              epoch_version = epoch_version + 1,
              updated_at = ?
@@ -257,6 +435,15 @@ export const imEpochRepository = {
     return this.getOrCreateState(space, threadId, roleCardId);
   },
 
+  async commitStagedEpoch(
+    space: PixorySpace,
+    threadId: string,
+    roleCardId: string,
+    evictedTurnIndex: number
+  ): Promise<ImEpochStateRow> {
+    return this.commitStagedEpochLockstep(space, threadId, roleCardId, evictedTurnIndex);
+  },
+
   /**
    * 会话清空时重置世代，递增版本号使在途异步提炼任务自然失效
    */
@@ -266,11 +453,15 @@ export const imEpochRepository = {
     await db.runAsync(
       `UPDATE ai_im_epoch_states
        SET epoch_version = epoch_version + 1,
+           compaction_status = 'idle',
+           compaction_started_at = NULL,
+           compaction_job_id = NULL,
            active_anchor_msg_id = NULL,
            active_slot_json = '{}',
            active_summary_json = '{}',
            active_core_facts_json = '[]',
            active_catalog_text = NULL,
+           staged_target_anchor_id = NULL,
            staged_next_anchor_msg_id = NULL,
            staged_evict_end_msg_id = NULL,
            staged_slot_json = NULL,
@@ -291,11 +482,15 @@ export const imEpochRepository = {
       `UPDATE ai_im_epoch_states
        SET role_card_id = ?,
            epoch_version = epoch_version + 1,
+           compaction_status = 'idle',
+           compaction_started_at = NULL,
+           compaction_job_id = NULL,
            active_anchor_msg_id = NULL,
            active_slot_json = '{}',
            active_summary_json = '{}',
            active_core_facts_json = '[]',
            active_catalog_text = NULL,
+           staged_target_anchor_id = NULL,
            staged_next_anchor_msg_id = NULL,
            staged_evict_end_msg_id = NULL,
            staged_slot_json = NULL,
@@ -333,6 +528,10 @@ export const imEpochRepository = {
       await db.runAsync(
         `UPDATE ai_im_epoch_states
          SET active_anchor_msg_id = NULL,
+             compaction_status = 'idle',
+             compaction_started_at = NULL,
+             compaction_job_id = NULL,
+             staged_target_anchor_id = NULL,
              staged_next_anchor_msg_id = NULL,
              staged_evict_end_msg_id = NULL,
              staged_slot_json = NULL,

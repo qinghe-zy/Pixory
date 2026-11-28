@@ -329,6 +329,8 @@ export async function executeWakeupGeneration(
   );
 
   let fullRawResponse = '';
+  let wakeupUsage: any = undefined;
+  const streamStartTime = Date.now();
   const abortController = new AbortController();
   inFlightWakeups.set(lockKey, abortController);
   const timeoutId = setTimeout(() => abortController.abort(), HEADLESS_GENERATION_TIMEOUT_MS);
@@ -344,6 +346,9 @@ export async function executeWakeupGeneration(
       companionFastThinking: true,
       thinkingBudgetTokens: isNativeReasoningModel ? 1536 : undefined,
       abortSignal: abortController.signal,
+      onUsage: (u) => {
+        wakeupUsage = u;
+      },
     });
 
     for await (const chunk of stream) {
@@ -480,6 +485,7 @@ export async function executeWakeupGeneration(
   if (thread.roleCardId && cleanItems.length > 0) {
     try {
       const { settlePostReplyMemorySignals } = await import('../engine/memoryTurnCoordinator');
+      const streamLatencyMs = Math.max(0, Date.now() - streamStartTime);
       await settlePostReplyMemorySignals({
         space,
         threadId,
@@ -487,6 +493,18 @@ export async function executeWakeupGeneration(
         recalled: recalledMemories,
         fullRawResponse,
         alreadyExecutedRecallRound: true,
+        telemetry: wakeupUsage
+          ? {
+              turnId: `wakeup_${baseMsgTime}`,
+              modelId: thread.modelId || providerConfig.modelId,
+              inputTokens: wakeupUsage.promptTokens ?? 0,
+              outputTokens: wakeupUsage.completionTokens ?? 0,
+              cacheReadTokens: wakeupUsage.cachedPromptTokens ?? 0,
+              cacheWriteTokens: 0,
+              totalTokens: (wakeupUsage.promptTokens ?? 0) + (wakeupUsage.completionTokens ?? 0),
+              latencyMs: streamLatencyMs,
+            }
+          : undefined,
       });
     } catch {
       // 轻量测试环境或记忆库不可用时平滑降级

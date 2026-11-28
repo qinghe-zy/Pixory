@@ -1,4 +1,5 @@
 import { aiThreadRepository, runWithDatabaseSpace, type PixorySpace } from '../database';
+import { agentRunRepository } from '../database/repositories/agentRunRepository';
 import type { AiBranchScope, AiMessageRecord } from '../database/repositories/aiThreadRepository';
 import { captureDeepMemoryForExchange } from './aiMemoryCaptureService';
 import { reviewContinuityImportSession } from './aiContinuityImportReviewService';
@@ -278,6 +279,12 @@ export async function runUnifiedMemoryMaintenancePass(input: ScheduleMemoryMaint
   }
 
   if (input.thread && input.userMessage && input.assistantMessageId) {
+    const agentRun = await runWithDatabaseSpace(input.space, (db) =>
+      agentRunRepository.getRunByMessageId(db, input.assistantMessageId!),
+    ).catch((err) => {
+      void err;
+      return null;
+    });
     await runStep(captureDeepMemoryForExchange({
       allowRemoteModel,
       allowIrreversibleImportEffects: importAwareContext.allowIrreversibleImportEffects,
@@ -286,6 +293,7 @@ export async function runUnifiedMemoryMaintenancePass(input: ScheduleMemoryMaint
       reversibleImportSessionId: importAwareContext.reversibleImportSessionId,
       signal: input.signal,
       space: input.space,
+      taintLevel: agentRun?.taintLevel ?? 0,
       thread: input.thread,
       userMessage: input.userMessage,
     }));

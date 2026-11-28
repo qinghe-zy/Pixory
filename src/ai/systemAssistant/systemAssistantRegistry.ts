@@ -14,6 +14,18 @@ const HARMLESS_EXTRA_KEYS = new Set(['label', 'action', 'title', 'desc', 'summar
 
 export const IP_SCOPED_SYSTEM_ROUTES = buildIpScopedSystemRoutesSet();
 
+export const IP_REQUIRED_SYSTEM_ROUTES: ReadonlySet<string> = new Set([
+  'ip-detail',
+  'import-images',
+  'import-batch-history',
+  'all-images',
+  'batch-manage-images',
+]);
+
+export function isIpRequiredSystemRoute(route: string): boolean {
+  return IP_REQUIRED_SYSTEM_ROUTES.has(route);
+}
+
 export function normalizeSystemAssistantAction(input: Record<string, string>): SystemAssistantAction | null {
   const normalized: Record<string, string> = {};
   for (const [key, value] of Object.entries(input)) {

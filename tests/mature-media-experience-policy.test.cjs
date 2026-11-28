@@ -88,6 +88,9 @@ test.skip('video player exposes mature gesture controls and preference persisten
 
 test('image viewer supports reader modes settings filmstrip and zoom-safe paging', () => {
   const viewerSource = readProjectFile('src/screens/ImageViewerScreen.tsx');
+  const filmstripSource = readProjectFile('src/components/viewer/ViewerFilmstrip.tsx');
+  const canvasSource = readProjectFile('src/components/viewer/ZoomableImageCanvas.tsx');
+  const hudSource = readProjectFile('src/components/viewer/ViewerHudOverlay.tsx');
   const preferenceSource = readProjectFile('src/services/mediaExperiencePreferences.ts');
 
   for (const token of ['horizontal-ltr', 'horizontal-rtl', 'vertical-continuous']) {
@@ -101,16 +104,18 @@ test('image viewer supports reader modes settings filmstrip and zoom-safe paging
   assert.match(viewerSource, /readerSettingsVisible/);
   assert.match(viewerSource, /loadImageViewerPreferences/);
   assert.match(viewerSource, /saveImageViewerPreferences/);
-  assert.match(viewerSource, /handleReaderZonePress/);
+  assert.match(viewerSource, /handleSingleTap/);
   assert.match(viewerSource, /goToRelativeImage/);
   assert.match(viewerSource, /verticalListRef/);
   assert.match(viewerSource, /renderVerticalItem/);
-  assert.match(viewerSource, /Filmstrip/);
+  assert.match(hudSource, /ViewerFilmstrip/);
   assert.match(viewerSource, /handleViewerViewableItemsChanged/);
   assert.match(viewerSource, /viewabilityConfig=\{viewerViewabilityConfig\}/);
-  assert.match(viewerSource, /filmstripRef/);
-  assert.match(viewerSource, /viewPosition:\s*0\.5/);
-  assert.match(viewerSource, /onPanAttemptBlockedByZoom/);
+  assert.match(filmstripSource, /filmstripRef/);
+  assert.match(filmstripSource, /sidePadding/);
+  assert.match(filmstripSource, /scrollToOffset/);
+  assert.match(canvasSource, /manualActivation\(true\)/);
+  assert.match(canvasSource, /blocksExternalGesture/);
 });
 
 test('image viewer callbacks are declared before dependent render callbacks', () => {
@@ -118,12 +123,12 @@ test('image viewer callbacks are declared before dependent render callbacks', ()
   const jumpDeclaration = viewerSource.indexOf('const jumpToImageIndex = useCallback');
   const relativeNavigationDeclaration = viewerSource.indexOf('const goToRelativeImage = useCallback');
   const longPressDeclaration = viewerSource.indexOf('const handleImageLongPress = useCallback');
-  const renderItemDeclaration = viewerSource.indexOf('const renderItem = useCallback');
+  const renderItemDeclaration = viewerSource.indexOf('const renderHorizontalItem = useCallback');
 
   assert.notEqual(jumpDeclaration, -1);
   assert.notEqual(relativeNavigationDeclaration, -1);
   assert.notEqual(longPressDeclaration, -1);
   assert.notEqual(renderItemDeclaration, -1);
   assert.ok(jumpDeclaration < relativeNavigationDeclaration, 'jumpToImageIndex must exist before goToRelativeImage captures it');
-  assert.ok(longPressDeclaration < renderItemDeclaration, 'handleImageLongPress must exist before renderItem captures it');
+  assert.ok(longPressDeclaration < renderItemDeclaration, 'handleImageLongPress must exist before renderHorizontalItem captures it');
 });

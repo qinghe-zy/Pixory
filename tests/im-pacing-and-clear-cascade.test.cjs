@@ -60,7 +60,7 @@ test('IM Pacing and Clear Cascade: 核心契约与功能完整性验证', async 
   await t.test('3. 三阶前台阶梯伴随节律指令 (3s/10s/30s)', () => {
     const s1 = buildProactivePromptDirective(1, '小依');
     assert.ok(s1.includes('Stage 1'));
-    assert.ok(s1.includes('顺着刚才的话题'));
+    assert.ok(s1.includes('顺意延伸'));
 
     const s2 = buildProactivePromptDirective(2, '小依');
     assert.ok(s2.includes('Stage 2'));

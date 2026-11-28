@@ -19,6 +19,8 @@ export interface RetrievedSnippet {
   locator: Record<string, unknown>;
   score: number;
   documentVersion?: string | null;
+  rawCosineSimilarity?: number;
+  bm25Score?: number;
 }
 
 interface GroupNameRow {

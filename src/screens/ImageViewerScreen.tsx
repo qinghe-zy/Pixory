@@ -1,1408 +1,2011 @@
-import { VolumeManager } from 'react-native-volume-manager';
 import { Ionicons } from '@expo/vector-icons';
+import { VolumeManager } from 'react-native-volume-manager';
+import * as Haptics from 'expo-haptics';
 import { Image as ExpoImage } from 'expo-image';
+import * as ScreenOrientation from 'expo-screen-orientation';
 import { StatusBar as ExpoStatusBar } from 'expo-status-bar';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { forwardRef, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import {
+  ActivityIndicator,
   Animated,
+  BackHandler,
   FlatList,
-  PanResponder,
   PixelRatio,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
   useWindowDimensions,
   View,
-  type GestureResponderEvent,
+  type LayoutChangeEvent,
   type ListRenderItemInfo,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
+  type ScrollViewProps,
   type ViewToken,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { ScrollView as GestureScrollView } from 'react-native-gesture-handler';
+import { useReducedMotion, useSharedValue } from 'react-native-reanimated';
 
+import { AppActionSheet } from '../components/AppActionSheet';
+import { AppDialog } from '../components/AppDialog';
+import { useToast } from '../components/AppToast';
+import {
+  SharedAssetHeroOverlay,
+  type HeroSourceRect,
+} from '../components/SharedAssetHeroOverlay';
+import { ViewerAmbientBackdrop } from '../components/viewer/ViewerAmbientBackdrop';
+import { ViewerCurationSheet } from '../components/viewer/ViewerCurationSheet';
+import {
+  ViewerDismissGestureLayer,
+  type ViewerDismissGestureHandle,
+} from '../components/viewer/ViewerDismissGestureLayer';
+import { ViewerHudOverlay } from '../components/viewer/ViewerHudOverlay';
+import { ViewerSettingsSheet } from '../components/viewer/ViewerSettingsSheet';
+import {
+  computeCanvasBaseDimensions,
+  READER_ZONE_EDGE_RATIO,
+  ZoomableImageCanvas,
+  type ExternalBlockingGestureTarget,
+} from '../components/viewer/ZoomableImageCanvas';
 import {
   imageRepository,
   runWithDatabaseSpace,
   type ImageListItem,
-  type MediaPageCursor,
-  type MediaPageResult,
 } from '../database';
-import { SecureImage } from '../components/SecureImage';
-import { colors, radius, spacing, typography } from '../design/tokens';
-import type { ImageViewerContext } from '../navigation/imageViewerContext';
-import { saveImageToSystemAlbum } from '../services/mediaLibraryService';
-import { AppActionSheet } from '../components/AppActionSheet';
-import { useToast } from '../components/AppToast';
+import { colors, metrics, radius, spacing, typography } from '../design/tokens';
+import { useImageReaderData } from '../hooks/useImageReaderData';
+import { MediaImagePrefetchCoordinator } from '../media/mediaImagePrefetchCoordinator';
+import { MediaLastViewedQueue } from '../media/mediaLastViewedQueue';
+import { type MediaMemoryPressure } from '../media/mediaPrefetchPolicy';
 import { addNativeMemoryPressureListener } from '../native/pixoryMediaModule';
-import { globalViewState } from '../services/globalViewState';
+import {
+  clearGalleryHeroHiddenAsset,
+  prepareGalleryHeroReturnTarget,
+  refreshGalleryHeroReturnTargetFast,
+  setGalleryHeroHiddenAsset,
+} from '../navigation/galleryHeroCoordinator';
+import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { emitAssetDeleted, emitAssetPatched } from '../services/assetMutationEvents';
+import { setLastViewedAssetId } from '../services/globalViewState';
+import type { PaletteSwatch } from '../services/imagePaletteService';
+import type { ImageColorHueBucket } from '../utils/colorSpectrum';
+import type { PaletteToneVariant, VisualSimilarityMode } from '../utils/visualSimilarity';
 import {
   loadImageViewerPreferences,
   saveImageViewerPreferences,
   type ImageFitMode,
   type ImageReaderMode,
 } from '../services/mediaExperiencePreferences';
-import { getDataEpoch } from '../services/dataEpochService';
-import { MediaImagePrefetchCoordinator } from '../media/mediaImagePrefetchCoordinator';
-import type { MediaMemoryPressure } from '../media/mediaPrefetchPolicy';
-import { MediaLastViewedQueue } from '../media/mediaLastViewedQueue';
+import { saveImageToSystemAlbum } from '../services/mediaLibraryService';
 import {
-  buildMediaReaderCursorRequest,
-  MEDIA_READER_INITIAL_WINDOW_SIZE,
-  MEDIA_READER_PAGE_SIZE,
-} from '../media/mediaReaderContextQuery';
-import {
-  createMediaReaderContextKey,
-  getMediaReaderSession,
-  setMediaReaderSession,
-  type MediaReaderSessionBoundary,
-} from '../media/mediaReaderSessionCache';
+  clampViewerBoxToBudget,
+  VIEWER_MAX_DECODE_EDGE,
+  VIEWER_MAX_DECODE_PIXELS,
+} from '../utils/imageViewerMath';
 
-const DOUBLE_TAP_ZOOM_SCALE = 2.5;
-const DOUBLE_TAP_INTERVAL_MS = 260;
-const MAX_ZOOM_SCALE = 4;
-const MIN_ZOOM_SCALE = 1;
-const READER_ZONE_EDGE_RATIO = 0.34;
-const FILMSTRIP_ITEM_WIDTH = 30;
-const FILMSTRIP_ITEM_GAP = spacing[2];
-const MEDIA_READER_BOUNDARY_THRESHOLD = 40;
+const RETURN_TARGET_PREPARE_DEBOUNCE_MS = 160;
+const RESIZE_UNLOCK_FALLBACK_MS = 240;
+const HERO_ENTRY_FAILSAFE_MS = 450;
+const VOLUME_DELTA_THRESHOLD = 0.02;
 
-interface ReaderWindowResult {
-  items: ImageListItem[];
-  leadingBoundary: MediaReaderSessionBoundary;
-  trailingBoundary: MediaReaderSessionBoundary;
+interface PagerScrollViewProps extends ScrollViewProps {
+  pagerGestureRef: MutableRefObject<GestureScrollView | null>;
 }
+
+const PagerScrollView = forwardRef<GestureScrollView, PagerScrollViewProps>(
+  function PagerScrollView({ pagerGestureRef, ...scrollProps }, forwardedRef) {
+    const handleRef = useCallback(
+      (node: GestureScrollView | null) => {
+        pagerGestureRef.current = node;
+        if (typeof forwardedRef === 'function') {
+          forwardedRef(node);
+        } else if (forwardedRef) {
+          forwardedRef.current = node;
+        }
+      },
+      [forwardedRef, pagerGestureRef],
+    );
+    return (
+      <GestureScrollView
+        {...scrollProps}
+        disallowInterruption={false}
+        ref={handleRef}
+      />
+    );
+  },
+);
 
 interface ImageViewerScreenProps {
   imageId: number;
   context: ImageViewerContext;
   refreshToken: number;
+  isFocused?: boolean;
+  heroOriginRect?: HeroSourceRect | null;
+  heroScopeKey?: string;
+  sessionMode?: 'primary' | 'similar';
+  sessionLabel?: string;
   onBack: () => void;
-  onRefreshed: () => void;
   onOpenDetail: (imageId: number) => void;
+  onOpenIp?: (ipId: number) => void;
+  onOpenGroup?: (ipId: number, groupId: number) => void;
+  onOpenTag?: (tagId: number) => void;
+  onSendToAi?: (image: ImageListItem) => void;
+  onOpenSimilarSession?: (targetImageId: number, similarIds: number[], label?: string) => void;
+  onExploreSimilarInGallery?: (
+    seedImage: ImageListItem,
+    scope?: 'ip' | 'global',
+    options?: {
+      similarityMode?: VisualSimilarityMode;
+      paletteToneVariant?: PaletteToneVariant;
+    },
+  ) => void;
+  onExploreColorInGallery?: (hueBucket: ImageColorHueBucket, ipId?: number) => void;
+  onExploreRecipeInGallery?: (swatches: PaletteSwatch[], ipId?: number) => void;
+  onRefreshed: () => void;
 }
 
 export function ImageViewerScreen({
   imageId,
   context,
+  refreshToken,
+  isFocused = true,
+  heroOriginRect = null,
+  heroScopeKey,
+  sessionMode = 'primary',
+  sessionLabel,
   onBack,
-  onRefreshed,
   onOpenDetail,
+  onOpenIp,
+  onOpenGroup,
+  onOpenTag,
+  onSendToAi,
+  onOpenSimilarSession,
+  onExploreSimilarInGallery,
+  onExploreColorInGallery,
+  onExploreRecipeInGallery,
+  onRefreshed,
 }: ImageViewerScreenProps) {
-  const listRef = useRef<FlatList<ImageListItem>>(null);
-  const verticalListRef = useRef<FlatList<ImageListItem>>(null);
-  const insets = useSafeAreaInsets();
-  const { showToast } = useToast();
+  const { showToast, showUndoSnackbar } = useToast();
   const { width, height } = useWindowDimensions();
-  const [images, setImages] = useState<ImageListItem[]>([]);
+  const reducedMotion = useReducedMotion();
+  const listRef = useRef<FlatList<number>>(null);
+  const verticalListRef = useRef<FlatList<number>>(null);
+  const dismissLayerRef = useRef<ViewerDismissGestureHandle>(null);
+
   const [activeIndex, setActiveIndex] = useState(0);
-  const [scrubIndex, setScrubIndex] = useState<number | null>(null);
-  const [initialListIndex, setInitialListIndex] = useState(0);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isSavingToAlbum, setIsSavingToAlbum] = useState(false);
-  const [isPagingEnabled, setIsPagingEnabled] = useState(true);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [overrideScrollIndex, setOverrideScrollIndex] = useState<number | null>(null);
+  const [controlsVisible, setControlsVisible] = useState(false);
   const [actionImage, setActionImage] = useState<ImageListItem | null>(null);
-  const [controlsVisible, setControlsVisible] = useState(true);
-  const [viewerProgressWidth, setViewerProgressWidth] = useState(1);
+  const [pendingDeleteImage, setPendingDeleteImage] = useState<ImageListItem | null>(null);
+  const [isDeletingImage, setIsDeletingImage] = useState(false);
+  const [isSavingToAlbum, setIsSavingToAlbum] = useState(false);
   const [readerMode, setReaderMode] = useState<ImageReaderMode>('horizontal-ltr');
   const [fitMode, setFitMode] = useState<ImageFitMode>('contain');
   const [showFilmstrip, setShowFilmstrip] = useState(false);
+  const [tapEdgeToPage, setTapEdgeToPage] = useState(true);
   const [readerSettingsVisible, setReaderSettingsVisible] = useState(false);
+  const [curationSheetVisible, setCurationSheetVisible] = useState(false);
+  const [showImmersiveHint, setShowImmersiveHint] = useState(false);
+  const [isZoomed, setIsZoomed] = useState(false);
+  const [isPinching, setIsPinching] = useState(false);
   const [memoryPressure, setMemoryPressure] = useState<MediaMemoryPressure>('normal');
-  const controlsOpacity = useRef(new Animated.Value(1)).current;
-  const filmstripSwitchProgress = useRef(new Animated.Value(0)).current;
-  const leadingBoundaryRef = useRef<MediaReaderSessionBoundary>({ cursor: null, direction: 'before', hasMore: false });
-  const trailingBoundaryRef = useRef<MediaReaderSessionBoundary>({ cursor: null, direction: 'after', hasMore: false });
-  const isLoadingBoundaryRef = useRef(false);
-  const loadGenerationRef = useRef(0);
-  const pendingRetainedImageIdRef = useRef<number | null>(null);
-  const lastScrollSampleRef = useRef<{ direction: -1 | 1; velocity: number }>({ direction: 1, velocity: 0 });
-  const onRefreshedRef = useRef(onRefreshed);
-  onRefreshedRef.current = onRefreshed;
-  const sessionContextKey = useMemo(
-    () => createMediaReaderContextKey(context),
-    [context]
+
+  const hasEntryHero = Boolean(
+    heroOriginRect &&
+      heroOriginRect.width > 0 &&
+      heroOriginRect.height > 0 &&
+      heroOriginRect.thumbnailUri &&
+      !reducedMotion,
   );
-  const mediaEpoch = useMemo(
-    () => getDataEpoch('media', context.space),
-    [context.space, imageId, sessionContextKey]
-  );
-  const decodeMaxWidth = Math.max(1, Math.ceil(width * PixelRatio.get()));
-  const decodeMaxHeight = Math.max(1, Math.ceil(height * PixelRatio.get()));
-  const prefetchCoordinator = useMemo(
-    () => new MediaImagePrefetchCoordinator({
-      decodeImage: (uri) => ExpoImage.loadAsync(uri, { maxWidth: decodeMaxWidth, maxHeight: decodeMaxHeight }),
-      prefetchEncoded: (uri, cachePolicy) => ExpoImage.prefetch(uri, { cachePolicy }),
-    }),
-    [decodeMaxHeight, decodeMaxWidth]
-  );
-  const lastViewedQueue = useMemo(
-    () => new MediaLastViewedQueue({
-      flushIds: (ids) => runWithDatabaseSpace(context.space, (db) => imageRepository.touchLastViewedAtMany(db, [...ids])),
-      // Do NOT call onRefreshed here — lastViewedAt is silent background metadata.
-      // Triggering onRefreshed causes the parent list (AllImagesScreen etc.) to
-      // re-fetch and flash its thumbnails every time the user returns from the viewer.
-    }),
-    [context.space]
+  const [entryHeroComplete, setEntryHeroComplete] = useState(!hasEntryHero);
+  const [showDelayedLoading, setShowDelayedLoading] = useState(false);
+
+  const controlsOpacity = useRef(new Animated.Value(0)).current;
+  // Derive layout orientation strictly from real physical viewport dimensions
+  // so sheets/modals can never desync and squeeze onto one half of a portrait screen.
+  const effectiveLandscape = width > height;
+  const effectiveLandscapeRef = useRef(effectiveLandscape);
+  effectiveLandscapeRef.current = effectiveLandscape;
+  const entryOrientationIsLandscapeRef = useRef(width > height);
+  const isFocusedRef = useRef(isFocused);
+  isFocusedRef.current = isFocused;
+  const hasDeletedInSessionRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const pageSize = Math.max(1, width);
+  const pageHeight = Math.max(1, height);
+  const pageMetricsRef = useRef({ pageSize, pageHeight });
+  pageMetricsRef.current = { pageSize, pageHeight };
+
+  // UI-thread shared values bridging ZoomableImageCanvas <-> ViewerDismissGestureLayer <-> ViewerAmbientBackdrop
+  const isZoomedShared = useSharedValue(false);
+  const isPinchingShared = useSharedValue(false);
+  const atTopBoundary = useSharedValue(true);
+  const atBottomBoundary = useSharedValue(true);
+  const dismissProgress = useSharedValue(0);
+  const stageScaleShared = useSharedValue(1);
+  const cachedReturnRect = useSharedValue<HeroSourceRect | null>(heroOriginRect ?? null);
+
+  // Sole NativeViewGestureHandler ref from RNGH GestureScrollView (carries native handlerTag for blocksExternalGesture)
+  const pagerGestureRef = useRef<GestureScrollView | null>(null);
+  const pagerNativeGesture = pagerGestureRef as unknown as ExternalBlockingGestureTarget;
+
+  const renderHorizontalScrollComponent = useCallback(
+    (scrollProps: ScrollViewProps) => (
+      <PagerScrollView {...scrollProps} pagerGestureRef={pagerGestureRef} />
+    ),
+    [],
   );
 
-  useEffect(() => () => prefetchCoordinator.dispose(), [prefetchCoordinator]);
-  useEffect(() => () => { void lastViewedQueue.dispose(); }, [lastViewedQueue]);
+  // Rotation & Resize Mutex Refs (P0 Android realignment contract)
+  const isResizingRef = useRef(false);
+  const expectedLandscapeRef = useRef<boolean | null>(null);
+  const orientationAnchorIndexRef = useRef<number | null>(null);
+  const suppressViewableUntilRef = useRef(0);
+  const resizeUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const realignRafRef = useRef<number | null>(null);
+  const verticalRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAlignedMetricsRef = useRef({ width, height });
+  const verticalRetryCountRef = useRef(0);
+  const isDismissingRef = useRef(false);
+  const isDeletingRef = useRef(false);
+  const isSavingRef = useRef(false);
+  const hasInitializedIndexRef = useRef(false);
+  const activeIndexRef = useRef(0);
+  const activeImageIdRef = useRef<number | null>(imageId);
+  const readerSettingsVisibleRef = useRef(readerSettingsVisible);
+  readerSettingsVisibleRef.current = readerSettingsVisible;
+  const curationSheetVisibleRef = useRef(curationSheetVisible);
+  curationSheetVisibleRef.current = curationSheetVisible;
+  const isZoomedRef = useRef(isZoomed);
+  isZoomedRef.current = isZoomed;
+  const lastScrollSampleRef = useRef<{ direction: -1 | 1; velocity: number }>({
+    direction: 1,
+    velocity: 0,
+  });
+
+  // Entry Hero failsafe so stage never stays hidden if Hero overlay cancels
   useEffect(() => {
-    const subscription = addNativeMemoryPressureListener((event) => {
+    if (entryHeroComplete) {
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setEntryHeroComplete(true);
+    }, HERO_ENTRY_FAILSAFE_MS);
+    return () => clearTimeout(timer);
+  }, [entryHeroComplete]);
+
+  const restorePortraitOrientation = useCallback(() => {
+    void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+  }, []);
+
+  const finishBackImmediate = useCallback(() => {
+    clearGalleryHeroHiddenAsset(heroScopeKey, context.space);
+    if (hasDeletedInSessionRef.current) {
+      hasDeletedInSessionRef.current = false;
+      onRefreshed();
+    }
+    // Avoid snapping an underlying landscape primary viewer back to portrait when popping a similar sub-session
+    if (sessionMode !== 'similar' || !entryOrientationIsLandscapeRef.current) {
+      restorePortraitOrientation();
+    }
+    onBack();
+  }, [context.space, heroScopeKey, onBack, onRefreshed, restorePortraitOrientation, sessionMode]);
+
+  // Never pop an underlying buried viewer route when its remaining images become empty;
+  // also cancel pending close if undo/restore repopulates items before viewer regains focus.
+  const pendingEmptyCloseRef = useRef(false);
+  const handleEmptyCloseSafe = useCallback(() => {
+    if (!isFocusedRef.current) {
+      pendingEmptyCloseRef.current = true;
+      return;
+    }
+    finishBackImmediate();
+  }, [finishBackImmediate]);
+
+  const {
+    orderedIds,
+    itemsById,
+    initialIndex,
+    isLoading,
+    hasCompletedInitialLoad,
+    errorMessage,
+    ensureRangeLoaded,
+    patchLocalItem,
+    restoreDeletedItem,
+    reverseOrder,
+    reload,
+  } = useImageReaderData({
+    context,
+    initialImageId: imageId,
+    anchorImageIdRef: activeImageIdRef,
+    refreshToken,
+    onEmptyClose: handleEmptyCloseSafe,
+  });
+
+  const orderedIdsRef = useRef(orderedIds);
+  orderedIdsRef.current = orderedIds;
+  const itemsByIdRef = useRef(itemsById);
+  itemsByIdRef.current = itemsById;
+  const orderedIdsLengthRef = useRef(orderedIds.length);
+  orderedIdsLengthRef.current = orderedIds.length;
+
+  useEffect(() => {
+    if (orderedIds.length > 0) {
+      pendingEmptyCloseRef.current = false;
+      return;
+    }
+    if (isFocused && pendingEmptyCloseRef.current) {
+      pendingEmptyCloseRef.current = false;
+      finishBackImmediate();
+    }
+  }, [finishBackImmediate, isFocused, orderedIds.length]);
+
+  // Show subtle spinner if initial load exceeds Hero flight duration
+  useEffect(() => {
+    if (!isLoading || orderedIds.length > 0) {
+      setShowDelayedLoading(false);
+      return undefined;
+    }
+    if (!hasEntryHero) {
+      setShowDelayedLoading(true);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setShowDelayedLoading(true);
+    }, 420);
+    return () => clearTimeout(timer);
+  }, [hasEntryHero, isLoading, orderedIds.length]);
+
+  // Sync activeIndex once initial orderedIds load completes; also clamp when tail item is deleted
+  useEffect(() => {
+    if (!hasCompletedInitialLoad) {
+      hasInitializedIndexRef.current = false;
+      setOverrideScrollIndex(null);
+      return;
+    }
+    if (!hasInitializedIndexRef.current) {
+      hasInitializedIndexRef.current = true;
+      setActiveIndex(initialIndex);
+      setOverrideScrollIndex(null);
+      suppressViewableUntilRef.current = Date.now() + 260;
+    } else if (orderedIds.length > 0 && activeIndex >= orderedIds.length) {
+      const clamped = orderedIds.length - 1;
+      setActiveIndex(clamped);
+      suppressViewableUntilRef.current = Date.now() + 260;
+      requestAnimationFrame(() => {
+        if (readerMode === 'vertical-continuous') {
+          verticalListRef.current?.scrollToOffset({
+            offset: Math.max(0, clamped * pageHeight),
+            animated: false,
+          });
+        } else {
+          listRef.current?.scrollToOffset({
+            offset: clamped * pageSize,
+            animated: false,
+          });
+        }
+      });
+    }
+  }, [activeIndex, hasCompletedInitialLoad, initialIndex, orderedIds.length, pageHeight, pageSize, readerMode]);
+
+  const effectiveActiveIndex = hasInitializedIndexRef.current ? activeIndex : initialIndex;
+  const clampedActiveIndex =
+    orderedIds.length > 0 ? Math.max(0, Math.min(orderedIds.length - 1, effectiveActiveIndex)) : 0;
+  activeIndexRef.current = clampedActiveIndex;
+  const activeImageId = orderedIds[clampedActiveIndex] ?? null;
+  activeImageIdRef.current = activeImageId;
+  const activeImage = activeImageId != null ? itemsById.get(activeImageId) : undefined;
+  const isVerticalContinuous = readerMode === 'vertical-continuous';
+  const isViewingDeletedOnly =
+    context.type === 'media-query' && Boolean(context.request.deletedOnly);
+
+  // Clear action/delete sheets if their target image was deleted underneath
+  useEffect(() => {
+    if (actionImage && !itemsById.has(actionImage.id)) {
+      setActionImage(null);
+    }
+    if (pendingDeleteImage && !itemsById.has(pendingDeleteImage.id)) {
+      setPendingDeleteImage(null);
+    }
+  }, [actionImage, itemsById, pendingDeleteImage]);
+
+  // Compute active artwork displayed contain dimensions for exact Hero return scaling
+  const { baseW: activeBaseWidth, baseH: activeBaseHeight } = useMemo(
+    () =>
+      computeCanvasBaseDimensions(
+        activeImage,
+        pageSize,
+        pageHeight,
+        'contain',
+        false,
+      ),
+    [activeImage?.height, activeImage?.width, pageHeight, pageSize],
+  );
+
+  // Ensure nearby metadata is hydrated whenever activeIndex moves
+  useEffect(() => {
+    if (orderedIds.length === 0) return;
+    ensureRangeLoaded(clampedActiveIndex - 12, clampedActiveIndex + 16);
+  }, [clampedActiveIndex, ensureRangeLoaded, orderedIds.length]);
+
+  // Decode & Prefetch pipeline (clamped to Android 100MB safe decode budget)
+  const { width: decodeMaxWidth, height: decodeMaxHeight } = useMemo(() => {
+    const rawW = Math.max(1, Math.round(PixelRatio.getPixelSizeForLayoutSize(width)));
+    const rawH = Math.max(1, Math.round(PixelRatio.getPixelSizeForLayoutSize(height)));
+    return clampViewerBoxToBudget(rawW, rawH, VIEWER_MAX_DECODE_EDGE, VIEWER_MAX_DECODE_PIXELS);
+  }, [height, width]);
+  const decodePixelBoundsRef = useRef({ width: decodeMaxWidth, height: decodeMaxHeight });
+  decodePixelBoundsRef.current = { width: decodeMaxWidth, height: decodeMaxHeight };
+
+  const lastViewedQueue = useMemo(
+    () =>
+      new MediaLastViewedQueue({
+        flushIds: async (assetIds) => {
+          await runWithDatabaseSpace(context.space, (db) =>
+            imageRepository.touchLastViewedAtMany(db, [...assetIds]),
+          );
+        },
+      }),
+    [context.space],
+  );
+
+  // Never tie prefetchCoordinator identity to viewport dimensions; read latest decode bounds via ref
+  // so rotating to landscape never recreates the coordinator or triggers unmount side effects.
+  const prefetchCoordinator = useMemo(
+    () =>
+      new MediaImagePrefetchCoordinator({
+        prefetchEncoded: (uri, cachePolicy) => ExpoImage.prefetch(uri, cachePolicy),
+        decodeImage: (uri) => {
+          const { width: decodeMaxWidth, height: decodeMaxHeight } = decodePixelBoundsRef.current;
+          return ExpoImage.loadAsync(uri, { maxWidth: decodeMaxWidth, maxHeight: decodeMaxHeight });
+        },
+      }),
+    [],
+  );
+
+  const unmountCleanupRef = useRef({
+    space: context.space,
+    heroScopeKey,
+    sessionMode,
+    lastViewedQueue,
+    prefetchCoordinator,
+    restorePortraitOrientation,
+    onRefreshed,
+  });
+  unmountCleanupRef.current = {
+    space: context.space,
+    heroScopeKey,
+    sessionMode,
+    lastViewedQueue,
+    prefetchCoordinator,
+    restorePortraitOrientation,
+    onRefreshed,
+  };
+
+  // True mount/unmount-only cleanup: restore portrait ONLY when leaving ImageViewerScreen,
+  // never when width/height swap during landscape rotation!
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const latest = unmountCleanupRef.current;
+      void latest.lastViewedQueue.flush().catch(() => {});
+      latest.prefetchCoordinator.dispose();
+      clearGalleryHeroHiddenAsset(latest.heroScopeKey, latest.space);
+      if (resizeUnlockTimerRef.current) {
+        clearTimeout(resizeUnlockTimerRef.current);
+      }
+      if (realignRafRef.current != null) {
+        cancelAnimationFrame(realignRafRef.current);
+      }
+      if (verticalRetryTimerRef.current) {
+        clearTimeout(verticalRetryTimerRef.current);
+      }
+      if (hasDeletedInSessionRef.current) {
+        hasDeletedInSessionRef.current = false;
+        latest.onRefreshed();
+      }
+      if (latest.sessionMode !== 'similar' || !entryOrientationIsLandscapeRef.current) {
+        latest.restorePortraitOrientation();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const sub = addNativeMemoryPressureListener((event) => {
       if (event.high) {
         setMemoryPressure('high');
       }
     });
-    return () => subscription.remove();
-  }, []);
-
-  useEffect(() => {
-    Animated.timing(filmstripSwitchProgress, {
-      toValue: showFilmstrip ? 1 : 0,
-      duration: 180,
-      useNativeDriver: false,
-    }).start();
-  }, [filmstripSwitchProgress, showFilmstrip]);
-
-  useEffect(() => {
-    let isMounted = true;
-
-    loadImageViewerPreferences()
-      .then((preferences) => {
-        if (!isMounted) {
-          return;
-        }
-        setReaderMode(preferences.readerMode);
-        setFitMode(preferences.fitMode);
-        setShowFilmstrip(preferences.showFilmstrip);
-      })
-      .catch(() => {
-        // Preference files are best-effort; the reader should always open.
-      });
-
     return () => {
-      isMounted = false;
+      sub.remove();
     };
   }, []);
 
+  // Load viewer preferences & one-time immersive gesture whisper hint (first 2 visits)
   useEffect(() => {
-    let isMounted = true;
-    const generation = ++loadGenerationRef.current;
+    let active = true;
+    let hintTimer: ReturnType<typeof setTimeout> | null = null;
 
-    async function loadImages() {
-      setIsLoading(true);
-      setErrorMessage(null);
+    void loadImageViewerPreferences().then((prefs) => {
+      if (!active) return;
+      setReaderMode(prefs.readerMode);
+      setFitMode(prefs.fitMode);
+      setShowFilmstrip(prefs.showFilmstrip);
+      setTapEdgeToPage(Boolean(prefs.tapEdgeToPage));
 
-      try {
-        const cached = getMediaReaderSession<ImageListItem>(context.space, sessionContextKey, mediaEpoch);
-        const restored = cached?.entryId === imageId ? cached : undefined;
-        const window = restored
-          ? {
-              items: [...restored.items],
-              leadingBoundary: restored.leadingBoundary ?? {
-                cursor: restored.newerCursor,
-                direction: 'before' as const,
-                hasMore: restored.hasNewer,
-              },
-              trailingBoundary: restored.trailingBoundary ?? {
-                cursor: restored.olderCursor,
-                direction: 'after' as const,
-                hasMore: restored.hasOlder,
-              },
-            }
-          : await loadImageReaderWindow(context, imageId);
-        if (!isMounted || generation !== loadGenerationRef.current) {
-          return;
-        }
-
-        const targetId = restored?.currentId ?? imageId;
-        const initialIndex = Math.max(0, window.items.findIndex((item) => item.id === targetId));
-        leadingBoundaryRef.current = window.leadingBoundary;
-        trailingBoundaryRef.current = window.trailingBoundary;
-        setInitialListIndex(initialIndex);
-        setImages(window.items);
-        setActiveIndex(initialIndex);
-      } catch (error) {
-        if (isMounted) {
-          const message = error instanceof Error ? error.message : '未知错误';
-          setErrorMessage(`读取大图失败：${message}`);
-        }
-      } finally {
-        if (isMounted) {
-          setIsLoading(false);
-        }
+      const seenCount = prefs.immersiveHintSeenCount ?? 0;
+      if (seenCount < 2) {
+        setShowImmersiveHint(true);
+        void saveImageViewerPreferences({ immersiveHintSeenCount: seenCount + 1 });
+        hintTimer = setTimeout(() => {
+          if (active) {
+            setShowImmersiveHint(false);
+          }
+        }, 2600);
       }
-    }
-
-    loadImages();
+    });
 
     return () => {
-      isMounted = false;
+      active = false;
+      if (hintTimer) {
+        clearTimeout(hintTimer);
+      }
     };
-  }, [context, imageId, mediaEpoch, sessionContextKey]);
+  }, []);
 
-  const activeImage = images[activeIndex] ?? null;
-  const pageSize = Math.max(1, width);
-  const pageHeight = Math.max(1, height);
-  const isVerticalContinuous = readerMode === 'vertical-continuous';
-  const displayIndex = scrubIndex !== null ? scrubIndex : activeIndex;
-  const viewerProgress = images.length > 1 ? displayIndex / Math.max(1, images.length - 1) : 0;
-  const filmstripSwitchTrackColor = filmstripSwitchProgress.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['rgba(255,255,255,0.12)', 'rgba(255,255,255,0.38)'],
-  });
-  const filmstripSwitchKnobTranslateX = filmstripSwitchProgress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [2, 24],
-  });
-  const viewerViewabilityConfig = useRef({ itemVisiblePercentThreshold: 55 }).current;
-  const handleViewerViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: ViewToken[] }) => {
-    const nextIndex = viewableItems.find((item) => item.isViewable && typeof item.index === 'number')?.index;
-    if (typeof nextIndex === 'number') {
-      setActiveIndex(nextIndex);
-    }
-  }).current;
-
+  // Animate HUD fade (respecting reduced motion)
   useEffect(() => {
+    if (reducedMotion) {
+      controlsOpacity.setValue(controlsVisible ? 1 : 0);
+      return;
+    }
     Animated.timing(controlsOpacity, {
       toValue: controlsVisible ? 1 : 0,
       duration: 180,
       useNativeDriver: true,
     }).start();
-  }, [controlsOpacity, controlsVisible]);
+  }, [controlsOpacity, controlsVisible, reducedMotion]);
 
+  // Track last-viewed asset ID for BookmarkRibbon sync
   useEffect(() => {
-    if (!activeImage) {
-      return;
-    }
-    lastViewedQueue.enqueue(activeImage.id);
-    globalViewState.lastViewedImageId = activeImage.id;
-  }, [activeImage, lastViewedQueue]);
+    if (activeImageId == null) return;
+    lastViewedQueue.enqueue(activeImageId);
+    setLastViewedAssetId(context.space, activeImageId);
+  }, [activeImageId, context.space, lastViewedQueue]);
 
+  // Feed hydrated nearby items into the prefetch coordinator
   useEffect(() => {
-    if (images.length === 0) {
-      return;
+    if (orderedIds.length === 0) return;
+    const windowStart = Math.max(0, clampedActiveIndex - 6);
+    const windowEnd = Math.min(orderedIds.length - 1, clampedActiveIndex + 8);
+    const hydratedSlice: Array<{ id: number; originalFileUri: string }> = [];
+    let mappedActiveIndex = 0;
+    for (let i = windowStart; i <= windowEnd; i += 1) {
+      const item = itemsById.get(orderedIds[i]);
+      if (item) {
+        if (i === clampedActiveIndex) {
+          mappedActiveIndex = hydratedSlice.length;
+        }
+        hydratedSlice.push({ id: item.id, originalFileUri: item.originalFileUri });
+      }
     }
+    if (hydratedSlice.length === 0) return;
     prefetchCoordinator.updateTarget({
-      items: images,
-      index: activeIndex,
+      items: hydratedSlice,
+      index: mappedActiveIndex,
       direction: lastScrollSampleRef.current.direction,
       memoryPressure,
       velocity: lastScrollSampleRef.current.velocity,
       space: context.space,
     });
-  }, [activeIndex, context.space, images, memoryPressure, prefetchCoordinator]);
+  }, [clampedActiveIndex, context.space, itemsById, memoryPressure, orderedIds, prefetchCoordinator]);
 
+  // Background pre-alignment of return Hero coordinates (immediately invalidate stale rect on page switch!)
+  const hasSwitchedAssetRef = useRef(false);
   useEffect(() => {
-    if (!activeImage || images.length === 0) {
-      return;
+    if (activeImageId == null) {
+      cachedReturnRect.value = null;
+      return undefined;
     }
-    const sessionIndex = Math.max(0, images.findIndex((item) => item.id === activeImage.id));
-    const cursorRequest = buildMediaReaderCursorRequest(context);
-    const leadingBoundary = leadingBoundaryRef.current;
-    const trailingBoundary = trailingBoundaryRef.current;
-
-    setMediaReaderSession(context.space, sessionContextKey, mediaEpoch, {
-      currentId: activeImage.id,
-      currentIndex: sessionIndex,
-      entryId: imageId,
-      hasNewer: leadingBoundary.hasMore,
-      hasOlder: trailingBoundary.hasMore,
-      items: images,
-      leadingBoundary,
-      newerCursor: leadingBoundary.cursor,
-      olderCursor: trailingBoundary.cursor,
-      trailingBoundary,
-    });
-  }, [activeImage, activeIndex, context, context.space, imageId, images, mediaEpoch, sessionContextKey]);
-
-  const counterLabel = useMemo(() => {
-    if (images.length === 0) {
-      return '0 / 0';
+    if (activeImageId !== imageId) {
+      hasSwitchedAssetRef.current = true;
+    }
+    if (hasSwitchedAssetRef.current) {
+      cachedReturnRect.value = null;
+    }
+    if (
+      !heroScopeKey ||
+      sessionMode === 'similar' ||
+      effectiveLandscape !== entryOrientationIsLandscapeRef.current
+    ) {
+      cachedReturnRect.value = null;
+      return undefined;
     }
 
-    return `${displayIndex + 1} / ${images.length}`;
-  }, [displayIndex, images.length]);
-
-  const handleZoomStateChange = useCallback((zoomed: boolean) => {
-    setIsPagingEnabled(!zoomed);
-  }, []);
-
-  const imagesLengthRef = useRef(images.length);
-  imagesLengthRef.current = images.length;
-
-  const jumpToImageIndex = useCallback((index: number) => {
-    if (imagesLengthRef.current === 0) {
-      return;
-    }
-    const nextIndex = Math.min(imagesLengthRef.current - 1, Math.max(0, index));
-    setActiveIndex(nextIndex);
-    listRef.current?.scrollToIndex({ animated: false, index: nextIndex });
-    verticalListRef.current?.scrollToIndex({ animated: false, index: nextIndex });
-  }, []);
-
-  const activeIndexRef = useRef(activeIndex);
-  activeIndexRef.current = activeIndex;
-  const activeImageIdRef = useRef(activeImage?.id ?? null);
-  activeImageIdRef.current = activeImage?.id ?? null;
-
-  useLayoutEffect(() => {
-    const retainedId = pendingRetainedImageIdRef.current;
-    if (retainedId == null) {
-      return;
-    }
-    pendingRetainedImageIdRef.current = null;
-    const retainedIndex = images.findIndex((item) => item.id === retainedId);
-    if (retainedIndex < 0) {
-      return;
-    }
-    setActiveIndex(retainedIndex);
-    listRef.current?.scrollToIndex({ animated: false, index: retainedIndex });
-    verticalListRef.current?.scrollToIndex({ animated: false, index: retainedIndex });
-  }, [images]);
-
-  const loadReaderBoundary = useCallback(async (placement: 'leading' | 'trailing') => {
-    if (isLoadingBoundaryRef.current) {
-      return;
-    }
-    const request = buildMediaReaderCursorRequest(context);
-    const boundaryRef = placement === 'leading' ? leadingBoundaryRef : trailingBoundaryRef;
-    const boundary = boundaryRef.current;
-    if (!request || !boundary.hasMore || !boundary.cursor) {
-      return;
-    }
-
-    isLoadingBoundaryRef.current = true;
-    const generation = loadGenerationRef.current;
-    try {
-      const page = await runWithDatabaseSpace(context.space, (db) => imageRepository.findFilteredCursorPage(db, {
-        ...request,
-        cursor: boundary.cursor as MediaPageCursor,
-        direction: boundary.direction,
-        limit: MEDIA_READER_PAGE_SIZE,
-      }));
-      if (generation !== loadGenerationRef.current) {
-        return;
-      }
-      if (page.items.length === 0) {
-        boundaryRef.current = { ...boundary, hasMore: false };
-        return;
-      }
-
-      boundaryRef.current = resolveNextReaderBoundary(page, boundary.direction);
-      const displayedItems = leadingBoundaryRef.current.direction === 'after'
-        ? [...page.items].reverse()
-        : page.items;
-      const activeId = activeImageIdRef.current;
-      if (placement === 'leading') {
-        pendingRetainedImageIdRef.current = activeId;
-      }
-      setImages((current) => {
-        const existingIds = new Set(current.map((item) => item.id));
-        const uniqueItems = displayedItems.filter((item) => !existingIds.has(item.id));
-        if (uniqueItems.length === 0) {
-          pendingRetainedImageIdRef.current = null;
-          return current;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void prepareGalleryHeroReturnTarget(heroScopeKey, activeImageId, context.space).then((rect) => {
+        if (!cancelled && activeImageIdRef.current === activeImageId) {
+          cachedReturnRect.value = rect;
         }
-        const next = placement === 'leading'
-          ? [...uniqueItems, ...current]
-          : [...current, ...uniqueItems];
-        return next;
       });
-    } catch (error) {
-      console.warn('Pixory image reader boundary load failed.', {
-        message: error instanceof Error ? error.message : 'unknown reader boundary error',
-        placement,
-      });
-    } finally {
-      isLoadingBoundaryRef.current = false;
-    }
-  }, [context]);
+    }, RETURN_TARGET_PREPARE_DEBOUNCE_MS);
 
-  useEffect(() => {
-    if (images.length === 0) {
-      return;
-    }
-    if (activeIndex <= MEDIA_READER_BOUNDARY_THRESHOLD) {
-      void loadReaderBoundary('leading');
-    }
-    if (activeIndex >= images.length - 1 - MEDIA_READER_BOUNDARY_THRESHOLD) {
-      void loadReaderBoundary('trailing');
-    }
-  }, [activeIndex, images.length, loadReaderBoundary]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeImageId, cachedReturnRect, context.space, effectiveLandscape, heroScopeKey, imageId, sessionMode]);
 
-  const goToRelativeImage = useCallback(
-    (offset: number) => {
-      if (imagesLengthRef.current <= 1) {
+  // Orientation lock & P0 Android resize mutex realignment (onLayout -> 1 rAF -> unlock, 240ms extreme fallback)
+  const releaseResizeLock = useCallback(() => {
+    if (resizeUnlockTimerRef.current) {
+      clearTimeout(resizeUnlockTimerRef.current);
+      resizeUnlockTimerRef.current = null;
+    }
+    if (realignRafRef.current != null) {
+      cancelAnimationFrame(realignRafRef.current);
+      realignRafRef.current = null;
+    }
+    expectedLandscapeRef.current = null;
+    orientationAnchorIndexRef.current = null;
+    isResizingRef.current = false;
+  }, []);
+
+  const performResizeRealign = useCallback(
+    (targetWidth: number, targetHeight: number) => {
+      if (resizeUnlockTimerRef.current) {
+        clearTimeout(resizeUnlockTimerRef.current);
+        resizeUnlockTimerRef.current = null;
+      }
+      if (realignRafRef.current != null) {
+        cancelAnimationFrame(realignRafRef.current);
+        realignRafRef.current = null;
+      }
+      lastAlignedMetricsRef.current = { width: targetWidth, height: targetHeight };
+      const count = orderedIdsLengthRef.current;
+      if (count === 0) {
+        releaseResizeLock();
         return;
       }
-      jumpToImageIndex(activeIndexRef.current + offset);
+      const anchor = orientationAnchorIndexRef.current ?? activeIndexRef.current;
+      const targetIndex = Math.min(count - 1, Math.max(0, anchor));
+      setActiveIndex(targetIndex);
+      suppressViewableUntilRef.current = Date.now() + 180;
+
+      realignRafRef.current = requestAnimationFrame(() => {
+        realignRafRef.current = null;
+        if (isVerticalContinuous) {
+          verticalRetryCountRef.current = 0;
+          try {
+            verticalListRef.current?.scrollToIndex({
+              index: targetIndex,
+              animated: false,
+              viewPosition: 0,
+            });
+          } catch {
+            verticalListRef.current?.scrollToOffset({
+              offset: Math.max(0, targetIndex * Math.max(1, targetHeight)),
+              animated: false,
+            });
+          }
+        } else {
+          listRef.current?.scrollToOffset({
+            offset: targetIndex * Math.max(1, targetWidth),
+            animated: false,
+          });
+        }
+        releaseResizeLock();
+      });
     },
-    [jumpToImageIndex]
+    [isVerticalContinuous, releaseResizeLock],
   );
 
-
-  const baselineVolumeRef = useRef<number | null>(null);
-
+  const prevMetricsRef = useRef({ width, height });
   useEffect(() => {
-    const isVideo = activeImage?.mediaType === 'video';
-    
-    if (isVideo) {
-      VolumeManager.showNativeVolumeUI({ enabled: true });
-      return;
+    const prev = prevMetricsRef.current;
+    const changed = prev.width !== width || prev.height !== height;
+    prevMetricsRef.current = { width, height };
+    if (!changed || orderedIdsLengthRef.current === 0) {
+      return undefined;
     }
+    // Skip re-locking if handlePagerContainerLayout already aligned to these exact dimensions
+    if (
+      Math.abs(lastAlignedMetricsRef.current.width - width) <= 2 &&
+      Math.abs(lastAlignedMetricsRef.current.height - height) <= 2 &&
+      !isResizingRef.current
+    ) {
+      return undefined;
+    }
+    isResizingRef.current = true;
+    orientationAnchorIndexRef.current = orientationAnchorIndexRef.current ?? activeIndexRef.current;
+    suppressViewableUntilRef.current = Date.now() + 360;
+    setIsZoomed(false);
+    setIsPinching(false);
 
-    VolumeManager.showNativeVolumeUI({ enabled: false });
+    if (resizeUnlockTimerRef.current) {
+      clearTimeout(resizeUnlockTimerRef.current);
+    }
+    resizeUnlockTimerRef.current = setTimeout(() => {
+      performResizeRealign(width, height);
+    }, RESIZE_UNLOCK_FALLBACK_MS);
 
-    VolumeManager.getVolume().then(({ volume }) => {
-      // 保证基准音量不在极端值，否则按键可能无法触发系统事件
-      if (volume <= 0.05 || volume >= 0.95) {
-        baselineVolumeRef.current = 0.5;
-        VolumeManager.setVolume(0.5);
-      } else {
-        baselineVolumeRef.current = volume;
-      }
-    });
+    return undefined;
+  }, [height, performResizeRealign, width]);
 
-    const subscription = VolumeManager.addVolumeListener((result) => {
-      if (baselineVolumeRef.current === null) return;
-
-      // 如果是代码调用 setVolume 引起的恢复事件，或者是极微小的浮点数误差，忽略
-      if (Math.abs(result.volume - baselineVolumeRef.current) < 0.001) {
+  const handlePagerContainerLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      if (!isResizingRef.current) {
         return;
       }
-
-      if (result.volume > baselineVolumeRef.current) {
-        // 音量加 -> 往前翻
-        goToRelativeImage(-1);
-      } else {
-        // 音量减 -> 往后翻
-        goToRelativeImage(1);
+      const layoutW = event.nativeEvent.layout.width;
+      const layoutH = event.nativeEvent.layout.height;
+      const expected = expectedLandscapeRef.current;
+      if (expected !== null && (layoutW > layoutH) !== expected) {
+        return;
       }
+      if (Math.abs(layoutW - pageSize) <= 2 && Math.abs(layoutH - pageHeight) <= 2) {
+        performResizeRealign(layoutW, layoutH);
+      }
+    },
+    [pageHeight, pageSize, performResizeRealign],
+  );
 
-      // 翻页后，立即将系统音量恢复到基准值，从而做到“拦截且不改变真实音量”
-      VolumeManager.setVolume(baselineVolumeRef.current);
+  const setViewerOrientation = useCallback(
+    async (nextLandscape: boolean) => {
+      if (nextLandscape === effectiveLandscapeRef.current) {
+        return;
+      }
+      isResizingRef.current = true;
+      expectedLandscapeRef.current = nextLandscape;
+      orientationAnchorIndexRef.current = activeIndexRef.current;
+      suppressViewableUntilRef.current = Date.now() + 450;
+      if (resizeUnlockTimerRef.current) {
+        clearTimeout(resizeUnlockTimerRef.current);
+      }
+      // Guarantee unlock even on devices/multi-window modes that silently ignore lockAsync
+      resizeUnlockTimerRef.current = setTimeout(() => {
+        performResizeRealign(pageMetricsRef.current.pageSize, pageMetricsRef.current.pageHeight);
+      }, 380);
+      try {
+        await ScreenOrientation.lockAsync(
+          nextLandscape
+            ? ScreenOrientation.OrientationLock.LANDSCAPE
+            : ScreenOrientation.OrientationLock.PORTRAIT_UP,
+        );
+        if (!isMountedRef.current) {
+          return;
+        }
+        setIsZoomed(false);
+        setIsPinching(false);
+        void Haptics.selectionAsync().catch(() => {});
+      } catch {
+        releaseResizeLock();
+        suppressViewableUntilRef.current = 0;
+        if (isMountedRef.current) {
+          showToast(nextLandscape ? '当前设备暂不支持横屏切换' : '恢复竖屏失败');
+        }
+      }
+    },
+    [performResizeRealign, releaseResizeLock, showToast],
+  );
+
+  const toggleOrientation = useCallback(() => {
+    void setViewerOrientation(!effectiveLandscapeRef.current);
+  }, [setViewerOrientation]);
+
+  const handleRequestDismiss = useCallback(() => {
+    if (readerSettingsVisible) {
+      setReaderSettingsVisible(false);
+      return;
+    }
+    if (curationSheetVisible) {
+      setCurationSheetVisible(false);
+      return;
+    }
+    if (isDismissingRef.current) {
+      return;
+    }
+    if (orderedIdsLengthRef.current === 0 || !dismissLayerRef.current) {
+      finishBackImmediate();
+      return;
+    }
+    dismissLayerRef.current.triggerAnimatedDismiss();
+  }, [curationSheetVisible, finishBackImmediate, readerSettingsVisible]);
+
+  // Unified Android hardware Back — strictly gated on isFocused so buried viewers never steal Back presses!
+  useEffect(() => {
+    if (Platform.OS !== 'android') {
+      return undefined;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (!isFocusedRef.current) {
+        return false;
+      }
+      if (pendingDeleteImage) {
+        setPendingDeleteImage(null);
+        return true;
+      }
+      if (actionImage) {
+        setActionImage(null);
+        return true;
+      }
+      if (readerSettingsVisible) {
+        setReaderSettingsVisible(false);
+        return true;
+      }
+      if (curationSheetVisible) {
+        setCurationSheetVisible(false);
+        return true;
+      }
+      if (isDismissingRef.current) {
+        return true;
+      }
+      handleRequestDismiss();
+      return true;
+    });
+    return () => sub.remove();
+  }, [actionImage, curationSheetVisible, handleRequestDismiss, pendingDeleteImage, readerSettingsVisible]);
+
+  // Outbound navigation wrappers: always clear hero hidden state and restore portrait before pushing portrait screens
+  const prepareOutboundNavigation = useCallback(() => {
+    clearGalleryHeroHiddenAsset(heroScopeKey, context.space);
+    restorePortraitOrientation();
+  }, [context.space, heroScopeKey, restorePortraitOrientation]);
+
+  const handleOpenDetailSafe = useCallback(
+    (targetId: number) => {
+      prepareOutboundNavigation();
+      onOpenDetail(targetId);
+    },
+    [onOpenDetail, prepareOutboundNavigation],
+  );
+
+  const handleOpenIpSafe = useMemo(
+    () =>
+      onOpenIp
+        ? (targetIpId: number) => {
+            prepareOutboundNavigation();
+            onOpenIp(targetIpId);
+          }
+        : undefined,
+    [onOpenIp, prepareOutboundNavigation],
+  );
+
+  const handleOpenGroupSafe = useMemo(
+    () =>
+      onOpenGroup
+        ? (targetIpId: number, targetGroupId: number) => {
+            prepareOutboundNavigation();
+            onOpenGroup(targetIpId, targetGroupId);
+          }
+        : undefined,
+    [onOpenGroup, prepareOutboundNavigation],
+  );
+
+  const handleOpenTagSafe = useMemo(
+    () =>
+      onOpenTag
+        ? (targetTagId: number) => {
+            prepareOutboundNavigation();
+            onOpenTag(targetTagId);
+          }
+        : undefined,
+    [onOpenTag, prepareOutboundNavigation],
+  );
+
+  const handleSendToAiSafe = useMemo(
+    () =>
+      onSendToAi
+        ? (target: ImageListItem) => {
+            prepareOutboundNavigation();
+            onSendToAi(target);
+          }
+        : undefined,
+    [onSendToAi, prepareOutboundNavigation],
+  );
+
+  const handleExploreSimilarSafe = useMemo(
+    () =>
+      onExploreSimilarInGallery
+        ? (
+            seed: ImageListItem,
+            scope?: 'ip' | 'global',
+            options?: {
+              similarityMode?: VisualSimilarityMode;
+              paletteToneVariant?: PaletteToneVariant;
+            },
+          ) => {
+            prepareOutboundNavigation();
+            onExploreSimilarInGallery(seed, scope, options);
+          }
+        : undefined,
+    [onExploreSimilarInGallery, prepareOutboundNavigation],
+  );
+
+  const handleExploreColorSafe = useMemo(
+    () =>
+      onExploreColorInGallery
+        ? (bucket: ImageColorHueBucket, targetIpId?: number) => {
+            prepareOutboundNavigation();
+            onExploreColorInGallery(bucket, targetIpId);
+          }
+        : undefined,
+    [onExploreColorInGallery, prepareOutboundNavigation],
+  );
+
+  const handleExploreRecipeSafe = useMemo(
+    () =>
+      onExploreRecipeInGallery
+        ? (swatches: PaletteSwatch[], targetIpId?: number) => {
+            prepareOutboundNavigation();
+            onExploreRecipeInGallery(swatches, targetIpId);
+          }
+        : undefined,
+    [onExploreRecipeInGallery, prepareOutboundNavigation],
+  );
+
+  // Navigation callbacks (declared BEFORE render callbacks per policy contract)
+  const jumpToImageIndex = useCallback(
+    (nextIndex: number, animated = true) => {
+      const count = orderedIdsLengthRef.current;
+      if (count === 0) return;
+      const clamped = Math.max(0, Math.min(count - 1, nextIndex));
+      const delta = clamped - activeIndexRef.current;
+      lastScrollSampleRef.current = {
+        direction: delta < 0 ? -1 : 1,
+        velocity: Math.abs(delta),
+      };
+      // Suppress transient intermediate viewable callbacks during animated jumps
+      // so HUD, filmstrip, and lastViewedQueue do not flicker through skipped slides.
+      suppressViewableUntilRef.current = Date.now() + (animated ? 380 : 220);
+      setOverrideScrollIndex(null);
+      setActiveIndex(clamped);
+      ensureRangeLoaded(clamped - 10, clamped + 14);
+      if (isVerticalContinuous) {
+        verticalRetryCountRef.current = 0;
+        try {
+          verticalListRef.current?.scrollToIndex({ animated, index: clamped, viewPosition: 0 });
+        } catch {
+          verticalListRef.current?.scrollToOffset({
+            animated,
+            offset: Math.max(0, clamped * pageHeight),
+          });
+        }
+      } else {
+        listRef.current?.scrollToOffset({ animated, offset: clamped * pageSize });
+      }
+    },
+    [ensureRangeLoaded, isVerticalContinuous, pageHeight, pageSize],
+  );
+
+  const goToRelativeImage = useCallback(
+    (delta: -1 | 1) => {
+      const count = orderedIdsLengthRef.current;
+      if (count <= 1) return;
+      const target = activeIndexRef.current + delta;
+      if (target < 0) {
+        void Haptics.selectionAsync().catch(() => {});
+        showToast('已经是第一张');
+        return;
+      }
+      if (target >= count) {
+        void Haptics.selectionAsync().catch(() => {});
+        showToast('已经是最后一张');
+        return;
+      }
+      jumpToImageIndex(target, true);
+    },
+    [jumpToImageIndex, showToast],
+  );
+  const goToRelativeImageRef = useRef(goToRelativeImage);
+  goToRelativeImageRef.current = goToRelativeImage;
+
+  const hasMultipleImages = orderedIds.length > 1;
+  // Volume key page turning — gated on isFocused + volumeReady + tracked timer
+  useEffect(() => {
+    if (!isFocused || !hasMultipleImages) {
+      return undefined;
+    }
+    let active = true;
+    let volumeReady = false;
+    let isResetting = false;
+    let initialVolume = 0.5;
+    let resetTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleResetClear = () => {
+      if (resetTimer) {
+        clearTimeout(resetTimer);
+      }
+      resetTimer = setTimeout(() => {
+        resetTimer = null;
+        isResetting = false;
+      }, 160);
+    };
+
+    VolumeManager.showNativeVolumeUI({ enabled: false });
+    void VolumeManager.getVolume()
+      .then((res) => {
+        if (!active) return;
+        const vol = typeof res === 'number' ? res : res.volume;
+        initialVolume = vol;
+        volumeReady = true;
+        if (vol >= 0.96) {
+          isResetting = true;
+          initialVolume = 0.88;
+          void VolumeManager.setVolume(0.88, { showUI: false }).catch(() => {});
+          scheduleResetClear();
+        }
+      })
+      .catch(() => {});
+
+    const listener = VolumeManager.addVolumeListener((res) => {
+      if (!active || !volumeReady || isResetting || !isFocusedRef.current) return;
+      const diff = res.volume - initialVolume;
+      if (Math.abs(diff) > VOLUME_DELTA_THRESHOLD) {
+        goToRelativeImageRef.current(diff < 0 ? 1 : -1);
+        isResetting = true;
+        void VolumeManager.setVolume(initialVolume, { showUI: false }).catch(() => {});
+        scheduleResetClear();
+      }
     });
 
     return () => {
+      active = false;
+      if (resetTimer) {
+        clearTimeout(resetTimer);
+      }
+      listener.remove();
       VolumeManager.showNativeVolumeUI({ enabled: true });
-      subscription.remove();
     };
-  }, [activeImage?.mediaType, goToRelativeImage]);
+  }, [hasMultipleImages, isFocused]);
 
-  const handleReaderZonePress = useCallback(
-    (locationX: number) => {
-      const leftBoundary = pageSize * READER_ZONE_EDGE_RATIO;
-      const rightBoundary = pageSize * (1 - READER_ZONE_EDGE_RATIO);
-
-      if (locationX <= leftBoundary) {
-        goToRelativeImage(readerMode === 'horizontal-rtl' ? 1 : -1);
+  const handleSingleTap = useCallback(
+    (tapX: number) => {
+      if (readerSettingsVisibleRef.current) {
+        setReaderSettingsVisible(false);
         return;
       }
-
-      if (locationX >= rightBoundary) {
-        goToRelativeImage(readerMode === 'horizontal-rtl' ? -1 : 1);
+      if (curationSheetVisibleRef.current) {
+        setCurationSheetVisible(false);
         return;
       }
-
-      setControlsVisible((visible) => !visible);
+      if (tapEdgeToPage && !isVerticalContinuous && !isZoomedRef.current && orderedIdsLengthRef.current > 1) {
+        const leftBound = pageSize * READER_ZONE_EDGE_RATIO;
+        const rightBound = pageSize * (1 - READER_ZONE_EDGE_RATIO);
+        if (tapX <= leftBound) {
+          goToRelativeImage(readerMode === 'horizontal-rtl' ? 1 : -1);
+          return;
+        }
+        if (tapX >= rightBound) {
+          goToRelativeImage(readerMode === 'horizontal-rtl' ? -1 : 1);
+          return;
+        }
+      }
+      setShowImmersiveHint(false);
+      setControlsVisible((v) => !v);
     },
-    [goToRelativeImage, pageSize, readerMode]
+    [
+      goToRelativeImage,
+      isVerticalContinuous,
+      pageSize,
+      readerMode,
+      tapEdgeToPage,
+    ],
   );
 
-  const onPanAttemptBlockedByZoom = useCallback(() => {
-    setControlsVisible(false);
-  }, []);
+  const toggleFavoriteForImage = useCallback(
+    async (target: ImageListItem | undefined, withHaptics = false) => {
+      if (!target) return;
+      const nextFavorite = !target.isFavorite;
+      if (withHaptics) {
+        void Haptics.impactAsync(
+          nextFavorite ? Haptics.ImpactFeedbackStyle.Light : Haptics.ImpactFeedbackStyle.Soft,
+        ).catch(() => {});
+      }
+      patchLocalItem(target.id, { isFavorite: nextFavorite });
+      emitAssetPatched(context.space, target.id, { isFavorite: nextFavorite });
+      try {
+        await runWithDatabaseSpace(context.space, (db) =>
+          imageRepository.updateFavorite(db, target.id, nextFavorite),
+        );
+      } catch (error) {
+        patchLocalItem(target.id, { isFavorite: target.isFavorite });
+        emitAssetPatched(context.space, target.id, { isFavorite: target.isFavorite });
+        showToast(error instanceof Error ? `更新收藏失败：${error.message}` : '更新收藏失败');
+      }
+    },
+    [context.space, patchLocalItem, showToast],
+  );
+
+  const handleHudToggleFavorite = useCallback(() => {
+    void toggleFavoriteForImage(activeImage, true);
+  }, [activeImage, toggleFavoriteForImage]);
+
+  const handleDoubleTapFavorite = useCallback(
+    (item: ImageListItem) => {
+      void toggleFavoriteForImage(item, false);
+    },
+    [toggleFavoriteForImage],
+  );
 
   const handleImageLongPress = useCallback((image: ImageListItem) => {
     setActionImage(image);
   }, []);
 
-  const renderItem = useCallback(
-    ({ item }: ListRenderItemInfo<ImageListItem>) => (
-      <ZoomableImage
+  const handleZoomStateChange = useCallback((zoomed: boolean) => {
+    setIsZoomed(zoomed);
+    if (zoomed) {
+      setControlsVisible(false);
+    }
+  }, []);
+
+  const handlePinchStateChange = useCallback((pinching: boolean) => {
+    setIsPinching(pinching);
+  }, []);
+
+  const renderHorizontalItem = useCallback(
+    ({ item: id, index }: ListRenderItemInfo<number>) => (
+      <ZoomableImageCanvas
+        atBottomBoundary={atBottomBoundary}
+        atTopBoundary={atTopBoundary}
+        dismissProgress={dismissProgress}
+        fallbackDominantHex={
+          id === imageId && !hasSwitchedAssetRef.current
+            ? (heroOriginRect?.dominantHex ?? null)
+            : null
+        }
         fitMode={fitMode}
-        height={height}
-        image={item}
+        height={pageHeight}
+        image={itemsById.get(id)}
+        isActive={index === clampedActiveIndex}
+        isPinchingShared={isPinchingShared}
+        isZoomedShared={isZoomedShared}
+        onDoubleTapFavorite={handleDoubleTapFavorite}
         onLongPress={handleImageLongPress}
-        onPanAttemptBlockedByZoom={onPanAttemptBlockedByZoom}
-        onSingleTap={handleReaderZonePress}
+        onPinchStateChange={handlePinchStateChange}
+        onSingleTap={handleSingleTap}
         onZoomStateChange={handleZoomStateChange}
+        pagerNativeGesture={pagerNativeGesture}
         space={context.space}
+        stageScaleShared={stageScaleShared}
+        tapEdgeToPage={tapEdgeToPage && hasMultipleImages}
         width={pageSize}
       />
     ),
-    [context.space, fitMode, handleReaderZonePress, handleZoomStateChange, height, onPanAttemptBlockedByZoom, pageSize, handleImageLongPress]
+    [
+      atBottomBoundary,
+      atTopBoundary,
+      clampedActiveIndex,
+      context.space,
+      dismissProgress,
+      fitMode,
+      handleDoubleTapFavorite,
+      handleImageLongPress,
+      handlePinchStateChange,
+      handleSingleTap,
+      handleZoomStateChange,
+      hasMultipleImages,
+      heroOriginRect?.dominantHex,
+      imageId,
+      isPinchingShared,
+      isZoomedShared,
+      itemsById,
+      pageHeight,
+      pageSize,
+      pagerNativeGesture,
+      stageScaleShared,
+      tapEdgeToPage,
+    ],
   );
 
   const renderVerticalItem = useCallback(
-    ({ item }: ListRenderItemInfo<ImageListItem>) => (
-      <ZoomableImage
+    ({ item: id, index }: ListRenderItemInfo<number>) => (
+      <ZoomableImageCanvas
+        atBottomBoundary={atBottomBoundary}
+        atTopBoundary={atTopBoundary}
         fitMode={fitMode}
         height={pageHeight}
-        image={item}
+        image={itemsById.get(id)}
+        isActive={index === clampedActiveIndex}
+        isPinchingShared={isPinchingShared}
+        isVerticalFlow
+        isZoomedShared={isZoomedShared}
+        onDoubleTapFavorite={handleDoubleTapFavorite}
         onLongPress={handleImageLongPress}
-        onPanAttemptBlockedByZoom={onPanAttemptBlockedByZoom}
-        onSingleTap={handleReaderZonePress}
+        onPinchStateChange={handlePinchStateChange}
+        onSingleTap={handleSingleTap}
         onZoomStateChange={handleZoomStateChange}
         space={context.space}
+        tapEdgeToPage={false}
         width={pageSize}
       />
     ),
-    [context.space, fitMode, handleReaderZonePress, handleZoomStateChange, onPanAttemptBlockedByZoom, pageHeight, pageSize, handleImageLongPress]
-  );
-
-  function handleMomentumScrollEnd(event: NativeSyntheticEvent<NativeScrollEvent>) {
-    const nextIndex = Math.round(event.nativeEvent.contentOffset.x / pageSize);
-    if (nextIndex >= 0 && nextIndex < images.length) {
-      const indexDelta = nextIndex - activeIndexRef.current;
-      lastScrollSampleRef.current = {
-        direction: indexDelta < 0 ? -1 : 1,
-        velocity: Math.abs(event.nativeEvent.velocity?.x ?? indexDelta),
-      };
-      setActiveIndex(nextIndex);
-    }
-  }
-
-  function handleVerticalMomentumScrollEnd(event: NativeSyntheticEvent<NativeScrollEvent>) {
-    const nextIndex = Math.round(event.nativeEvent.contentOffset.y / pageHeight);
-    if (nextIndex >= 0 && nextIndex < images.length) {
-      const indexDelta = nextIndex - activeIndexRef.current;
-      lastScrollSampleRef.current = {
-        direction: indexDelta < 0 ? -1 : 1,
-        velocity: Math.abs(event.nativeEvent.velocity?.y ?? indexDelta),
-      };
-      setActiveIndex(nextIndex);
-    }
-  }
-
-  function handleReverseOrder() {
-    if (images.length <= 1) {
-      return;
-    }
-    const nextIndex = images.length - 1 - activeIndexRef.current;
-    const previousLeadingBoundary = leadingBoundaryRef.current;
-    leadingBoundaryRef.current = trailingBoundaryRef.current;
-    trailingBoundaryRef.current = previousLeadingBoundary;
-    setInitialListIndex(nextIndex);
-    setImages([...images].reverse());
-    setActiveIndex(nextIndex);
-    requestAnimationFrame(() => {
-      listRef.current?.scrollToIndex({ animated: false, index: nextIndex });
-      verticalListRef.current?.scrollToIndex({ animated: false, index: nextIndex });
-    });
-  }
-
-  async function handleSaveToAlbum(image: ImageListItem) {
-    if (isSavingToAlbum) {
-      return;
-    }
-
-    setIsSavingToAlbum(true);
-
-    try {
-      await saveImageToSystemAlbum(image.originalFileUri);
-      showToast('已保存到相册');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '未知错误';
-      showToast(`保存相册失败：${message}`);
-    } finally {
-      setIsSavingToAlbum(false);
-    }
-  }
-
-  async function toggleFavorite() {
-    const image = activeImage;
-    if (!image) {
-      return;
-    }
-    const nextFavorite = !image.isFavorite;
-    setImages((current) => current.map((item) => (item.id === image.id ? { ...item, isFavorite: nextFavorite } : item)));
-    try {
-      await runWithDatabaseSpace(context.space, (db) => imageRepository.updateFavorite(db, image.id, nextFavorite));
-      onRefreshed();
-    } catch (error) {
-      setImages((current) => current.map((item) => (item.id === image.id ? { ...item, isFavorite: image.isFavorite } : item)));
-      showToast(error instanceof Error ? `更新收藏失败：${error.message}` : '更新收藏失败');
-    }
-  }
-
-  function persistImageViewerPreferences(nextPreferences: Partial<{
-    readerMode: ImageReaderMode;
-    fitMode: ImageFitMode;
-    showFilmstrip: boolean;
-  }>) {
-    void saveImageViewerPreferences({
-      readerMode,
+    [
+      atBottomBoundary,
+      atTopBoundary,
+      clampedActiveIndex,
+      context.space,
       fitMode,
-      showFilmstrip,
-      ...nextPreferences,
-    });
-  }
-
-  function updateReaderMode(nextMode: ImageReaderMode) {
-    setInitialListIndex(activeIndexRef.current);
-    setReaderMode(nextMode);
-    persistImageViewerPreferences({ readerMode: nextMode });
-    requestAnimationFrame(() => jumpToImageIndex(activeIndex));
-  }
-
-  function updateFitMode(nextMode: ImageFitMode) {
-    setFitMode(nextMode);
-    persistImageViewerPreferences({ fitMode: nextMode });
-  }
-
-  function updateFilmstripVisibility(nextVisible: boolean) {
-    setShowFilmstrip(nextVisible);
-    persistImageViewerPreferences({ showFilmstrip: nextVisible });
-  }
-
-  function calculateScrubIndex(locationX: number) {
-    if (images.length <= 1 || viewerProgressWidth <= 0) {
-      return 0;
-    }
-    return clamp(Math.round((locationX / viewerProgressWidth) * (images.length - 1)), 0, images.length - 1);
-  }
-
-  const viewerProgressPanResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponder: () => true,
-        onPanResponderGrant: (event) => {
-          setScrubIndex(calculateScrubIndex(event.nativeEvent.locationX));
-        },
-        onPanResponderMove: (event) => {
-          setScrubIndex(calculateScrubIndex(event.nativeEvent.locationX));
-        },
-        onPanResponderRelease: (event) => {
-          const finalIndex = calculateScrubIndex(event.nativeEvent.locationX);
-          setScrubIndex(null);
-          jumpToImageIndex(finalIndex);
-        },
-        onPanResponderTerminate: () => setScrubIndex(null),
-      }),
-    [images.length, viewerProgressWidth, jumpToImageIndex]
+      handleDoubleTapFavorite,
+      handleImageLongPress,
+      handlePinchStateChange,
+      handleSingleTap,
+      handleZoomStateChange,
+      isPinchingShared,
+      isZoomedShared,
+      itemsById,
+      pageHeight,
+      pageSize,
+    ],
   );
+
+  const viewerViewabilityConfig = useRef({ itemVisiblePercentThreshold: 55 }).current;
+  const handleViewerViewableItemsChanged = useRef(
+    ({ viewableItems }: { viewableItems: ViewToken[] }) => {
+      if (
+        !hasInitializedIndexRef.current ||
+        isResizingRef.current ||
+        Date.now() < suppressViewableUntilRef.current
+      ) {
+        return;
+      }
+      const nextIndex = viewableItems.find(
+        (item) => item.isViewable && typeof item.index === 'number',
+      )?.index;
+      if (typeof nextIndex === 'number') {
+        setActiveIndex(nextIndex);
+      }
+    },
+  ).current;
+
+  const handleMomentumScrollEnd = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (isResizingRef.current || Date.now() < suppressViewableUntilRef.current) {
+        return;
+      }
+      const nextIndex = Math.round(event.nativeEvent.contentOffset.x / pageSize);
+      if (nextIndex >= 0 && nextIndex < orderedIdsLengthRef.current) {
+        const indexDelta = nextIndex - activeIndexRef.current;
+        lastScrollSampleRef.current = {
+          direction: indexDelta < 0 ? -1 : 1,
+          velocity: Math.abs(event.nativeEvent.velocity?.x ?? indexDelta),
+        };
+        setOverrideScrollIndex(null);
+        setActiveIndex(nextIndex);
+      }
+    },
+    [pageSize],
+  );
+
+  const handleVerticalScrollToIndexFailed = useCallback(
+    ({ index, averageItemLength }: { index: number; averageItemLength: number }) => {
+      const count = orderedIdsLengthRef.current;
+      if (count === 0) return;
+      const clamped = Math.max(0, Math.min(index, count - 1));
+      const estimatedLength = averageItemLength > 0 ? averageItemLength : pageHeight;
+      verticalListRef.current?.scrollToOffset({
+        offset: Math.max(0, estimatedLength * clamped),
+        animated: false,
+      });
+      if (verticalRetryCountRef.current < 2) {
+        verticalRetryCountRef.current += 1;
+        if (verticalRetryTimerRef.current) {
+          clearTimeout(verticalRetryTimerRef.current);
+        }
+        verticalRetryTimerRef.current = setTimeout(() => {
+          verticalRetryTimerRef.current = null;
+          if (!isMountedRef.current) return;
+          try {
+            verticalListRef.current?.scrollToIndex({
+              animated: false,
+              index: clamped,
+              viewPosition: 0,
+            });
+          } catch {
+            // Offset fallback already applied above
+          }
+        }, 50);
+      }
+    },
+    [pageHeight],
+  );
+
+  const handleReverseOrder = useCallback(() => {
+    if (orderedIdsLengthRef.current <= 1) return;
+    suppressViewableUntilRef.current = Date.now() + 300;
+    const nextIndex = reverseOrder(activeIndexRef.current);
+    setActiveIndex(nextIndex);
+    setOverrideScrollIndex(nextIndex);
+    void Haptics.selectionAsync().catch(() => {});
+    showToast('已逆序当前浏览序列');
+    requestAnimationFrame(() => {
+      if (isVerticalContinuous) {
+        verticalRetryCountRef.current = 0;
+        try {
+          verticalListRef.current?.scrollToIndex({ animated: false, index: nextIndex, viewPosition: 0 });
+        } catch {
+          verticalListRef.current?.scrollToOffset({
+            animated: false,
+            offset: Math.max(0, nextIndex * pageHeight),
+          });
+        }
+      } else {
+        listRef.current?.scrollToOffset({ animated: false, offset: nextIndex * pageSize });
+      }
+    });
+  }, [isVerticalContinuous, pageHeight, pageSize, reverseOrder, showToast]);
+
+  const handleSaveToAlbum = useCallback(
+    async (image: ImageListItem) => {
+      if (isSavingRef.current) return;
+      isSavingRef.current = true;
+      setIsSavingToAlbum(true);
+      try {
+        await saveImageToSystemAlbum(image.originalFileUri);
+        if (isMountedRef.current) {
+          showToast('已保存到相册');
+        }
+      } catch (error) {
+        if (isMountedRef.current) {
+          const message = error instanceof Error ? error.message : '未知错误';
+          showToast(`保存相册失败：${message}`);
+        }
+      } finally {
+        isSavingRef.current = false;
+        if (isMountedRef.current) {
+          setIsSavingToAlbum(false);
+        }
+      }
+    },
+    [showToast],
+  );
+
+  const confirmDeleteImage = useCallback(async () => {
+    const target = pendingDeleteImage;
+    if (!target || isDeletingRef.current) {
+      return;
+    }
+    const deletedIndex = orderedIdsRef.current.indexOf(target.id);
+    isDeletingRef.current = true;
+    setIsDeletingImage(true);
+    try {
+      const deletedCount = await runWithDatabaseSpace(context.space, (db) =>
+        imageRepository.softDeleteMany(db, [target.id]),
+      );
+      if (deletedCount === 0) {
+        throw new Error('没有可删除的图片。');
+      }
+      hasDeletedInSessionRef.current = true;
+      if (isMountedRef.current) {
+        setPendingDeleteImage(null);
+      }
+      emitAssetDeleted(context.space, target.id);
+      showUndoSnackbar({
+        message: '已移入回收站',
+        onUndo: () => {
+          void (async () => {
+            await runWithDatabaseSpace(context.space, (db) =>
+              imageRepository.restoreMany(db, [target.id]),
+            );
+            if (isMountedRef.current) {
+              const restoredIdx = restoreDeletedItem(
+                target,
+                deletedIndex >= 0 ? deletedIndex : activeIndexRef.current,
+              );
+              hasDeletedInSessionRef.current = true;
+              requestAnimationFrame(() => {
+                if (isMountedRef.current) {
+                  jumpToImageIndex(restoredIdx, false);
+                }
+              });
+            } else {
+              onRefreshed();
+            }
+            showToast('已恢复');
+          })().catch((undoError) => {
+            const msg = undoError instanceof Error ? undoError.message : '未知错误';
+            showToast(`恢复失败：${msg}`);
+          });
+        },
+      });
+    } catch (error) {
+      if (isMountedRef.current) {
+        setPendingDeleteImage(null);
+        const message = error instanceof Error ? error.message : '未知错误';
+        showToast(`删除失败：${message}`);
+      }
+    } finally {
+      isDeletingRef.current = false;
+      if (isMountedRef.current) {
+        setIsDeletingImage(false);
+      }
+    }
+  }, [
+    context.space,
+    jumpToImageIndex,
+    onRefreshed,
+    pendingDeleteImage,
+    restoreDeletedItem,
+    showToast,
+    showUndoSnackbar,
+  ]);
+
+  const persistPreferences = useCallback(
+    (next: Partial<{
+      readerMode: ImageReaderMode;
+      fitMode: ImageFitMode;
+      showFilmstrip: boolean;
+      tapEdgeToPage: boolean;
+    }>) => {
+      void saveImageViewerPreferences(next);
+    },
+    [],
+  );
+
+  const updateReaderMode = useCallback(
+    (nextMode: ImageReaderMode) => {
+      if (nextMode === readerMode) return;
+      const anchor = activeIndexRef.current;
+      suppressViewableUntilRef.current = Date.now() + 320;
+      setOverrideScrollIndex(anchor);
+      setReaderMode(nextMode);
+      setIsZoomed(false);
+      setIsPinching(false);
+      persistPreferences({ readerMode: nextMode });
+      requestAnimationFrame(() => {
+        if (nextMode === 'vertical-continuous') {
+          verticalRetryCountRef.current = 0;
+          try {
+            verticalListRef.current?.scrollToIndex({ animated: false, index: anchor, viewPosition: 0 });
+          } catch {
+            verticalListRef.current?.scrollToOffset({
+              animated: false,
+              offset: Math.max(0, anchor * pageHeight),
+            });
+          }
+        } else {
+          listRef.current?.scrollToOffset({ animated: false, offset: anchor * pageSize });
+        }
+      });
+    },
+    [pageHeight, pageSize, persistPreferences, readerMode],
+  );
+
+  const updateFitMode = useCallback(
+    (nextFitMode: ImageFitMode) => {
+      setFitMode(nextFitMode);
+      persistPreferences({ fitMode: nextFitMode });
+    },
+    [persistPreferences],
+  );
+
+  const toggleFilmstrip = useCallback(
+    (next: boolean) => {
+      setShowFilmstrip(next);
+      persistPreferences({ showFilmstrip: next });
+    },
+    [persistPreferences],
+  );
+
+  const toggleTapEdgeToPage = useCallback(
+    (next: boolean) => {
+      setTapEdgeToPage(next);
+      persistPreferences({ tapEdgeToPage: next });
+    },
+    [persistPreferences],
+  );
+
+  // Dismiss Gesture callbacks
+  const canFlyBackToHero =
+    Boolean(heroScopeKey) &&
+    sessionMode !== 'similar' &&
+    effectiveLandscape === entryOrientationIsLandscapeRef.current;
+
+  const handleDismissDragStart = useCallback(() => {
+    setControlsVisible(false);
+    setReaderSettingsVisible(false);
+    setCurationSheetVisible(false);
+    setShowImmersiveHint(false);
+    if (!canFlyBackToHero || activeImageIdRef.current == null) {
+      return;
+    }
+    const targetId = activeImageIdRef.current;
+    setGalleryHeroHiddenAsset(heroScopeKey, targetId, context.space);
+    void refreshGalleryHeroReturnTargetFast(heroScopeKey, targetId, context.space).then((fresh) => {
+      if (fresh && activeImageIdRef.current === targetId) {
+        cachedReturnRect.value = fresh;
+      }
+    });
+  }, [cachedReturnRect, canFlyBackToHero, context.space, heroScopeKey]);
+
+  const handleDismissCancelled = useCallback(() => {
+    clearGalleryHeroHiddenAsset(heroScopeKey, context.space);
+  }, [context.space, heroScopeKey]);
+
+  const handleDismissComplete = useCallback(() => {
+    isDismissingRef.current = true;
+    finishBackImmediate();
+  }, [finishBackImmediate]);
+
+  const handleOpenCurationSheet = useCallback(() => {
+    setControlsVisible(false);
+    setReaderSettingsVisible(false);
+    setShowImmersiveHint(false);
+    setCurationSheetVisible(true);
+  }, []);
+
+  const handleCloseCurationSheet = useCallback(() => {
+    setCurationSheetVisible(false);
+  }, []);
+
+  const handleToggleSettings = useCallback(() => {
+    setCurationSheetVisible(false);
+    setReaderSettingsVisible((v) => !v);
+  }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    setReaderSettingsVisible(false);
+  }, []);
+
+  const handleChangeOrientationFromSettings = useCallback(
+    (nextLandscape: boolean) => {
+      void setViewerOrientation(nextLandscape);
+    },
+    [setViewerOrientation],
+  );
+
+  const handleOpenSimilarSession = useCallback(
+    (targetId: number, similarIds: number[], label?: string) => {
+      if (onOpenSimilarSession) {
+        onOpenSimilarSession(targetId, similarIds, label);
+      } else {
+        handleOpenDetailSafe(targetId);
+      }
+    },
+    [handleOpenDetailSafe, onOpenSimilarSession],
+  );
+
+  const handleFilmstripVisibleRangeChange = useCallback(
+    (startIndex: number, endIndex: number) => {
+      ensureRangeLoaded(startIndex, endIndex);
+    },
+    [ensureRangeLoaded],
+  );
+
+  const handleEntryHeroComplete = useCallback(() => {
+    setEntryHeroComplete(true);
+  }, []);
+
+  const horizontalExtraData = useMemo(
+    () => ({ itemsById, clampedActiveIndex, fitMode, tapEdgeToPage }),
+    [clampedActiveIndex, fitMode, itemsById, tapEdgeToPage],
+  );
+
+  const verticalExtraData = useMemo(
+    () => ({ itemsById, clampedActiveIndex, fitMode }),
+    [clampedActiveIndex, fitMode, itemsById],
+  );
+
+  const getHorizontalItemLayout = useCallback(
+    (_: unknown, index: number) => ({
+      index,
+      length: pageSize,
+      offset: pageSize * index,
+    }),
+    [pageSize],
+  );
+
+  const keyExtractor = useCallback((id: number) => String(id), []);
+
+  const effectiveScrollIndex = overrideScrollIndex ?? initialIndex;
+  const safeInitialScrollIndex =
+    orderedIds.length > 0
+      ? Math.max(0, Math.min(effectiveScrollIndex, orderedIds.length - 1))
+      : 0;
 
   return (
     <View style={styles.shell}>
-      <ExpoStatusBar backgroundColor="#05070A" style="light" translucent />
-      <Animated.View style={[styles.topBar, { paddingTop: insets.top + spacing[3], opacity: controlsOpacity }]}>
-        <Pressable
-          accessibilityLabel="返回"
-          hitSlop={10}
-          onPress={onBack}
-          style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-        >
-          <Ionicons color={colors.text.inverse} name="chevron-back" size={22} />
-        </Pressable>
-        <View style={styles.topActions}>
-          <Pressable
-            accessibilityLabel="阅读设置"
-            hitSlop={10}
-            onPress={() => setReaderSettingsVisible((visible) => !visible)}
-            style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-          >
-            <Ionicons color={colors.text.inverse} name="options-outline" size={20} />
-          </Pressable>
-          <Pressable
-            accessibilityLabel="一键逆序"
-            hitSlop={10}
-            onPress={handleReverseOrder}
-            style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-          >
-            <Ionicons color={colors.text.inverse} name="swap-horizontal-outline" size={20} />
-          </Pressable>
-        </View>
-      </Animated.View>
-
-      {readerSettingsVisible ? (
-        <Animated.View style={[styles.readerSettingsPanel, { top: insets.top + 74, opacity: controlsOpacity }]}>
-          <Text style={styles.readerSettingsTitle}>阅读设置</Text>
-          <Text style={styles.readerSettingsLabel}>阅读模式</Text>
-          <View style={styles.segmentRow}>
-            {([
-              ['horizontal-ltr', '横向'],
-              ['horizontal-rtl', 'RTL'],
-              ['vertical-continuous', '纵向连续'],
-            ] as const).map(([mode, label]) => (
-              <Pressable
-                key={mode}
-                onPress={() => updateReaderMode(mode)}
-                style={[styles.segmentPill, readerMode === mode && styles.segmentPillActive]}
-              >
-                <Text style={[styles.segmentText, readerMode === mode && styles.segmentTextActive]}>{label}</Text>
-              </Pressable>
-            ))}
-          </View>
-          <Text style={styles.readerSettingsLabel}>适配模式</Text>
-          <View style={styles.segmentRow}>
-            {([
-              ['contain', '完整'],
-              ['width', '填宽'],
-              ['original', '原始'],
-            ] as const).map(([mode, label]) => (
-              <Pressable
-                key={mode}
-                onPress={() => updateFitMode(mode)}
-                style={[styles.segmentPill, fitMode === mode && styles.segmentPillActive]}
-              >
-                <Text style={[styles.segmentText, fitMode === mode && styles.segmentTextActive]}>{label}</Text>
-              </Pressable>
-            ))}
-          </View>
-          <Pressable
-            onPress={() => updateFilmstripVisibility(!showFilmstrip)}
-            style={({ pressed }) => [styles.readerSwitchRow, pressed && styles.pressed]}
-          >
-            <Text style={styles.readerSwitchText}>底部缩略图胶片条</Text>
-            <Animated.View
-              accessibilityLabel={showFilmstrip ? '关闭底部缩略图胶片条' : '打开底部缩略图胶片条'}
-              accessibilityRole="switch"
-              accessibilityState={{ checked: showFilmstrip }}
-              style={[styles.readerSwitchTrack, { backgroundColor: filmstripSwitchTrackColor }]}
-            >
-              <Animated.View style={[styles.readerSwitchKnob, { transform: [{ translateX: filmstripSwitchKnobTranslateX }] }]} />
-            </Animated.View>
-          </Pressable>
-        </Animated.View>
+      {isFocused ? (
+        <ExpoStatusBar
+          animated
+          hidden={effectiveLandscape || !controlsVisible}
+          style="light"
+          translucent
+        />
       ) : null}
 
-      {errorMessage ? (
-        <View style={styles.stateWrap}>
-          <Text style={styles.errorText}>{errorMessage}</Text>
-        </View>
-      ) : isLoading ? (
-        <View style={styles.stateWrap}>
-          <Text style={styles.stateText}>正在读取原图...</Text>
-        </View>
-      ) : images.length === 0 ? (
-        <View style={styles.stateWrap}>
-          <Text style={styles.stateText}>没有可浏览的图片。</Text>
-        </View>
-      ) : isVerticalContinuous ? (
-        <FlatList
-          data={images}
-          getItemLayout={(_, index) => ({
-            index,
-            length: pageHeight,
-            offset: pageHeight * index,
-          })}
-          initialScrollIndex={initialListIndex}
-          initialNumToRender={5}
-          key="vertical-continuous"
-          keyExtractor={(item) => String(item.id)}
-          onMomentumScrollEnd={handleVerticalMomentumScrollEnd}
-          onViewableItemsChanged={handleViewerViewableItemsChanged}
-          onScrollToIndexFailed={({ index }) => {
-            if (images.length === 0) {
-              return;
-            }
+      {/* Layer 1: GPU-safe Museum Darkroom Ambient Backdrop (fades to reveal live waterfall during drag) */}
+      <ViewerAmbientBackdrop
+        dismissProgress={dismissProgress}
+        fallbackDominantHex={
+          activeImageId === imageId && !hasSwitchedAssetRef.current
+            ? (heroOriginRect?.dominantHex ?? null)
+            : null
+        }
+        image={activeImage}
+      />
 
-            requestAnimationFrame(() => {
-              verticalListRef.current?.scrollToIndex({
-                animated: false,
-                index: Math.min(index, images.length - 1),
-              });
-            });
-          }}
-          ref={verticalListRef}
-          renderItem={renderVerticalItem}
-          scrollEnabled={isPagingEnabled}
-          showsVerticalScrollIndicator={false}
-          viewabilityConfig={viewerViewabilityConfig}
-          windowSize={7}
+      {/* Layer 2: Entry Hero Overlay (smoothly scales from gallery card on open) */}
+      {hasEntryHero && heroOriginRect ? (
+        <SharedAssetHeroOverlay
+          imageHeight={activeImage?.height ?? heroOriginRect.assetHeight}
+          imageWidth={activeImage?.width ?? heroOriginRect.assetWidth}
+          onAnimationComplete={handleEntryHeroComplete}
+          originRect={heroOriginRect}
+          space={context.space}
+          targetHeight={pageHeight}
+          targetWidth={pageSize}
+          uri={activeImage?.thumbnailFileUri?.trim() || heroOriginRect.thumbnailUri}
         />
-      ) : (
-        <FlatList
-          data={images}
-          getItemLayout={(_, index) => ({
-            index,
-            length: pageSize,
-            offset: pageSize * index,
-          })}
-          horizontal
-          initialScrollIndex={initialListIndex}
-          initialNumToRender={5}
-          inverted={readerMode === 'horizontal-rtl'}
-          key={readerMode}
-          keyExtractor={(item) => String(item.id)}
-          onMomentumScrollEnd={handleMomentumScrollEnd}
-          onViewableItemsChanged={handleViewerViewableItemsChanged}
-          onScrollToIndexFailed={({ index }) => {
-            if (images.length === 0) {
-              return;
-            }
+      ) : null}
 
-            requestAnimationFrame(() => {
-              listRef.current?.scrollToIndex({
-                animated: false,
-                index: Math.min(index, images.length - 1),
-              });
-            });
-          }}
-          pagingEnabled
-          ref={listRef}
-          renderItem={renderItem}
-          scrollEnabled={isPagingEnabled}
-          showsHorizontalScrollIndicator={false}
-          viewabilityConfig={viewerViewabilityConfig}
-          windowSize={5}
-        />
-      )}
-
-      {activeImage ? (
-        <Animated.View style={[styles.bottomContainer, { paddingBottom: Math.max(insets.bottom, spacing[2]), opacity: controlsOpacity }]}>
-          {showFilmstrip ? (
-            <View style={styles.filmstripDock}>
-              <Filmstrip
-                activeIndex={activeIndex}
-                images={images}
-                onSelect={jumpToImageIndex}
-                space={context.space}
-              />
-            </View>
-          ) : null}
-          <View style={styles.bottomBarRow}>
-            <Text style={styles.viewerProgressText}>{counterLabel}</Text>
-            <View
-              {...viewerProgressPanResponder.panHandlers}
-              onLayout={(event) => setViewerProgressWidth(Math.max(1, event.nativeEvent.layout.width))}
-              style={styles.viewerProgressHitArea}
-            >
-              <View style={styles.viewerProgressTrack}>
-                <View style={[styles.viewerProgressFill, { width: `${viewerProgress * 100}%` }]} />
+      {/* Layer 3: Bidirectional 2D Dismiss & Swipe-up Curation Stage */}
+      <ViewerDismissGestureLayer
+        activeBaseHeight={activeBaseHeight}
+        activeBaseWidth={activeBaseWidth}
+        atBottomBoundary={atBottomBoundary}
+        atTopBoundary={atTopBoundary}
+        cachedReturnRect={cachedReturnRect}
+        canFlyBackToHero={canFlyBackToHero}
+        dismissProgress={dismissProgress}
+        effectiveLandscape={effectiveLandscape}
+        height={pageHeight}
+        isPinchingShared={isPinchingShared}
+        isSettingsOpen={readerSettingsVisible}
+        isSheetOpen={curationSheetVisible}
+        isVerticalContinuous={isVerticalContinuous}
+        isZoomedShared={isZoomedShared}
+        onCloseSheet={handleCloseCurationSheet}
+        onDismissCancelled={handleDismissCancelled}
+        onDismissComplete={handleDismissComplete}
+        onDismissDragStart={handleDismissDragStart}
+        onOpenSheet={handleOpenCurationSheet}
+        ref={dismissLayerRef}
+        stageScale={stageScaleShared}
+        width={pageSize}
+      >
+        <View
+          onLayout={handlePagerContainerLayout}
+          style={[styles.pagerContainer, !entryHeroComplete && styles.stageHiddenDuringHero]}
+        >
+          {errorMessage ? (
+            <View style={styles.stateWrap}>
+              <Ionicons color="rgba(255,255,255,0.74)" name="alert-circle-outline" size={34} />
+              <Text style={styles.stateTitle}>无法读取图片</Text>
+              <Text style={styles.errorText}>{errorMessage}</Text>
+              <View style={styles.stateActions}>
+                <Pressable
+                  accessibilityLabel="重新加载"
+                  accessibilityRole="button"
+                  onPress={reload}
+                  style={({ pressed }) => [styles.statePrimaryBtn, pressed && styles.pressed]}
+                >
+                  <Text style={styles.statePrimaryBtnText}>重新加载</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityLabel="返回画廊"
+                  accessibilityRole="button"
+                  onPress={finishBackImmediate}
+                  style={({ pressed }) => [styles.stateSecondaryBtn, pressed && styles.pressed]}
+                >
+                  <Text style={styles.stateSecondaryBtnText}>返回画廊</Text>
+                </Pressable>
               </View>
             </View>
-            <View style={styles.bottomToolbar}>
-              <Pressable accessibilityLabel={activeImage.isFavorite ? '取消收藏' : '收藏'} onPress={() => void toggleFavorite()} style={styles.toolbarIcon}>
-                <Ionicons
-                  color={activeImage.isFavorite ? colors.semantic.favorite : colors.text.inverse}
-                  name={activeImage.isFavorite ? 'star' : 'star-outline'}
-                  size={20}
-                />
-              </Pressable>
-              <Pressable accessibilityLabel="详细信息" onPress={() => onOpenDetail(activeImage.id)} style={styles.toolbarIcon}>
-                <Ionicons name="information-circle-outline" size={24} color={colors.text.inverse} />
+          ) : !hasCompletedInitialLoad ? (
+            <View style={styles.stateWrap}>
+              {showDelayedLoading ? (
+                <ActivityIndicator color={colors.text.inverse} size="small" />
+              ) : null}
+            </View>
+          ) : orderedIds.length === 0 ? (
+            <View style={styles.stateWrap}>
+              <Ionicons color="rgba(255,255,255,0.68)" name="images-outline" size={34} />
+              <Text style={styles.stateTitle}>没有可浏览的图片</Text>
+              <Text style={styles.emptyDesc}>当前筛选范围暂无可显示的图片，可返回画廊查看其他素材</Text>
+              <Pressable
+                accessibilityLabel="返回画廊"
+                accessibilityRole="button"
+                onPress={finishBackImmediate}
+                style={({ pressed }) => [styles.statePrimaryBtn, pressed && styles.pressed]}
+              >
+                <Text style={styles.statePrimaryBtnText}>返回画廊</Text>
               </Pressable>
             </View>
-          </View>
-        </Animated.View>
-      ) : null}
+          ) : isVerticalContinuous ? (
+            <FlatList
+              data={orderedIds}
+              extraData={verticalExtraData}
+              initialNumToRender={5}
+              initialScrollIndex={safeInitialScrollIndex}
+              key="vertical-continuous"
+              keyExtractor={keyExtractor}
+              maxToRenderPerBatch={4}
+              onScrollToIndexFailed={handleVerticalScrollToIndexFailed}
+              onViewableItemsChanged={handleViewerViewableItemsChanged}
+              ref={verticalListRef}
+              removeClippedSubviews={false}
+              renderItem={renderVerticalItem}
+              showsVerticalScrollIndicator={false}
+              viewabilityConfig={viewerViewabilityConfig}
+              windowSize={5}
+            />
+          ) : (
+            <FlatList
+              data={orderedIds}
+              extraData={horizontalExtraData}
+              getItemLayout={getHorizontalItemLayout}
+              horizontal
+              initialNumToRender={3}
+              initialScrollIndex={safeInitialScrollIndex}
+              inverted={readerMode === 'horizontal-rtl'}
+              key={readerMode}
+              keyExtractor={keyExtractor}
+              maxToRenderPerBatch={3}
+              onMomentumScrollEnd={handleMomentumScrollEnd}
+              onViewableItemsChanged={handleViewerViewableItemsChanged}
+              pagingEnabled
+              ref={listRef}
+              removeClippedSubviews={false}
+              renderItem={renderHorizontalItem}
+              renderScrollComponent={renderHorizontalScrollComponent}
+              scrollEnabled={!isZoomed && !isPinching}
+              showsHorizontalScrollIndicator={false}
+              viewabilityConfig={viewerViewabilityConfig}
+              windowSize={3}
+            />
+          )}
+        </View>
+      </ViewerDismissGestureLayer>
+
+      {/* Layer 4: Full-Immersion HUD Overlay */}
+      <ViewerHudOverlay
+        activeImage={activeImage}
+        activeIndex={clampedActiveIndex}
+        controlsOpacity={controlsOpacity}
+        controlsVisible={controlsVisible}
+        curationSheetVisible={curationSheetVisible}
+        effectiveLandscape={effectiveLandscape}
+        fitMode={fitMode}
+        isRtl={readerMode === 'horizontal-rtl'}
+        isVerticalContinuous={isVerticalContinuous}
+        itemsById={itemsById}
+        onBack={handleRequestDismiss}
+        onFilmstripVisibleRangeChange={handleFilmstripVisibleRangeChange}
+        onJumpToIndex={jumpToImageIndex}
+        onSendToAi={handleSendToAiSafe}
+        onToggleFavorite={handleHudToggleFavorite}
+        onToggleOrientation={toggleOrientation}
+        onToggleSettings={handleToggleSettings}
+        orderedIds={orderedIds}
+        readerSettingsVisible={readerSettingsVisible}
+        sessionLabel={sessionLabel}
+        sessionMode={sessionMode}
+        showFilmstrip={showFilmstrip}
+        showImmersiveHint={showImmersiveHint}
+        space={context.space}
+        tapEdgeToPage={tapEdgeToPage}
+      />
+
+      {/* Layer 5: Swipe-Up Deep Curation Sheet (5-color palette + space-isolated similar strip) */}
+      <ViewerCurationSheet
+        effectiveLandscape={effectiveLandscape}
+        image={activeImage}
+        isRouteFocused={isFocused}
+        isSavingToAlbum={isSavingToAlbum}
+        onClose={handleCloseCurationSheet}
+        onExploreColorInGallery={handleExploreColorSafe}
+        onExploreRecipeInGallery={handleExploreRecipeSafe}
+        onExploreSimilarInGallery={handleExploreSimilarSafe}
+        onOpenDetail={handleOpenDetailSafe}
+        onOpenGroup={handleOpenGroupSafe}
+        onOpenIp={handleOpenIpSafe}
+        onOpenSimilarSession={handleOpenSimilarSession}
+        onOpenTag={handleOpenTagSafe}
+        onSaveToAlbum={handleSaveToAlbum}
+        onSendToAi={handleSendToAiSafe}
+        onToast={showToast}
+        space={context.space}
+        visible={curationSheetVisible}
+      />
+
+      {/* Layer 6: Bottom Obsidian Settings Drawer */}
+      <ViewerSettingsSheet
+        canReverseOrder={orderedIds.length > 1}
+        effectiveLandscape={effectiveLandscape}
+        fitMode={fitMode}
+        onChangeFitMode={updateFitMode}
+        onChangeOrientation={handleChangeOrientationFromSettings}
+        onChangeReaderMode={updateReaderMode}
+        onClose={handleCloseSettings}
+        onReverseOrder={handleReverseOrder}
+        onToggleFilmstrip={toggleFilmstrip}
+        onToggleTapEdgeToPage={toggleTapEdgeToPage}
+        readerMode={readerMode}
+        showFilmstrip={showFilmstrip}
+        tapEdgeToPage={tapEdgeToPage}
+        visible={readerSettingsVisible}
+      />
+
+      {/* Layer 7: Long-Press Action Sheet */}
       <AppActionSheet
-        items={actionImage ? [
-          { key: 'detail', label: '查看详情', icon: 'information-circle-outline', onPress: () => onOpenDetail(actionImage.id) },
-          { key: 'save', label: isSavingToAlbum ? '保存中' : '保存到相册', icon: 'download-outline', disabled: isSavingToAlbum, onPress: () => void handleSaveToAlbum(actionImage) },
-        ] : []}
+        space={context.space}
+        items={
+          actionImage
+            ? [
+                {
+                  key: 'curation',
+                  label: '色板与找同频',
+                  icon: 'color-palette-outline',
+                  meta: '提取 5 色主色并探索相似作品',
+                  onPress: () => {
+                    if (!isMountedRef.current) return;
+                    handleOpenCurationSheet();
+                  },
+                },
+                {
+                  key: 'save-album',
+                  label: isSavingToAlbum ? '保存中…' : '保存到系统相册',
+                  icon: 'download-outline',
+                  meta: '将当前原图写入系统相册',
+                  disabled: isSavingToAlbum,
+                  onPress: () => {
+                    if (!isMountedRef.current) return;
+                    const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+                    void handleSaveToAlbum(target);
+                  },
+                },
+                {
+                  key: 'favorite',
+                  label: actionImage.isFavorite ? '取消收藏' : '加入收藏',
+                  icon: actionImage.isFavorite ? 'star' : 'star-outline',
+                  onPress: () => {
+                    if (!isMountedRef.current) return;
+                    const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+                    void toggleFavoriteForImage(target, true);
+                  },
+                },
+                ...(handleSendToAiSafe
+                  ? [
+                      {
+                        key: 'send-ai',
+                        label: '发送给 AI',
+                        icon: 'chatbubble-ellipses-outline' as const,
+                        meta: '作为附件带入 AI 对话',
+                        onPress: () => {
+                          if (!isMountedRef.current) return;
+                          const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+                          handleSendToAiSafe(target);
+                        },
+                      },
+                    ]
+                  : []),
+                {
+                  key: 'detail',
+                  label: '查看详情',
+                  icon: 'information-circle-outline',
+                  meta: '查看尺寸、大小、分组、标签和备注',
+                  onPress: () => {
+                    if (!isMountedRef.current) return;
+                    handleOpenDetailSafe(actionImage.id);
+                  },
+                },
+                ...(!isViewingDeletedOnly
+                  ? [
+                      {
+                        key: 'delete',
+                        label: '删除到回收站',
+                        icon: 'trash-outline' as const,
+                        meta: '移入回收站，可在回收站恢复',
+                        danger: true,
+                        disabled: isDeletingImage,
+                        onPress: () => {
+                          if (!isMountedRef.current) return;
+                          const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+                          setPendingDeleteImage(target);
+                        },
+                      },
+                    ]
+                  : []),
+              ]
+            : []
+        }
+        message={actionImage?.originalFilename}
         onClose={() => setActionImage(null)}
-        title={actionImage?.originalFilename ?? '图片操作'}
+        title="图片操作"
         visible={Boolean(actionImage)}
+      />
+
+      <AppDialog
+        danger
+        dismissible={!isDeletingImage}
+        message="删除后会进入回收站状态，原图和缩略图文件仍会保留在本地。"
+        onClose={() => setPendingDeleteImage(null)}
+        onPrimary={() => {
+          void confirmDeleteImage();
+        }}
+        primaryDisabled={isDeletingImage}
+        primaryLabel={isDeletingImage ? '删除中…' : '确认删除'}
+        space={context.space}
+        title="确认删除到回收站"
+        visible={Boolean(pendingDeleteImage)}
       />
     </View>
   );
 }
 
-function Filmstrip({
-  activeIndex,
-  images,
-  onSelect,
-  space,
-}: {
-  activeIndex: number;
-  images: ImageListItem[];
-  onSelect: (index: number) => void;
-  space: ImageViewerContext['space'];
-}) {
-  const filmstripRef = useRef<FlatList<ImageListItem>>(null);
-
-  useEffect(() => {
-    if (images.length === 0 || activeIndex < 0 || activeIndex >= images.length) {
-      return;
-    }
-
-    filmstripRef.current?.scrollToIndex({
-      animated: true,
-      index: activeIndex,
-      viewPosition: 0.5,
-    });
-  }, [activeIndex, images.length]);
-
-  return (
-    <FlatList
-      contentContainerStyle={styles.filmstripContent}
-      data={images}
-      getItemLayout={(_, index) => ({
-        index,
-        length: FILMSTRIP_ITEM_WIDTH + FILMSTRIP_ITEM_GAP,
-        offset: (FILMSTRIP_ITEM_WIDTH + FILMSTRIP_ITEM_GAP) * index,
-      })}
-      horizontal
-      keyExtractor={(item) => `filmstrip-${item.id}`}
-      onScrollToIndexFailed={({ index }) => {
-        requestAnimationFrame(() => {
-          filmstripRef.current?.scrollToIndex({
-            animated: true,
-            index: Math.min(index, images.length - 1),
-            viewPosition: 0.5,
-          });
-        });
-      }}
-      ref={filmstripRef}
-      renderItem={({ item, index }) => (
-        <Pressable
-          accessibilityLabel={`跳到第 ${index + 1} 张`}
-          onPress={() => onSelect(index)}
-          style={[styles.filmstripItem, index === activeIndex && styles.filmstripItemActive]}
-        >
-          <SecureImage contentFit="cover" space={space} style={styles.filmstripImage} uri={item.thumbnailFileUri ?? item.originalFileUri} />
-        </Pressable>
-      )}
-      showsHorizontalScrollIndicator={false}
-    />
-  );
-}
-
-const ZoomableImage = memo(function ZoomableImage({
-  fitMode,
-  height,
-  image,
-  onLongPress,
-  onPanAttemptBlockedByZoom,
-  onSingleTap,
-  onZoomStateChange,
-  space,
-  width,
-}: {
-  fitMode: ImageFitMode;
-  height: number;
-  image: ImageListItem;
-  onLongPress: (image: ImageListItem) => void;
-  onPanAttemptBlockedByZoom: () => void;
-  onSingleTap: (locationX: number) => void;
-  onZoomStateChange: (zoomed: boolean) => void;
-  space: ImageViewerContext['space'];
-  width: number;
-}) {
-  const [scale, setScale] = useState(1);
-  const [translate, setTranslate] = useState({ x: 0, y: 0 });
-  const animatedScale = useRef(new Animated.Value(1)).current;
-  const lastTapAtRef = useRef(0);
-  const lastTouchPointRef = useRef<{ x: number; y: number } | null>(null);
-  const tapStartLocationRef = useRef<{ x: number; y: number } | null>(null);
-  const didHandleDoubleTapRef = useRef(false);
-  const pinchStartRef = useRef<{ distance: number; scale: number } | null>(null);
-
-  useEffect(() => {
-    setScale(1);
-    animatedScale.setValue(1);
-    setTranslate({ x: 0, y: 0 });
-    onZoomStateChange(false);
-  }, [image.id, onZoomStateChange]);
-
-  function updateScale(nextScale: number) {
-    const clampedScale = clamp(nextScale, MIN_ZOOM_SCALE, MAX_ZOOM_SCALE);
-    setScale(clampedScale);
-    animatedScale.setValue(clampedScale);
-    if (clampedScale <= 1.01) {
-      setTranslate({ x: 0, y: 0 });
-      onZoomStateChange(false);
-      return;
-    }
-    onZoomStateChange(true);
-  }
-
-  function animateScaleTo(nextScale: number) {
-    const clampedScale = clamp(nextScale, MIN_ZOOM_SCALE, MAX_ZOOM_SCALE);
-    Animated.timing(animatedScale, {
-      toValue: clampedScale,
-      duration: 180,
-      useNativeDriver: true,
-    }).start(() => updateScale(clampedScale));
-  }
-
-  function handleTouchStart(event: GestureResponderEvent) {
-    const touches = event.nativeEvent.touches;
-    if (touches.length >= 2) {
-      pinchStartRef.current = {
-        distance: getTouchDistance(touches[0], touches[1]),
-        scale,
-      };
-      return;
-    }
-
-    const touch = touches[0];
-    if (!touch) {
-      return;
-    }
-    tapStartLocationRef.current = { x: touch.locationX, y: touch.locationY };
-
-    const now = Date.now();
-    if (now - lastTapAtRef.current <= DOUBLE_TAP_INTERVAL_MS) {
-      didHandleDoubleTapRef.current = true;
-      animateScaleTo(scale > 1.01 ? 1 : DOUBLE_TAP_ZOOM_SCALE);
-      lastTapAtRef.current = 0;
-      return;
-    }
-
-    lastTapAtRef.current = now;
-    lastTouchPointRef.current = { x: touch.pageX, y: touch.pageY };
-  }
-
-  function handleTouchMove(event: GestureResponderEvent) {
-    const touches = event.nativeEvent.touches;
-    if (touches.length >= 2 && pinchStartRef.current) {
-      const nextDistance = getTouchDistance(touches[0], touches[1]);
-      if (pinchStartRef.current.distance > 0) {
-        updateScale(pinchStartRef.current.scale * (nextDistance / pinchStartRef.current.distance));
-      }
-      return;
-    }
-
-    const touch = touches[0];
-    if (!touch || scale <= 1.01 || !lastTouchPointRef.current) {
-      return;
-    }
-
-    onPanAttemptBlockedByZoom();
-    const deltaX = touch.pageX - lastTouchPointRef.current.x;
-    const deltaY = touch.pageY - lastTouchPointRef.current.y;
-    lastTouchPointRef.current = { x: touch.pageX, y: touch.pageY };
-    setTranslate((current) => ({
-      x: current.x + deltaX,
-      y: current.y + deltaY,
-    }));
-  }
-
-  function handleTouchEnd() {
-    pinchStartRef.current = null;
-    lastTouchPointRef.current = null;
-    if (didHandleDoubleTapRef.current) {
-      didHandleDoubleTapRef.current = false;
-      tapStartLocationRef.current = null;
-      return;
-    }
-    if (scale <= 1.01) {
-      updateScale(1);
-      onSingleTap(tapStartLocationRef.current?.x ?? width / 2);
-    }
-    tapStartLocationRef.current = null;
-  }
-
-  const imageFit: 'cover' | 'contain' = fitMode === 'width' ? 'cover' : 'contain';
-
-  return (
-    <Pressable
-      accessibilityLabel={`查看原图：${image.originalFilename}`}
-      accessibilityRole="imagebutton"
-      onLongPress={() => onLongPress(image)}
-      onTouchEnd={handleTouchEnd}
-      onTouchMove={handleTouchMove}
-      onTouchStart={handleTouchStart}
-      style={[styles.page, { height, width }]}
-    >
-      <Animated.View
-        pointerEvents="none"
-        style={[
-          styles.zoomLayer,
-          {
-            transform: [
-              { translateX: translate.x },
-              { translateY: translate.y },
-              { scale: animatedScale },
-            ],
-          },
-        ]}
-      >
-        <SecureImage contentFit={imageFit} space={space} style={styles.image} uri={image.originalFileUri} />
-      </Animated.View>
-    </Pressable>
-  );
-});
-
-function getTouchDistance(
-  first: GestureResponderEvent['nativeEvent']['touches'][number],
-  second: GestureResponderEvent['nativeEvent']['touches'][number]
-): number {
-  const deltaX = first.pageX - second.pageX;
-  const deltaY = first.pageY - second.pageY;
-  return Math.sqrt(deltaX * deltaX + deltaY * deltaY);
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-async function loadImageReaderWindow(context: ImageViewerContext, anchorId: number): Promise<ReaderWindowResult> {
-  return runWithDatabaseSpace(context.space, async (db) => {
-    if (context.type === 'ip-recent') {
-      const items = await imageRepository.findRecentByIpId(db, context.ipId, context.limit);
-      return {
-        items,
-        leadingBoundary: { cursor: null, direction: 'before', hasMore: false },
-        trailingBoundary: { cursor: null, direction: 'after', hasMore: false },
-      };
-    }
-
-    const request = buildMediaReaderCursorRequest(context);
-    if (!request) {
-      return {
-        items: [],
-        leadingBoundary: { cursor: null, direction: 'before', hasMore: false },
-        trailingBoundary: { cursor: null, direction: 'after', hasMore: false },
-      };
-    }
-    const items = await imageRepository.findAllFiltered(db, request);
-    return {
-      items,
-      leadingBoundary: { cursor: null, direction: 'before', hasMore: false },
-      trailingBoundary: { cursor: null, direction: 'after', hasMore: false },
-    };
-  });
-}
-
-function resolveNextReaderBoundary(
-  page: MediaPageResult<ImageListItem>,
-  direction: 'before' | 'after'
-): MediaReaderSessionBoundary {
-  return direction === 'before'
-    ? { cursor: page.newerCursor, direction, hasMore: page.hasNewer }
-    : { cursor: page.olderCursor, direction, hasMore: page.hasOlder };
-}
-
-function createReaderCursor(
-  item: ImageListItem,
-  orderBy: import('../database').MediaCursorSortOrder | undefined
-): MediaPageCursor {
-  if (orderBy === 'lastViewedAtDesc') {
-    return { id: item.id, sortValue: item.lastViewedAt };
-  }
-  if (orderBy === 'sourceOrderAsc') {
-    return { id: item.id, sortValue: item.sourceOrder ?? item.id };
-  }
-  return { id: item.id, sortValue: item.createdAt };
-}
-
 const styles = StyleSheet.create({
   shell: {
-    backgroundColor: '#05070A',
+    backgroundColor: 'transparent',
     flex: 1,
   },
-  topBar: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    left: 0,
-    paddingHorizontal: spacing[4],
-    paddingBottom: spacing[3],
-    position: 'absolute',
-    right: 0,
-    top: 0,
-    zIndex: 2,
-  },
-  iconButton: {
-    alignItems: 'center',
-    backgroundColor: 'rgba(20, 24, 30, 0.25)',
-    borderColor: 'rgba(255, 255, 255, 0.15)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 4,
-    height: 32,
-    justifyContent: 'center',
-    width: 32,
-  },
-  counter: {
-    ...typography.textStyles.bodyStrong,
-    color: colors.text.inverse,
-  },
-  topActions: {
-    flexDirection: 'row',
-    gap: spacing[2],
-  },
-  readerSettingsPanel: {
-    backgroundColor: 'rgba(20, 24, 30, 0.94)',
-    borderColor: 'rgba(255,255,255,0.12)',
-    borderRadius: radius.xl,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: spacing[2],
-    left: spacing[4],
-    padding: spacing[3],
-    position: 'absolute',
-    right: spacing[4],
-    zIndex: 3,
-  },
-  readerSettingsTitle: {
-    ...typography.textStyles.bodyStrong,
-    color: colors.text.inverse,
-  },
-  readerSettingsLabel: {
-    ...typography.textStyles.micro,
-    color: 'rgba(255,255,255,0.58)',
-    fontWeight: '700',
-    marginTop: spacing[1],
-  },
-  segmentRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing[2],
-  },
-  segmentPill: {
-    alignItems: 'center',
-    backgroundColor: 'rgba(255,255,255,0.1)',
-    borderRadius: radius.pill,
-    justifyContent: 'center',
-    minHeight: 34,
-    minWidth: 70,
-    paddingHorizontal: spacing[3],
-    paddingVertical: spacing[2],
-  },
-  segmentPillActive: {
-    backgroundColor: 'rgba(255,255,255,0.25)',
-  },
-  segmentText: {
-    ...typography.textStyles.micro,
-    color: 'rgba(255,255,255,0.78)',
-    fontWeight: '700',
-    textAlign: 'center',
-  },
-  segmentTextActive: {
-    color: '#FFFFFF',
-  },
-  readerSwitchRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    minHeight: 40,
-  },
-  readerSwitchText: {
-    ...typography.textStyles.caption,
-    color: colors.text.inverse,
-  },
-  readerSwitchTrack: {
-    borderColor: 'rgba(255,255,255,0.28)',
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    height: 28,
-    justifyContent: 'center',
-    width: 52,
-  },
-  readerSwitchKnob: {
-    backgroundColor: colors.text.inverse,
-    borderRadius: radius.pill,
-    height: 22,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.24,
-    shadowRadius: 3,
-    width: 22,
-  },
-  page: {
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  image: {
-    height: '100%',
-    width: '100%',
-  },
-  zoomLayer: {
-    height: '100%',
-    width: '100%',
-  },
-  filmstripDock: {
-    width: '100%',
-    marginBottom: spacing[1],
-  },
-  filmstripContent: {
-    gap: spacing[2],
-    paddingHorizontal: spacing[4],
-    paddingVertical: spacing[3], // Provide vertical space so scaled item isn't clipped
-  },
-  filmstripItem: {
-    borderColor: 'rgba(255,255,255,0.18)',
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    height: 30,
-    opacity: 0.5,
-    overflow: 'hidden',
-    width: 30,
-  },
-  filmstripItemActive: {
-    borderColor: colors.text.inverse,
-    opacity: 1,
-    transform: [{ scale: 1.25 }], // More pronounced scale, now it won't clip
-  },
-  filmstripImage: {
-    height: '100%',
-    width: '100%',
-  },
-  bottomContainer: {
-    backgroundColor: 'rgba(5, 7, 10, 0.72)',
-    bottom: 0,
-    left: 0,
-    paddingTop: spacing[2],
-    position: 'absolute',
-    right: 0,
-  },
-  bottomBarRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: spacing[3],
-    height: 44,
-    paddingHorizontal: spacing[4],
-    width: '100%',
-  },
-  viewerProgressText: {
-    ...typography.textStyles.micro,
-    color: colors.text.inverse,
-    fontVariant: ['tabular-nums'],
-    fontWeight: '600',
-    minWidth: 54,
-  },
-  viewerProgressHitArea: {
+  pagerContainer: {
     flex: 1,
-    height: '100%',
-    justifyContent: 'center',
   },
-  viewerProgressTrack: {
-    backgroundColor: 'rgba(255,255,255,0.22)',
-    borderRadius: radius.pill,
-    height: 4,
-    overflow: 'hidden',
-  },
-  viewerProgressFill: {
-    backgroundColor: colors.text.inverse,
-    borderRadius: radius.pill,
-    height: '100%',
-  },
-  bottomToolbar: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: spacing[2],
-  },
-  toolbarIcon: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    height: 32,
-    width: 32,
+  stageHiddenDuringHero: {
+    opacity: 0,
   },
   stateWrap: {
     alignItems: 'center',
     flex: 1,
+    gap: spacing[3],
     justifyContent: 'center',
-    padding: spacing[5],
+    paddingHorizontal: spacing[6],
   },
-  stateText: {
+  stateTitle: {
     ...typography.textStyles.body,
     color: colors.text.inverse,
-    textAlign: 'center',
+    fontWeight: '700',
   },
   errorText: {
-    ...typography.textStyles.body,
-    color: colors.semantic.danger,
+    ...typography.textStyles.caption,
+    color: 'rgba(255, 196, 196, 0.92)',
     textAlign: 'center',
   },
+  emptyDesc: {
+    ...typography.textStyles.caption,
+    color: 'rgba(255, 255, 255, 0.68)',
+    textAlign: 'center',
+  },
+  stateActions: {
+    flexDirection: 'row',
+    gap: spacing[3],
+    marginTop: spacing[2],
+  },
+  statePrimaryBtn: {
+    alignItems: 'center',
+    backgroundColor: colors.text.inverse,
+    borderRadius: radius.pill,
+    justifyContent: 'center',
+    minHeight: metrics.minTouchSize,
+    minWidth: 112,
+    paddingHorizontal: spacing[5],
+  },
+  statePrimaryBtnText: {
+    ...typography.textStyles.caption,
+    color: colors.text.heading,
+    fontWeight: '700',
+  },
+  stateSecondaryBtn: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    justifyContent: 'center',
+    minHeight: metrics.minTouchSize,
+    minWidth: 112,
+    paddingHorizontal: spacing[5],
+  },
+  stateSecondaryBtnText: {
+    ...typography.textStyles.caption,
+    color: colors.text.inverse,
+    fontWeight: '600',
+  },
   pressed: {
-    opacity: 0.78,
+    opacity: 0.76,
   },
 });

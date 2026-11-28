@@ -2,6 +2,8 @@ import * as FileSystem from 'expo-file-system/legacy';
 
 import { imageRepository, runWithDatabaseSpace, type ImageAssetRecord, type PixorySpace } from '../database';
 import { createNativeVideoThumbnail } from '../native/pixoryMediaModule';
+import { resetColorBackfillExhausted } from './colorExtractionService';
+import { invalidateVisualFeatureIndex } from './visualFeatureIndexService';
 import { ensureLocalDirectory, getThumbnailsDir, joinStoragePath } from './fileStorageService';
 import { generateThumbnail } from './thumbnailService';
 
@@ -42,31 +44,58 @@ function buildVideoCoverUri(asset: ImageAssetRecord, space: PixorySpace): string
   return joinStoragePath(thumbnailsDir, coverFilename);
 }
 
+const CLEARED_V82_VISUAL_FIELDS = {
+  dominantL: null,
+  dominantS: null,
+  dominantOkHue: null,
+  paletteVec: null,
+  paletteJson: null,
+  visualPHash: null,
+  visualPHashFlip: null,
+  visualCldL: null,
+  visualCldAb: null,
+  visualMiniEhd: null,
+  visualFeaturesVersion: null,
+  paletteSlots: [],
+};
+
 async function regeneratePreviewForAsset(space: PixorySpace, asset: ImageAssetRecord): Promise<void> {
   if (asset.mediaType === 'video') {
     const coverUri = buildVideoCoverUri(asset, space);
     await ensureLocalDirectory(coverUri.slice(0, coverUri.lastIndexOf('/') + 1));
     const cover = await createNativeVideoThumbnail(asset.originalFileUri, coverUri);
-    await runWithDatabaseSpace(space, (db) =>
-      imageRepository.update(db, asset.id, {
+    await runWithDatabaseSpace(space, async (db) => {
+      await imageRepository.update(db, asset.id, {
         mediaType: 'video',
         thumbnailFileUri: cover.uri || coverUri,
         coverThumbnailFileUri: cover.uri || coverUri,
         previewStatus: 'ready',
-      })
-    );
+        ...CLEARED_V82_VISUAL_FIELDS,
+        ...(asset.dominantHue === -2 || asset.visualFeaturesVersion === -2
+          ? { dominantHex: null, dominantHue: null }
+          : {}),
+      });
+    });
+    invalidateVisualFeatureIndex(space);
+    resetColorBackfillExhausted(space);
     return;
   }
 
   const thumbnailUri = await generateThumbnail(asset.originalFileUri, asset.ipId, asset.internalFilename, space);
-  await runWithDatabaseSpace(space, (db) =>
-    imageRepository.update(db, asset.id, {
+  await runWithDatabaseSpace(space, async (db) => {
+    await imageRepository.update(db, asset.id, {
       mediaType: 'image',
       thumbnailFileUri: thumbnailUri,
       coverThumbnailFileUri: thumbnailUri,
       previewStatus: 'ready',
-    })
-  );
+      ...CLEARED_V82_VISUAL_FIELDS,
+      ...(asset.dominantHue === -2 || asset.visualFeaturesVersion === -2
+        ? { dominantHex: null, dominantHue: null }
+        : {}),
+    });
+  });
+  invalidateVisualFeatureIndex(space);
+  resetColorBackfillExhausted(space);
 }
 
 async function rebuildPreviewsForAssets(space: PixorySpace, assets: ImageAssetRecord[]): Promise<PreviewMaintenanceResult> {

@@ -155,6 +155,12 @@ test('local IP resolution ignores model numeric IDs, rejects ambiguous names and
   assert.equal(saved.status, 'failed');
   await ingestion.ingestSystemAssistantAction({ ...input, action: { type: 'navigate', route: 'favorites' } });
   assert.equal(saved.status, 'failed');
+  await ingestion.ingestSystemAssistantAction({ ...input, requestText: '批量管理', action: { type: 'navigate', route: 'batch-manage-images' } });
+  assert.equal(saved.status, 'waiting_for_ip');
+  assert.equal(saved.requiresIp, true);
+  await ingestion.ingestSystemAssistantAction({ ...input, requestText: '查看照片', action: { type: 'navigate', route: 'all-images' } });
+  assert.equal(saved.status, 'waiting_for_ip');
+  assert.equal(saved.requiresIp, true);
 });
 
 test('screen and continuation keep XML parsing and forged user messages outside the UI boundary', () => {

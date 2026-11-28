@@ -20,7 +20,12 @@ import {
   type RewriteUserMessageInput,
   type SendUserMessageInput,
 } from './aiChatService';
-import { resumeStreamingPublication, type StreamingVisibilityState } from './aiStreamingRuntime';
+import {
+  invokeAgentSpaceReconcile,
+  invokeAgentSpaceSuspend,
+  resumeStreamingPublication,
+  type StreamingVisibilityState,
+} from './aiStreamingRuntime';
 import {
   beginGenerationRecoveryAttempt,
   claimGenerationRecovery,
@@ -445,6 +450,9 @@ async function runGenerationReconciliation(space: PixorySpace): Promise<void> {
   const runtimeEpoch = runtimeEpochBySpace.get(space) ?? 0;
   const isActive = () => !suspendedSpaces.has(space) && (runtimeEpochBySpace.get(space) ?? 0) === runtimeEpoch;
   if (!isActive()) return;
+  await invokeAgentSpaceReconcile(space).catch((err) => {
+    void err;
+  });
   const jobs = await runWithDatabaseSpace(space, (db) => listRecoverableGenerationJobs(db, space));
   if (!isActive()) return;
   for (const candidate of jobs) {
@@ -521,6 +529,9 @@ async function suspendSpace(space: PixorySpace): Promise<void> {
     ...tasks.map((task) => task.promise),
     ...(reconciliationBySpace.get(space) ? [reconciliationBySpace.get(space)!] : []),
   ]);
+  await invokeAgentSpaceSuspend(space).catch((err) => {
+    void err;
+  });
   await runWithDatabaseSpace(space, (db) => markInterruptedGenerationJobs(db, {
     now: new Date().toISOString(),
     space,

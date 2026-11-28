@@ -1,43 +1,80 @@
-import { Ionicons } from '@expo/vector-icons';
-import { type ReactNode, useMemo, useRef, useState } from 'react';
-import { FlatList, PanResponder, Pressable, ScrollView, StyleSheet, Text, View, Platform, StatusBar } from 'react-native';
-import { BlurView } from 'expo-blur';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ComponentRef } from 'react';
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import Svg, { Path } from 'react-native-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Header } from '../components/Header';
-import Animated, { Extrapolation, interpolate, useAnimatedStyle, useSharedValue, useAnimatedScrollHandler, runOnJS } from 'react-native-reanimated';
+import { useSharedValue } from 'react-native-reanimated';
 
-import { BatchImageOrganizePanel } from '../components/BatchImageOrganizePanel';
+import { ActiveFilterStrip, type ActiveFilterChip } from '../components/ActiveFilterStrip';
+import { useToast } from '../components/AppToast';
 import { AssetDetailRow } from '../components/AssetDetailRow';
-import { AssetFilterDrawer } from '../components/AssetFilterDrawer';
-import { PageStateBlock } from '../components/PageStateBlock';
-import { ScreenScaffold } from '../components/ScreenScaffold';
-import { SortMenuButton, IMAGE_SORT_OPTIONS } from '../components/SortMenuButton';
+import { AssetFilterDrawer, FilterOptionChip } from '../components/AssetFilterDrawer';
+import { CrossIpFilterSections } from '../components/taxonomy';
+import { AssetPeekModal } from '../components/AssetPeekModal';
+import { BatchImageOrganizePanel } from '../components/BatchImageOrganizePanel';
+import { ChromaticRibbon } from '../components/ChromaticRibbon';
+import { SimilarModeFilterSection } from '../components/SimilarModeFilterSection';
+import { CollectionMoodboardHeader, CollectionStickyHeaderTitle } from '../components/CollectionMoodboardHeader';
+import { EmptyState } from '../components/EmptyState';
+import { MoodboardEditorModal } from '../components/MoodboardEditorModal';
+import {
+  FilterIcon,
+  GalleryCompactHeader,
+  galleryHeaderStyles,
+} from '../components/GalleryHeaders';
+import { GallerySelectionModeActions } from '../components/GallerySelectionActions';
 import { GallerySkeleton } from '../components/GallerySkeleton';
-import { GalleryNormalHeader, GalleryCompactHeader, galleryHeaderStyles, FilterIcon, GridIcon, JustifiedIcon, useCompactHeaderAnimation } from '../components/GalleryHeaders';
+import { GalleryToolbarRow } from '../components/GalleryToolbarRow';
+import { emitAssetPatched } from '../services/assetMutationEvents';
+import { PageStateBlock } from '../components/PageStateBlock';
+import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
+import { ScreenScaffold } from '../components/ScreenScaffold';
+import type { HeroSourceRect } from '../components/SharedAssetHeroOverlay';
+import { SortMenuButton } from '../components/SortMenuButton';
 import { ThumbnailTile } from '../components/ThumbnailTile';
-import { VirtualizedAssetCollection } from '../components/VirtualizedAssetCollection';
+import {
+  VirtualizedAssetCollection,
+  type RenderAssetContext,
+  type VirtualizedAssetCollectionHandle,
+} from '../components/VirtualizedAssetCollection';
 import { commonButtonCopy, commonEmptyStateCopy } from '../constants/copy';
-import { getGroupTypeLabel } from '../constants/groups';
-import { groupRepository, imageRepository, ipRepository, runWithDatabaseSpace, tagRepository, type GroupRecord, type ImageAspectRatioFilter, type ImageListItem, type IpRecord, type PixorySpace, type TagUsageItem } from '../database';
-import { colors, componentTokens, layout, metrics, radius, rhythm, spacing, typography } from '../design/tokens';
+import { groupRepository, imageRepository, ipRepository, runWithDatabaseSpace, type GroupRecord, type ImageAspectRatioFilter, type ImageListItem, type IpRecord, type PixorySpace, type TagMatchMode } from '../database';
+import { colors, componentTokens, metrics, radius, rhythm, spacing, typography } from '../design/tokens';
+import { useCrossIpFilterScope } from '../hooks/taxonomy/useCrossIpFilterScope';
+import { useCollectionMoodboard } from '../hooks/useCollectionMoodboard';
 import { useScreenLoad } from '../hooks/useScreenLoad';
+import { useEdgeFilterDrawerGesture } from '../hooks/useEdgeFilterDrawerGesture';
 import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
 import { useMediaCursorCollection } from '../hooks/useMediaCursorCollection';
-import { useSwipeGridSelection } from '../hooks/useSwipeGridSelection';
+import {
+  buildOrderedIdsKey,
+  resolveSingleSeedNotice,
+  resolveVisualEmptyGuidance,
+  useGalleryVisualFilters,
+} from '../hooks/useGalleryVisualFilters';
 import { useAssetListPreferences } from '../services/assetListPreferences';
+import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
+import { useLastViewedAssetId } from '../services/globalViewState';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 
 interface GroupImagesScreenProps {
   ipId: number;
   groupId: number;
+  isFocused?: boolean;
   space?: PixorySpace;
   refreshToken: number;
   onBack: () => void;
+  onChanged?: () => void;
   onImportImages: () => void;
-  onOpenImage: (imageId: number, context: ImageViewerContext) => void;
+  onOpenImage: (imageId: number, context: ImageViewerContext, heroOriginRect?: HeroSourceRect | null, heroScopeKey?: string) => void;
   onOpenImageDetail: (imageId: number) => void;
   onStartBatchManagement: (imageId: number) => void;
+  onSendToAi?: (images: ImageListItem[]) => void;
 }
 
 type GroupResultFileSizeFilter = { label: string; minFileSize?: number; maxFileSize?: number };
@@ -47,92 +84,264 @@ interface GroupResultFilterState {
   recentViewed: boolean;
   similarDuplicate: boolean;
   tagIds: number[];
+  tagMatchMode: TagMatchMode;
   untagged: boolean;
   aspectRatio: ImageAspectRatioFilter | null;
   aspectLabel: string | null;
+  hueBucket: ImageColorHueBucket | null;
   size: GroupResultFileSizeFilter | null;
 }
+
+const SELECTABLE_MEDIA_TYPES = ['image', 'video'] as const;
 
 const EMPTY_GROUP_RESULT_FILTERS: GroupResultFilterState = {
   aspectLabel: null,
   aspectRatio: null,
   favorite: false,
+  hueBucket: null,
   recentViewed: false,
   similarDuplicate: false,
   size: null,
   tagIds: [],
+  tagMatchMode: 'all',
   untagged: false,
 };
-
-type GroupResultFilterDropdown = 'status' | 'tag' | 'size';
-const SORT_OPTIONS = IMAGE_SORT_OPTIONS;
 
 export function GroupImagesScreen({
   ipId,
   groupId,
+  isFocused = true,
   space = 'normal',
   refreshToken,
   onBack,
+  onChanged,
   onImportImages,
   onOpenImage,
   onOpenImageDetail,
-  onStartBatchManagement,
+  onSendToAi,
 }: GroupImagesScreenProps) {
+  const { showToast } = useToast();
+  const heroScopeKey = `group-images:${groupId}:${useId()}`;
+  const lastViewedImageId = useLastViewedAssetId(space);
   const [activeFilters, setActiveFilters] = useState<GroupResultFilterState>(EMPTY_GROUP_RESULT_FILTERS);
   const [isFilterDrawerOpen, setIsFilterDrawerOpen] = useState(false);
-  const { viewMode, sortOrder, setViewMode, setSortOrder } = useAssetListPreferences(space, 'createdAtDesc');
-  const scrollViewRef = useRef<FlatList<ImageListItem> | null>(null);
+  const [isMoodboardEditorOpen, setIsMoodboardEditorOpen] = useState(false);
+  const [peekImage, setPeekImage] = useState<ImageListItem | null>(null);
+  const [peekOriginRect, setPeekOriginRect] = useState<HeroSourceRect | null>(null);
+  const {
+    viewMode,
+    sortOrder,
+    densityState,
+    cardPresentation,
+    setViewMode,
+    setSortOrder,
+    setDensityState,
+    toggleCardPresentation,
+  } = useAssetListPreferences(space, 'createdAtDesc');
+  const visualFilters = useGalleryVisualFilters({
+    space,
+    sortOrder,
+    setSortOrder,
+    resetKey: `${space}:${ipId}:${groupId}`,
+    drawerOpen: isFilterDrawerOpen,
+    hueBucket: activeFilters.hueBucket,
+    onToast: showToast,
+  });
+  const {
+    similarSeedImage,
+    toneFilter,
+    setToneFilter,
+    includeSecondaryPalette,
+    setIncludeSecondaryPalette,
+    toggleIncludeSecondaryPalette,
+    similarityMode,
+    setSimilarityMode,
+    paletteToneVariant,
+    setPaletteToneVariant,
+    preserveImageIdsOrder,
+    coverage,
+    startSimilarVisual,
+    handleChangeSortOrder,
+    resetAllVisualFilters,
+    visualFilterLabels,
+    visualFilterChips,
+    handleRemoveVisualChip,
+  } = visualFilters;
+  const scrollViewRef = useRef<ComponentRef<typeof View> | null>(null);
+  const collectionRef = useRef<VirtualizedAssetCollectionHandle | null>(null);
+  const isMountedRef = useRef(true);
+  const activeSpaceRef = useRef(space);
+  activeSpaceRef.current = space;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const [drawerLoadedScopeKey, setDrawerLoadedScopeKey] = useState<string | null>(null);
+  const drawerScopeKey = `${space}:${ipId}:${groupId}:${refreshToken}`;
+  const shouldLoadDrawerTags =
+    isFilterDrawerOpen || activeFilters.tagIds.length > 0 || drawerLoadedScopeKey === drawerScopeKey;
+
+  useEffect(() => {
+    if (isFilterDrawerOpen) {
+      setDrawerLoadedScopeKey(drawerScopeKey);
+    }
+  }, [drawerScopeKey, isFilterDrawerOpen]);
+
+  useEffect(() => {
+    return scheduleIdleColorBackfill(space);
+  }, [refreshToken, space]);
+
+  useEffect(() => {
+    if (!isFilterDrawerOpen) {
+      return;
+    }
+    return scheduleIdleColorBackfill(space, { priority: true });
+  }, [isFilterDrawerOpen, space]);
+
   const { data, isLoading: isMetadataLoading, errorMessage: metadataErrorMessage, reload: reloadMetadata } = useScreenLoad<{
     ip: IpRecord | null;
     group: GroupRecord | null;
-    tags: TagUsageItem[];
   }>(
     async () => {
       return runWithDatabaseSpace(space, async (db) => {
-      const [ip, group, tags] = await Promise.all([
-        ipRepository.findById(db, ipId),
-        groupRepository.findById(db, groupId),
-        tagRepository.findUsageOverviewByIpId(db, ipId),
-      ]);
-      return { ip, group, tags };
+        const [ip, group] = await Promise.all([
+          ipRepository.findById(db, ipId),
+          groupRepository.findById(db, groupId),
+        ]);
+        if (!group) {
+          throw new Error('没有找到这个分组。');
+        }
+        return { ip, group };
       });
     },
-    ['GroupImagesScreen', groupId, ipId, refreshToken, space],
+    ['GroupImagesScreen:meta', groupId, ipId, refreshToken, space],
     {
       formatError: (error) => {
         const message = error instanceof Error ? error.message : '未知错误';
-        return `读取分组图片失败：${message}`;
+        return message === '没有找到这个分组。' ? message : `读取分组图片失败：${message}`;
       },
-      initialData: { group: null, ip: null, tags: [] },
+      initialData: { group: null, ip: null },
       deferUntilInteractions: true,
+    }
+  );
+
+  const drawerScope = useCrossIpFilterScope(space, {
+    enabled: shouldLoadDrawerTags,
+    fixedIpId: ipId,
+    refreshToken,
+  });
+
+  const needsIndependentCoverUris =
+    sortOrder !== 'createdAtDesc' ||
+    similarSeedImage !== null ||
+    toneFilter !== null ||
+    includeSecondaryPalette ||
+    activeFilters.favorite ||
+    activeFilters.untagged ||
+    activeFilters.recentViewed ||
+    activeFilters.similarDuplicate ||
+    Boolean(activeFilters.hueBucket || activeFilters.aspectRatio || activeFilters.size) ||
+    activeFilters.tagIds.length > 0;
+  const unfilteredCoverCacheRef = useRef<{ scopeKey: string; uris: string[] }>({
+    scopeKey: '',
+    uris: [],
+  });
+  const hasCachedUnfilteredCovers =
+    unfilteredCoverCacheRef.current.scopeKey === drawerScopeKey &&
+    unfilteredCoverCacheRef.current.uris.length > 0;
+  const { data: independentCoverUris = [], reload: reloadCoverUris } = useScreenLoad<string[]>(
+    async () =>
+      runWithDatabaseSpace(space, (db) =>
+        imageRepository.findRecentCoverUrisByGroupId(db, groupId, 4),
+      ),
+    ['GroupImagesScreen:covers', groupId, refreshToken, space],
+    {
+      enabled: needsIndependentCoverUris && !hasCachedUnfilteredCovers,
+      initialData: [],
     }
   );
   const mediaRequest = {
     aspectRatio: activeFilters.aspectRatio ?? undefined,
     favoritesOnly: activeFilters.favorite || undefined,
     groupId,
+    hueBucket: activeFilters.hueBucket ?? undefined,
+    includeSecondaryPalette: includeSecondaryPalette || undefined,
     maxFileSize: activeFilters.size?.maxFileSize,
-    mediaType: hasImageOnlyFilter(activeFilters) ? 'image' as const : 'all' as const,
+    mediaType:
+      hasImageOnlyFilter(activeFilters) ||
+      (similarSeedImage !== null && similarityMode !== 'palette')
+        ? ('image' as const)
+        : ('all' as const),
     minFileSize: activeFilters.size?.minFileSize,
     orderBy: activeFilters.recentViewed ? 'lastViewedAtDesc' as const : sortOrder,
+    preserveImageIdsOrder: preserveImageIdsOrder || undefined,
     recentlyViewedOnly: activeFilters.recentViewed || undefined,
     tagIds: activeFilters.tagIds,
+    tagMatchMode: activeFilters.tagMatchMode,
+    toneFilter: toneFilter ?? undefined,
     untaggedOnly: activeFilters.untagged || undefined,
   };
+  const isSimilarityQueryActive = activeFilters.similarDuplicate || similarSeedImage !== null;
   const { data: similarIds, isLoading: isSimilarityLoading, errorMessage: similarityErrorMessage, reload: reloadSimilarity } = useScreenLoad<number[] | null>(
-    async () => activeFilters.similarDuplicate
-      ? runWithDatabaseSpace(space, (db) => imageRepository.findSimilarImageIds(db, mediaRequest))
-      : null,
-    [activeFilters, groupId, refreshToken, space],
-    { initialData: null, deferUntilInteractions: true }
+    async () => {
+      if (!isSimilarityQueryActive) {
+        return null;
+      }
+      return runWithDatabaseSpace(space, async (db) => {
+        let duplicateIds: number[] | null = null;
+        if (activeFilters.similarDuplicate) {
+          duplicateIds = await imageRepository.findSimilarImageIds(db, mediaRequest);
+        }
+        if (similarSeedImage) {
+          const visualIds = await imageRepository.findVisuallySimilarIds(db, similarSeedImage, {
+            ...mediaRequest,
+            similarityMode,
+            paletteToneVariant,
+          });
+          if (duplicateIds) {
+            const duplicateSet = new Set(duplicateIds);
+            return visualIds.filter((id) => duplicateSet.has(id));
+          }
+          return visualIds;
+        }
+        return duplicateIds;
+      });
+    },
+    [
+      'GroupImagesScreen:similar',
+      activeFilters,
+      groupId,
+      includeSecondaryPalette,
+      isSimilarityQueryActive,
+      paletteToneVariant,
+      refreshToken,
+      similarSeedImage?.dominantHue,
+      similarSeedImage?.id,
+      similarSeedImage?.visualFeaturesVersion,
+      similarSeedImage?.visualHash,
+      similarityMode,
+      sortOrder,
+      space,
+      toneFilter,
+    ],
+    { enabled: isSimilarityQueryActive, initialData: null, deferUntilInteractions: true }
   );
-  const similarityKey = activeFilters.similarDuplicate
-    ? similarIds == null ? 'pending' : `ready:${similarIds.length}:${similarIds[0] ?? 0}:${similarIds[similarIds.length - 1] ?? 0}`
+  const similarityKey = isSimilarityQueryActive
+    ? isSimilarityLoading || similarIds == null
+      ? `pending:${similarSeedImage?.id ?? 0}:${similarityMode}:${paletteToneVariant}`
+      : `ready:${similarSeedImage?.id ?? 0}:${similarityMode}:${paletteToneVariant}:${preserveImageIdsOrder ? 'rel' : 'sort'}:${buildOrderedIdsKey(similarIds)}`
     : 'off';
+  const isMediaEnabled = !isSimilarityQueryActive || (!isSimilarityLoading && similarIds != null);
   const media = useMediaCursorCollection({
+    enabled: isMediaEnabled,
     formatError: (error) => `读取分组图片失败：${error instanceof Error ? error.message : '未知错误'}`,
-    request: { ...mediaRequest, imageIds: activeFilters.similarDuplicate ? similarIds ?? [] : undefined },
-    requestKey: JSON.stringify([space, groupId, refreshToken, activeFilters, sortOrder, similarityKey]),
+    includeMediaTypeBreakdown: true,
+    request: { ...mediaRequest, imageIds: isSimilarityQueryActive ? similarIds ?? [] : undefined },
+    requestKey: JSON.stringify(['GroupImagesScreen:media', space, groupId, refreshToken, activeFilters, toneFilter, includeSecondaryPalette, preserveImageIdsOrder, sortOrder, similarityKey]),
     space,
   });
 
@@ -140,11 +349,20 @@ export function GroupImagesScreen({
   const group = data?.group ?? null;
   const images = media.items;
   const selectableAssets = images;
-  const tags = data?.tags ?? [];
-  const isLoading = isMetadataLoading || media.isLoading || (activeFilters.similarDuplicate && isSimilarityLoading);
+  const resolvedImageCount = media.imageCount ?? (media.totalCount ?? images.length);
+  const resolvedVideoCount = media.videoCount ?? 0;
+  const tags = drawerScope.tags;
+  const isLoading = (!group && isMetadataLoading) || (isMediaEnabled && media.isLoading) || (isSimilarityQueryActive && isSimilarityLoading);
   const errorMessage = metadataErrorMessage ?? similarityErrorMessage ?? media.errorMessage;
   const reload = () => {
     reloadMetadata();
+    if (shouldLoadDrawerTags) {
+      drawerScope.reload();
+    }
+    if (needsIndependentCoverUris) {
+      reloadCoverUris();
+    }
+    moodboard.reloadMoodboard();
     reloadSimilarity();
     media.reload();
   };
@@ -154,141 +372,265 @@ export function GroupImagesScreen({
     if (activeFilters.untagged) labels.push('无标签');
     if (activeFilters.recentViewed) labels.push('最近查看');
     if (activeFilters.similarDuplicate) labels.push('相似图片');
+    if (activeFilters.hueBucket) {
+      const band = resolveHueBandById(activeFilters.hueBucket);
+      if (band) labels.push(band.label);
+    }
     if (activeFilters.tagIds.length > 0) labels.push(`标签 ${activeFilters.tagIds.length}`);
     if (activeFilters.aspectLabel) labels.push(activeFilters.aspectLabel);
     if (activeFilters.size) labels.push(activeFilters.size.label);
+    labels.push(...visualFilterLabels);
     return labels;
-  }, [activeFilters, tags]);
+  }, [activeFilters, visualFilterLabels]);
+
+  const activeFilterChips = useMemo<ActiveFilterChip[]>(() => {
+    const chips: ActiveFilterChip[] = [];
+    if (activeFilters.favorite) chips.push({ key: 'favorite', label: '收藏' });
+    if (activeFilters.untagged) chips.push({ key: 'untagged', label: '无标签' });
+    if (activeFilters.recentViewed) chips.push({ key: 'recentViewed', label: '最近查看' });
+    if (activeFilters.similarDuplicate) chips.push({ key: 'similarDuplicate', label: '相似图片' });
+    if (activeFilters.aspectLabel) chips.push({ key: 'aspect', label: activeFilters.aspectLabel });
+    if (activeFilters.size) chips.push({ key: 'size', label: activeFilters.size.label });
+    if (activeFilters.hueBucket) {
+      const band = resolveHueBandById(activeFilters.hueBucket);
+      if (band) chips.push({ key: 'hue', label: band.label, swatchHex: band.swatchHex });
+    }
+    chips.push(...visualFilterChips);
+    const tagNameById = new Map(tags.map((t) => [t.id, t.name]));
+    for (const tagId of activeFilters.tagIds) {
+      const tagName = tagNameById.get(tagId);
+      if (tagName) chips.push({ key: `tag:${tagId}`, label: `#${tagName}` });
+    }
+    return chips;
+  }, [activeFilters, tags, visualFilterChips]);
+
   const filterLabel = activeFilterLabels.length > 0 ? activeFilterLabels.join(' · ') : '全部';
   const hasActiveFilters = activeFilterLabels.length > 0;
-  const multiSelect = useImageMultiSelect(useMemo(() => selectableAssets.map((image) => image.id), [selectableAssets]));
-  const swipeSelection = useSwipeGridSelection({
-    items: images.map((image) => ({ id: image.id, mediaType: image.mediaType })),
-    selectedIds: multiSelect.selectedImageIds,
-    setSelectedIds: multiSelect.setSelectedImageIds,
-    scrollViewRef,
-    selectableMediaTypes: ['image', 'video'],
-  });
+  const multiSelect = useImageMultiSelect(
+    useMemo(() => selectableAssets.map((image) => image.id), [selectableAssets]),
+    { preserveSelection: isLoading },
+  );
+  const clearMultiSelection = multiSelect.clearSelection;
 
-    const insets = useSafeAreaInsets();
-  const statusBarHeight = Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 0, insets.top) : insets.top;
+  useEffect(() => {
+    setActiveFilters(EMPTY_GROUP_RESULT_FILTERS);
+    setIsFilterDrawerOpen(false);
+    setIsMoodboardEditorOpen(false);
+    setPeekImage(null);
+    setPeekOriginRect(null);
+    clearMultiSelection();
+  }, [clearMultiSelection, groupId, ipId, space]);
+
+  useEffect(() => {
+    if (!shouldLoadDrawerTags || drawerScope.isLoading || drawerScope.errorMessage) {
+      return;
+    }
+    const validTagIds = new Set(drawerScope.tags.map((item) => item.id));
+    setActiveFilters((current) => {
+      if (current.tagIds.length === 0 || current.tagIds.every((id) => validTagIds.has(id))) {
+        return current;
+      }
+      return {
+        ...current,
+        tagIds: current.tagIds.filter((id) => validTagIds.has(id)),
+      };
+    });
+  }, [drawerScope.errorMessage, drawerScope.isLoading, drawerScope.tags, shouldLoadDrawerTags]);
+
+  const insets = useSafeAreaInsets();
   const scrollY = useSharedValue(0);
   const scrollOffsetRef = useRef(0);
-  const { compactHeaderStyle, compactAnimatedProps, heroStyle } = useCompactHeaderAnimation(scrollY, {
-    threshold: [40, 60],
-    translateYRange: [5, 0],
-  });
 
   const selectionListContentContainerStyle = useMemo(
-    () => (multiSelect.isSelectionMode ? { paddingBottom: insets.bottom + metrics.bottomActionHeight + spacing[5] } : undefined),
+    () => ({
+      paddingBottom: multiSelect.isSelectionMode
+        ? insets.bottom + metrics.bottomActionHeight + spacing[5]
+        : insets.bottom + spacing[4],
+    }),
     [multiSelect.isSelectionMode, insets.bottom]
   );
-  const handleScrollJS = (y: number) => {
-    const mockEvent = { nativeEvent: { contentOffset: { y } } } as any;
-    if (swipeSelection.onScroll) {
-      swipeSelection.onScroll(mockEvent);
-    }
-  };
 
-  const handleScroll = useAnimatedScrollHandler({
-    onScroll: (event) => {
-      'worklet';
-      scrollY.value = event.contentOffset.y;
-      runOnJS(handleScrollJS)(event.contentOffset.y);
-    },
+  const filterResetKey = useMemo(
+    () => JSON.stringify([space, ipId, groupId, activeFilters, toneFilter, includeSecondaryPalette, similarityMode, paletteToneVariant, preserveImageIdsOrder, sortOrder, similarSeedImage?.id ?? null]),
+    [activeFilters, groupId, includeSecondaryPalette, ipId, paletteToneVariant, preserveImageIdsOrder, similarSeedImage?.id, similarityMode, sortOrder, space, toneFilter],
+  );
+
+  useEffect(() => {
+    scrollY.value = 0;
+    scrollOffsetRef.current = 0;
+  }, [filterResetKey, scrollY]);
+
+  useEffect(() => {
+    if (!hasActiveFilters && !isLoading && images.length === 0) {
+      scrollY.value = 0;
+      scrollOffsetRef.current = 0;
+    }
+  }, [hasActiveFilters, images.length, isLoading, scrollY]);
+
+  const swipeFilterDrawerPanResponder = useEdgeFilterDrawerGesture({
+    enabled: isFocused && !multiSelect.isSelectionMode && !isFilterDrawerOpen,
+    onOpenDrawer: () => setIsFilterDrawerOpen(true),
   });
 
-  const swipeFilterDrawerPanResponder = useRef(
-    PanResponder.create({
-      onMoveShouldSetPanResponderCapture: (evt, gs) => {
-        return (
-          gs.dx < -6 &&
-          Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2
-        );
-      },
-      onPanResponderRelease: (evt, gs) => {
-        if (
-          gs.dx < -10 ||
-          (gs.dx < -6 && gs.vx < -0.18)
-        ) {
-          setIsFilterDrawerOpen(true);
-        }
-      },
-    })
-  ).current;
+  const selectedIdSet = useMemo(
+    () => new Set(multiSelect.selectedImageIds),
+    [multiSelect.selectedImageIds],
+  );
 
   const selectedAssets = useMemo(
-    () => selectableAssets.filter((image) => multiSelect.selectedImageIds.includes(image.id)),
-    [selectableAssets, multiSelect.selectedImageIds]
+    () => selectableAssets.filter((image) => selectedIdSet.has(image.id)),
+    [selectableAssets, selectedIdSet]
   );
 
   function handleOpenImage(imageId: number) {
-    const asset = images.find((item) => item.id === imageId);
     if (multiSelect.isSelectionMode) {
       multiSelect.toggleSelection(imageId);
       return;
     }
+    const asset = images.find((item) => item.id === imageId);
+    if (asset?.mediaType === 'video') {
+      onOpenImageDetail(imageId);
+      return;
+    }
+    openViewerDirect(imageId, asset);
+  }
+
+  function openViewerDirect(imageId: number, explicitAsset?: ImageListItem | null) {
+    const asset = explicitAsset ?? images.find((item) => item.id === imageId);
     if (asset?.mediaType === 'video') {
       onOpenImageDetail(imageId);
       return;
     }
 
-    onOpenImage(
-      imageId,
-      hasActiveFilters
-        ? {
-            type: 'media-query',
-            request: { ...mediaRequest, imageIds: activeFilters.similarDuplicate ? similarIds ?? [] : undefined },
-            label: `${group?.name ?? '分组'} · ${filterLabel}`,
-            space,
-            orderBy: sortOrder,
-          }
-        : { type: 'group', ipId, groupId, space, orderBy: sortOrder }
-    );
+    const viewerContext: ImageViewerContext = hasActiveFilters
+      ? {
+          type: 'media-query',
+          request: { ...mediaRequest, imageIds: isSimilarityQueryActive ? similarIds ?? [] : undefined },
+          label: `${group?.name ?? '分组'} · ${filterLabel}`,
+          space,
+          orderBy: sortOrder,
+        }
+      : { type: 'group', ipId, groupId, space, orderBy: sortOrder };
+
+    void (collectionRef.current?.measureAssetRect(imageId) ?? Promise.resolve(null))
+      .catch(() => null)
+      .then((heroRect) => {
+        const thumbnailUri = asset?.coverThumbnailFileUri ?? asset?.thumbnailFileUri ?? null;
+        onOpenImage(
+          imageId,
+          viewerContext,
+          heroRect
+            ? {
+                ...heroRect,
+                thumbnailUri,
+                assetWidth: asset?.width,
+                assetHeight: asset?.height,
+                dominantHex: asset?.dominantHex,
+              }
+            : null,
+          heroScopeKey,
+        );
+      });
   }
 
   function handleImageLongPress(imageId: number) {
-    swipeSelection.beginSwipeSelection(imageId);
+    const asset = images.find((item) => item.id === imageId);
+    if (!asset) {
+      return;
+    }
+    void (collectionRef.current?.measureAssetRect(imageId) ?? Promise.resolve(null))
+      .catch(() => null)
+      .then((rect) => {
+        setPeekOriginRect(rect);
+        setPeekImage(asset);
+      });
   }
 
-  
-  const selectAllButton = multiSelect.isSelectionMode || multiSelect.selectedImageIds.length > 0 ? (
-    <Pressable
-      disabled={selectableAssets.length === 0}
-      onPress={multiSelect.toggleSelectAll}
-      style={({ pressed }) => [styles.selectAllButton, selectableAssets.length === 0 ? styles.disabled : null, pressed && selectableAssets.length > 0 ? styles.pressed : null]}
-    >
-      <Text style={styles.selectAllText}>{multiSelect.allSelected ? '取消全选' : '全选'}</Text>
-    </Pressable>
-  ) : null;
+  const handleOpenImageRef = useRef(handleOpenImage);
+  handleOpenImageRef.current = handleOpenImage;
+  const handleImageLongPressRef = useRef(handleImageLongPress);
+  handleImageLongPressRef.current = handleImageLongPress;
+  const handleTilePress = useCallback((imageId: number) => handleOpenImageRef.current(imageId), []);
+  const handleTileLongPress = useCallback((imageId: number) => handleImageLongPressRef.current(imageId), []);
 
-  const sortButton = (
-    <SortMenuButton
-      hasActiveFilters={hasActiveFilters}
-      onChange={setSortOrder}
-      onFilterPress={() => setIsFilterDrawerOpen(true)}
-      orderBy={sortOrder}
-    />
+  const handleRemoveFilterChip = useCallback(
+    (key: string) => {
+      if (handleRemoveVisualChip(key)) {
+        return;
+      }
+      if (key === 'hue') {
+        setActiveFilters((current) => ({ ...current, hueBucket: null }));
+        return;
+      }
+      if (key === 'aspect') {
+        setActiveFilters((current) => ({ ...current, aspectRatio: null, aspectLabel: null }));
+        return;
+      }
+      if (key === 'size') {
+        setActiveFilters((current) => ({ ...current, size: null }));
+        return;
+      }
+      if (key.startsWith('tag:')) {
+        const tid = Number(key.slice(4));
+        setActiveFilters((current) => ({ ...current, tagIds: current.tagIds.filter((id) => id !== tid) }));
+        return;
+      }
+      if (key === 'favorite' || key === 'untagged' || key === 'recentViewed' || key === 'similarDuplicate') {
+        setActiveFilters((current) => ({ ...current, [key]: false }));
+      }
+    },
+    [handleRemoveVisualChip],
   );
 
-  const compactRightAction = (
-    <Animated.View style={[{ flexDirection: 'row', alignItems: 'center', gap: 8 }, compactHeaderStyle]} pointerEvents="box-none">
-      <Text style={{ ...typography.textStyles.bodyStrong, color: colors.text.title }}>
-        {media.totalCount ?? images.length} 张
-      </Text>
-      {selectAllButton}
-      {sortButton}
-    </Animated.View>
+  const handleChangeHueBucket = useCallback(
+    (hueBucket: ImageColorHueBucket | null) => {
+      setActiveFilters((current) => ({ ...current, hueBucket }));
+      if (!hueBucket) {
+        setIncludeSecondaryPalette(false);
+        setToneFilter(null);
+      }
+    },
+    [setIncludeSecondaryPalette, setToneFilter],
   );
+
+  async function handleTogglePeekFavorite(target: ImageListItem) {
+    const nextFavorite = !target.isFavorite;
+    try {
+      await runWithDatabaseSpace(space, (db) =>
+        imageRepository.update(db, target.id, { isFavorite: nextFavorite, mediaType: target.mediaType }),
+      );
+      setPeekImage((prev) => (prev && prev.id === target.id ? { ...prev, isFavorite: nextFavorite } : prev));
+      emitAssetPatched(space, target.id, { isFavorite: nextFavorite });
+      onChanged?.();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '未知错误';
+      showToast(`收藏状态更新失败：${message}`);
+    }
+  }
+
+  function handleFindSimilarVisual(seed: ImageListItem) {
+    multiSelect.clearSelection();
+    startSimilarVisual(seed);
+  }
+
 
   const footer = multiSelect.isSelectionMode ? (
     <BatchImageOrganizePanel
       currentGroupId={groupId}
-      onChanged={reload}
+      onChanged={() => {
+        reload();
+        onChanged?.();
+      }}
       onClearSelection={multiSelect.clearSelection}
-      onDeleted={reload}
+      onDeleted={() => {
+        reload();
+        onChanged?.();
+      }}
+      onFindSimilarVisual={handleFindSimilarVisual}
+      onSendToAi={onSendToAi}
       selectedImages={selectedAssets}
       space={space}
+      totalAvailableCount={media.totalCount ?? undefined}
       totalCount={selectableAssets.length}
     />
   ) : undefined;
@@ -320,26 +662,285 @@ export function GroupImagesScreen({
     setActiveFilters((current) => ({ ...current, size: current.size?.label === size.label ? null : size }));
   }
 
-  function clearFilterGroup(group: GroupResultFilterDropdown) {
-    if (group === 'status') {
-      setActiveFilters((current) => ({
-        ...current,
-        favorite: false,
-        recentViewed: false,
-        similarDuplicate: false,
-        untagged: false,
-      }));
-    } else if (group === 'tag') {
-      setActiveFilters((current) => ({ ...current, tagIds: [] }));
-    } else {
-      setActiveFilters((current) => ({ ...current, aspectRatio: null, aspectLabel: null, size: null }));
+  const handleClearAllFilters = useCallback(() => {
+    setActiveFilters(EMPTY_GROUP_RESULT_FILTERS);
+    resetAllVisualFilters();
+  }, [resetAllVisualFilters]);
+
+  const handleEnterSelection = useCallback(() => {
+    multiSelect.enterSelection();
+  }, [multiSelect.enterSelection]);
+
+  const rawTopCovers = useMemo(
+    () =>
+      images
+        .slice(0, 8)
+        .map((i) => i.coverThumbnailFileUri ?? i.thumbnailFileUri ?? (i.mediaType === 'video' ? null : i.originalFileUri))
+        .filter((uri): uri is string => Boolean(uri && uri.trim()))
+        .slice(0, 4),
+    [images],
+  );
+  useEffect(() => {
+    if (!needsIndependentCoverUris && rawTopCovers.length > 0) {
+      unfilteredCoverCacheRef.current = {
+        scopeKey: drawerScopeKey,
+        uris: rawTopCovers,
+      };
     }
-  }
+  }, [drawerScopeKey, needsIndependentCoverUris, rawTopCovers]);
+  const cachedCoversForScope =
+    unfilteredCoverCacheRef.current.scopeKey === drawerScopeKey
+      ? unfilteredCoverCacheRef.current.uris
+      : [];
+  const candidateCovers = needsIndependentCoverUris
+    ? cachedCoversForScope.length > 0
+      ? cachedCoversForScope
+      : independentCoverUris.length > 0
+        ? independentCoverUris
+        : rawTopCovers
+    : rawTopCovers;
+  const coverUri0 = candidateCovers[0] ?? '';
+  const coverUri1 = candidateCovers[1] ?? '';
+  const coverUri2 = candidateCovers[2] ?? '';
+  const coverUri3 = candidateCovers[3] ?? '';
+  const resolvedCoverUris = useMemo(
+    () => [coverUri0, coverUri1, coverUri2, coverUri3].filter(Boolean),
+    [coverUri0, coverUri1, coverUri2, coverUri3],
+  );
+
+  const moodboard = useCollectionMoodboard({
+    enabled: Boolean(group),
+    fallbackUris: resolvedCoverUris,
+    refreshToken,
+    space,
+    targetId: groupId,
+    targetType: 'group',
+  });
+
+  const hasCollectionAssets =
+    resolvedCoverUris.length > 0 ||
+    moodboard.isCustomized ||
+    (media.totalCount ?? images.length) > 0;
+  const canEditMoodboard = !multiSelect.isSelectionMode && hasCollectionAssets;
+  const handleOpenMoodboardEditor = useCallback(() => {
+    setIsMoodboardEditorOpen(true);
+  }, []);
+  const handleCloseMoodboardEditor = useCallback(() => {
+    setIsMoodboardEditorOpen(false);
+  }, []);
+  const handleResetMoodboard = useCallback(async () => {
+    await moodboard.resetConfig();
+    showToast('已恢复默认拼图');
+  }, [moodboard.resetConfig, showToast]);
+  const handleSaveMoodboard = useCallback(
+    async (nextConfig: import('../utils/moodboardTemplates').CollectionMoodboardConfig, uriMap: ReadonlyMap<number, string>) => {
+      await moodboard.saveConfig(nextConfig, uriMap);
+      showToast('已更新顶部卡片拼图');
+    },
+    [moodboard.saveConfig, showToast],
+  );
+
+  const drawerTagOptions = useMemo(
+    () => tags.map((t) => ({ id: t.id, name: t.name, count: t.imageCount })),
+    [tags],
+  );
+
+  const singleSeedNotice = useMemo(
+    () =>
+      resolveSingleSeedNotice({
+        similarSeedImage,
+        isLoading,
+        items: images,
+        similarityMode,
+        onSwitchBalancedMode: () => setSimilarityMode('balanced'),
+        onClearSimilarSeed: resetAllVisualFilters,
+      }),
+    [images, isLoading, resetAllVisualFilters, setSimilarityMode, similarSeedImage, similarityMode],
+  );
+
+  const filterStripSlot = useMemo(
+    () => (
+      <ActiveFilterStrip
+        chips={activeFilterChips}
+        notice={singleSeedNotice}
+        onClearAll={handleClearAllFilters}
+        onRemoveChip={handleRemoveFilterChip}
+        resultCount={media.totalCount ?? images.length}
+      />
+    ),
+    [activeFilterChips, handleClearAllFilters, handleRemoveFilterChip, images.length, media.totalCount, singleSeedNotice],
+  );
+
+  const toolbarSlot = useMemo(
+    () => (
+      <View style={styles.toolbarSpacer}>
+        <GalleryToolbarRow
+          allSelected={multiSelect.allSelected}
+          cardPresentation={cardPresentation}
+          densityState={densityState}
+          isSelectionMode={multiSelect.isSelectionMode}
+          onChangeDensityState={setDensityState}
+          onChangeSortOrder={handleChangeSortOrder}
+          onChangeViewMode={setViewMode}
+          onToggleCardPresentation={toggleCardPresentation}
+          onToggleSelectAll={multiSelect.toggleSelectAll}
+          onToggleSelectionMode={multiSelect.isSelectionMode ? undefined : handleEnterSelection}
+          selectionDisabled={selectableAssets.length === 0}
+          sortOrder={sortOrder}
+          space={space}
+          viewMode={viewMode}
+        />
+      </View>
+    ),
+    [
+      cardPresentation,
+      densityState,
+      handleChangeSortOrder,
+      handleEnterSelection,
+      multiSelect.allSelected,
+      multiSelect.isSelectionMode,
+      multiSelect.toggleSelectAll,
+      selectableAssets.length,
+      setDensityState,
+      setViewMode,
+      sortOrder,
+      space,
+      toggleCardPresentation,
+      viewMode,
+    ],
+  );
+
+  const headerComponent = useMemo(
+    () => (
+      <View style={styles.moodboardHeroWrapper}>
+        <CollectionMoodboardHeader
+          coverBlurEnabled={false}
+          coverUris={resolvedCoverUris}
+          editable={canEditMoodboard}
+          filterStripSlot={filterStripSlot}
+          imageCount={resolvedImageCount}
+          onPressCard={handleOpenMoodboardEditor}
+          slotUris={moodboard.resolvedSlotUris}
+          space={space}
+          templateId={moodboard.resolvedTemplateId}
+          title={group ? group.name : '分组图片'}
+          toolbarSlot={toolbarSlot}
+          videoCount={resolvedVideoCount}
+        />
+      </View>
+    ),
+    [
+      canEditMoodboard,
+      filterStripSlot,
+      group,
+      handleOpenMoodboardEditor,
+      moodboard.resolvedSlotUris,
+      moodboard.resolvedTemplateId,
+      resolvedCoverUris,
+      resolvedImageCount,
+      resolvedVideoCount,
+      space,
+      toolbarSlot,
+    ],
+  );
+
+  const filterEmptyComponent = useMemo(() => {
+    if (isLoading && images.length === 0) {
+      return (
+        <GallerySkeleton
+          columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
+          viewMode={viewMode}
+          withTopInset={false}
+        />
+      );
+    }
+    if (!hasActiveFilters || isLoading || images.length > 0) {
+      return null;
+    }
+    const guidance = resolveVisualEmptyGuidance({
+      similarSeedImage,
+      similarityMode,
+      hueBucket: activeFilters.hueBucket,
+      includeSecondaryPalette,
+      toneFilter,
+      onSwitchBalancedMode: () => setSimilarityMode('balanced'),
+      onClearToneFilter: () => setToneFilter(null),
+      onEnableSecondaryPalette: () => setIncludeSecondaryPalette(true),
+      fallbackTitle: commonEmptyStateCopy.noSearchResultTitle,
+      fallbackDescription: '这个筛选条件下暂时没有素材。',
+      fallbackActionLabel: '清除筛选',
+      onFallbackAction: handleClearAllFilters,
+    });
+    return (
+      <EmptyState
+        actionLabel={guidance.actionLabel}
+        description={guidance.description}
+        iconName="images-outline"
+        onAction={guidance.onAction}
+        title={guidance.title}
+      />
+    );
+  }, [
+    activeFilters.hueBucket,
+    densityState.grid,
+    densityState.masonry,
+    handleClearAllFilters,
+    hasActiveFilters,
+    images.length,
+    includeSecondaryPalette,
+    isLoading,
+    setIncludeSecondaryPalette,
+    setSimilarityMode,
+    setToneFilter,
+    similarSeedImage,
+    similarityMode,
+    toneFilter,
+    viewMode,
+  ]);
+
+  const renderGalleryAsset = useCallback(
+    (image: ImageListItem, index: number, fillCell: boolean, renderCtx?: RenderAssetContext) =>
+      viewMode === 'detail' ? (
+        <AssetDetailRow
+          image={image}
+          isLastViewed={lastViewedImageId === image.id}
+          isSelectionMode={multiSelect.isSelectionMode}
+          onLongPress={handleTileLongPress}
+          onPress={handleTilePress}
+          selected={selectedIdSet.has(image.id)}
+          space={space}
+        />
+      ) : (
+        <ThumbnailTile
+          aspectRatio={fillCell ? 'auto' : renderCtx?.aspectRatio ?? componentTokens.thumbnail.squareAspectRatio}
+          cardPresentation={renderCtx?.cardPresentation}
+          containerStyle={fillCell ? styles.fillCell : undefined}
+          densityTokens={renderCtx?.densityTokens}
+          heroHidden={renderCtx?.heroHidden}
+          image={image}
+          imageHeight={renderCtx?.imageHeight}
+          index={index}
+          isLastViewed={lastViewedImageId === image.id}
+          isSelectionMode={multiSelect.isSelectionMode}
+          isTallOverflow={renderCtx?.isTallOverflow}
+          onLongPress={handleTileLongPress}
+          onPress={handleTilePress}
+          selected={selectedIdSet.has(image.id)}
+          space={space}
+        />
+      ),
+    [handleTileLongPress, handleTilePress, lastViewedImageId, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
+  );
+
+  const isInitialGroupLoading =
+    (!group && isMetadataLoading) || (!hasActiveFilters && isLoading && images.length === 0);
+  const isGroupEmpty = !hasActiveFilters && !isLoading && images.length === 0;
+  const showFallbackStateHeader = isInitialGroupLoading || Boolean(errorMessage) || isGroupEmpty;
 
   return (
     <View style={styles.host} {...swipeFilterDrawerPanResponder.panHandlers}>
     <ScreenScaffold
-      backgroundColor="#FFFFFF"
+      backgroundColor={colors.background.surface}
       decorativeTitle="Gallery"
       footer={footer}
       footerNaked={true}
@@ -347,36 +948,95 @@ export function GroupImagesScreen({
       fullScreen={true}
       contentContainerStyle={{ paddingHorizontal: 0, paddingTop: 0, paddingBottom: 0, gap: 0, flex: 1 }}
     >
-      <View style={{ position: 'absolute', top: 0, left: 0, right: 0, height: statusBarHeight, backgroundColor: '#FAFAFA', zIndex: 20 }} />
       <GalleryCompactHeader
         title={group ? group.name : '分组图片'}
-        count={media.totalCount ?? images.length}
+        count={undefined}
         space={space}
         onBack={onBack}
-        animatedStyle={compactHeaderStyle}
-        animatedProps={compactAnimatedProps}
+        staticMode={true}
+        centerSlot={
+          showFallbackStateHeader ? undefined : (
+            <CollectionStickyHeaderTitle
+              count={media.totalCount ?? images.length}
+              scrollY={scrollY}
+              title={group ? group.name : '分组图片'}
+            />
+          )
+        }
         rightActions={
-          <>
-            {multiSelect.isSelectionMode || multiSelect.selectedImageIds.length > 0 ? (
-              <Pressable disabled={selectableAssets.length === 0} onPress={multiSelect.toggleSelectAll} style={galleryHeaderStyles.selectionModeTextButton}>
-                <Text style={galleryHeaderStyles.selectionModeText}>{multiSelect.allSelected ? '取消全选' : '全选'}</Text>
+          showFallbackStateHeader ? undefined : multiSelect.isSelectionMode ? (
+            <GallerySelectionModeActions
+              allSelected={multiSelect.allSelected}
+              compact={true}
+              onComplete={multiSelect.clearSelection}
+              onToggleSelectAll={multiSelect.toggleSelectAll}
+              selectAllDisabled={selectableAssets.length === 0}
+            />
+          ) : (
+            <View style={styles.pinnedRightActions}>
+              <SortMenuButton compact onChange={handleChangeSortOrder} orderBy={sortOrder} space={space} />
+              <Pressable
+                accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: isFilterDrawerOpen }}
+                hitSlop={8}
+                onPress={() => setIsFilterDrawerOpen(true)}
+                style={[galleryHeaderStyles.filterButton, hasActiveFilters && styles.filterHeaderButtonActive]}
+              >
+                <FilterIcon color={hasActiveFilters ? colors.text.inverse : colors.text.secondary} />
               </Pressable>
-            ) : null}
-            <SortMenuButton compact={true} onChange={setSortOrder} orderBy={sortOrder} />
-            <Pressable style={galleryHeaderStyles.filterButton} onPress={() => setIsFilterDrawerOpen(true)}>
-              <FilterIcon color={hasActiveFilters ? '#111827' : '#4B5563'} />
-            </Pressable>
-            <Pressable onPress={onImportImages} style={{ height: 28, paddingHorizontal: 10, borderRadius: 999, backgroundColor: '#111827', flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <Svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" color="#FFFFFF">
-                <Path d="M12 4.5v15m7.5-7.5h-15" strokeLinecap="round" strokeLinejoin="round" />
-              </Svg>
-              <Text style={{ fontSize: 11, fontWeight: '500', color: '#FFFFFF', letterSpacing: 0.5 }}>导入</Text>
-            </Pressable>
-          </>
+              <Pressable accessibilityLabel="导入素材" accessibilityRole="button" onPress={onImportImages} hitSlop={8} style={styles.importHeaderButton}>
+                <Svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" color={colors.text.inverse}>
+                  <Path d="M12 4.5v15m7.5-7.5h-15" strokeLinecap="round" strokeLinejoin="round" />
+                </Svg>
+                <Text style={styles.importHeaderButtonText}>导入</Text>
+              </Pressable>
+            </View>
+          )
         }
       />
 
-      <AssetFilterDrawer visible={isFilterDrawerOpen} onClose={() => setIsFilterDrawerOpen(false)}>
+      <AssetFilterDrawer
+        activeFilterCount={activeFilterLabels.length}
+        onClose={() => setIsFilterDrawerOpen(false)}
+        onResetAll={handleClearAllFilters}
+        resultCount={media.totalCount ?? images.length}
+        space={space}
+        visible={isFilterDrawerOpen}
+      >
+        <View style={styles.drawerSections}>
+          <Text style={styles.drawerSectionTitle}>视图版式</Text>
+          <View style={styles.filterOptionGrid}>
+            <FilterOptionChip label="瀑布流" selected={viewMode === 'masonry'} onPress={() => setViewMode('masonry')} />
+            <FilterOptionChip label="自适应排版" selected={viewMode === 'justified'} onPress={() => setViewMode('justified')} />
+            <FilterOptionChip label="宫格展示" selected={viewMode === 'grid'} onPress={() => setViewMode('grid')} />
+            <FilterOptionChip label="详细信息" selected={viewMode === 'detail'} onPress={() => setViewMode('detail')} />
+          </View>
+        </View>
+
+        <View style={styles.drawerSections}>
+          <Text style={styles.drawerSectionTitle}>色彩光谱</Text>
+          <ChromaticRibbon
+            compact
+            coverage={coverage}
+            includeSecondaryPalette={includeSecondaryPalette}
+            onChange={handleChangeHueBucket}
+            onChangeTone={setToneFilter}
+            onToggleSecondaryPalette={toggleIncludeSecondaryPalette}
+            tone={toneFilter}
+            value={activeFilters.hueBucket}
+          />
+        </View>
+
+        {similarSeedImage ? (
+          <SimilarModeFilterSection
+            onChangePaletteToneVariant={setPaletteToneVariant}
+            onChangeSimilarityMode={setSimilarityMode}
+            paletteToneVariant={paletteToneVariant}
+            similarityMode={similarityMode}
+          />
+        ) : null}
+
         <View style={styles.drawerSections}>
           <Text style={styles.drawerSectionTitle}>状态 · 多选</Text>
           <View style={styles.filterOptionGrid}>
@@ -389,11 +1049,27 @@ export function GroupImagesScreen({
           </View>
         </View>
 
-        <ScrollView nestedScrollEnabled style={styles.filterDrawerList}>
-          {tags.map((tag) => (
-            <FilterOptionRow key={tag.id} label={`#${tag.name}`} selected={activeFilters.tagIds.includes(tag.id)} onPress={() => toggleTagFilter(tag.id)} />
-          ))}
-        </ScrollView>
+        <CrossIpFilterSections
+          categories={[]}
+          errorMessage={drawerScope.errorMessage}
+          groups={[]}
+          loading={drawerScope.isLoading}
+          onChangeTagMatchMode={(tagMatchMode) =>
+            setActiveFilters((current) => ({ ...current, tagMatchMode }))
+          }
+          onRetry={drawerScope.reload}
+          onToggleGroup={() => {}}
+          onToggleGroupType={() => {}}
+          onToggleTag={toggleTagFilter}
+          selectedTagIds={activeFilters.tagIds}
+          showCategorySection={false}
+          showGroupSection={false}
+          showIpNameOnGroups={false}
+          showIpSection={false}
+          tagMatchMode={activeFilters.tagMatchMode}
+          tags={drawerScope.visibleTags}
+          visible={isFilterDrawerOpen}
+        />
 
         <View style={styles.drawerSections}>
           <Text style={styles.drawerSectionTitle}>画幅 · 单选</Text>
@@ -412,162 +1088,87 @@ export function GroupImagesScreen({
       </AssetFilterDrawer>
 
       <PageStateBlock
-        loadingComponent={<GallerySkeleton />}
+        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} viewMode={viewMode} />}
         emptyActionLabel={commonButtonCopy.importImages}
         emptyDescription="导入图片后，可以在这里查看该分组下的素材"
         emptyIconName="images-outline"
         emptyTitle={commonEmptyStateCopy.noImagesTitle}
         errorMessage={errorMessage}
-        isEmpty={!isLoading && images.length === 0}
-        loading={isLoading}
+        isEmpty={isGroupEmpty}
+        loading={isInitialGroupLoading}
         loadingDescription="本地分组图片索引读取完成后，这里会展示当前分组下的素材。"
         loadingTitle="正在读取分组图片"
         onEmptyAction={onImportImages}
         onRetry={reload}
       >
         <VirtualizedAssetCollection
-          scrollOffsetRef={scrollOffsetRef}
-          headerComponent={
-            <GalleryNormalHeader
-              title={group ? group.name : '分组图片'}
-              count={media.totalCount ?? images.length}
-              animatedStyle={heroStyle}
-              topRightActions={
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                  <Pressable style={galleryHeaderStyles.advancedFilterButton} onPress={() => setIsFilterDrawerOpen(true)}>
-                    <FilterIcon color={hasActiveFilters ? '#111827' : '#4B5563'} />
-                    <Text style={[galleryHeaderStyles.advancedFilterText, hasActiveFilters && { color: '#111827', fontWeight: '600' }]}>
-                      {hasActiveFilters ? '已筛选' : '筛选'}
-                    </Text>
-                  </Pressable>
-                  <Pressable onPress={onImportImages} style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: '#111827', height: 32, paddingHorizontal: 12, borderRadius: 16, gap: 4, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 }}>
-                    <Svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" color="#FFFFFF">
-                      <Path d="M12 4.5v15m7.5-7.5h-15" strokeLinecap="round" strokeLinejoin="round" />
-                    </Svg>
-                    <Text style={{ fontSize: 12, fontWeight: '600', color: '#FFFFFF', letterSpacing: 0.5 }}>导入</Text>
-                  </Pressable>
-                </View>
-              }
-              bottomContent={
-                <>
-                  <SortMenuButton onChange={setSortOrder} orderBy={sortOrder} />
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-                    <View style={galleryHeaderStyles.densityToggle}>
-                      <Pressable onPress={() => setViewMode('grid')} style={[galleryHeaderStyles.densityIconButton, viewMode === 'grid' ? galleryHeaderStyles.densityIconButtonActive : null]}>
-                         <GridIcon color={viewMode === 'grid' ? '#111827' : '#9CA3AF'} />
-                      </Pressable>
-                      <Pressable onPress={() => setViewMode('justified')} style={[galleryHeaderStyles.densityIconButton, viewMode === 'justified' ? galleryHeaderStyles.densityIconButtonActive : null]}>
-                         <JustifiedIcon color={viewMode === 'justified' ? '#111827' : '#9CA3AF'} />
-                      </Pressable>
-                      <Pressable onPress={() => setViewMode('detail')} style={[galleryHeaderStyles.densityIconButton, viewMode === 'detail' ? galleryHeaderStyles.densityIconButtonActive : null]}>
-                         <Ionicons color={viewMode === 'detail' ? '#111827' : '#9CA3AF'} name="list-outline" size={14} />
-                      </Pressable>
-                    </View>
-                    
-                    {multiSelect.isSelectionMode || multiSelect.selectedImageIds.length > 0 ? (
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-                        <Pressable onPress={() => { multiSelect.clearSelection(); }} style={galleryHeaderStyles.selectionModeTextButton}>
-                          <Text style={galleryHeaderStyles.selectionModeText}>完成</Text>
-                        </Pressable>
-                      </View>
-                    ) : (
-                      <Pressable onPress={() => multiSelect.enterSelection(images[0]?.id ?? 0)} style={galleryHeaderStyles.selectionModeTextButton}>
-                        <Text style={galleryHeaderStyles.selectionModeText}>选择</Text>
-                      </Pressable>
-                    )}
-                  </View>
-                </>
-              }
-            />
-          }
+          cardPresentation={cardPresentation}
+          collectionRef={collectionRef}
           contentContainerStyle={selectionListContentContainerStyle}
+          datasetResetKey={filterResetKey}
+          densityState={densityState}
+          emptyComponent={filterEmptyComponent}
+          headerComponent={headerComponent}
+          heroScopeKey={heroScopeKey}
           images={images}
           isLoadingMore={media.isLoadingMore}
+          isSelectionMode={multiSelect.isSelectionMode}
+          lastViewedImageId={lastViewedImageId}
           listRef={scrollViewRef}
+          onChangeDensityState={setDensityState}
+          onChangeSelectedIds={multiSelect.setSelectedImageIds}
           onEndReached={media.loadMore}
-          onItemMeasured={swipeSelection.registerMeasuredItemLayout}
-          onScroll={handleScroll}
-          panHandlers={swipeSelection.panHandlers}
-          renderAsset={(image, index, fillCell) => viewMode === 'detail' ? (
-              <AssetDetailRow
-                image={image}
-                onLongPress={handleImageLongPress}
-                onPress={handleOpenImage}
-                selected={multiSelect.selectedImageIds.includes(image.id)}
-                space={space}
-              />
-          ) : (
-              <ThumbnailTile
-                aspectRatio={viewMode === 'justified' ? 'auto' : componentTokens.thumbnail.squareAspectRatio}
-                containerStyle={fillCell ? styles.fillCell : undefined}
-                image={image}
-                index={index}
-                onLongPress={handleImageLongPress}
-                onPress={handleOpenImage}
-                selected={multiSelect.selectedImageIds.includes(image.id)}
-                space={space}
-              />
-          )}
+          scrollOffsetRef={scrollOffsetRef}
+          scrollY={scrollY}
+          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + insets.bottom}
+          scrubberSortOrder={sortOrder}
+          scrubberTopInset={spacing[4]}
+          selectableMediaTypes={SELECTABLE_MEDIA_TYPES}
+          selectedIds={multiSelect.selectedImageIds}
+          space={space}
+          renderAsset={renderGalleryAsset}
           viewMode={viewMode}
         />
       </PageStateBlock>
     </ScreenScaffold>
+    <AssetPeekModal
+      image={peekImage}
+      onClose={() => {
+        setPeekImage(null);
+        setPeekOriginRect(null);
+      }}
+      onEnterMultiSelect={(item) => multiSelect.enterSelection(item.id)}
+      onFindSimilarVisual={handleFindSimilarVisual}
+      onOpenDetail={(item) => onOpenImageDetail(item.id)}
+      onOpenViewer={(item) => openViewerDirect(item.id, item)}
+      onSendToAi={onSendToAi ? (item) => onSendToAi([item]) : undefined}
+      onToggleFavorite={(item) => {
+        void handleTogglePeekFavorite(item);
+      }}
+      originRect={peekOriginRect}
+      showIpChip={false}
+      space={space}
+      visible={Boolean(peekImage)}
+    />
+    <MoodboardEditorModal
+      fallbackUris={resolvedCoverUris}
+      imageCount={resolvedImageCount}
+      initialConfig={moodboard.savedConfig}
+      initialScopedUriMap={moodboard.initialScopedUriMap}
+      onClose={handleCloseMoodboardEditor}
+      onReset={handleResetMoodboard}
+      onSave={handleSaveMoodboard}
+      refreshToken={refreshToken}
+      space={space}
+      targetId={groupId}
+      targetType="group"
+      title={group ? group.name : '分组图片'}
+      videoCount={resolvedVideoCount}
+      visible={isMoodboardEditorOpen}
+    />
+    <PersonalStealthCurtain space={space} />
     </View>
   );
-}
-
-function FilterMenuButton({ active, label, onPress }: { active: boolean; label: string; onPress: () => void }) {
-  return (
-    <Pressable onPress={onPress} style={({ pressed }) => [styles.filterMenuButton, active ? styles.filterMenuButtonActive : null, pressed && styles.pressed]}>
-      <Text numberOfLines={1} style={[styles.filterMenuText, active ? styles.filterMenuTextActive : null]}>{label}</Text>
-      <Ionicons color={active ? colors.primary.active : colors.text.secondary} name="chevron-down" size={13} />
-    </Pressable>
-  );
-}
-
-function FilterDrawer({ children, mode, onClear, title }: { children: ReactNode; mode: '多选' | '单选'; onClear: () => void; title: string }) {
-  return (
-    <View style={styles.filterDrawer}>
-      <View style={styles.filterDrawerHeader}>
-        <View style={styles.filterDrawerTitleRow}>
-          <Text style={styles.filterDrawerTitle}>{title}</Text>
-          <Text style={styles.filterDrawerMode}>{mode}</Text>
-        </View>
-        <Pressable onPress={onClear} style={({ pressed }) => [styles.drawerClearButton, pressed && styles.pressed]}>
-          <Text style={styles.drawerClearText}>清空本类</Text>
-        </Pressable>
-      </View>
-      {children}
-    </View>
-  );
-}
-
-function FilterOptionChip({ label, onPress, selected }: { label: string; onPress: () => void; selected: boolean }) {
-  return (
-    <Pressable onPress={onPress} style={({ pressed }) => [styles.filterOptionChip, selected ? styles.filterOptionChipActive : null, pressed && styles.pressed]}>
-      <Text numberOfLines={1} style={[styles.filterOptionText, selected ? styles.filterOptionTextActive : null]}>{label}</Text>
-      {selected ? <Ionicons color={colors.primary.active} name="checkmark-circle" size={14} /> : null}
-    </Pressable>
-  );
-}
-
-function FilterOptionRow({ label, onPress, selected }: { label: string; onPress: () => void; selected: boolean }) {
-  return (
-    <Pressable onPress={onPress} style={({ pressed }) => [styles.filterOptionRow, selected ? styles.filterOptionRowActive : null, pressed && styles.pressed]}>
-      <Text numberOfLines={2} style={[styles.filterOptionRowText, selected ? styles.filterOptionTextActive : null]}>{label}</Text>
-      <Ionicons color={selected ? colors.primary.active : colors.text.tertiary} name={selected ? 'checkmark-circle' : 'ellipse-outline'} size={18} />
-    </Pressable>
-  );
-}
-
-function getGroupResultFilterTitle(filter: GroupResultFilterDropdown) {
-  if (filter === 'status') return '状态筛选';
-  if (filter === 'tag') return '标签筛选';
-  return '尺寸筛选';
-}
-
-function getGroupResultFilterMode(filter: GroupResultFilterDropdown): '多选' | '单选' {
-  return filter === 'size' ? '单选' : '多选';
 }
 
 function hasImageOnlyFilter(filters: GroupResultFilterState): boolean {
@@ -578,91 +1179,42 @@ const styles = StyleSheet.create({
   host: {
     flex: 1,
   },
-  filterBarWrap: {
-    gap: rhythm.cardContentGap,
-    marginTop: rhythm.microGap,
-  },
-  filterBar: {
-    gap: rhythm.cardContentGap,
-    paddingRight: spacing[2],
-    paddingTop: spacing[1],
-  },
-  filterMenuButton: {
-    alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: rhythm.microGap,
-    minHeight: 34,
-    paddingHorizontal: spacing[3],
-  },
-  filterMenuButtonActive: {
-    backgroundColor: colors.primary.weak,
-    borderColor: colors.primary.light,
-  },
-  filterMenuText: {
-    ...typography.textStyles.caption,
-    color: colors.text.secondary,
-    fontWeight: '600',
-  },
-  filterMenuTextActive: {
-    color: colors.primary.active,
-  },
-  filterStatus: {
-    ...typography.textStyles.micro,
-    color: colors.text.tertiary,
-    paddingHorizontal: spacing[1],
-  },
-  filterDrawer: {
+  moodboardHeroWrapper: {
     backgroundColor: colors.background.surface,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: rhythm.cardContentGap,
-    padding: spacing[3],
+    paddingTop: spacing[2],
   },
-  filterDrawerHeader: {
+  toolbarSpacer: {
+    marginTop: spacing[1.5],
+  },
+  pinnedRightActions: {
     alignItems: 'center',
     flexDirection: 'row',
-    gap: rhythm.cardContentGap,
-    justifyContent: 'space-between',
+    gap: spacing[1],
   },
-  filterDrawerTitleRow: {
+  filterHeaderButtonActive: {
+    backgroundColor: colors.primary.default,
+  },
+  importHeaderButton: {
     alignItems: 'center',
-    flex: 1,
-    flexDirection: 'row',
-    gap: rhythm.cardContentGap,
-    minWidth: 0,
-  },
-  filterDrawerTitle: {
-    ...typography.textStyles.caption,
-    color: colors.text.title,
-    fontWeight: '700',
-  },
-  filterDrawerMode: {
-    ...typography.textStyles.micro,
-    color: colors.text.tertiary,
-  },
-  drawerClearButton: {
-    backgroundColor: colors.background.input,
+    backgroundColor: colors.primary.default,
     borderRadius: radius.pill,
-    justifyContent: 'center',
-    minHeight: 28,
-    paddingHorizontal: spacing[3],
+    flexDirection: 'row',
+    gap: spacing[1],
+    height: 28,
+    paddingHorizontal: 10, // Between spacing[2] and spacing[3] to keep header action compact
   },
-  drawerClearText: {
-    ...typography.textStyles.micro,
-    color: colors.primary.active,
-    fontWeight: '700',
+  importHeaderButtonText: {
+    color: colors.text.inverse,
+    fontSize: 11,
+    fontWeight: '600',
+    letterSpacing: 0.4,
   },
   drawerSections: {
     gap: rhythm.cardContentGap,
   },
   drawerSectionTitle: {
     ...typography.textStyles.micro,
-    color: colors.text.tertiary,
+    color: colors.text.secondary,
     fontWeight: '700',
   },
   filterOptionGrid: {
@@ -670,132 +1222,8 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: rhythm.compactGridGap,
   },
-  filterOptionChip: {
-    alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: rhythm.microGap,
-    minHeight: 32,
-    paddingHorizontal: spacing[3],
-  },
-  filterOptionChipActive: {
-    backgroundColor: colors.primary.weak,
-    borderColor: colors.primary.light,
-  },
-  filterOptionText: {
-    ...typography.textStyles.micro,
-    color: colors.text.secondary,
-    fontWeight: '700',
-  },
-  filterOptionTextActive: {
-    color: colors.primary.active,
-  },
-  filterDrawerList: {
-    maxHeight: 250,
-  },
-  filterOptionRow: {
-    alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: rhythm.cardContentGap,
-    justifyContent: 'space-between',
-    marginBottom: rhythm.cardContentGap,
-    minHeight: 42,
-    paddingHorizontal: spacing[3],
-    paddingVertical: spacing[2],
-  },
-  filterOptionRowActive: {
-    backgroundColor: colors.primary.weak,
-    borderColor: colors.primary.light,
-  },
-  filterOptionRowText: {
-    ...typography.textStyles.caption,
-    color: colors.text.secondary,
-    flex: 1,
-    fontWeight: '700',
-  },
-  clearFilterPill: {
-    alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    justifyContent: 'center',
-    minHeight: 34,
-    paddingHorizontal: spacing[3],
-  },
-  clearFilterText: {
-    ...typography.textStyles.micro,
-    color: colors.primary.active,
-    fontWeight: '700',
-  },
-  grid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    rowGap: rhythm.compactGridGap,
-  },
   fillCell: {
     width: '100%',
-  },
-  detailList: {
-    gap: rhythm.listCardGap,
-    marginTop: rhythm.microGap,
-  },
-  galleryHeading: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: rhythm.microGap,
-  },
-  galleryTitle: {
-    ...typography.textStyles.bodyStrong,
-    color: colors.text.primary,
-  },
-  galleryActions: {
-    zIndex: 10,
-    elevation: 10,
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: rhythm.cardContentGap,
-  },
-  selectAllButton: {
-    backgroundColor: colors.primary.weak,
-    borderRadius: radius.pill,
-    minHeight: 28,
-    justifyContent: 'center',
-    paddingHorizontal: spacing[3],
-  },
-  selectAllText: {
-    ...typography.textStyles.micro,
-    color: colors.primary.active,
-    fontWeight: '700',
-  },
-  viewModeButton: {
-    alignItems: 'center',
-    backgroundColor: colors.background.surface,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    height: 32,
-    justifyContent: 'center',
-    width: 32,
-  },
-  viewModeButtonActive: {
-    backgroundColor: colors.primary.weak,
-    borderColor: colors.primary.light,
-  },
-  disabled: {
-    opacity: 0.45,
-  },
-  pressed: {
-    opacity: 0.78,
   },
 });
 

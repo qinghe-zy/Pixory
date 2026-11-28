@@ -1,12 +1,13 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useState } from 'react';
-import { Image, Modal, Pressable, StyleSheet, Text, TextInput, View, ToastAndroid, Platform, ActivityIndicator } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, TextInput, View, ToastAndroid, Platform, ActivityIndicator } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import * as SecureStore from 'expo-secure-store';
 import * as LocalAuthentication from 'expo-local-authentication';
 
 import { colors, radius, spacing, typography } from '../design/tokens';
 import { AppDialog } from './AppDialog';
+import { InWindowModal } from './InWindowModal';
 import { PasswordInput } from './PasswordInput';
 import { PrimaryButton } from './PrimaryButton';
 import { SecurityUnlockModule } from './SecurityUnlockModule';
@@ -360,7 +361,7 @@ export function PersonalUnlockModal({
 
   return (
     <>
-    <Modal animationType="fade" onRequestClose={onClose} statusBarTranslucent transparent visible={visible}>
+    <InWindowModal animationType="fade" onRequestClose={onClose} overlayOrder={200} statusBarTranslucent transparent visible={visible}>
       <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
         <View style={styles.backdrop}>
           <View style={styles.panel}>
@@ -536,8 +537,8 @@ export function PersonalUnlockModal({
         </View>
       </View>
       </KeyboardAvoidingView>
-    </Modal>
-    <Modal animationType="fade" onRequestClose={closeChangePasswordDialog} statusBarTranslucent transparent visible={changePasswordVisible}>
+    </InWindowModal>
+    <InWindowModal animationType="fade" onRequestClose={closeChangePasswordDialog} overlayOrder={210} statusBarTranslucent transparent visible={changePasswordVisible}>
       <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
       <View style={styles.backdrop}>
         <View style={styles.panel}>
@@ -730,8 +731,8 @@ export function PersonalUnlockModal({
         </View>
       </View>
       </KeyboardAvoidingView>
-    </Modal>
-    <Modal animationType="fade" onRequestClose={closeRecoveryModal} statusBarTranslucent transparent visible={recoveryModalVisible}>
+    </InWindowModal>
+    <InWindowModal animationType="fade" onRequestClose={closeRecoveryModal} overlayOrder={210} statusBarTranslucent transparent visible={recoveryModalVisible}>
       <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
       <View style={styles.backdrop}>
         <View style={styles.panel}>
@@ -869,7 +870,7 @@ export function PersonalUnlockModal({
         </View>
       </View>
       </KeyboardAvoidingView>
-    </Modal>
+    </InWindowModal>
     <AppDialog
       danger
       message="这只会删除隐私模式的密码、SQLite、原图、缩略图、临时文件和导出文件；普通模式数据不会被删除。"

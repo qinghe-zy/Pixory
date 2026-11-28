@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -16,6 +15,7 @@ import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
 
 import { layout } from '../../design/tokens/layout';
 import { metrics, radius, spacing, typography } from '../../design/tokens';
+import { InWindowModal as Modal } from '../InWindowModal';
 import { buildSandboxAssembly } from '../../services/sandbox/sandboxAssembler';
 import {
   detectStandaloneArtifactCandidate,

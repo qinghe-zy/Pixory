@@ -8,10 +8,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppDialog } from '../components/AppDialog';
 import { LightFormSection } from '../components/LightFormSection';
 import { ScreenScaffold } from '../components/ScreenScaffold';
-import { TagChip } from '../components/TagChip';
-import { NOTE_MAX_LENGTH, TAG_NAME_MAX_LENGTH } from '../constants/limits';
-import { groupRepository, importTemplateRepository, ipRepository, runWithDatabaseSpace, settingsRepository, tagRepository, type GroupRecord, type ImportTemplateRecord, type IpListItem, type IpRecord, type PixorySpace, type TagUsageItem } from '../database';
+import { QuickCreateGroupDialog, SmartCompletionInput, UnifiedTagPicker } from '../components/taxonomy';
+import { DEFAULT_GROUP_TYPE } from '../constants/groups';
+import { GROUP_NAME_MAX_LENGTH, NOTE_MAX_LENGTH } from '../constants/limits';
+import { groupRepository, importTemplateRepository, ipRepository, runWithDatabaseSpace, settingsRepository, type GroupRecord, type ImportTemplateRecord, type IpListItem, type IpRecord, type PixorySpace } from '../database';
 import { colors, radius, rhythm, spacing, typography } from '../design/tokens';
+import { useGroupNameSuggestions } from '../hooks/taxonomy/useGroupNameSuggestions';
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { useSubmitState } from '../hooks/useSubmitState';
 import {
@@ -35,7 +37,8 @@ import {
   type MediaSourceDeletionTarget,
 } from '../services/mediaSourceDeletionService';
 import { createNativeVideoThumbnail } from '../native/pixoryMediaModule';
-import { mergeDelimitedDraftTagNames, mergeDraftTagNames } from '../utils/tagDrafts';
+import { mergeDelimitedDraftTagNames, normalizeDraftTagNames } from '../utils/tagDrafts';
+import { buildGroupNameCandidates, emitTaxonomyChanged } from '../taxonomy';
 import { devLog } from '../utils/dev';
 import { useToast } from '../components/AppToast';
 import { assertPersonalTaskActive, trackPersonalTask, type PersonalTaskToken } from '../services/personalTaskToken';
@@ -60,7 +63,6 @@ interface ImportImagesScreenData {
   ip: IpRecord | null;
   moveImportWarningDismissed: boolean;
   recentGroupIds: number[];
-  recentTags: TagUsageItem[];
   videoImportNamingMode: VideoImportNamingMode;
   videoMediaPickerSource: MediaPickerSource;
   videoPreviewMode: VideoPreviewMode;
@@ -93,7 +95,6 @@ export function ImportImagesScreen({
         groups,
         importTemplates,
         recentGroupIds,
-        recentTags,
         imageImportSourceMode,
         videoImportNamingMode,
         imageMediaPickerSource,
@@ -106,7 +107,6 @@ export function ImportImagesScreen({
         groupRepository.findByIpId(db, targetIpId),
         importTemplateRepository.findAll(db),
         settingsRepository.getRecentImportGroupIds(db),
-        tagRepository.findRecentlyUsed(db, 8),
         settingsRepository.getImageImportSourceMode(db),
         settingsRepository.getVideoImportNamingMode(db),
         settingsRepository.getImageMediaPickerSource(db),
@@ -121,7 +121,6 @@ export function ImportImagesScreen({
         groups,
         importTemplates,
         recentGroupIds,
-        recentTags,
         imageImportSourceMode,
         videoImportNamingMode,
         imageMediaPickerSource,
@@ -138,7 +137,6 @@ export function ImportImagesScreen({
         groups: [],
         importTemplates: [],
         recentGroupIds: [],
-        recentTags: [],
         imageImportSourceMode: 'copy',
         videoImportNamingMode: 'preserveOriginal',
         imageMediaPickerSource: 'album',
@@ -164,10 +162,8 @@ export function ImportImagesScreen({
   const [note, setNote] = useState('');
   const [isFavorite, setIsFavorite] = useState(false);
   const [selectedTemplateKey, setSelectedTemplateKey] = useState<string | null>(null);
-  const [newGroupName, setNewGroupName] = useState('');
   const [isTemplatePanelOpen, setIsTemplatePanelOpen] = useState(false);
   const [isNewGroupFormOpen, setIsNewGroupFormOpen] = useState(false);
-  const [isCreatingGroup, setIsCreatingGroup] = useState(false);
   const [isPicking, setIsPicking] = useState(false);
   const [isPickingVideos, setIsPickingVideos] = useState(false);
   const [isPickingPackage, setIsPickingPackage] = useState(false);
@@ -190,9 +186,18 @@ export function ImportImagesScreen({
   const [deleteTemplate, setDeleteTemplate] = useState<ImportTemplateRecord | null>(null);
   const [templateName, setTemplateName] = useState('');
   const [templateGroupName, setTemplateGroupName] = useState('');
+  const [templateTags, setTemplateTags] = useState<string[]>([]);
   const [templateTagsInput, setTemplateTagsInput] = useState('');
   const [templateNote, setTemplateNote] = useState('');
   const [templateFavorite, setTemplateFavorite] = useState(false);
+  const { catalog: templateGroupNameCatalog } = useGroupNameSuggestions(space, {
+    ipId: targetIpId,
+    enabled: isTemplateDialogVisible,
+  });
+  const templateGroupNameCandidates = useMemo(
+    () => buildGroupNameCandidates(templateGroupNameCatalog),
+    [templateGroupNameCatalog]
+  );
   const initialMediaPickerHandledRef = useRef(false);
   const { isSubmitting, submitError, clearSubmitError, runSubmit } = useSubmitState();
   const canImport = useMemo(
@@ -270,7 +275,6 @@ export function ImportImagesScreen({
   const groups = screenData?.groups ?? [];
   const importTemplates = screenData?.importTemplates ?? [];
   const recentGroupIds = screenData?.recentGroupIds ?? [];
-  const recentTags = screenData?.recentTags ?? [];
   const recentGroups = useMemo(() => {
     const idSet = new Set(recentGroupIds);
     return groups.filter((group) => idSet.has(group.id)).slice(0, 5);
@@ -514,19 +518,6 @@ export function ImportImagesScreen({
     }
   }
 
-  function addTag(rawValue?: string) {
-    const nextTags = mergeDelimitedDraftTagNames(tags, rawValue ?? tagInput);
-    if (nextTags.length === tags.length) {
-      if ((rawValue ?? tagInput).trim()) {
-        setTagInput('');
-      }
-      return;
-    }
-
-    setTags(nextTags);
-    setTagInput('');
-  }
-
   async function createGroupAndSelect(name: string): Promise<GroupRecord> {
     const preparedName = name.trim();
     if (!preparedName) {
@@ -535,29 +526,12 @@ export function ImportImagesScreen({
 
     const group = await runWithDatabaseSpace(space, async (db) => {
       const existing = await groupRepository.findByIpIdAndName(db, targetIpId, preparedName);
-      return existing ?? groupRepository.create(db, { ipId: targetIpId, name: preparedName, type: 'custom' });
+      return existing ?? groupRepository.create(db, { ipId: targetIpId, name: preparedName, type: DEFAULT_GROUP_TYPE });
     });
+    emitTaxonomyChanged(space, 'groups');
     setSelectedGroupIds((current) => (current.includes(group.id) ? current : [...current, group.id]));
     await reload();
     return group;
-  }
-
-  async function handleCreateGroup() {
-    if (isCreatingGroup) {
-      return;
-    }
-
-    setIsCreatingGroup(true);
-    try {
-      const group = await createGroupAndSelect(newGroupName);
-      setNewGroupName('');
-      setIsNewGroupFormOpen(false);
-      showToast(`已新建分组：${group.name}`);
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : '新建分组失败');
-    } finally {
-      setIsCreatingGroup(false);
-    }
   }
 
   async function applyTemplate(template: ImportTemplateRecord) {
@@ -565,7 +539,7 @@ export function ImportImagesScreen({
       const group = await createGroupAndSelect(template.groupName);
       setSelectedGroupIds([group.id]);
       setSelectedTemplateKey(template.key);
-      setTags((current) => template.tags.reduce((items, tag) => mergeDraftTagNames(items, tag), current));
+      setTags((current) => normalizeDraftTagNames([...current, ...template.tags]));
       setNote(template.note);
       setIsFavorite(template.isFavorite);
       setIsTemplatePanelOpen(false);
@@ -579,6 +553,7 @@ export function ImportImagesScreen({
     setEditingTemplate(null);
     setTemplateName('');
     setTemplateGroupName('');
+    setTemplateTags([]);
     setTemplateTagsInput('');
     setTemplateNote('');
     setTemplateFavorite(false);
@@ -595,14 +570,15 @@ export function ImportImagesScreen({
     setEditingTemplate(template);
     setTemplateName(template.name);
     setTemplateGroupName(template.groupName);
-    setTemplateTagsInput(template.tags.join(' '));
+    setTemplateTags(normalizeDraftTagNames(template.tags));
+    setTemplateTagsInput('');
     setTemplateNote(template.note);
     setTemplateFavorite(template.isFavorite);
     setIsTemplateDialogVisible(true);
   }
 
   function submitTemplateForm() {
-    const preparedTags = mergeDelimitedDraftTagNames([], templateTagsInput);
+    const preparedTags = mergeDelimitedDraftTagNames(templateTags, templateTagsInput);
     const input = {
       name: templateName,
       groupName: templateGroupName,
@@ -661,7 +637,7 @@ export function ImportImagesScreen({
           return;
         }
 
-        const preparedTags = mergeDraftTagNames(tags, tagInput);
+        const preparedTags = mergeDelimitedDraftTagNames(tags, tagInput);
         const preparedNote = note.trim();
 
         if (preparedTags.length !== tags.length) {
@@ -844,6 +820,13 @@ export function ImportImagesScreen({
       }
 
       await runWithDatabaseSpace(space, (db) => settingsRepository.rememberImportGroupIds(db, selectedGroupIds));
+      if (selectedGroupIds.length > 0 && preparedTags.length > 0) {
+        emitTaxonomyChanged(space, 'all');
+      } else if (selectedGroupIds.length > 0) {
+        emitTaxonomyChanged(space, 'groups');
+      } else if (preparedTags.length > 0) {
+        emitTaxonomyChanged(space, 'tags');
+      }
       const toastParts = [
         `成功 ${successCount}`,
         skippedCount > 0 ? `跳过 ${skippedCount}` : null,
@@ -897,7 +880,7 @@ export function ImportImagesScreen({
   }
 
   async function importPendingPackage(packagePick: PendingPackageImport) {
-    const preparedTags = mergeDraftTagNames(tags, tagInput);
+    const preparedTags = mergeDelimitedDraftTagNames(tags, tagInput);
     const result = await trackPersonalTask(taskToken, importPackageToIp({
       space,
       ipId: targetIpId,
@@ -913,6 +896,7 @@ export function ImportImagesScreen({
         progressBarRef.current?.setProgress(current, total, '');
       },
     }));
+    emitTaxonomyChanged(space, 'all');
     setPackageImportResult(result);
 
     if (result.successCount === 0) {
@@ -1182,8 +1166,8 @@ export function ImportImagesScreen({
         <LightFormSection compact style={styles.prototypeSection}>
           <View style={styles.groupPickerBlock}>
             <Text style={styles.inlineLabel}>素材分组 / SUB-DIRECTORY</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.groupChipRow}>
-              <Pressable onPress={() => setSelectedGroupIds([])} style={[styles.groupChip, selectedGroupIds.length === 0 && styles.groupChipSelected]}>
+            <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false} contentContainerStyle={styles.groupChipRow}>
+              <Pressable accessibilityLabel="暂不分组" accessibilityRole="button" accessibilityState={{ selected: selectedGroupIds.length === 0 }} hitSlop={6} onPress={() => setSelectedGroupIds([])} style={[styles.groupChip, selectedGroupIds.length === 0 && styles.groupChipSelected]}>
                 <Text style={[styles.groupChipText, selectedGroupIds.length === 0 && styles.groupChipTextSelected]}>暂不分组</Text>
               </Pressable>
               {[...recentGroups, ...remainingGroups].map((group) => {
@@ -1191,6 +1175,10 @@ export function ImportImagesScreen({
                 return (
                   <Pressable
                     key={group.id}
+                    accessibilityLabel={`分组 ${group.name}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    hitSlop={6}
                     onPress={() => setSelectedGroupIds((current) => current.includes(group.id) ? current.filter((groupId) => groupId !== group.id) : [...current, group.id])}
                     style={[styles.groupChip, selected && styles.groupChipSelected]}
                   >
@@ -1198,31 +1186,22 @@ export function ImportImagesScreen({
                   </Pressable>
                 );
               })}
-              <Pressable onPress={() => setIsNewGroupFormOpen(true)} style={styles.groupChipAdd}>
+              <Pressable accessibilityLabel="新建分组" accessibilityRole="button" hitSlop={6} onPress={() => setIsNewGroupFormOpen(true)} style={styles.groupChipAdd}>
                 <MaterialIcons color="#1a1c1c" name="add" size={15} />
                 <Text style={styles.groupChipText}>新建</Text>
               </Pressable>
             </ScrollView>
           </View>
-          {isNewGroupFormOpen ? <View style={styles.createGroupRow}>
-            <TextInput
-              editable={!isCreatingGroup && !isSubmitting}
-              onChangeText={setNewGroupName}
-              placeholder="在导入页新建分组"
-              placeholderTextColor={colors.text.placeholder}
-              selectionColor={colors.primary.default}
-              style={styles.createGroupInput}
-              value={newGroupName}
-            />
-            <Pressable
-              disabled={isCreatingGroup || !newGroupName.trim()}
-              onPress={handleCreateGroup}
-              style={({ pressed }) => [styles.createGroupButton, (isCreatingGroup || !newGroupName.trim()) ? styles.disabled : null, pressed && styles.pressed]}
-            >
-              <Ionicons color="#ffffff" name="add" size={18} />
-              <Text style={styles.createGroupText}>新建</Text>
-            </Pressable>
-          </View> : null}
+          <QuickCreateGroupDialog
+            ipId={targetIpId}
+            onClose={() => setIsNewGroupFormOpen(false)}
+            onCreated={(group) => {
+              setSelectedGroupIds((current) => (current.includes(group.id) ? current : [...current, group.id]));
+              void reload();
+            }}
+            space={space}
+            visible={isNewGroupFormOpen}
+          />
         <View style={styles.metadataGrid}>
           <View style={styles.metadataCard}>
             <Text style={styles.metadataStarLabel}>SOURCE</Text>
@@ -1284,67 +1263,25 @@ export function ImportImagesScreen({
 
         <>
             <LightFormSection compact style={styles.prototypeSection} title="标签与备注">
-              {recentTags.length > 0 ? (
-                <View style={styles.quickTags}>
-                  <Text style={styles.inlineLabel}>常用标签</Text>
-                  <View style={styles.tagsWrap}>
-                    {recentTags.map((tag) => (
-                      <Pressable
-                        key={tag.id}
-                        onPress={() => setTags((current) => mergeDraftTagNames(current, tag.name))}
-                        style={({ pressed }) => [styles.quickTagChip, pressed && styles.pressed]}
-                      >
-                        <Text style={styles.quickTagText}>#{tag.name}</Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                </View>
-              ) : null}
-              <View style={styles.tagRow}>
-                <View style={styles.tagInputRow}>
-                  <TextInput
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    editable={!isSubmitting}
-                    maxLength={TAG_NAME_MAX_LENGTH}
-                    onChangeText={(value) => {
-                      if (/[,\uFF0C\s]/.test(value)) {
-                        setTags((current) => mergeDelimitedDraftTagNames(current, value));
-                        setTagInput('');
-                        return;
-                      }
-                      setTagInput(value);
-                      if (submitError) {
-                        clearSubmitError();
-                      }
-                    }}
-                    onSubmitEditing={() => addTag()}
-                    placeholder="例如：海边、KV、立绘"
-                    placeholderTextColor={colors.text.placeholder}
-                    returnKeyType="done"
-                    selectionColor={colors.primary.default}
-                    style={styles.tagInput}
-                    value={tagInput}
-                  />
-                  <Pressable
-                    accessibilityLabel="添加标签"
-                    hitSlop={8}
-                    onPress={() => addTag()}
-                    style={({ pressed }) => [styles.addTagButton, pressed && styles.pressed]}
-                  >
-                    <Ionicons color="#ffffff" name="add" size={18} />
-                    <Text style={styles.addTagLabel}>添加</Text>
-                  </Pressable>
-                </View>
-
-                {tags.length > 0 ? (
-                  <View style={styles.tagsWrap}>
-                    {tags.map((tag) => (
-                      <TagChip key={tag} label={tag} onRemove={() => setTags((current) => current.filter((item) => item !== tag))} removable />
-                    ))}
-                  </View>
-                ) : null}
-              </View>
+              <UnifiedTagPicker
+                editable={!isSubmitting}
+                inputValue={tagInput}
+                ipId={targetIpId}
+                onInputChange={(value) => {
+                  setTagInput(value);
+                  if (submitError) {
+                    clearSubmitError();
+                  }
+                }}
+                onSelectedTagNamesChange={(nextTags) => {
+                  setTags(nextTags);
+                  if (submitError) {
+                    clearSubmitError();
+                  }
+                }}
+                selectedTagNames={tags}
+                space={space}
+              />
 
               <View style={styles.noteFieldBlock}>
                 <Text style={styles.noteFieldLabel}>备注</Text>
@@ -1401,6 +1338,7 @@ export function ImportImagesScreen({
         onPrimary={() => setMoveImportWarningVisible(false)}
         primaryLabel="知道了"
         secondaryLabel={null}
+        space={space}
         title="移动模式说明"
         visible={moveImportWarningVisible}
       >
@@ -1428,6 +1366,7 @@ export function ImportImagesScreen({
         }}
         primaryLabel="去设置开启"
         secondaryLabel="使用单次确认"
+        space={space}
         title="相册文件自动清理授权"
         visible={manageMediaModalVisible}
       />
@@ -1440,6 +1379,8 @@ export function ImportImagesScreen({
         onPrimary={submitTemplateForm}
         primaryDisabled={!templateName.trim() || !templateGroupName.trim()}
         primaryLabel={editingTemplate ? '保存模板' : '新建模板'}
+        scrollable
+        space={space}
         title={editingTemplate ? '编辑模板' : '新建模板'}
         visible={isTemplateDialogVisible}
       >
@@ -1452,23 +1393,27 @@ export function ImportImagesScreen({
             style={styles.dialogInput}
             value={templateName}
           />
-          <TextInput
+          <SmartCompletionInput
+            allowCreate
+            candidates={templateGroupNameCandidates}
+            createActionLabel={(normalized) => `使用新分组名「${normalized}」`}
+            maxLength={GROUP_NAME_MAX_LENGTH}
+            maxListHeight={140}
             onChangeText={setTemplateGroupName}
-            placeholder="默认分组名称"
-            placeholderTextColor={colors.text.placeholder}
-            selectionColor={colors.primary.default}
-            style={styles.dialogInput}
+            onSelectCandidate={(item) => setTemplateGroupName(item.candidate.label)}
+            onSubmitNew={(normalized) => setTemplateGroupName(normalized)}
+            placeholder="默认分组名称（支持跨 IP 分组名智能补全）"
             value={templateGroupName}
           />
-          <TextInput
-            autoCapitalize="none"
-            autoCorrect={false}
-            onChangeText={setTemplateTagsInput}
-            placeholder="默认标签，用空格或逗号分隔"
-            placeholderTextColor={colors.text.placeholder}
-            selectionColor={colors.primary.default}
-            style={styles.dialogInput}
-            value={templateTagsInput}
+          <UnifiedTagPicker
+            inputValue={templateTagsInput}
+            ipId={targetIpId}
+            maxQuickChipHeight={84}
+            onInputChange={setTemplateTagsInput}
+            onSelectedTagNamesChange={setTemplateTags}
+            placeholder="添加默认标签（支持全局智能补全）"
+            selectedTagNames={templateTags}
+            space={space}
           />
           <TextInput
             multiline
@@ -1493,6 +1438,7 @@ export function ImportImagesScreen({
         onClose={() => setDeleteTemplate(null)}
         onPrimary={confirmDeleteTemplate}
         primaryLabel="删除模板"
+        space={space}
         title="删除模板"
         visible={Boolean(deleteTemplate)}
       />
@@ -1501,6 +1447,7 @@ export function ImportImagesScreen({
         onClose={() => setIsIpConflictDialogVisible(false)}
         onPrimary={() => setIsIpConflictDialogVisible(false)}
         primaryLabel="合并到已有 IP"
+        space={space}
         title="同名 IP"
         visible={isIpConflictDialogVisible}
       />

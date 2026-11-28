@@ -37,6 +37,22 @@ export async function compileConversationCoverage(
 async function compileInTransaction(db: SQLiteDatabase, input: CompileConversationCoverageInput): Promise<CompiledConversationCoverage> {
   const branchRouteHash = hashBranchRoute(input.branchScopes);
   const identity = { space: input.thread.space, threadId: input.thread.id, branchRouteHash, lineageVersion: input.thread.lineageVersion ?? 0 };
+  let modelContextTokens: number | null = null;
+  try { modelContextTokens = JSON.parse(input.thread.modelSnapshotJson ?? '{}').contextWindowTokens ?? null; } catch { /* Unknown capacity uses the common conservative budget. */ }
+
+  if (input.historyRoundLimit === 0) {
+    return buildConversationCoveragePlan({
+      branchRouteHash,
+      historyRoundLimit: 0,
+      lineageVersion: input.thread.lineageVersion ?? 0,
+      messages: [],
+      summarySegments: [],
+      threadId: input.thread.id,
+      previousWindow: null,
+      summaryTokenBudget: Math.floor(getConservativeContextBudget(modelContextTokens) * 0.2),
+    });
+  }
+
   // Expo closes the exclusive connection when this task rejects. Await each
   // read so a failed sibling cannot leave a native statement using that connection.
   const messages = await aiThreadRepository.listCompletedNonSystemMessagesBefore(
@@ -44,13 +60,11 @@ async function compileInTransaction(db: SQLiteDatabase, input: CompileConversati
     input.thread.id,
     input.anchorMessageId,
     input.branchScopes,
+    { includePromptSnapshot: input.thread.id === 'pixory-system-assistant' },
   );
   const summarySegments = await aiThreadRepository.listSummarySegments(db, input.thread.id, input.branchScopes);
   const previousWindow = await readContextWindow(db, identity);
-  if (input.historyRoundLimit === 0) {
-    messages.length = 0;
-    summarySegments.length = 0;
-  } else if (input.thread.id === 'pixory-system-assistant') {
+  if (input.thread.id === 'pixory-system-assistant') {
     let startIndex = 0;
     for (let i = messages.length - 1; i >= 0; i--) {
       try {
@@ -70,8 +84,6 @@ async function compileInTransaction(db: SQLiteDatabase, input: CompileConversati
   // records any necessary skeletons/gaps instead of reviving the old truncator.
   if (input.contextPlanning === false) summarySegments.length = 0;
 
-  let modelContextTokens: number | null = null;
-  try { modelContextTokens = JSON.parse(input.thread.modelSnapshotJson ?? '{}').contextWindowTokens ?? null; } catch { /* Unknown capacity uses the common conservative budget. */ }
   const compiled = buildConversationCoveragePlan({
     branchRouteHash,
     historyRoundLimit: input.historyRoundLimit,

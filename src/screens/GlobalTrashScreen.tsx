@@ -12,7 +12,7 @@ interface GlobalTrashScreenProps {
   space?: PixorySpace;
   storageMode?: boolean;
   onOpenThread?: (thread: any) => void;
-  onOpenImage?: (imageId: number) => void;
+  onOpenImage?: (imageId: number, activeIpId?: number | null) => void;
 }
 
 export function GlobalTrashScreen({
@@ -29,6 +29,8 @@ export function GlobalTrashScreen({
   const titleSlot = (
     <View style={styles.titleSlot}>
       <CompactSegmentedControl
+        compact={true}
+        getOptionAccessibilityLabel={(option) => `切换到${option.label}回收站`}
         onChange={(val) => setTab(val as 'ip' | 'chat')}
         options={[
           { label: 'IP', value: 'ip' },
@@ -57,7 +59,9 @@ export function GlobalTrashScreen({
     <AiHistoryScreen
       forcedFilter="archived"
       onBack={onBack}
+      onChanged={onChanged}
       onOpenThread={onOpenThread ?? (() => {})}
+      refreshToken={refreshToken}
       space={space}
       titleSlot={titleSlot}
     />

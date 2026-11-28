@@ -51,6 +51,13 @@ export interface PatchHunk {
   contextAfter?: string;
 }
 
+export interface PatchDiagnosticNeighborContext {
+  blockId: string;
+  currentText: string;
+  prevBlockPreview?: string;
+  nextBlockPreview?: string;
+}
+
 export interface PatchDiagnostic {
   /** 对应的块 ID */
   blockId: string;
@@ -66,11 +73,15 @@ export interface PatchDiagnostic {
   warning?: string;
   /** 错误信息 (如未找到、二义性冲突、重叠冲突) */
   error?: string;
+  /** 匹配失败时返回目标块真实文本及邻近上下文预览，辅助模型自愈重试 */
+  neighborContext?: PatchDiagnosticNeighborContext;
 }
 
 export interface PatchBatchResult {
   /** 修改后的完整文本内容 (内存中产生的结果) */
   newContent?: string;
+  /** 修改后的完整二进制内容 (例如重新打包后的 .docx 字节流) */
+  newBytes?: Uint8Array;
   /** 修改后的新文件路径或 VFS 标识 (若涉及磁盘或工作区落盘) */
   newVfsUri?: string;
   /** 成功应用的 hunk 数量 */
@@ -79,6 +90,12 @@ export interface PatchBatchResult {
   totalHunks: number;
   /** 逐 hunk 详细诊断结果 */
   diagnostics: PatchDiagnostic[];
+  /** 修补后旧块 ID 到新块 ID 的映射关系 */
+  updatedBlockIdMap?: Record<string, string>;
+  /** 写后结构合法性自检结果 */
+  validationPassed?: boolean;
+  /** 写后结构自检错误列表 */
+  validationErrors?: string[];
 }
 
 export interface DocumentDriverOptions {

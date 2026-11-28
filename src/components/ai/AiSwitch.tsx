@@ -6,10 +6,11 @@ import { aiLightColors } from './aiLightTheme';
 interface AiSwitchProps {
   value: boolean;
   onValueChange?: (value: boolean) => void;
+  disabled?: boolean;
   style?: ViewStyle;
 }
 
-export function AiSwitch({ value, onValueChange, style }: AiSwitchProps) {
+export function AiSwitch({ value, onValueChange, disabled = false, style }: AiSwitchProps) {
   const progress = useRef(new Animated.Value(value ? 1 : 0)).current;
 
   useEffect(() => {
@@ -22,7 +23,10 @@ export function AiSwitch({ value, onValueChange, style }: AiSwitchProps) {
 
   const backgroundColor = progress.interpolate({
     inputRange: [0, 1],
-    outputRange: ['#E9E9EA', aiLightColors.primary],
+    outputRange: [
+      disabled ? '#E2E8F0' : '#E9E9EA',
+      disabled ? '#CBD5E1' : aiLightColors.primary,
+    ],
   });
 
   const translateX = progress.interpolate({
@@ -33,12 +37,17 @@ export function AiSwitch({ value, onValueChange, style }: AiSwitchProps) {
   return (
     <Pressable
       accessibilityRole="switch"
-      accessibilityState={{ checked: value }}
-      onPress={() => onValueChange?.(!value)}
+      accessibilityState={{ checked: value, disabled: Boolean(disabled) }}
+      disabled={disabled}
+      onPress={() => {
+        if (!disabled) {
+          onValueChange?.(!value);
+        }
+      }}
       hitSlop={8}
     >
       <Animated.View style={[styles.track, style, { backgroundColor }]}>
-        <Animated.View style={[styles.thumb, { transform: [{ translateX }] }]} />
+        <Animated.View style={[styles.thumb, disabled && styles.thumbDisabled, { transform: [{ translateX }] }]} />
       </Animated.View>
     </Pressable>
   );
@@ -61,5 +70,12 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.15,
     shadowRadius: 2,
     elevation: 2,
+  },
+  thumbDisabled: {
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    shadowOpacity: 0.05,
+    elevation: 1,
   },
 });

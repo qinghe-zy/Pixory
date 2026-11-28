@@ -17,6 +17,7 @@ import { colors, metrics, radius, rhythm, shadows, spacing, typography } from '.
 import type { AiModelIconBrand } from '../../ai/aiModelIconService';
 import { aiLightColors } from './aiLightTheme';
 import { AiModelIcon } from './AiModelIcon';
+import { AgentIcon } from '../agent/AgentIcons';
 import { AiMessageTextSelectionModal } from './AiMessageTextSelectionModal';
 import { AiVoiceInputStatus, type AiVoiceInputState } from './AiVoiceInputStatus';
 import { RhythmBars, MACARON_COLORS } from '../RhythmBars';
@@ -48,6 +49,9 @@ interface AiChatComposerProps {
   modelIconBrand?: AiModelIconBrand;
   hideModelIcon?: boolean;
   hideReplyAssist?: boolean;
+  showWebSearchToggle?: boolean;
+  webSearchEnabled?: boolean;
+  onToggleWebSearch?: () => void;
   placeholder?: string;
   voiceAvailable?: boolean;
   voiceState?: AiVoiceInputState;
@@ -85,6 +89,9 @@ export function AiChatComposer({
   modelIconBrand = 'default',
   hideModelIcon = false,
   hideReplyAssist = false,
+  showWebSearchToggle = false,
+  webSearchEnabled = true,
+  onToggleWebSearch,
   placeholder = '输入消息...',
   voiceAvailable = true,
   voiceState = 'idle',
@@ -319,6 +326,29 @@ export function AiChatComposer({
                 <AiModelIcon brand={modelIconBrand} size={22} />
               </Pressable>
             )}
+            {showWebSearchToggle && onToggleWebSearch ? (
+              <Pressable
+                accessibilityLabel={webSearchEnabled ? '关闭联网搜索' : '开启联网搜索'}
+                accessibilityRole="button"
+                accessibilityState={{ selected: Boolean(webSearchEnabled), disabled: generating }}
+                disabled={generating}
+                hitSlop={spacing[2]}
+                onPress={onToggleWebSearch}
+                style={({ pressed }) => [
+                  styles.webSearchButton,
+                  webSearchEnabled && styles.webSearchButtonActive,
+                  generating && styles.disabled,
+                  pressed && !generating && styles.pressed,
+                ]}
+              >
+                <AgentIcon
+                  color={webSearchEnabled ? aiLightColors.primaryActive : aiLightColors.mutedReadable}
+                  name="globe"
+                  size={spacing[5]}
+                  strokeWidth={1.3}
+                />
+              </Pressable>
+            ) : null}
             {!hideReplyAssist && (
               <Pressable
                 accessibilityLabel="AI 帮答"
@@ -421,9 +451,9 @@ export function AiChatComposer({
             <View style={styles.addButtonWrap}>
               {attachmentPopoverVisible ? (
                 <View style={styles.attachmentPopover}>
-                  {hasBoundIp && onSelectIpImages ? (
+                  {onSelectIpImages ? (
                     <Pressable
-                      accessibilityLabel="从IP选择图片"
+                      accessibilityLabel={hasBoundIp ? '从IP选择图片' : '从素材库选图'}
                       accessibilityRole="menuitem"
                       disabled={generating}
                       onPress={() => {
@@ -436,7 +466,9 @@ export function AiChatComposer({
                       ]}
                     >
                       <Ionicons color={colors.text.primary} name="albums-outline" size={18} />
-                      <Text numberOfLines={1} style={styles.attachmentOptionLabel}>从IP选择图片</Text>
+                      <Text numberOfLines={1} style={styles.attachmentOptionLabel}>
+                        {hasBoundIp ? '从IP选择图片' : '从素材库选图'}
+                      </Text>
                     </Pressable>
                   ) : null}
                   <Pressable
@@ -449,7 +481,7 @@ export function AiChatComposer({
                     }}
                     style={({ pressed }) => [
                       styles.attachmentOptionRow,
-                      hasBoundIp && onSelectIpImages && styles.attachmentOptionDivider,
+                      Boolean(onSelectIpImages) && styles.attachmentOptionDivider,
                       pressed && !generating && styles.attachmentOptionRowPressed,
                     ]}
                   >
@@ -567,6 +599,16 @@ const styles = StyleSheet.create({
     height: spacing[8],
     justifyContent: 'center',
     width: spacing[8],
+  },
+  webSearchButton: {
+    alignItems: 'center',
+    borderRadius: radius.pill,
+    height: spacing[8],
+    justifyContent: 'center',
+    width: spacing[8],
+  },
+  webSearchButtonActive: {
+    backgroundColor: aiLightColors.primarySoft,
   },
   replyAssistButton: {
     alignItems: 'center',

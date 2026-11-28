@@ -1,4 +1,5 @@
 import type { SelectedIpContext, SystemNavigationCommand, SystemTaskSnapshot } from './systemAssistantTypes';
+import { isIpRequiredSystemRoute } from './systemAssistantRegistry';
 
 export type SystemAssistantRuntimeHost = {
   space: SystemTaskSnapshot['space'];
@@ -8,6 +9,7 @@ export type SystemAssistantRuntimeHost = {
   continueTask(task: SystemTaskSnapshot): Promise<void>;
   stopTask(task: SystemTaskSnapshot): Promise<void>;
   navigate(command: SystemNavigationCommand): void;
+  canNavigate?(command: SystemNavigationCommand): { ok: boolean; reason?: string; cancelled?: boolean };
   rename(task: SystemTaskSnapshot): Promise<SystemTaskSnapshot['undo']>;
   undoRename(task: SystemTaskSnapshot): Promise<void>;
   undoRoleCreation?(task: SystemTaskSnapshot): Promise<void>;
@@ -19,7 +21,7 @@ export type SystemAssistantRuntimeHost = {
   reportError?(message: string): void;
 };
 
-// Local writes may outlive a screen. Share the lock across adapters in the same space.
+// Local writes may outlive a screen. Share the per-task lock across adapters in the same space.
 const busyBySpace = new Map<SystemTaskSnapshot['space'], Set<string>>();
 
 export function withSystemTaskStep(task: SystemTaskSnapshot, status: SystemTaskSnapshot['status'], label: string): SystemTaskSnapshot {
@@ -31,14 +33,38 @@ export function createSystemAssistantRuntime(host: SystemAssistantRuntimeHost) {
   const busy = busyBySpace.get(host.space) ?? new Set<string>();
   busyBySpace.set(host.space, busy);
 
-  async function run(messageId: string, operation: (task: SystemTaskSnapshot) => Promise<void>) {
-    if (busy.size > 0 || !host.isActive()) return;
+  async function run(
+    messageId: string,
+    operation: (task: SystemTaskSnapshot) => Promise<void>,
+    options?: { reportBusy?: boolean },
+  ) {
+    if (!host.isActive()) return;
+    if (busy.has(messageId)) {
+      if (options?.reportBusy) host.reportError?.('该任务正在处理中，请稍候。');
+      return;
+    }
     busy.add(messageId);
     try {
       const task = await host.load(messageId);
       if (task && host.isActive()) await operation(task);
     } catch { host.reportError?.('任务状态无法保存，请稍后重试。'); }
     finally { busy.delete(messageId); }
+  }
+
+  function tryNavigate(command: SystemNavigationCommand): boolean {
+    const check = host.canNavigate?.(command);
+    if (check && !check.ok) {
+      host.reportError?.(check.reason ?? '此操作入口暂不可用。');
+      return false;
+    }
+    try {
+      host.navigate(command);
+      return true;
+    } catch (error) {
+      const message = error instanceof Error && error.message.trim() ? error.message.trim() : '操作未能完成，请重试。';
+      host.reportError?.(message);
+      return false;
+    }
   }
 
   async function fail(task: SystemTaskSnapshot, label: string) {
@@ -52,7 +78,10 @@ export function createSystemAssistantRuntime(host: SystemAssistantRuntimeHost) {
     resolveInput(messageId: string, ipId: number) {
       return run(messageId, async task => {
         if (task.status !== 'waiting_for_ip') return;
-        if (task.action?.type === 'select_ip' && !host.canContinue()) return;
+        if (task.action?.type === 'select_ip' && !host.canContinue()) {
+          host.reportError?.('当前回复仍在生成中，请稍候或先停止后再试。');
+          return;
+        }
         try {
           const selectedIp = await host.validateIp(ipId);
           if (selectedIp.space !== task.space) throw new Error('空间不匹配。');
@@ -62,20 +91,27 @@ export function createSystemAssistantRuntime(host: SystemAssistantRuntimeHost) {
           if (task.action?.type === 'navigate') {
             await host.save(withSystemTaskStep(task, 'waiting_for_approval', '已选择目标 IP'));
           } else {
+            if (!host.canContinue()) {
+              host.reportError?.('当前回复仍在生成中，请稍候或先停止后再试。');
+              return;
+            }
             task = withSystemTaskStep(task, 'planning', '正在继续原请求');
             await host.save(task);
             if ((await host.load(messageId))?.status !== 'planning' || !host.isActive()) return;
             await host.continueTask(task);
           }
         } catch { await fail(task, '无法继续此任务，请重试或重新选择 IP。'); }
-      });
+      }, { reportBusy: true });
     },
     approve(messageId: string) {
-      if (!host.canContinue()) return Promise.resolve();
       return run(messageId, async task => {
         if (task.action?.type === 'navigate' && (task.status === 'completed' || task.status === 'cancelled')) {
           const command = { route: task.action.route, ipId: task.selectedIp?.ipId };
-          if (host.isActive()) host.navigate(command);
+          if (host.isActive()) tryNavigate(command);
+          return;
+        }
+        if (!host.canContinue()) {
+          host.reportError?.('当前回复仍在生成中，请稍候或先停止后再试。');
           return;
         }
         if (task.status !== 'waiting_for_approval' || !task.action || task.action.type === 'select_ip') return;
@@ -90,6 +126,26 @@ export function createSystemAssistantRuntime(host: SystemAssistantRuntimeHost) {
             const validated = await host.validateIp(task.selectedIp.ipId);
             if (validated.space !== task.space) throw new Error('空间不匹配。');
           }
+          if (action.type === 'navigate') {
+            const command = { route: action.route, ipId: task.selectedIp?.ipId };
+            const check = host.canNavigate?.(command);
+            if (check && !check.ok) {
+              if (check.cancelled) {
+                const reason = check.reason ?? '当前操作无需执行';
+                await host.save({ ...withSystemTaskStep(task, 'cancelled', reason), error: null });
+                host.reportError?.(reason);
+                return;
+              }
+              if (isIpRequiredSystemRoute(action.route) && !command.ipId) {
+                await host.save({ ...withSystemTaskStep(task, 'waiting_for_ip', '请选择目标 IP'), selectedIp: null });
+                host.reportError?.(check.reason ?? '请先选择目标 IP。');
+                return;
+              }
+              await fail(task, check.reason ?? '此操作入口暂不可用。');
+              host.reportError?.(check.reason ?? '此操作入口暂不可用。');
+              return;
+            }
+          }
           if (!host.isActive()) return;
           task = withSystemTaskStep(task, 'executing', '正在执行');
           await host.save(task);
@@ -101,10 +157,10 @@ export function createSystemAssistantRuntime(host: SystemAssistantRuntimeHost) {
             const command = { route: action.route, ipId: task.selectedIp?.ipId };
             // Persist the outcome before leaving the chat. Never replay navigation on restore.
             await host.save(withSystemTaskStep(task, 'completed', '已准备好操作入口'));
-            if (host.isActive()) host.navigate(command);
+            if (host.isActive()) tryNavigate(command);
           }
         } catch { await fail(task, '操作未完成，请重试。'); }
-      });
+      }, { reportBusy: true });
     },
     async cancel(messageId: string) {
       if (!host.isActive()) return;
@@ -120,7 +176,7 @@ export function createSystemAssistantRuntime(host: SystemAssistantRuntimeHost) {
           if (!['waiting_for_ip', 'waiting_for_user', 'waiting_for_approval', 'failed', 'expired'].includes(task.status)) return;
           if (task.action?.type === 'role-draft') await host.cancelRoleTask?.(task);
           await host.save(withSystemTaskStep(task, 'cancelled', '已取消'));
-        });
+        }, { reportBusy: true });
       } catch { host.reportError?.('任务状态无法保存，请稍后重试。'); }
     },
     retry(messageId: string) {
@@ -136,11 +192,11 @@ export function createSystemAssistantRuntime(host: SystemAssistantRuntimeHost) {
         }
         const status = task.action.type === 'rename-thread' ? 'waiting_for_approval'
           : task.action.type === 'navigate' && !task.requiresIp && !task.selectedIp && !task.action.ipName && !task.action.ipId
-            && !['ip-detail', 'import-images', 'import-batch-history'].includes(task.action.route)
+            && !isIpRequiredSystemRoute(task.action.route)
             ? 'waiting_for_approval' : 'waiting_for_ip';
         await host.save({ ...withSystemTaskStep(task, status, '请确认任务目标'),
           selectedIp: status === 'waiting_for_ip' ? null : task.selectedIp });
-      });
+      }, { reportBusy: true });
     },
     recover(messageId: string) {
       return run(messageId, async task => {
@@ -158,7 +214,10 @@ export function createSystemAssistantRuntime(host: SystemAssistantRuntimeHost) {
       });
     },
     undo(messageId: string) {
-      if (!host.canContinue()) return Promise.resolve();
+      if (!host.canContinue()) {
+        host.reportError?.('当前回复仍在生成中，请稍候或先停止后再试。');
+        return Promise.resolve();
+      }
       return run(messageId, async task => {
         if (task.status !== 'completed' || (!task.undo && !task.createdRoleCard)) return;
         try {
@@ -178,7 +237,7 @@ export function createSystemAssistantRuntime(host: SystemAssistantRuntimeHost) {
               ? '无法撤销：角色已修改、用于会话或撤销已过期。' : '无法撤销：昵称已再次修改或撤销已过期。', updatedAt: new Date().toISOString() });
           }
         }
-      });
+      }, { reportBusy: true });
     },
   };
 }

@@ -387,7 +387,7 @@ export function AiRoleCardEditorScreen({
                 {avatarUri && avatarEnabled ? (
                   <SecureImage contentFit="cover" space={space} style={styles.avatarImage} uri={avatarUri} />
                 ) : (
-                  <Ionicons name="sparkles" size={18} color="#1a1c1c" />
+                  <Ionicons name="person-outline" size={18} color="#1a1c1c" />
                 )}
               </View>
               <View style={styles.avatarTexts}>

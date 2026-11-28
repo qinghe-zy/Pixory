@@ -1,8 +1,8 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import type { ImageProps } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect, useRef, memo } from 'react';
-import { Animated, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useMemo, useRef, memo } from 'react';
+import { Animated, Dimensions, PixelRatio, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type { IpListItem, PixorySpace } from '../database';
 import { resolvePersonalCoverBlurRadius } from '../constants/privacy';
@@ -25,6 +25,25 @@ interface IPCardProps {
   animateEntrance?: boolean;
 }
 
+function resolveIpCardDecodeTargetSize(
+  variant: 'hero' | 'standard' | 'grid',
+  isBlurred: boolean,
+): { width: number; height: number } {
+  const windowWidth = Dimensions.get('window').width || 390;
+  const scale = Math.min(Math.max(PixelRatio.get(), 1), 2);
+  const blurFactor = isBlurred ? 0.7 : 1;
+  if (variant === 'hero') {
+    const width = Math.max(160, Math.min(720, Math.round(windowWidth * scale * blurFactor)));
+    return { width, height: Math.max(90, Math.round((width * 9) / 16)) };
+  }
+  if (variant === 'standard') {
+    const width = Math.max(160, Math.min(680, Math.round(windowWidth * scale * blurFactor)));
+    return { width, height: Math.max(70, Math.round((width * 9) / 21)) };
+  }
+  const width = Math.max(120, Math.min(360, Math.round((windowWidth / 2) * scale * blurFactor)));
+  return { width, height: Math.max(90, Math.round((width * 3) / 4)) };
+}
+
 export const IPCard = memo(function IPCard({
   index = 0,
   ip,
@@ -40,6 +59,10 @@ export const IPCard = memo(function IPCard({
 }: IPCardProps) {
   const coverBlurRadius = space === 'personal' && (ip.coverBlurEnabled ?? true) ? resolvePersonalCoverBlurRadius(ip.coverBlurRadius) : undefined;
   const variant = layoutVariant ?? (useGyroEffect ? 'hero' : 'standard');
+  const coverDecodeTargetSize = useMemo(
+    () => resolveIpCardDecodeTargetSize(variant, coverBlurRadius !== undefined),
+    [coverBlurRadius, variant],
+  );
 
   const hasAnimatedRef = useRef(false);
   const fadeAnim = useRef(new Animated.Value(animateEntrance ? 0 : 1)).current;
@@ -86,6 +109,7 @@ export const IPCard = memo(function IPCard({
                   blurRadius={coverBlurRadius}
                   contentFit="cover"
                   decodeFormat="rgb"
+                  decodeTargetSize={coverDecodeTargetSize}
                   priority={imagePriority}
                   recyclingKey={`${space}:ip:${ip.id}:${ip.coverThumbnailFileUri}`}
                   space={space}
@@ -165,6 +189,7 @@ export const IPCard = memo(function IPCard({
                 blurRadius={coverBlurRadius}
                 contentFit="cover"
                 decodeFormat="rgb"
+                decodeTargetSize={coverDecodeTargetSize}
                 priority={imagePriority}
                 recyclingKey={`${space}:ip:${ip.id}:${ip.coverThumbnailFileUri}`}
                 space={space}
@@ -233,6 +258,7 @@ export const IPCard = memo(function IPCard({
                 blurRadius={coverBlurRadius}
                 contentFit="cover"
                 decodeFormat="rgb"
+                decodeTargetSize={coverDecodeTargetSize}
                 priority={imagePriority}
                 recyclingKey={`${space}:ip:${ip.id}:${ip.coverThumbnailFileUri}`}
                 space={space}

@@ -73,13 +73,15 @@ test('database handles carry their own Pixory space without a mutable current-sp
 
 test('media repository invalidates reader sessions after structural writes', () => {
   const repositorySource = fs.readFileSync(path.join(rootDir, 'src/database/repositories/imageRepository.ts'), 'utf8');
+  const readerDataSource = fs.readFileSync(path.join(rootDir, 'src/hooks/useImageReaderData.ts'), 'utf8');
   const viewerSource = fs.readFileSync(path.join(rootDir, 'src/screens/ImageViewerScreen.tsx'), 'utf8');
 
   assert.match(repositorySource, /getRegisteredDatabaseSpace/);
   assert.match(repositorySource, /async create[\s\S]{0,3400}bumpDataEpoch\('media', getRegisteredDatabaseSpace\(db\)\);[\s\S]{0,80}return record/);
   assert.match(repositorySource, /async update[\s\S]{0,4400}bumpDataEpoch\('media', getRegisteredDatabaseSpace\(db\)\);[\s\S]{0,80}return record/);
   assert.match(repositorySource, /async softDeleteMany[\s\S]{0,1900}if \(changedCount > 0\) \{[\s\S]{0,100}bumpDataEpoch\('media', getRegisteredDatabaseSpace\(db\)\)/);
-  assert.match(viewerSource, /getDataEpoch\('media', context\.space\)/);
+  assert.match(viewerSource, /useImageReaderData/);
+  assert.match(readerDataSource, /getDataEpoch\('media', context\.space\)/);
   const lastViewedBlock = repositorySource.slice(
     repositorySource.indexOf('async touchLastViewedAtMany'),
     repositorySource.indexOf('async clearRecentViewed')

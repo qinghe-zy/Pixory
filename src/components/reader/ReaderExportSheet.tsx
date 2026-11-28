@@ -6,7 +6,6 @@ import React, { useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -18,6 +17,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { DocumentFormat } from '../../ai/readers/readerTypes';
 import { layout, radius, spacing, typography } from '../../design/tokens';
+import { InWindowModal as Modal } from '../InWindowModal';
 import {
   exportDocument,
   safeShareFileAsync,

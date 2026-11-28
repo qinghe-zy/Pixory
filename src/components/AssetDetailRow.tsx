@@ -1,10 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
+import { memo } from 'react';
 import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
+import { GestureDetector } from 'react-native-gesture-handler';
 
 import type { ImageListItem, PixorySpace } from '../database';
 import { colors, componentTokens, radius, shadows, spacing, typography } from '../design/tokens';
+import { useGalleryTileLongPress } from '../hooks/useGalleryTileLongPress';
 import { formatDateTime, formatDuration, formatFileSize, formatImageDimensions } from '../utils/formatters';
-import { globalScrollState } from '../utils/scrollState';
 import { SecureImage } from './SecureImage';
 
 interface AssetDetailRowProps {
@@ -13,22 +15,27 @@ interface AssetDetailRowProps {
   onPress?: (imageId: number) => void;
   onLongPress?: (imageId: number) => void;
   selected?: boolean;
+  isLastViewed?: boolean;
   isSelectionMode?: boolean;
   onLayout?: (event: LayoutChangeEvent) => void;
   hideFavoriteBadge?: boolean;
+  heroHidden?: boolean;
 }
 
-export function AssetDetailRow({
+export const AssetDetailRow = memo(function AssetDetailRow({
   image,
   space = 'normal',
   onPress,
   onLongPress,
   selected = false,
+  isLastViewed = false,
   isSelectionMode = false,
   onLayout,
   hideFavoriteBadge = false,
+  heroHidden = false,
 }: AssetDetailRowProps) {
   const isVideo = image.mediaType === 'video';
+  const previewUri = image.thumbnailFileUri || image.coverThumbnailFileUri || image.originalFileUri;
   const metaParts = [
     formatFileSize(image.fileSize),
     isVideo ? formatDuration(image.durationMs) : formatImageDimensions(image.width, image.height),
@@ -40,10 +47,10 @@ export function AssetDetailRow({
   ].filter((part): part is string => Boolean(part));
 
   const content = (
-    <View style={[styles.row, selected ? styles.rowSelected : null]}>
+    <View style={[styles.row, selected ? styles.rowSelected : isLastViewed ? styles.rowLastViewed : null, heroHidden && { opacity: 0 }]}>
       <View style={styles.thumbnail}>
-        {image.thumbnailFileUri ? (
-          <SecureImage contentFit="cover" space={space} style={styles.thumbnailImage} uri={image.thumbnailFileUri} />
+        {previewUri ? (
+          <SecureImage contentFit="cover" recyclingKey={String(image.id)} space={space} style={styles.thumbnailImage} uri={previewUri} />
         ) : (
           <View style={styles.emptyPreview}>
             <Ionicons color={colors.text.secondary} name={isVideo ? 'videocam-outline' : 'image-outline'} size={20} />
@@ -58,6 +65,12 @@ export function AssetDetailRow({
       <View style={styles.content}>
         <View style={styles.titleRow}>
           <Text numberOfLines={1} style={styles.dateTitle}>{formatDateTime(image.createdAt)}</Text>
+          {isLastViewed && !selected && !isSelectionMode ? (
+            <View style={styles.lastViewedPill}>
+              <Ionicons color={colors.text.inverse} name="eye-outline" size={10} />
+              <Text style={styles.lastViewedPillText}>上次查看</Text>
+            </View>
+          ) : null}
           {!hideFavoriteBadge && image.isFavorite ? <Ionicons color={colors.semantic.favorite} name="star" size={14} /> : null}
         </View>
         <Text numberOfLines={1} style={styles.meta}>
@@ -74,31 +87,35 @@ export function AssetDetailRow({
     </View>
   );
 
+  const { longPressGesture, handlePress } = useGalleryTileLongPress({
+    itemId: image.id,
+    onLongPress,
+    onPress,
+  });
+
   if (!onPress && !onLongPress) {
     return content;
   }
 
-  return (
+  const pressableNode = (
     <Pressable
       accessibilityLabel={`${isVideo ? '打开视频' : '打开图片'}：${image.originalFilename}${selected ? '，已选中' : ''}`}
       accessibilityRole="button"
       accessibilityState={{ selected }}
-      delayLongPress={700}
       onLayout={onLayout}
-      onLongPress={onLongPress ? () => {
-        if (globalScrollState.isScrolling) return;
-        onLongPress(image.id);
-      } : undefined}
-      onPress={onPress ? () => {
-        if (globalScrollState.isScrolling) return;
-        onPress(image.id);
-      } : undefined}
+      onPress={handlePress}
       style={({ pressed }) => [styles.pressable, pressed && styles.pressed]}
     >
       {content}
     </Pressable>
   );
-}
+
+  if (!onLongPress) {
+    return pressableNode;
+  }
+
+  return <GestureDetector gesture={longPressGesture}>{pressableNode}</GestureDetector>;
+});
 
 const styles = StyleSheet.create({
   pressable: {
@@ -122,6 +139,26 @@ const styles = StyleSheet.create({
   rowSelected: {
     backgroundColor: colors.primary.weak,
     borderColor: colors.primary.light,
+  },
+  rowLastViewed: {
+    backgroundColor: colors.background.soft,
+    borderColor: colors.primary.active,
+    borderWidth: 1.5,
+  },
+  lastViewedPill: {
+    alignItems: 'center',
+    backgroundColor: colors.primary.active,
+    borderRadius: radius.pill,
+    flexDirection: 'row',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  lastViewedPillText: {
+    ...typography.textStyles.micro,
+    color: colors.text.inverse,
+    fontSize: 10,
+    fontWeight: '600',
   },
   thumbnail: {
     aspectRatio: componentTokens.thumbnail.squareAspectRatio,
@@ -181,7 +218,9 @@ const styles = StyleSheet.create({
     marginBottom: 2,
   },
   filenameText: {
-    color: colors.text.placeholder,
+    color: colors.text.secondary,
+    fontSize: 11,
+    lineHeight: 16,
   },
   relation: {
     ...typography.textStyles.micro,

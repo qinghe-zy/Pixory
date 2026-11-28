@@ -1,8 +1,9 @@
-param(
+﻿param(
   [string]$Channel = "preview",
   [string]$PackageSuffix = ".preview",
   [string]$AppName = "Pixory 测试版",
   [string]$Version = "",
+  [string]$VersionName = "",
   [switch]$KeepModified
 )
 
@@ -22,6 +23,7 @@ $gradleWrapper = Join-Path $androidDir "gradlew.bat"
 if (-not $Version) {
   $Version = (Get-Content -Raw -LiteralPath $packageJsonPath | ConvertFrom-Json).version
 }
+$effectiveVersionName = if ($VersionName) { $VersionName } else { $Version }
 
 $targetPackage = "com.pixory.app$PackageSuffix"
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -29,7 +31,7 @@ Write-Host "开始构建多通道共存测试包" -ForegroundColor Cyan
 Write-Host "通道 (Channel)    : $Channel" -ForegroundColor Yellow
 Write-Host "应用 ID (App ID)  : $targetPackage" -ForegroundColor Yellow
 Write-Host "应用名称 (Name)   : $AppName" -ForegroundColor Yellow
-Write-Host "版本号 (Version)  : $Version" -ForegroundColor Yellow
+Write-Host "版本号 (Version)  : $effectiveVersionName" -ForegroundColor Yellow
 Write-Host "共存保障机制      : 独立 ApplicationId + 独立 FileProvider Authorities" -ForegroundColor Green
 Write-Host "发布状态          : 本地构建，不发布" -ForegroundColor Green
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -55,11 +57,18 @@ try {
   $appJson.expo.name = $AppName
   $appJson.expo.android.package = $targetPackage
   $appJson.expo.updates.requestHeaders.'expo-channel-name' = $Channel
+  if ($VersionName) {
+    $appJson.expo.version = $effectiveVersionName
+    $appJson.expo.runtimeVersion = $effectiveVersionName
+  }
   $newAppJsonText = ConvertTo-Json -InputObject $appJson -Depth 10
   [System.IO.File]::WriteAllText($appJsonPath, $newAppJsonText + "`n", [System.Text.UTF8Encoding]::new($false))
 
-  # 2. 配置 strings.xml 中的 app_name
+  # 2. 配置 strings.xml 中的 app_name 与 expo_runtime_version
   $newStringsXml = $origStringsXml -replace '<string name="app_name">[^<]+</string>', "<string name=`"app_name`">$AppName</string>"
+  if ($VersionName) {
+    $newStringsXml = $newStringsXml -replace '<string name="expo_runtime_version">[^<]+</string>', "<string name=`"expo_runtime_version`">$effectiveVersionName</string>"
+  }
   [System.IO.File]::WriteAllText($stringsXmlPath, $newStringsXml, [System.Text.UTF8Encoding]::new($false))
 
   # 3. 配置 AndroidManifest.xml 中的 expo-channel-name
@@ -68,8 +77,11 @@ try {
   [System.IO.File]::WriteAllText($manifestPath, $newManifest, [System.Text.UTF8Encoding]::new($false))
 
   # 4. 配置 build.gradle
-  $expectedApkOutputName = "Pixory-v$Version-$Channel-local-release.apk"
+  $expectedApkOutputName = if ($VersionName) { "Pixory-v$effectiveVersionName-local-release.apk" } else { "Pixory-v$Version-$Channel-local-release.apk" }
   $newBuildGradle = $origBuildGradle -replace "applicationId 'com\.pixory\.app'", "applicationId '$targetPackage'"
+  if ($VersionName) {
+    $newBuildGradle = $newBuildGradle -replace 'versionName "[^"]+"', "versionName `"$effectiveVersionName`""
+  }
   $newBuildGradle = $newBuildGradle -replace 'outputFileName = "Pixory-v[^"\r\n]+\.apk"', "outputFileName = `"$expectedApkOutputName`""
   [System.IO.File]::WriteAllText($buildGradlePath, $newBuildGradle, [System.Text.UTF8Encoding]::new($false))
 
@@ -97,7 +109,8 @@ try {
 
   $outputDir = Join-Path $repoRoot "output\release"
   New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
-  $finalApkPath = Join-Path $outputDir "Pixory-v$Version-$Channel.apk"
+  $finalApkFileName = if ($VersionName) { "Pixory-v$effectiveVersionName.apk" } else { "Pixory-v$Version-$Channel.apk" }
+  $finalApkPath = Join-Path $outputDir $finalApkFileName
   Copy-Item -LiteralPath $builtApk -Destination $finalApkPath -Force
 
   # 验签与产物校验
@@ -107,13 +120,16 @@ try {
   $aapt = Get-ChildItem (Join-Path $sdkRoot 'build-tools/*/aapt.exe') | Sort-Object FullName -Descending | Select-Object -First 1
   $apksigner = Get-ChildItem (Join-Path $sdkRoot 'build-tools/*/apksigner.bat') | Sort-Object FullName -Descending | Select-Object -First 1
 
-  # 1. 验证 package name 与 app label
+  # 1. 验证 package name 与 versionName
   $badging = & $aapt.FullName dump badging $finalApkPath
   $packageLine = $badging | Where-Object { $_ -match '^package:' } | Select-Object -First 1
   if ($packageLine -notmatch "name='$([regex]::Escape($targetPackage))'") {
     throw "APK package does not match expected '$targetPackage': $packageLine"
   }
-  Write-Host "✓ 包名校验通过: $targetPackage" -ForegroundColor Green
+  if ($packageLine -notmatch "versionName='$([regex]::Escape($effectiveVersionName))'") {
+    throw "APK versionName does not match expected '$effectiveVersionName': $packageLine"
+  }
+  Write-Host "✓ 包名与版本校验通过: $targetPackage ($effectiveVersionName)" -ForegroundColor Green
 
   # 2. 验证签名
   $signature = & $apksigner.FullName verify --print-certs $finalApkPath
@@ -133,10 +149,13 @@ try {
     if ($embedded.android.package -ne $targetPackage) {
       throw "Embedded package does not match: $($embedded.android.package)"
     }
+    if ($embedded.version -ne $effectiveVersionName -or $embedded.runtimeVersion -ne $effectiveVersionName) {
+      throw "Embedded version/runtime does not match: $($embedded.version) / $($embedded.runtimeVersion)"
+    }
     if ($embedded.updates.requestHeaders.'expo-channel-name' -ne $Channel) {
       throw "Embedded channel does not match: $($embedded.updates.requestHeaders.'expo-channel-name')"
     }
-    Write-Host "✓ 内置 Expo 配置校验通过: package=$($embedded.android.package), channel=$($embedded.updates.requestHeaders.'expo-channel-name')" -ForegroundColor Green
+    Write-Host "✓ 内置 Expo 配置校验通过: package=$($embedded.android.package), version=$($embedded.version), channel=$($embedded.updates.requestHeaders.'expo-channel-name')" -ForegroundColor Green
   } finally {
     $archive.Dispose()
   }

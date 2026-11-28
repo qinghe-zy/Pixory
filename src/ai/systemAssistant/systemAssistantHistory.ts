@@ -7,8 +7,12 @@ import type { SystemTaskSnapshot } from './systemAssistantTypes';
 
 // Migrate only legacy assistant rows. Keep pending cards as data, never execute on read.
 export async function migrateSystemAssistantHistory(db: SQLiteDatabase, space: PixorySpace): Promise<void> {
+  const tableInfo = await db.getAllAsync<{ name: string }>('PRAGMA table_info(ai_messages)');
+  const hasStatus = Array.isArray(tableInfo) && tableInfo.some((col) => col.name === 'status');
+  const statusFilter = hasStatus ? " AND status != 'generating'" : '';
+
   const rows = await db.getAllAsync<{ id: string; content: string; createdAt: string }>(
-    "SELECT id, content, createdAt FROM ai_messages WHERE threadId = ? AND role = 'assistant' AND (content LIKE '%<system_action%' OR reasoningText IS NOT NULL)",
+    `SELECT id, content, createdAt FROM ai_messages WHERE threadId = ? AND role = 'assistant'${statusFilter} AND (content LIKE '%<system_action%' OR reasoningText IS NOT NULL)`,
     SYSTEM_ASSISTANT_THREAD_ID,
   );
   for (const row of rows) {

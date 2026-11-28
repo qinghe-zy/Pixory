@@ -1,10 +1,11 @@
 import { MaterialIcons, Ionicons } from '@expo/vector-icons';
 import { useState, useRef } from 'react';
-import { Pressable, StyleSheet, Text, View, Modal, Dimensions } from 'react-native';
+import { Pressable, StyleSheet, Text, View, Dimensions } from 'react-native';
 import { BlurView } from 'expo-blur';
 
 import type { IpSortOrder } from '../database';
 import { colors, radius, shadows, spacing, typography, componentTokens } from '../design/tokens';
+import { InWindowModal as Modal } from './InWindowModal';
 import { LiquidGlassBezel } from './LiquidGlassBezel';
 
 export const IP_SORT_OPTIONS: Array<{ value: IpSortOrder; label: string }> = [

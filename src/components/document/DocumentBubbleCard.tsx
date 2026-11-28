@@ -9,9 +9,12 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import {
+  formatDocumentDisplayTitle,
   formatWeChatFileSize,
   resolveWeChatFileTypeStyle,
   truncateFileNameMiddle,
+  type WeChatFileTypeResolveOptions,
+  type WeChatFileTypeStyle,
 } from './fileTypeResolver';
 import { WeChatFileIcon } from './WeChatFileIcon';
 
@@ -21,6 +24,11 @@ export type DocumentCardStatus = 'streaming' | 'compiling' | 'ready';
 
 export interface DocumentBubbleCardProps {
   title: string;
+  originalFilename?: string | null;
+  mimeType?: string | null;
+  sourceType?: string | null;
+  localUri?: string | null;
+  fileTypeStyle?: WeChatFileTypeStyle;
   sizeBytes?: number;
   charCount?: number;
   pageCount?: number;
@@ -91,6 +99,11 @@ const DocumentGeneratingStatus = memo(function DocumentGeneratingStatus({
  */
 export const DocumentBubbleCard = memo(function DocumentBubbleCard({
   title,
+  originalFilename,
+  mimeType,
+  sourceType,
+  localUri,
+  fileTypeStyle,
   sizeBytes,
   charCount,
   status = 'ready',
@@ -110,14 +123,32 @@ export const DocumentBubbleCard = memo(function DocumentBubbleCard({
     return (title || '').replace(/[\r\n\t]+/g, ' ').trim() || '未命名文档';
   }, [title]);
 
-  const fileStyle = useMemo(() => resolveWeChatFileTypeStyle(cleanTitle), [cleanTitle]);
-  const displayTitle = useMemo(() => truncateFileNameMiddle(cleanTitle, 14, 8), [cleanTitle]);
+  const effectiveTitle = useMemo(() => {
+    return formatDocumentDisplayTitle(cleanTitle, {
+      originalFilename,
+      mimeType,
+      sourceType,
+      localUri,
+    });
+  }, [cleanTitle, originalFilename, mimeType, sourceType, localUri]);
+
+  const fileStyle = useMemo(() => {
+    if (fileTypeStyle) return fileTypeStyle;
+    return resolveWeChatFileTypeStyle(effectiveTitle, {
+      originalFilename,
+      mimeType,
+      sourceType,
+      localUri,
+    });
+  }, [effectiveTitle, fileTypeStyle, originalFilename, mimeType, sourceType, localUri]);
+
+  const displayTitle = useMemo(() => truncateFileNameMiddle(effectiveTitle, 14, 8), [effectiveTitle]);
   const sizeText = useMemo(() => formatWeChatFileSize(sizeBytes, charCount), [sizeBytes, charCount]);
 
   return (
     <Pressable
       accessibilityHint={accessibilityHint || '轻触打开文档预览'}
-      accessibilityLabel={`文档：${cleanTitle}，大小：${sizeText}`}
+      accessibilityLabel={`文档：${effectiveTitle}，大小：${sizeText}`}
       accessibilityRole="button"
       delayLongPress={260}
       disabled={isBusy}

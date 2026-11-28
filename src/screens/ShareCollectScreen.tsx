@@ -1,18 +1,21 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useMemo, useState } from 'react';
-import { Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { AppDialog } from '../components/AppDialog';
 import { EmptyState } from '../components/EmptyState';
 import { OptionSelectRow } from '../components/OptionSelectRow';
 import { PrimaryButton } from '../components/PrimaryButton';
 import { SecureImage } from '../components/SecureImage';
+import { QuickCreateGroupDialog, UnifiedTagPicker } from '../components/taxonomy';
 import { useToast } from '../components/AppToast';
-import { ipRepository, runWithDatabaseSpace, type IpRecord } from '../database';
+import { groupRepository, ipRepository, runWithDatabaseSpace, type GroupRecord, type IpRecord } from '../database';
 import { colors, layout, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
 import { finishNativeShareActivity, type NativeShareItem } from '../native/pixoryMediaModule';
 import { importSingleImage, type PickedImageAsset } from '../services/imageImportService';
 import { importVideosToIp, type PickedVideoAsset } from '../services/videoImportService';
+import { emitTaxonomyChanged } from '../taxonomy';
+import { mergeDelimitedDraftTagNames } from '../utils/tagDrafts';
 
 const shareSheetPatternImage = require('../../assets/black.png');
 
@@ -66,16 +69,61 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
   const { showToast } = useToast();
   const shareItems = useMemo<ShareCollectItem[]>(() => items.map((item) => ({ ...item, kind: inferKind(item) })), [items]);
   const [ips, setIps] = useState<IpRecord[]>([]);
+  const [isLoadingIps, setIsLoadingIps] = useState(true);
+  const [ipSearch, setIpSearch] = useState('');
   const [selectedIpId, setSelectedIpId] = useState<number | null>(null);
+  const [groups, setGroups] = useState<GroupRecord[]>([]);
+  const [groupsError, setGroupsError] = useState<string | null>(null);
+  const [groupReloadNonce, setGroupReloadNonce] = useState(0);
+  const [selectedGroupIds, setSelectedGroupIds] = useState<number[]>([]);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [tagInput, setTagInput] = useState('');
+  const [isOrganizeExpanded, setIsOrganizeExpanded] = useState(false);
+  const [isCreateGroupVisible, setIsCreateGroupVisible] = useState(false);
   const [newIpDialogVisible, setNewIpDialogVisible] = useState(false);
   const [newIpName, setNewIpName] = useState('');
+  const [newIpError, setNewIpError] = useState<string | null>(null);
   const [previewModalItem, setPreviewModalItem] = useState<ShareCollectItem | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
   const [statusText, setStatusText] = useState('准备保存分享素材');
   const unsupportedCount = shareItems.filter((item) => item.kind === 'file').length;
+  const filteredIps = useMemo(() => {
+    const query = ipSearch.trim().toLowerCase();
+    return query ? ips.filter((ip) => ip.name.toLowerCase().includes(query)) : ips;
+  }, [ipSearch, ips]);
+
+  useEffect(() => {
+    if (selectedIpId == null) {
+      setGroups([]);
+      setGroupsError(null);
+      setSelectedGroupIds([]);
+      return undefined;
+    }
+    let mounted = true;
+    setGroups([]);
+    setGroupsError(null);
+    setSelectedGroupIds([]);
+    void runWithDatabaseSpace('normal', (db) => groupRepository.findByIpId(db, selectedIpId))
+      .then((nextGroups) => {
+        if (mounted) {
+          setGroups(nextGroups);
+        }
+      })
+      .catch((error) => {
+        if (mounted) {
+          setGroups([]);
+          setGroupsError(error instanceof Error ? error.message : '读取分组失败');
+        }
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [groupReloadNonce, selectedIpId]);
 
   useEffect(() => {
     let mounted = true;
+    setIsLoadingIps(true);
     void runWithDatabaseSpace('normal', async (db) => ipRepository.findAll(db))
       .then((nextIps) => {
         if (!mounted) {
@@ -85,7 +133,14 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
         setSelectedIpId((current) => current ?? nextIps[0]?.id ?? null);
       })
       .catch((error) => {
-        showToast(error instanceof Error ? `读取 IP 失败：${error.message}` : '读取 IP 失败');
+        if (mounted) {
+          showToast(error instanceof Error ? `读取 IP 失败：${error.message}` : '读取 IP 失败');
+        }
+      })
+      .finally(() => {
+        if (mounted) {
+          setIsLoadingIps(false);
+        }
       });
 
     return () => {
@@ -102,6 +157,9 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
   }
 
   async function saveToIp(targetIpId: number | null) {
+    if (isSavingRef.current) {
+      return;
+    }
     if (targetIpId == null) {
       showToast('请先创建一个普通模式 IP');
       return;
@@ -113,9 +171,12 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
       return;
     }
 
+    isSavingRef.current = true;
     setIsSaving(true);
     let successCount = 0;
     let failedCount = unsupportedCount;
+    const preparedTags = mergeDelimitedDraftTagNames(selectedTags, tagInput);
+    const targetGroupIds = targetIpId === selectedIpId ? selectedGroupIds : [];
 
     for (const [index, item] of importableItems.entries()) {
       setStatusText(`正在保存 ${index + 1}/${importableItems.length}：${item.name ?? '分享素材'}`);
@@ -124,8 +185,8 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
           await importSingleImage({
             space: 'normal',
             ipId: targetIpId,
-            groupIds: [],
-            tagNames: [],
+            groupIds: targetGroupIds,
+            tagNames: preparedTags,
             pickedAsset: buildImagePickedAsset({
               ...item,
               sourceUri: item.uri,
@@ -135,8 +196,8 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
           await importVideosToIp({
             space: 'normal',
             ipId: targetIpId,
-            groupIds: [],
-            tagNames: [],
+            groupIds: targetGroupIds,
+            tagNames: preparedTags,
             pickedAssets: [buildVideoPickedAsset(item)],
             title: '分享视频保存',
           });
@@ -151,7 +212,18 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
       }
     }
 
+    if (successCount > 0) {
+      if (targetGroupIds.length > 0 && preparedTags.length > 0) {
+        emitTaxonomyChanged('normal', 'all');
+      } else if (targetGroupIds.length > 0) {
+        emitTaxonomyChanged('normal', 'groups');
+      } else if (preparedTags.length > 0) {
+        emitTaxonomyChanged('normal', 'tags');
+      }
+    }
+
     setStatusText(`已保存 ${successCount} 个，失败 ${failedCount} 个`);
+    isSavingRef.current = false;
     setIsSaving(false);
     if (successCount > 0) {
       showToast(failedCount > 0 ? `已保存 ${successCount} 个，${failedCount} 个失败` : `已保存 ${successCount} 个`);
@@ -167,29 +239,39 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
   }
 
   async function createIpAndSave() {
+    if (isSavingRef.current) {
+      return;
+    }
     const name = newIpName.trim();
     if (!name) {
-      showToast('请输入新 IP 名称');
+      setNewIpError('请输入新 IP 名称');
       return;
     }
 
     try {
+      isSavingRef.current = true;
       setIsSaving(true);
+      setNewIpError(null);
       const ip = await runWithDatabaseSpace('normal', (db) => ipRepository.create(db, { name }));
       setIps((current) => [ip, ...current]);
       setSelectedIpId(ip.id);
       setNewIpName('');
       setNewIpDialogVisible(false);
+      isSavingRef.current = false;
       setIsSaving(false);
       await saveToIp(ip.id);
     } catch (error) {
+      isSavingRef.current = false;
       setIsSaving(false);
-      showToast(error instanceof Error ? `创建 IP 失败：${error.message}` : '创建 IP 失败');
+      setNewIpError(error instanceof Error ? `创建 IP 失败：${error.message}` : '创建 IP 失败');
     }
   }
 
   return (
-    <View style={styles.overlay}>
+    <KeyboardAvoidingView
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      style={styles.overlay}
+    >
       <Pressable disabled={isSaving} onPress={finishShareEntry} style={styles.backdrop} />
       <View style={styles.sheet}>
         <Image resizeMode="stretch" source={shareSheetPatternImage} style={styles.sheetPatternImage} />
@@ -220,28 +302,174 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
           ))}
         </ScrollView>
 
-        {ips.length === 0 ? (
+        {isLoadingIps && ips.length === 0 ? (
+          <View style={styles.loadingState}>
+            <ActivityIndicator color={colors.primary.default} size="small" />
+            <Text style={styles.status}>正在读取可用 IP…</Text>
+          </View>
+        ) : ips.length === 0 ? (
           <EmptyState
-            actionLabel="关闭"
-            description="分享保存需要一个普通模式 IP 作为归属。"
+            actionLabel="新建 IP 并保存"
+            description="分享保存需要一个普通模式 IP 作为归属，点击下方即可立即创建并保存。"
             iconName="albums-outline"
-            onAction={finishShareEntry}
+            onAction={() => {
+              setNewIpError(null);
+              setNewIpDialogVisible(true);
+            }}
             title="还没有可保存的 IP"
           />
         ) : (
           <>
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>目标 IP</Text>
-              <Pressable disabled={isSaving} onPress={() => setNewIpDialogVisible(true)} style={({ pressed }) => [styles.createIpButton, pressed && styles.pressed]}>
-                <Ionicons color={colors.primary.active} name="add-circle-outline" size={16} />
-                <Text style={styles.createIpText}>新建 IP 并保存</Text>
-              </Pressable>
-              <View style={styles.optionList}>
-                {ips.slice(0, 6).map((ip) => (
-                  <OptionSelectRow key={ip.id} label={ip.name} meta="普通模式" onPress={() => setSelectedIpId(ip.id)} selected={selectedIpId === ip.id} />
-                ))}
+            <ScrollView
+              contentContainerStyle={styles.sheetScrollBody}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={styles.section}>
+                <View style={styles.sectionHeaderRow}>
+                  <Text style={styles.sectionTitle}>目标 IP（共 {ips.length} 个）</Text>
+                  <Pressable
+                    accessibilityLabel="新建 IP"
+                    accessibilityRole="button"
+                    disabled={isSaving}
+                    hitSlop={6}
+                    onPress={() => {
+                      setNewIpError(null);
+                      setNewIpDialogVisible(true);
+                    }}
+                    style={({ pressed }) => [styles.createIpButton, pressed && styles.pressed]}
+                  >
+                    <Ionicons color={colors.primary.active} name="add-circle-outline" size={15} />
+                    <Text style={styles.createIpText}>新建 IP</Text>
+                  </Pressable>
+                </View>
+                {ips.length > 5 ? (
+                  <TextInput
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!isSaving}
+                    onChangeText={setIpSearch}
+                    placeholder="搜索目标 IP..."
+                    placeholderTextColor={colors.text.placeholder}
+                    selectionColor={colors.primary.default}
+                    style={styles.searchInput}
+                    value={ipSearch}
+                  />
+                ) : null}
+                <ScrollView
+                  contentContainerStyle={styles.optionList}
+                  keyboardShouldPersistTaps="handled"
+                  nestedScrollEnabled
+                  style={styles.optionListScroll}
+                >
+                  {filteredIps.map((ip) => (
+                    <OptionSelectRow key={ip.id} label={ip.name} meta="普通模式" onPress={() => setSelectedIpId(ip.id)} selected={selectedIpId === ip.id} />
+                  ))}
+                  {filteredIps.length === 0 ? (
+                    <Text style={styles.status}>没有匹配的 IP</Text>
+                  ) : null}
+                </ScrollView>
               </View>
-            </View>
+
+              <View style={styles.section}>
+                <Pressable
+                  disabled={isSaving}
+                  onPress={() => setIsOrganizeExpanded((prev) => !prev)}
+                  style={({ pressed }) => [styles.organizeToggle, pressed && styles.pressed]}
+                >
+                  <View style={styles.organizeToggleLeft}>
+                    <Ionicons color={colors.text.primary} name="options-outline" size={15} />
+                    <Text style={styles.organizeToggleText}>
+                      快捷分类（分组 / 标签，可选）
+                      {selectedGroupIds.length > 0 || selectedTags.length > 0
+                        ? ` · 已选 ${selectedGroupIds.length} 组 / ${selectedTags.length} 标签`
+                        : ''}
+                    </Text>
+                  </View>
+                  <Ionicons
+                    color={colors.text.secondary}
+                    name={isOrganizeExpanded ? 'chevron-up' : 'chevron-down'}
+                    size={16}
+                  />
+                </Pressable>
+
+                {isOrganizeExpanded ? (
+                  <View style={styles.organizeBody}>
+                    <View style={styles.subSection}>
+                      <Text style={styles.sectionTitle}>目标分组</Text>
+                      {groupsError ? (
+                        <Pressable
+                          accessibilityLabel="重新加载分组"
+                          accessibilityRole="button"
+                          hitSlop={6}
+                          onPress={() => setGroupReloadNonce((n) => n + 1)}
+                          style={({ pressed }) => [styles.inlineRetryRow, pressed && styles.pressed]}
+                        >
+                          <Text accessibilityRole="alert" style={styles.inlineErrorText}>读取分组失败：{groupsError}</Text>
+                          <Text style={styles.inlineRetryText}>重试</Text>
+                        </Pressable>
+                      ) : null}
+                      <ScrollView
+                        contentContainerStyle={styles.groupChipRow}
+                        horizontal
+                        keyboardShouldPersistTaps="handled"
+                        showsHorizontalScrollIndicator={false}
+                      >
+                        {groups.map((group) => {
+                          const selected = selectedGroupIds.includes(group.id);
+                          return (
+                            <Pressable
+                              key={group.id}
+                              accessibilityLabel={`分组 ${group.name}`}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected }}
+                              hitSlop={6}
+                              onPress={() =>
+                                setSelectedGroupIds((current) =>
+                                  current.includes(group.id)
+                                    ? current.filter((id) => id !== group.id)
+                                    : [...current, group.id]
+                                )
+                              }
+                              style={[styles.groupChip, selected && styles.groupChipSelected]}
+                            >
+                              <Text numberOfLines={1} style={[styles.groupChipText, selected && styles.groupChipTextSelected]}>
+                                {group.name}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                        {selectedIpId != null ? (
+                          <Pressable
+                            accessibilityLabel="新建分组"
+                            accessibilityRole="button"
+                            hitSlop={6}
+                            onPress={() => setIsCreateGroupVisible(true)}
+                            style={styles.groupChip}
+                          >
+                            <Text style={styles.groupChipText}>+ 新建分组</Text>
+                          </Pressable>
+                        ) : null}
+                      </ScrollView>
+                    </View>
+
+                    <View style={styles.subSection}>
+                      <Text style={styles.sectionTitle}>标签（全局智能补全）</Text>
+                      <UnifiedTagPicker
+                        editable={!isSaving}
+                        inputValue={tagInput}
+                        ipId={selectedIpId}
+                        maxQuickChipHeight={88}
+                        onInputChange={setTagInput}
+                        onSelectedTagNamesChange={setSelectedTags}
+                        selectedTagNames={selectedTags}
+                        space="normal"
+                      />
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            </ScrollView>
             <Text style={styles.status}>{statusText}</Text>
             <PrimaryButton label={isSaving ? '保存中' : '保存'} loading={isSaving} onPress={handleSave} />
           </>
@@ -263,25 +491,48 @@ export function ShareCollectScreen({ items, onClose, onSaved }: ShareCollectScre
         </Pressable>
       ) : null}
       <AppDialog
+        dismissible={!isSaving}
         message="新建后会直接把这次分享素材保存到该 IP。"
-        onClose={() => setNewIpDialogVisible(false)}
+        onClose={() => {
+          if (isSaving) return;
+          setNewIpError(null);
+          setNewIpDialogVisible(false);
+        }}
         onPrimary={createIpAndSave}
-        primaryLabel="创建并保存"
+        primaryDisabled={isSaving || !newIpName.trim()}
+        primaryLabel={isSaving ? '保存中…' : '创建并保存'}
+        space="normal"
         title="新建 IP"
         visible={newIpDialogVisible}
       >
         <TextInput
           autoFocus
           editable={!isSaving}
-          onChangeText={setNewIpName}
+          onChangeText={(value) => {
+            setNewIpName(value);
+            if (newIpError) {
+              setNewIpError(null);
+            }
+          }}
           placeholder="例如：角色设定参考"
           placeholderTextColor={colors.text.placeholder}
           selectionColor={colors.primary.default}
           style={styles.input}
           value={newIpName}
         />
+        {newIpError ? <Text accessibilityRole="alert" style={styles.inlineErrorText}>{newIpError}</Text> : null}
       </AppDialog>
-    </View>
+      <QuickCreateGroupDialog
+        ipId={selectedIpId}
+        onClose={() => setIsCreateGroupVisible(false)}
+        onCreated={(created) => {
+          setGroups((current) => [created, ...current]);
+          setSelectedGroupIds((current) => (current.includes(created.id) ? current : [...current, created.id]));
+        }}
+        space="normal"
+        visible={isCreateGroupVisible}
+      />
+    </KeyboardAvoidingView>
   );
 }
 
@@ -360,17 +611,116 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
   },
-  section: {
+  sheetScrollBody: {
     gap: rhythm.listCardGap,
+  },
+  section: {
+    gap: rhythm.fieldContentGap,
+  },
+  sectionHeaderRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: spacing[2],
+  },
+  loadingState: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+    justifyContent: 'center',
+    paddingVertical: spacing[6],
+  },
+  inlineRetryRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+  },
+  inlineErrorText: {
+    ...typography.textStyles.caption,
+    color: colors.semantic.danger,
+  },
+  inlineRetryText: {
+    ...typography.textStyles.caption,
+    color: colors.primary.default,
+    fontWeight: '600',
   },
   sectionTitle: {
     ...typography.textStyles.caption,
     color: colors.text.secondary,
     fontWeight: '700',
   },
-  optionList: {
-    gap: rhythm.listCardGap,
+  searchInput: {
+    ...typography.textStyles.caption,
+    backgroundColor: colors.background.surface,
+    borderColor: colors.border.default,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    color: colors.text.title,
+    minHeight: 38,
+    paddingHorizontal: spacing[3],
+  },
+  optionListScroll: {
     maxHeight: 168,
+  },
+  optionList: {
+    gap: rhythm.microGap,
+  },
+  organizeToggle: {
+    alignItems: 'center',
+    backgroundColor: colors.background.surface,
+    borderColor: colors.border.default,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    minHeight: 42,
+    paddingHorizontal: spacing[3],
+  },
+  organizeToggleLeft: {
+    alignItems: 'center',
+    flex: 1,
+    flexDirection: 'row',
+    gap: spacing[1.5],
+  },
+  organizeToggleText: {
+    ...typography.textStyles.caption,
+    color: colors.text.primary,
+    flex: 1,
+    fontWeight: '600',
+  },
+  organizeBody: {
+    gap: rhythm.listCardGap,
+    paddingTop: spacing[1],
+  },
+  subSection: {
+    gap: rhythm.fieldContentGap,
+  },
+  groupChipRow: {
+    flexDirection: 'row',
+    gap: spacing[1.5],
+  },
+  groupChip: {
+    alignItems: 'center',
+    backgroundColor: colors.background.surface,
+    borderColor: colors.border.default,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    minHeight: 32,
+    justifyContent: 'center',
+    paddingHorizontal: spacing[3],
+  },
+  groupChipSelected: {
+    backgroundColor: colors.primary.default,
+    borderColor: colors.primary.default,
+  },
+  groupChipText: {
+    ...typography.textStyles.micro,
+    color: colors.text.primary,
+    fontWeight: '600',
+    maxWidth: 120,
+  },
+  groupChipTextSelected: {
+    color: colors.text.inverse,
   },
   createIpButton: {
     alignItems: 'center',

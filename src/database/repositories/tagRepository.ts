@@ -1,5 +1,7 @@
-import type { CountRow, CreateTagInput, PageResult, TagRecord, TagUsageItem, TagUsageItemRow, UpdateTagInput } from '../types';
-import { buildUpdateStatement, createTimestamp, mapTagUsageItemRow, requireNonEmptyText } from '../utils';
+import type { CountRow, CreateTagInput, PageResult, TagRecord, TagSortOrder, TagUsageItem, TagUsageItemRow, UpdateTagInput } from '../types';
+import { buildUpdateStatement, createTimestamp, escapeSqlLike, mapTagUsageItemRow, requireNonEmptyText } from '../utils';
+import { withScopedTransaction } from '../sqliteSerialization';
+import { settingsRepository } from './settingsRepository';
 import type { SQLiteDatabase } from 'expo-sqlite';
 
 const SQLITE_BIND_BATCH_SIZE = 400;
@@ -138,21 +140,31 @@ async function touchImagesAfterTagChange(db: SQLiteDatabase, imageIds: number[])
 export const tagRepository = {
   async create(db: SQLiteDatabase, input: CreateTagInput): Promise<TagRecord> {
     const now = createTimestamp();
-    const name = requireNonEmptyText(input.name, 'Tag name');
+    const name = requireNonEmptyText(input.name, 'Tag name').replace(/\s+/g, ' ');
 
-    const result = await db.runAsync(
-      'INSERT INTO tags (name, createdAt, updatedAt) VALUES (?, ?, ?)',
-      name,
-      now,
-      now
-    );
+    return withScopedTransaction(db, async (tx) => {
+      const existing = await tx.getFirstAsync<TagRecord>(
+        'SELECT * FROM tags WHERE name = ? COLLATE NOCASE LIMIT 1',
+        name
+      );
+      if (existing) {
+        throw new Error(`UNIQUE constraint failed: tags.name (${existing.name})`);
+      }
 
-    const record = await this.findById(db, result.lastInsertRowId);
-    if (!record) {
-      throw new Error(`Tag ${result.lastInsertRowId} was created but could not be reloaded.`);
-    }
+      const result = await tx.runAsync(
+        'INSERT INTO tags (name, createdAt, updatedAt) VALUES (?, ?, ?)',
+        name,
+        now,
+        now
+      );
 
-    return record;
+      const record = await tx.getFirstAsync<TagRecord>('SELECT * FROM tags WHERE id = ?', result.lastInsertRowId);
+      if (!record) {
+        throw new Error(`Tag ${result.lastInsertRowId} was created but could not be reloaded.`);
+      }
+
+      return record;
+    });
   },
 
   async update(db: SQLiteDatabase, id: number, input: UpdateTagInput): Promise<TagRecord | null> {
@@ -225,12 +237,31 @@ export const tagRepository = {
     return rows.map(mapTagUsageItemRow);
   },
 
-  async findUsageOverviewPage(db: SQLiteDatabase, input?: { searchText?: string; limit?: number; offset?: number }): Promise<PageResult<TagUsageItem>> {
+  async findUsageOverviewPage(
+    db: SQLiteDatabase,
+    input?: { searchText?: string; sortBy?: TagSortOrder; onlyUnused?: boolean; limit?: number; offset?: number }
+  ): Promise<PageResult<TagUsageItem>> {
     const limit = Math.max(1, Math.min(100, Math.floor(input?.limit ?? 60)));
     const offset = Math.max(0, Math.floor(input?.offset ?? 0));
     const searchText = input?.searchText?.trim();
-    const where = searchText ? 'WHERE tags.name LIKE ? COLLATE NOCASE' : '';
-    const values: Array<number | string> = searchText ? [`%${searchText}%`] : [];
+    const whereClauses: string[] = [];
+    const values: Array<number | string> = [];
+    if (searchText) {
+      whereClauses.push("tags.name LIKE ? ESCAPE '\\' COLLATE NOCASE");
+      values.push(`%${escapeSqlLike(searchText)}%`);
+    }
+    if (input?.onlyUnused) {
+      whereClauses.push(
+        'NOT EXISTS (SELECT 1 FROM image_tags AS used_it WHERE used_it.tagId = tags.id)'
+      );
+    }
+    const where = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    let orderBy = 'tags.name COLLATE NOCASE ASC, tags.id ASC';
+    if (input?.sortBy === 'countDesc') {
+      orderBy = 'imageCount DESC, tags.name COLLATE NOCASE ASC, tags.id ASC';
+    } else if (input?.sortBy === 'recentDesc') {
+      orderBy = 'lastUsedAt DESC, imageCount DESC, tags.name COLLATE NOCASE ASC, tags.id ASC';
+    }
     const countRow = await db.getFirstAsync<{ count: number }>(`SELECT COUNT(*) as count FROM tags ${where}`, ...values);
     const rows = await db.getAllAsync<TagUsageItemRow>(
       `SELECT
@@ -242,7 +273,7 @@ export const tagRepository = {
        LEFT JOIN image_assets ON image_assets.id = image_tags.imageAssetId
        ${where}
        GROUP BY tags.id
-       ORDER BY tags.name COLLATE NOCASE ASC, tags.id ASC
+       ORDER BY ${orderBy}
        LIMIT ? OFFSET ?`,
       ...values,
       limit + 1,
@@ -265,6 +296,7 @@ export const tagRepository = {
        LEFT JOIN image_tags ON image_tags.tagId = tags.id
        LEFT JOIN image_assets ON image_assets.id = image_tags.imageAssetId
        GROUP BY tags.id
+       HAVING imageCount > 0
        ORDER BY imageCount DESC, tags.name COLLATE NOCASE ASC, tags.id ASC
        LIMIT ?`,
       Math.max(1, Math.min(20, Math.floor(limit)))
@@ -313,11 +345,11 @@ export const tagRepository = {
     const uniqueTagIds = [...new Set(tagIds)];
     const createdAt = createTimestamp();
 
-    await db.withTransactionAsync(async () => {
-      await db.runAsync('DELETE FROM image_tags WHERE imageAssetId = ?', imageAssetId);
+    await withScopedTransaction(db, async (tx) => {
+      await tx.runAsync('DELETE FROM image_tags WHERE imageAssetId = ?', imageAssetId);
 
       for (const tagId of uniqueTagIds) {
-        await db.runAsync(
+        await tx.runAsync(
           'INSERT INTO image_tags (imageAssetId, tagId, createdAt) VALUES (?, ?, ?)',
           imageAssetId,
           tagId,
@@ -325,23 +357,33 @@ export const tagRepository = {
         );
       }
 
-      await touchImagesAfterTagChange(db, [imageAssetId]);
+      await touchImagesAfterTagChange(tx, [imageAssetId]);
     });
   },
 
   async setImageTags(db: SQLiteDatabase, imageAssetId: number, tagNames: string[]): Promise<TagRecord[]> {
     const normalizedTagNames = normalizeTagNames(tagNames);
-    const resolvedTags: TagRecord[] = [];
+    const createdAt = createTimestamp();
 
     try {
-      for (const tagName of normalizedTagNames) {
-        resolvedTags.push(await getOrCreateTag(db, tagName));
-      }
+      await withScopedTransaction(db, async (tx) => {
+        const resolvedTags: TagRecord[] = [];
+        for (const tagName of normalizedTagNames) {
+          resolvedTags.push(await getOrCreateTag(tx, tagName));
+        }
 
-      await this.replaceImageTags(db,
-        imageAssetId,
-        resolvedTags.map((tag) => tag.id)
-      );
+        await tx.runAsync('DELETE FROM image_tags WHERE imageAssetId = ?', imageAssetId);
+        for (const tag of resolvedTags) {
+          await tx.runAsync(
+            'INSERT INTO image_tags (imageAssetId, tagId, createdAt) VALUES (?, ?, ?)',
+            imageAssetId,
+            tag.id,
+            createdAt
+          );
+        }
+
+        await touchImagesAfterTagChange(tx, [imageAssetId]);
+      });
 
       return this.findByImageId(db, imageAssetId);
     } catch (error) {
@@ -362,17 +404,18 @@ export const tagRepository = {
       return [];
     }
 
-    const resolvedTags: TagRecord[] = [];
-    for (const tagName of normalizedTagNames) {
-      resolvedTags.push(await getOrCreateTag(db, tagName));
-    }
     const createdAt = createTimestamp();
 
     try {
-      await db.withTransactionAsync(async () => {
+      return await withScopedTransaction(db, async (tx) => {
+        const resolvedTags: TagRecord[] = [];
+        for (const tagName of normalizedTagNames) {
+          resolvedTags.push(await getOrCreateTag(tx, tagName));
+        }
+
         for (const imageId of uniqueImageIds) {
           for (const tag of resolvedTags) {
-            await db.runAsync(
+            await tx.runAsync(
               'INSERT OR IGNORE INTO image_tags (imageAssetId, tagId, createdAt) VALUES (?, ?, ?)',
               imageId,
               tag.id,
@@ -381,10 +424,9 @@ export const tagRepository = {
           }
         }
 
-        await touchImagesAfterTagChange(db, uniqueImageIds);
+        await touchImagesAfterTagChange(tx, uniqueImageIds);
+        return resolvedTags;
       });
-
-      return resolvedTags;
     } catch (error) {
       console.error('Pixory tagRepository.addTagsToImages failed.', {
         imageIds: uniqueImageIds,
@@ -429,21 +471,18 @@ export const tagRepository = {
   },
 
   async deleteById(db: SQLiteDatabase, id: number): Promise<number> {
-    const affectedImages = await db.getAllAsync<{ imageAssetId: number }>(
-      'SELECT imageAssetId FROM image_tags WHERE tagId = ?',
-      id
-    );
-    const affectedImageIds = affectedImages.map((image) => image.imageAssetId);
-    let changedCount = 0;
-
-    await db.withTransactionAsync(async () => {
-      await db.runAsync('DELETE FROM image_tags WHERE tagId = ?', id);
-      const result = await db.runAsync('DELETE FROM tags WHERE id = ?', id);
-      changedCount = result.changes;
-      await touchImagesAfterTagChange(db, affectedImageIds);
+    return withScopedTransaction(db, async (tx) => {
+      const affectedImages = await tx.getAllAsync<{ imageAssetId: number }>(
+        'SELECT imageAssetId FROM image_tags WHERE tagId = ?',
+        id
+      );
+      const affectedImageIds = affectedImages.map((image) => image.imageAssetId);
+      await tx.runAsync('DELETE FROM image_tags WHERE tagId = ?', id);
+      await settingsRepository.deleteCollectionMoodboardConfigs(tx, 'tag', [id]);
+      const result = await tx.runAsync('DELETE FROM tags WHERE id = ?', id);
+      await touchImagesAfterTagChange(tx, affectedImageIds);
+      return result.changes;
     });
-
-    return changedCount;
   },
 
   async deleteMany(db: SQLiteDatabase, ids: number[]): Promise<number> {
@@ -451,29 +490,228 @@ export const tagRepository = {
     if (tagIds.length === 0) {
       return 0;
     }
-    let changedCount = 0;
 
-    await db.withTransactionAsync(async () => {
+    return withScopedTransaction(db, async (tx) => {
+      let changedCount = 0;
       for (const tagIdBatch of chunkValues(tagIds)) {
         const tagInClause = buildInClause(tagIdBatch);
-        const affectedImages = await db.getAllAsync<{ imageAssetId: number }>(
+        const affectedImages = await tx.getAllAsync<{ imageAssetId: number }>(
           `SELECT DISTINCT imageAssetId FROM image_tags WHERE tagId IN (${tagInClause.placeholders})`,
           ...tagInClause.values
         );
-        await db.runAsync(
+        await tx.runAsync(
           `DELETE FROM image_tags WHERE tagId IN (${tagInClause.placeholders})`,
           ...tagInClause.values
         );
-        const result = await db.runAsync(
+        const result = await tx.runAsync(
           `DELETE FROM tags WHERE id IN (${tagInClause.placeholders})`,
           ...tagInClause.values
         );
+        await settingsRepository.deleteCollectionMoodboardConfigs(tx, 'tag', tagIdBatch);
         changedCount += result.changes;
-        await touchImagesAfterTagChange(db, affectedImages.map((image) => image.imageAssetId));
+        await touchImagesAfterTagChange(tx, affectedImages.map((image) => image.imageAssetId));
+      }
+      return changedCount;
+    });
+  },
+
+  async findByImageIds(db: SQLiteDatabase, imageIds: number[]): Promise<TagUsageItem[]> {
+    const uniqueImageIds = [...new Set(imageIds.filter((id) => Number.isInteger(id) && id > 0))];
+    if (uniqueImageIds.length === 0) {
+      return [];
+    }
+
+    const byTagId = new Map<number, TagUsageItem>();
+    for (const chunk of chunkValues(uniqueImageIds)) {
+      const inClause = buildInClause(chunk);
+      const rows = await db.getAllAsync<TagUsageItemRow>(
+        `SELECT
+           tags.*,
+           COUNT(DISTINCT image_tags.imageAssetId) AS imageCount,
+           MAX(image_tags.createdAt) AS lastUsedAt
+         FROM tags
+         INNER JOIN image_tags ON image_tags.tagId = tags.id
+         WHERE image_tags.imageAssetId IN (${inClause.placeholders})
+         GROUP BY tags.id`,
+        ...inClause.values
+      );
+      for (const row of rows) {
+        const mapped = mapTagUsageItemRow(row);
+        const existing = byTagId.get(mapped.id);
+        if (existing) {
+          existing.imageCount += mapped.imageCount;
+          if ((mapped.lastUsedAt ?? '') > (existing.lastUsedAt ?? '')) {
+            existing.lastUsedAt = mapped.lastUsedAt;
+          }
+        } else {
+          byTagId.set(mapped.id, mapped);
+        }
+      }
+    }
+
+    return [...byTagId.values()].sort(
+      (left, right) => right.imageCount - left.imageCount || left.name.localeCompare(right.name)
+    );
+  },
+
+  async removeTagsFromImages(db: SQLiteDatabase, imageIds: number[], tagIds: number[]): Promise<number> {
+    const uniqueImageIds = [...new Set(imageIds.filter((id) => Number.isInteger(id) && id > 0))];
+    const uniqueTagIds = [...new Set(tagIds.filter((id) => Number.isInteger(id) && id > 0))];
+    if (uniqueImageIds.length === 0 || uniqueTagIds.length === 0) {
+      return 0;
+    }
+
+    let removedCount = 0;
+    const touchedImageIds = new Set<number>();
+
+    await withScopedTransaction(db, async (tx) => {
+      for (const imageChunk of chunkValues(uniqueImageIds, 200)) {
+        const imageIn = buildInClause(imageChunk);
+        for (const tagChunk of chunkValues(uniqueTagIds, 200)) {
+          const tagIn = buildInClause(tagChunk);
+          const affected = await tx.getAllAsync<{ imageAssetId: number }>(
+            `SELECT DISTINCT imageAssetId
+             FROM image_tags
+             WHERE imageAssetId IN (${imageIn.placeholders})
+               AND tagId IN (${tagIn.placeholders})`,
+            ...imageIn.values,
+            ...tagIn.values
+          );
+          for (const row of affected) {
+            touchedImageIds.add(row.imageAssetId);
+          }
+          const result = await tx.runAsync(
+            `DELETE FROM image_tags
+             WHERE imageAssetId IN (${imageIn.placeholders})
+               AND tagId IN (${tagIn.placeholders})`,
+            ...imageIn.values,
+            ...tagIn.values
+          );
+          removedCount += result.changes;
+        }
+      }
+      if (touchedImageIds.size > 0) {
+        await touchImagesAfterTagChange(tx, [...touchedImageIds]);
       }
     });
 
-    return changedCount;
+    return removedCount;
+  },
+
+  async mergeTags(
+    db: SQLiteDatabase,
+    sourceTagIds: number[],
+    targetTagId: number
+  ): Promise<{ mergedTagCount: number; affectedImageCount: number }> {
+    const uniqueSourceIds = [
+      ...new Set(sourceTagIds.filter((id) => Number.isInteger(id) && id > 0 && id !== targetTagId)),
+    ];
+    if (uniqueSourceIds.length === 0) {
+      return { mergedTagCount: 0, affectedImageCount: 0 };
+    }
+
+    const affectedImageIds = new Set<number>();
+    let mergedTagCount = 0;
+
+    await withScopedTransaction(db, async (tx) => {
+      const targetTag = await tx.getFirstAsync<TagRecord>('SELECT * FROM tags WHERE id = ?', targetTagId);
+      if (!targetTag) {
+        throw new Error('目标标签不存在。');
+      }
+
+      for (const sourceBatch of chunkValues(uniqueSourceIds)) {
+        const sourceIn = buildInClause(sourceBatch);
+        const affectedRows = await tx.getAllAsync<{ imageAssetId: number }>(
+          `SELECT DISTINCT imageAssetId FROM image_tags WHERE tagId IN (${sourceIn.placeholders})`,
+          ...sourceIn.values
+        );
+        for (const row of affectedRows) {
+          affectedImageIds.add(row.imageAssetId);
+        }
+
+        await tx.runAsync(
+          `INSERT OR IGNORE INTO image_tags (imageAssetId, tagId, createdAt)
+           SELECT imageAssetId, ?, createdAt
+           FROM image_tags
+           WHERE tagId IN (${sourceIn.placeholders})`,
+          targetTagId,
+          ...sourceIn.values
+        );
+
+        await tx.runAsync(
+          `DELETE FROM image_tags WHERE tagId IN (${sourceIn.placeholders})`,
+          ...sourceIn.values
+        );
+
+        await settingsRepository.deleteCollectionMoodboardConfigs(tx, 'tag', sourceBatch);
+
+        const deleteRes = await tx.runAsync(
+          `DELETE FROM tags WHERE id IN (${sourceIn.placeholders})`,
+          ...sourceIn.values
+        );
+        mergedTagCount += deleteRes.changes;
+      }
+
+      await tx.runAsync('UPDATE tags SET updatedAt = ? WHERE id = ?', createTimestamp(), targetTagId);
+      if (affectedImageIds.size > 0) {
+        await touchImagesAfterTagChange(tx, [...affectedImageIds]);
+      }
+    });
+
+    return { mergedTagCount, affectedImageCount: affectedImageIds.size };
+  },
+
+  async findUnusedCount(db: SQLiteDatabase): Promise<number> {
+    const row = await db.getFirstAsync<CountRow>(
+      `SELECT COUNT(*) AS count
+       FROM tags
+       WHERE NOT EXISTS (
+         SELECT 1
+         FROM image_tags
+         WHERE image_tags.tagId = tags.id
+       )`
+    );
+    return row?.count ?? 0;
+  },
+
+  async deleteUnusedTags(db: SQLiteDatabase): Promise<number> {
+    return withScopedTransaction(db, async (tx) => {
+      const unusedRows = await tx.getAllAsync<{ id: number }>(
+        `SELECT id
+         FROM tags
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM image_tags
+           WHERE image_tags.tagId = tags.id
+         )`
+      );
+      if (unusedRows.length === 0) {
+        return 0;
+      }
+
+      const candidateIds = unusedRows.map((row) => row.id);
+      let deletedCount = 0;
+
+      for (const batch of chunkValues(candidateIds)) {
+        const inClause = buildInClause(batch);
+        const result = await tx.runAsync(
+          `DELETE FROM tags
+           WHERE id IN (${inClause.placeholders})
+             AND NOT EXISTS (
+               SELECT 1
+               FROM image_tags
+               WHERE image_tags.tagId = tags.id
+             )`,
+          ...inClause.values
+        );
+        deletedCount += result.changes;
+        if (result.changes > 0) {
+          await settingsRepository.deleteCollectionMoodboardConfigs(tx, 'tag', batch);
+        }
+      }
+
+      return deletedCount;
+    });
   },
 };
 

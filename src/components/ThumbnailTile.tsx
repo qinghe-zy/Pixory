@@ -1,225 +1,511 @@
+import { memo, useMemo } from 'react';
 import { Ionicons } from '@expo/vector-icons';
-import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent, type StyleProp, type ViewStyle } from 'react-native';
-import Animated, { FadeIn } from 'react-native-reanimated';
+import { LinearGradient } from 'expo-linear-gradient';
+import {
+  Dimensions,
+  PixelRatio,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type LayoutChangeEvent,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
+import { GestureDetector } from 'react-native-gesture-handler';
 
 import type { ImageListItem, PixorySpace } from '../database';
-import { colors, componentTokens, radius, spacing, typography, shadows } from '../design/tokens';
+import { colors, radius, shadows, spacing, typography } from '../design/tokens';
+import { useGalleryTileLongPress } from '../hooks/useGalleryTileLongPress';
+import { softenHexForPlaceholder } from '../services/imagePaletteService';
 import { formatDuration } from '../utils/formatters';
-import { globalScrollState } from '../utils/scrollState';
+import type {
+  AssetCardPresentationMode,
+  GalleryDensityTokens,
+} from '../utils/galleryDensityPolicy';
+import { BookmarkRibbon } from './BookmarkRibbon';
 import { SecureImage } from './SecureImage';
 
-interface ThumbnailTileProps {
-  image: Pick<ImageListItem, 'id' | 'thumbnailFileUri' | 'originalFilename' | 'isFavorite' | 'mediaType' | 'durationMs'> & {
-    coverThumbnailFileUri?: string | null;
-  };
+export interface ThumbnailTileProps {
+  image: Pick<
+    ImageListItem,
+    'id' | 'thumbnailFileUri' | 'originalFilename' | 'isFavorite' | 'mediaType' | 'durationMs'
+  > &
+    Partial<Pick<ImageListItem, 'mimeType' | 'note' | 'width' | 'height' | 'tagNames' | 'ipName' | 'groupName' | 'dominantHex'>> & {
+      coverThumbnailFileUri?: string | null;
+    };
   space?: PixorySpace;
   onPress?: (imageId: number) => void;
   onLongPress?: (imageId: number) => void;
   aspectRatio?: number | 'auto';
+  imageHeight?: number;
   selected?: boolean;
+  isLastViewed?: boolean;
   isSelectionMode?: boolean;
+  heroHidden?: boolean;
   onLayout?: (event: LayoutChangeEvent) => void;
   index?: number;
   containerStyle?: StyleProp<ViewStyle>;
   hideFavoriteBadge?: boolean;
+  densityTokens?: GalleryDensityTokens;
+  cardPresentation?: AssetCardPresentationMode;
+  isTallOverflow?: boolean;
+  isUltraWide?: boolean;
 }
 
-export function ThumbnailTile({
+function isLikelyTransparentAsset(
+  mimeType: string | null | undefined,
+  filename: string | null | undefined,
+): boolean {
+  if (mimeType === 'image/png' || mimeType === 'image/webp') {
+    return true;
+  }
+  return Boolean(filename && /\.(png|webp)$/i.test(filename));
+}
+
+/**
+ * Editorial gallery media tile:
+ * - Zero staggered mount animation (prevents FlashList recycling shimmer).
+ * - Strict Gesture.LongPress(400ms, maxDistance 8dp) + momentum-brake cooldown gating (Option B Peek).
+ * - Handles extreme aspect ratios cleanly (top-anchored tall strips, transparent PNG tint, adaptive badges).
+ */
+export const ThumbnailTile = memo(function ThumbnailTile({
   image,
   space = 'normal',
   onPress,
   onLongPress,
-  aspectRatio = componentTokens.thumbnail.aspectRatio,
+  aspectRatio = 1,
+  imageHeight,
   selected = false,
+  isLastViewed = false,
   isSelectionMode = false,
+  heroHidden = false,
   onLayout,
-  index,
   containerStyle,
   hideFavoriteBadge = false,
+  densityTokens,
+  cardPresentation = 'pure',
+  isTallOverflow = false,
 }: ThumbnailTileProps) {
   const isVideo = image.mediaType === 'video';
-  const previewUri = image.coverThumbnailFileUri ?? image.thumbnailFileUri;
-  const accessibilityLabel = isVideo
-    ? selected
-      ? `打开视频：${image.originalFilename}，已选中`
-      : `打开视频：${image.originalFilename}`
-    : selected
-      ? `打开图片：${image.originalFilename}，已选中`
-      : `打开图片：${image.originalFilename}`;
-  const entering = index !== undefined ? FadeIn.delay(Math.min(index * 20, 200)).duration(500) : FadeIn.duration(400);
-  const content = (
-    <Animated.View entering={entering} style={[styles.tile, styles.tileFloating, selected ? styles.selectedTile : null, aspectRatio !== 'auto' ? { aspectRatio } : styles.autoFill]}>
-      {previewUri ? (
-        <SecureImage contentFit="cover" space={space} style={styles.image} uri={previewUri} />
-      ) : (
-        <View style={styles.emptyPreview}>
-          <Ionicons color={colors.text.secondary} name={isVideo ? 'videocam-outline' : 'image-outline'} size={22} />
-          <Text numberOfLines={1} style={styles.emptyText}>
-            {image.originalFilename}
-          </Text>
-        </View>
-      )}
-      {isVideo ? (
-        <View style={styles.videoBadge}>
-          <Ionicons color={colors.text.inverse} name="play" size={10} />
-          <Text style={styles.videoBadgeText}>{formatDuration(image.durationMs)}</Text>
-        </View>
-      ) : null}
-      {image.isFavorite ? (
-        <View style={styles.favoriteBadge}>
-          <Ionicons color={colors.semantic.favorite} name="star" size={12} />
-        </View>
-      ) : null}
-      {isSelectionMode || selected ? (
-        <>
-          <View style={[styles.selectionOverlay, !selected && { opacity: 0 }]} />
-          <View style={[styles.selectionBadge, !selected && styles.selectionBadgeInactive]}>
-            {selected ? <Ionicons color={colors.text.inverse} name="checkmark" size={10} /> : null}
-          </View>
-        </>
-      ) : null}
-    </Animated.View>
+  const previewUri =
+    image.coverThumbnailFileUri?.trim() || image.thumbnailFileUri?.trim() || null;
+
+  const accessibilityLabel = useMemo(() => {
+    const parts = [isVideo ? `打开视频：${image.originalFilename}` : `打开图片：${image.originalFilename}`];
+    if (selected) {
+      parts.push('已选中');
+    } else if (isLastViewed) {
+      parts.push('上次查看');
+    }
+    if (image.isFavorite && !hideFavoriteBadge) {
+      parts.push('已收藏');
+    }
+    if (image.note?.trim()) {
+      parts.push('含备注');
+    }
+    return parts.join('，');
+  }, [hideFavoriteBadge, image.isFavorite, image.note, image.originalFilename, isLastViewed, isVideo, selected]);
+
+  const tileRadius = densityTokens ? densityTokens.borderRadius : 0;
+  const suppressFrameChrome = tileRadius === 0 || Boolean(densityTokens && densityTokens.gap <= 2);
+  const useFillContainer = aspectRatio === 'auto' && typeof imageHeight !== 'number';
+  const useLegacyThreeColumnWidth = !densityTokens && !useFillContainer && typeof imageHeight !== 'number';
+  const showSecondaryBadges = densityTokens ? densityTokens.showSecondaryBadges : true;
+  const showNoteIndicator = densityTokens ? densityTokens.showNoteIndicator : true;
+  const showAnnotationFooter =
+    cardPresentation === 'annotated' && Boolean(densityTokens?.allowAnnotationFooter);
+  const hasNote = Boolean(image.note?.trim());
+  const isPngBackdrop = isLikelyTransparentAsset(image.mimeType, image.originalFilename);
+
+  const { longPressGesture, handlePress } = useGalleryTileLongPress({
+    itemId: image.id,
+    onLongPress,
+    onPress,
+  });
+
+  const placeholderBackground = useMemo(
+    () => (isPngBackdrop ? '#F4F4F5' : softenHexForPlaceholder(image.dominantHex, '#F1F2F4', 0.24)),
+    [image.dominantHex, isPngBackdrop],
   );
 
-  if (!onPress && !onLongPress) {
-    return content;
-  }
+  const mediaFrameStyle = useMemo(
+    () => [
+      styles.mediaFrame,
+      typeof imageHeight === 'number' && Number.isFinite(imageHeight) && imageHeight > 0
+        ? { height: imageHeight }
+        : typeof aspectRatio === 'number' && Number.isFinite(aspectRatio) && aspectRatio > 0
+          ? { aspectRatio }
+          : styles.autoFill,
+      { backgroundColor: placeholderBackground },
+    ],
+    [aspectRatio, imageHeight, placeholderBackground],
+  );
 
-  return (
+  const annotationLine = useMemo(() => {
+    if (!showAnnotationFooter) {
+      return null;
+    }
+    const noteText = image.note?.trim();
+    if (noteText) {
+      return noteText;
+    }
+    if (Array.isArray(image.tagNames) && image.tagNames.length > 0) {
+      return image.tagNames
+        .map((t) => `#${t.trim()}`)
+        .filter((t) => t.length > 1)
+        .slice(0, 2)
+        .join(' ');
+    }
+    return image.groupName?.trim() || image.ipName?.trim() || null;
+  }, [image.groupName, image.ipName, image.note, image.tagNames, showAnnotationFooter]);
+
+  const dimensionLabel = useMemo(() => {
+    if (!showAnnotationFooter || !image.width || !image.height) {
+      return null;
+    }
+    return `${image.width}×${image.height}`;
+  }, [image.height, image.width, showAnnotationFooter]);
+
+  const tileDecodeTargetSize = useMemo(() => {
+    const windowWidth = Dimensions.get('window').width || 390;
+    const scale = Math.min(Math.max(PixelRatio.get(), 1), 2);
+    const maxEdge = space === 'personal' ? 360 : 480;
+    const explicitHeight =
+      typeof imageHeight === 'number' && Number.isFinite(imageHeight) && imageHeight > 0
+        ? imageHeight
+        : densityTokens?.targetHeight;
+    const imageNaturalAspect =
+      image.width && image.height && image.width > 0 && image.height > 0
+        ? image.width / image.height
+        : 1;
+    const numericAspect =
+      typeof aspectRatio === 'number' && Number.isFinite(aspectRatio) && aspectRatio > 0
+        ? aspectRatio
+        : imageNaturalAspect;
+
+    if (explicitHeight && explicitHeight > 0) {
+      const height = Math.max(120, Math.min(maxEdge, Math.round(explicitHeight * scale)));
+      const width = Math.max(120, Math.min(maxEdge, Math.round(height * numericAspect)));
+      return { width, height };
+    }
+
+    const columns = Math.max(1, densityTokens?.columns ?? 3);
+    const width = Math.max(120, Math.min(maxEdge, Math.round((windowWidth / columns) * scale)));
+    const height = Math.max(120, Math.min(maxEdge, Math.round(width / numericAspect)));
+    return { width, height };
+  }, [aspectRatio, densityTokens?.columns, densityTokens?.targetHeight, image.height, image.width, imageHeight, space]);
+
+  const content = (
+    <View
+      style={[
+        styles.tile,
+        !suppressFrameChrome && styles.tileFloating,
+        { borderRadius: tileRadius },
+        useFillContainer && styles.autoFill,
+      ]}
+    >
+      <View style={mediaFrameStyle}>
+        {previewUri ? (
+          <SecureImage
+            contentFit="cover"
+            contentPosition={isTallOverflow ? 'top' : 'center'}
+            decodeFormat="rgb"
+            decodeTargetSize={tileDecodeTargetSize}
+            recyclingKey={String(image.id)}
+            space={space}
+            style={styles.image}
+            uri={previewUri}
+          />
+        ) : (
+          <View style={styles.placeholder}>
+            <Ionicons
+              color={colors.text.tertiary}
+              name={isVideo ? 'videocam-outline' : 'image-outline'}
+              size={22}
+            />
+          </View>
+        )}
+
+        {isTallOverflow ? (
+          <>
+            <LinearGradient
+              colors={['transparent', 'rgba(15, 17, 21, 0.36)']}
+              pointerEvents="none"
+              style={styles.tallOverflowGradient}
+            />
+            {showSecondaryBadges ? (
+              <View style={styles.tallBadge}>
+                <Text style={styles.tallBadgeText}>长图</Text>
+              </View>
+            ) : null}
+          </>
+        ) : null}
+
+        {isVideo && showSecondaryBadges ? (
+          <View style={styles.videoBadge}>
+            <Ionicons color="#FFFFFF" name="play" size={10} />
+            <Text style={styles.videoDuration}>{formatDuration(image.durationMs)}</Text>
+          </View>
+        ) : null}
+
+        {image.isFavorite && !hideFavoriteBadge && showSecondaryBadges ? (
+          <View style={styles.favoriteBadge}>
+            <Ionicons color={colors.semantic.favorite} name="star" size={11} />
+          </View>
+        ) : null}
+
+        {hasNote && showNoteIndicator && !showAnnotationFooter ? (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.noteDot,
+              isTallOverflow && showSecondaryBadges
+                ? isVideo
+                  ? styles.noteDotAboveBadges
+                  : styles.noteDotOffsetLeft
+                : null,
+            ]}
+          />
+        ) : null}
+
+        {isSelectionMode || selected ? (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.selectionBadge,
+              selected ? styles.selectionBadgeActive : styles.selectionBadgeIdle,
+            ]}
+          >
+            {selected ? <Ionicons color="#FFFFFF" name="checkmark" size={13} /> : null}
+          </View>
+        ) : null}
+
+        {selected ? <View pointerEvents="none" style={styles.selectedScrim} /> : null}
+        <BookmarkRibbon visible={isLastViewed && !selected && !isSelectionMode} />
+        <View
+          pointerEvents="none"
+          style={[styles.innerHairlineFrame, { borderRadius: tileRadius }]}
+        />
+      </View>
+
+      {showAnnotationFooter && (annotationLine || dimensionLabel) ? (
+        <View style={styles.annotationFooter}>
+          {annotationLine ? (
+            <Text numberOfLines={1} style={styles.annotationText}>
+              {annotationLine}
+            </Text>
+          ) : (
+            <View />
+          )}
+          {dimensionLabel ? (
+            <Text numberOfLines={1} style={styles.dimensionText}>
+              {dimensionLabel}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+      {selected ? <View pointerEvents="none" style={[styles.selectedRing, { borderRadius: tileRadius }]} /> : null}
+    </View>
+  );
+
+  const pressableNode = (
     <Pressable
       accessibilityLabel={accessibilityLabel}
       accessibilityRole="imagebutton"
       accessibilityState={{ selected }}
-      delayLongPress={700}
       onLayout={onLayout}
-      onLongPress={onLongPress ? () => {
-        if (globalScrollState.isScrolling) return;
-        onLongPress(image.id);
-      } : undefined}
-      onPress={onPress ? () => {
-        if (globalScrollState.isScrolling) return;
-        onPress(image.id);
-      } : undefined}
-      style={({ pressed }) => [styles.pressable, aspectRatio === 'auto' && styles.fillPressable, containerStyle, pressed && styles.pressed]}
+      onPress={handlePress}
+      style={({ pressed }) => [
+        styles.pressable,
+        useLegacyThreeColumnWidth && styles.legacyGridPressable,
+        useFillContainer && styles.fillPressable,
+        containerStyle,
+        heroHidden && styles.heroHidden,
+        pressed && styles.pressed,
+      ]}
     >
       {content}
     </Pressable>
   );
-}
+
+  if (!onLongPress) {
+    return pressableNode;
+  }
+
+  return <GestureDetector gesture={longPressGesture}>{pressableNode}</GestureDetector>;
+});
 
 const styles = StyleSheet.create({
   pressable: {
-    width: '31.8%',
+    width: '100%',
   },
-  // In justified mode the Pressable must stretch to fill the cell so the
-  // height chain (row → cell → Pressable → Animated.View) stays connected.
+  legacyGridPressable: {
+    width: '31.5%',
+  },
   fillPressable: {
     flex: 1,
-    width: '100%',
     height: '100%',
+    width: '100%',
   },
   pressed: {
-    opacity: 0.84,
+    opacity: 0.92,
+  },
+  heroHidden: {
+    opacity: 0,
   },
   tile: {
-    backgroundColor: colors.background.empty,
-    borderRadius: 0,
+    backgroundColor: colors.background.surface,
     overflow: 'hidden',
     position: 'relative',
     width: '100%',
   },
-  // In justified mode the parent cell View already has exact pixel width+height
-  // from the layout algorithm. The tile must stretch to fill it completely.
+  tileFloating: {
+    ...shadows.xs,
+    borderColor: 'rgba(15, 17, 21, 0.06)',
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  innerHairlineFrame: {
+    ...StyleSheet.absoluteFillObject,
+    borderColor: 'rgba(15, 17, 21, 0.07)',
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  selectedRing: {
+    ...StyleSheet.absoluteFillObject,
+    borderColor: colors.primary.active,
+    borderWidth: 2,
+  },
+  mediaFrame: {
+    overflow: 'hidden',
+    position: 'relative',
+    width: '100%',
+  },
   autoFill: {
     flex: 1,
-    width: '100%',
     height: '100%',
-  },
-  tileFloating: {
-    ...shadows.sm,
-    shadowColor: '#000',
-    shadowOpacity: 0.08,
-    shadowOffset: { width: 0, height: 4 },
-    shadowRadius: 12,
-    elevation: 3,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(255, 255, 255, 0.25)',
-    borderLeftWidth: StyleSheet.hairlineWidth,
-    borderLeftColor: 'rgba(255, 255, 255, 0.12)',
-    borderRightWidth: StyleSheet.hairlineWidth,
-    borderRightColor: 'rgba(255, 255, 255, 0.04)',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: 'rgba(255, 255, 255, 0.02)',
-  },
-  selectedTile: {
-    borderColor: colors.primary.default,
-    borderWidth: 1.5,
+    width: '100%',
   },
   image: {
     height: '100%',
     width: '100%',
   },
-  emptyPreview: {
+  placeholder: {
     alignItems: 'center',
     flex: 1,
-    gap: spacing[2],
     justifyContent: 'center',
-    padding: spacing[3],
+    minHeight: 0,
   },
-  emptyText: {
-    ...typography.textStyles.micro,
-    color: colors.text.secondary,
-    textAlign: 'center',
-  },
-  favoriteBadge: {
-    alignItems: 'center',
-    backgroundColor: colors.overlay.softSurface,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.sm,
-    borderWidth: StyleSheet.hairlineWidth,
-    height: componentTokens.thumbnail.favoriteBadgeSize,
-    justifyContent: 'center',
+  tallOverflowGradient: {
+    bottom: 0,
+    height: 36,
+    left: 0,
     position: 'absolute',
-    right: spacing[2],
-    top: spacing[2],
-    width: componentTokens.thumbnail.favoriteBadgeSize,
+    right: 0,
+  },
+  tallBadge: {
+    backgroundColor: 'rgba(15, 17, 21, 0.68)',
+    borderRadius: 4,
+    bottom: 6,
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    position: 'absolute',
+    right: 6,
+  },
+  tallBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '600',
   },
   videoBadge: {
     alignItems: 'center',
-    backgroundColor: 'rgba(30, 38, 29, 0.72)',
+    backgroundColor: 'rgba(15, 17, 21, 0.72)',
     borderRadius: radius.pill,
-    bottom: spacing[2],
+    bottom: 6,
     flexDirection: 'row',
     gap: 3,
-    minHeight: 22,
-    paddingHorizontal: spacing[2],
+    left: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
     position: 'absolute',
-    right: spacing[2],
   },
-  videoBadgeText: {
-    ...typography.textStyles.micro,
-    color: colors.text.inverse,
-    fontWeight: '700',
+  videoDuration: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '600',
   },
-  selectionOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(86, 107, 72, 0.16)',
+  favoriteBadge: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.88)',
+    borderRadius: radius.pill,
+    height: 20,
+    justifyContent: 'center',
+    position: 'absolute',
+    right: 6,
+    top: 6,
+    width: 20,
+  },
+  noteDot: {
+    backgroundColor: colors.semantic.favorite,
+    borderColor: '#FFFFFF',
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    bottom: 7,
+    height: 7,
+    position: 'absolute',
+    right: 7,
+    width: 7,
+  },
+  noteDotOffsetLeft: {
+    left: 7,
+    right: undefined,
+  },
+  noteDotAboveBadges: {
+    bottom: 28,
+    right: 7,
   },
   selectionBadge: {
     alignItems: 'center',
-    backgroundColor: colors.primary.default,
-    borderColor: colors.overlay.softSurface,
     borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    height: 18,
+    borderWidth: 1.5,
+    height: 22,
     justifyContent: 'center',
-    left: spacing[2],
+    left: 6,
     position: 'absolute',
-    top: spacing[2],
-    width: 18,
+    top: 6,
+    width: 22,
   },
-  selectionBadgeInactive: {
-    backgroundColor: 'rgba(255, 255, 255, 0.9)',
-    borderColor: colors.border.default,
+  selectionBadgeIdle: {
+    backgroundColor: 'rgba(15, 17, 21, 0.24)',
+    borderColor: 'rgba(255, 255, 255, 0.9)',
+  },
+  selectionBadgeActive: {
+    backgroundColor: colors.primary.active,
+    borderColor: '#FFFFFF',
+  },
+  selectedScrim: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0, 0, 0, 0.14)',
+  },
+  annotationFooter: {
+    alignItems: 'center',
+    backgroundColor: colors.background.surface,
+    flexDirection: 'row',
+    gap: spacing[1.5],
+    justifyContent: 'space-between',
+    minHeight: 30,
+    paddingHorizontal: spacing[2],
+    paddingVertical: 5,
+  },
+  annotationText: {
+    ...typography.textStyles.micro,
+    color: colors.text.primary,
+    flex: 1,
+    fontWeight: '500',
+  },
+  dimensionText: {
+    color: colors.text.secondary,
+    fontFamily: typography.family.mono,
+    fontSize: 10,
   },
 });

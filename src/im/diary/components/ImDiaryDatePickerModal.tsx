@@ -1,6 +1,7 @@
 import React from 'react';
-import { Image, ImageBackground, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Image, ImageBackground, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { InWindowModal as Modal } from '../../../components/InWindowModal';
 import { colors } from '../../../design/tokens/colors';
 import { radius } from '../../../design/tokens/radius';
 import { spacing } from '../../../design/tokens/spacing';

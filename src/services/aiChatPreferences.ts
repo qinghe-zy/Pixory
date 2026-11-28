@@ -122,6 +122,68 @@ const sidebarStyleListeners = new Set<(mode: AiSidebarStyleMode) => void>();
 let cachedSidebarSpatialPreset: AiSidebarSpatialPreset | null = null;
 const sidebarSpatialPresetListeners = new Set<(preset: AiSidebarSpatialPreset) => void>();
 
+const cachedWebSearchDefaultBySpace: Partial<Record<PixorySpace, boolean>> = {};
+const webSearchDefaultListenersBySpace: Record<PixorySpace, Set<(enabled: boolean) => void>> = {
+  normal: new Set(),
+  personal: new Set(),
+};
+
+export function getCachedAiWebSearchDefaultEnabled(space: PixorySpace = 'normal'): boolean {
+  return cachedWebSearchDefaultBySpace[space] ?? true;
+}
+
+export function setAiWebSearchDefaultEnabledPreference(space: PixorySpace, enabled: boolean): void {
+  cachedWebSearchDefaultBySpace[space] = enabled;
+  webSearchDefaultListenersBySpace[space].forEach((fn) => fn(enabled));
+  void runWithDatabaseSpace(space, (db) =>
+    settingsRepository.setAiWebSearchDefaultEnabled(db, enabled),
+  ).catch(() => undefined);
+}
+
+export function useAiWebSearchDefaultPreference(space: PixorySpace = 'normal') {
+  const [enabled, setEnabledState] = useState<boolean>(
+    () => cachedWebSearchDefaultBySpace[space] ?? true,
+  );
+
+  useEffect(() => {
+    let isMounted = true;
+    const listener = (val: boolean) => {
+      if (isMounted) setEnabledState(val);
+    };
+    webSearchDefaultListenersBySpace[space].add(listener);
+
+    if (cachedWebSearchDefaultBySpace[space] !== undefined) {
+      setEnabledState(Boolean(cachedWebSearchDefaultBySpace[space]));
+      return () => {
+        isMounted = false;
+        webSearchDefaultListenersBySpace[space].delete(listener);
+      };
+    }
+
+    void runWithDatabaseSpace(space, async (db) => {
+      const val = await settingsRepository.getAiWebSearchDefaultEnabled(db);
+      cachedWebSearchDefaultBySpace[space] = val;
+      if (isMounted) {
+        setEnabledState(val);
+      }
+    }).catch(() => undefined);
+
+    return () => {
+      isMounted = false;
+      webSearchDefaultListenersBySpace[space].delete(listener);
+    };
+  }, [space]);
+
+  const setDefaultEnabled = useCallback(
+    (next: boolean) => {
+      setAiWebSearchDefaultEnabledPreference(space, next);
+    },
+    [space],
+  );
+
+  return [enabled, setDefaultEnabled] as const;
+}
+
 /**
  * Synchronous snapshot getter for long message folding preference.
  * Defaults to true.

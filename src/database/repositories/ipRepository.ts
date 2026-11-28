@@ -2,6 +2,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import type {
   CountRow,
   CreateIpInput,
+  DeletedIpTrashItem,
   IpDetailRecord,
   IpLibraryQuery,
   IpListItem,
@@ -21,6 +22,10 @@ import {
   normalizeOptionalText,
   requireNonEmptyText,
 } from '../utils';
+import { bumpDataEpoch } from '../../services/dataEpochService';
+import { invalidateVisualFeatureIndex } from '../../services/visualFeatureIndexService';
+import { getRegisteredDatabaseSpace } from '../databaseSpaceRegistry';
+import { settingsRepository } from './settingsRepository';
 
 const IP_LIBRARY_SELECT = `
   SELECT
@@ -410,6 +415,69 @@ export const ipRepository = {
     return rows.map(mapIpRow);
   },
 
+  async findDeletedLibraryItems(db: SQLiteDatabase): Promise<DeletedIpTrashItem[]> {
+    const rows = await db.getAllAsync<IpListItemRow>(
+      `SELECT
+         ips.id,
+         ips.name,
+         ips.description,
+         ips.isFavorite,
+         ips.isPinned,
+         ips.sortOrder,
+         ips.coverImageAssetId,
+         ips.coverBlurEnabled,
+         ips.coverBlurRadius,
+         ips.deletedAt,
+         ips.createdAt,
+         ips.updatedAt,
+         COUNT(DISTINCT CASE WHEN image_assets.deletedAt IS NOT NULL AND image_assets.mediaType = 'image' THEN image_assets.id END) AS imageCount,
+         COUNT(DISTINCT CASE WHEN image_assets.deletedAt IS NOT NULL AND image_assets.mediaType = 'video' THEN image_assets.id END) AS videoCount,
+         (SELECT COUNT(*) FROM groups WHERE groups.ipId = ips.id) AS groupCount,
+         (SELECT COALESCE(SUM(ia.fileSize), 0) FROM image_assets AS ia WHERE ia.ipId = ips.id AND ia.deletedAt IS NOT NULL) AS totalBytes,
+         COALESCE(
+           (
+             SELECT customCover.thumbnailFileUri
+             FROM image_assets AS customCover
+             WHERE customCover.id = ips.coverImageAssetId
+               AND customCover.ipId = ips.id
+               AND customCover.thumbnailFileUri IS NOT NULL
+             LIMIT 1
+           ),
+           (
+             SELECT defaultCover.thumbnailFileUri
+             FROM image_assets AS defaultCover
+             WHERE defaultCover.ipId = ips.id
+               AND defaultCover.thumbnailFileUri IS NOT NULL
+             ORDER BY (defaultCover.deletedAt IS NOT NULL) DESC, defaultCover.updatedAt DESC, defaultCover.id DESC
+             LIMIT 1
+           )
+         ) AS coverThumbnailFileUri,
+         CASE
+           WHEN EXISTS (
+             SELECT 1
+             FROM image_assets AS customCover
+             WHERE customCover.id = ips.coverImageAssetId
+               AND customCover.ipId = ips.id
+               AND customCover.thumbnailFileUri IS NOT NULL
+           )
+           THEN 'custom'
+           ELSE 'default'
+         END AS coverSource
+       FROM ips
+       LEFT JOIN image_assets ON image_assets.ipId = ips.id
+       WHERE ips.deletedAt IS NOT NULL
+       GROUP BY ips.id
+       ORDER BY ips.deletedAt DESC, ips.id DESC`
+    );
+    return rows.map(mapIpListItemRow);
+  },
+
+  async findDeletedRecords(db: SQLiteDatabase): Promise<Array<{ id: number; deletedAt: string | null }>> {
+    return db.getAllAsync<{ id: number; deletedAt: string | null }>(
+      'SELECT id, deletedAt FROM ips WHERE deletedAt IS NOT NULL ORDER BY deletedAt DESC, id DESC'
+    );
+  },
+
   async findLibraryItems(db: SQLiteDatabase, query?: IpLibraryQuery): Promise<IpListItem[]> {
     const builtQuery = buildLibraryQuery(query);
     const rows = await db.getAllAsync<IpListItemRow>(builtQuery.sql, ...builtQuery.values);
@@ -554,6 +622,17 @@ export const ipRepository = {
       imageDeletedCount = imageResult.changes;
     });
 
+    if (ipDeletedCount > 0 || imageDeletedCount > 0) {
+      const space = getRegisteredDatabaseSpace(db);
+      bumpDataEpoch('media', space);
+      if (imageDeletedCount > 0) {
+        bumpDataEpoch('mediaColorInput', space);
+        if (space) {
+          invalidateVisualFeatureIndex(space);
+        }
+      }
+    }
+
     return { ipDeletedCount, imageDeletedCount };
   },
 
@@ -563,7 +642,69 @@ export const ipRepository = {
       createTimestamp(),
       id
     );
+    if (result.changes > 0) {
+      const space = getRegisteredDatabaseSpace(db);
+      bumpDataEpoch('media', space);
+      bumpDataEpoch('mediaColorInput', space);
+      if (space) {
+        invalidateVisualFeatureIndex(space);
+      }
+    }
     return result.changes;
+  },
+
+  async restoreWithAssetsById(
+    db: SQLiteDatabase,
+    id: number
+  ): Promise<{ ipRestoredCount: number; imageRestoredCount: number }> {
+    const targetIp = await db.getFirstAsync<Pick<IpRow, 'id' | 'deletedAt'>>(
+      'SELECT id, deletedAt FROM ips WHERE id = ? AND deletedAt IS NOT NULL',
+      id
+    );
+    if (!targetIp) {
+      return { ipRestoredCount: 0, imageRestoredCount: 0 };
+    }
+
+    const now = createTimestamp();
+    let ipRestoredCount = 0;
+    let imageRestoredCount = 0;
+
+    await db.withTransactionAsync(async () => {
+      const ipResult = await db.runAsync(
+        'UPDATE ips SET deletedAt = NULL, updatedAt = ? WHERE id = ? AND deletedAt IS NOT NULL',
+        now,
+        id
+      );
+      ipRestoredCount = ipResult.changes;
+
+      // Only restore assets soft-deleted together with (or after) this IP so earlier single-item deletes stay trashed.
+      const imageResult = targetIp.deletedAt
+        ? await db.runAsync(
+            'UPDATE image_assets SET deletedAt = NULL, updatedAt = ? WHERE ipId = ? AND deletedAt IS NOT NULL AND deletedAt >= ?',
+            now,
+            id,
+            targetIp.deletedAt
+          )
+        : await db.runAsync(
+            'UPDATE image_assets SET deletedAt = NULL, updatedAt = ? WHERE ipId = ? AND deletedAt IS NOT NULL',
+            now,
+            id
+          );
+      imageRestoredCount = imageResult.changes;
+    });
+
+    if (ipRestoredCount > 0 || imageRestoredCount > 0) {
+      const space = getRegisteredDatabaseSpace(db);
+      bumpDataEpoch('media', space);
+      if (imageRestoredCount > 0) {
+        bumpDataEpoch('mediaColorInput', space);
+        if (space) {
+          invalidateVisualFeatureIndex(space);
+        }
+      }
+    }
+
+    return { ipRestoredCount, imageRestoredCount };
   },
 
   async deletePermanentlyById(db: SQLiteDatabase, id: number): Promise<{ ipDeletedCount: number; imageDeletedCount: number; groupDeletedCount: number; importBatchDeletedCount: number }> {
@@ -573,6 +714,13 @@ export const ipRepository = {
     let importBatchDeletedCount = 0;
 
     await db.withTransactionAsync(async () => {
+      const groupRows = await db.getAllAsync<{ id: number }>('SELECT id FROM groups WHERE ipId = ?', id);
+      await settingsRepository.deleteCollectionMoodboardConfigs(
+        db,
+        'group',
+        groupRows.map((row) => row.id)
+      );
+
       const imageResult = await db.runAsync('DELETE FROM image_assets WHERE ipId = ?', id);
       imageDeletedCount = imageResult.changes;
 
@@ -585,6 +733,17 @@ export const ipRepository = {
       const ipResult = await db.runAsync('DELETE FROM ips WHERE id = ?', id);
       ipDeletedCount = ipResult.changes;
     });
+
+    if (ipDeletedCount > 0 || imageDeletedCount > 0) {
+      const space = getRegisteredDatabaseSpace(db);
+      bumpDataEpoch('media', space);
+      if (imageDeletedCount > 0) {
+        bumpDataEpoch('mediaColorInput', space);
+        if (space) {
+          invalidateVisualFeatureIndex(space);
+        }
+      }
+    }
 
     return { ipDeletedCount, imageDeletedCount, groupDeletedCount, importBatchDeletedCount };
   },
@@ -599,8 +758,19 @@ export const ipRepository = {
       throw new Error('此 IP 下仍有图片记录，请先将图片移入回收站并清空回收站后再删除 IP。');
     }
 
-    const result = await db.runAsync('DELETE FROM ips WHERE id = ?', id);
-    return result.changes;
+    let changedCount = 0;
+    await db.withTransactionAsync(async () => {
+      const groupRows = await db.getAllAsync<{ id: number }>('SELECT id FROM groups WHERE ipId = ?', id);
+      await settingsRepository.deleteCollectionMoodboardConfigs(
+        db,
+        'group',
+        groupRows.map((row) => row.id)
+      );
+      const result = await db.runAsync('DELETE FROM ips WHERE id = ?', id);
+      changedCount = result.changes;
+    });
+
+    return changedCount;
   },
 };
 

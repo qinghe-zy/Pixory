@@ -24,6 +24,8 @@ export interface EpochCompactorProviderFallback {
 
 export interface CreateEpochShadowCompactorParams {
   space: PixorySpace;
+  threadId?: string;
+  currentEpochVersion?: number;
   roleCardId?: string | null;
   rolePrompt: string;
   slots: CompanionMemoryRecord[];
@@ -97,7 +99,11 @@ export function createImEpochShadowCompactor(
 
       if (params.roleCardId) {
         // 阶段 1 预提炼隔离：仅提炼 L2，禁止覆写持久层 L1 破坏活跃世代前缀缓存
-        await memoryRepository.applyCompaction(params.roleCardId, params.space, parsed, { skipL1: true });
+        await memoryRepository.applyCompaction(params.roleCardId, params.space, parsed, {
+          skipL1: true,
+          available_from_epoch: (params.currentEpochVersion ?? 1) + 1,
+          source_thread_id: params.threadId,
+        });
       }
 
       let mergedSlotJson = prevSlot;

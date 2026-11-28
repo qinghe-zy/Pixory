@@ -2,7 +2,7 @@ import type { MediaCursorPageRequest } from '../database';
 import type { ImageViewerContext, ImageViewerIpAllFilter } from '../navigation/imageViewerContext';
 
 export const MEDIA_READER_INITIAL_WINDOW_SIZE = 200;
-export const MEDIA_READER_PAGE_SIZE = 100;
+export const MEDIA_READER_PAGE_SIZE = 40;
 
 export function buildMediaReaderCursorRequest(context: ImageViewerContext): MediaCursorPageRequest | null {
   if (context.type === 'ip-recent') {
@@ -38,7 +38,7 @@ export function buildMediaReaderCursorRequest(context: ImageViewerContext): Medi
   }
   return {
     ...baseRequest,
-    orderBy: 'lastViewedAtDesc',
+    orderBy: context.orderBy ?? 'lastViewedAtDesc',
     recentlyViewedOnly: true,
   };
 }

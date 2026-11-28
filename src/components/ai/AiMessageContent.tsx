@@ -11,6 +11,7 @@ import { radius, rhythm, spacing, typography } from '../../design/tokens';
 import { useAiHistoryLongMessageFoldingPreference, useChatTypographyPreferences } from '../../services/aiChatPreferences';
 import { detectStandaloneArtifactCandidate, isExecutableSandboxCode } from '../../services/sandbox/sandboxDetector';
 import { parseStreamingArtifactSegments } from '../../services/sandbox/streamingArtifactSplitter';
+import { splitStreamingParagraphs } from '../../utils/streamingParagraphSplitter';
 import { aiLightColors, aiLightDisplayFont } from './aiLightTheme';
 import { AiInlineFeedback } from './AiInlineFeedback';
 import { AiMathBlock } from './AiMathBlock';
@@ -140,6 +141,16 @@ const RICH_HTML_HEIGHT_UPDATE_EPSILON = 1;
 
 const markdownParseCache = new Map<string, ParsedMarkdownContent>();
 const richHtmlHeightCache = new Map<string, number>();
+const artifactCandidateCache = new WeakMap<object, ReturnType<typeof detectStandaloneArtifactCandidate>>();
+
+function getCachedArtifactCandidate(block: Extract<MarkdownBlock, { type: 'code' }>) {
+  let candidate = artifactCandidateCache.get(block);
+  if (candidate === undefined) {
+    candidate = detectStandaloneArtifactCandidate(block.text, block.language);
+    artifactCandidateCache.set(block, candidate);
+  }
+  return candidate;
+}
 
 function trimMapToLimit<TKey, TValue>(map: Map<TKey, TValue>, limit: number) {
   while (map.size > limit) {
@@ -636,12 +647,16 @@ function sanitizeRichHtml(html: string): string {
     .replace(/url\([^\)]*\)/gi, 'none');
 }
 
+const RICH_HTML_STRICT_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';";
+
 function buildRichHtmlDocument(html: string): string {
   const safeHtml = sanitizeRichHtml(html);
   return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${RICH_HTML_STRICT_CSP}">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <style>
 html,body{margin:0;padding:0;background:transparent;color:${aiLightColors.ink};font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:15px;line-height:1.55;overflow:visible;word-break:break-word;overflow-wrap:anywhere}
@@ -923,8 +938,38 @@ function renderInlineText(text: string, style: StyleProp<TextStyle>, onLinkPress
   return nodes;
 }
 
+function isRemoteHttpImageUri(uri: string): boolean {
+  return /^https?:\/\//i.test(uri.trim());
+}
+
+function extractImageHostLabel(uri: string): string {
+  try {
+    return new URL(uri.trim()).hostname;
+  } catch (err) {
+    void err;
+    return '外链图片';
+  }
+}
+
 function AiMarkdownImage({ alt, uri }: { alt: string; uri: string }) {
   const [loadFailed, setLoadFailed] = useState(false);
+  const [remoteApproved, setRemoteApproved] = useState(() => !isRemoteHttpImageUri(uri));
+
+  if (!remoteApproved) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => setRemoteApproved(true)}
+        style={styles.imageFallback}
+      >
+        <Ionicons color={aiLightColors.muted} name="cloud-download-outline" size={16} />
+        <Text numberOfLines={1} style={styles.imageFallbackText}>
+          {`点击加载外链图片 · ${extractImageHostLabel(uri)}`}
+        </Text>
+      </Pressable>
+    );
+  }
+
   if (loadFailed) {
     return (
       <View style={styles.imageFallback}>
@@ -1108,21 +1153,7 @@ const AiCodeBlockView = React.memo(function AiCodeBlockView({
   );
 });
 
-function splitStreamingParagraphs(content: string): string[] {
-  const fenceMatches = content.match(/```/g);
-  if (fenceMatches && fenceMatches.length % 2 === 1) {
-    const lastFenceIndex = content.lastIndexOf('```');
-    const beforeFence = content.slice(0, lastFenceIndex);
-    const fromFence = content.slice(lastFenceIndex);
-    const beforeBlocks = beforeFence.split(/\n{2,}/).filter(Boolean);
-    if (beforeBlocks.length > 0) {
-      return [...beforeBlocks, fromFence];
-    }
-    return [content];
-  }
-  const blocks = content.split(/\n{2,}/).filter(Boolean);
-  return blocks.length > 0 ? blocks : [''];
-}
+export { splitStreamingParagraphs };
 
 export function countMessageLines(text: string): number {
   if (!text) return 0;
@@ -1308,12 +1339,78 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
   const wholeHtmlArtifactCandidate = useMemo(() => {
     return renderWholeRichHtml ? detectStandaloneArtifactCandidate(content, 'html') : null;
   }, [content, renderWholeRichHtml]);
+  const normalizedContent = useMemo(() => {
+    if (variant !== 'assistant' || streaming || content.includes('```')) {
+      return content;
+    }
+    const parsed = parseStreamingArtifactSegments(content, false);
+    if (parsed.hasArtifact && parsed.artifact) {
+      return `${parsed.preText}\n\`\`\`${parsed.artifact.language}\n${parsed.artifact.code}\n\`\`\`\n${parsed.postText}`;
+    }
+    return content;
+  }, [content, streaming, variant]);
   const shouldParseMarkdown = variant === 'assistant' && !streaming && !renderWholeRichHtml;
   const parsedMarkdown = useMemo(
-    () => (shouldParseMarkdown ? getCachedMarkdownContent(content) : null),
-    [content, shouldParseMarkdown]
+    () => (shouldParseMarkdown ? getCachedMarkdownContent(normalizedContent) : null),
+    [normalizedContent, shouldParseMarkdown]
   );
-  const streamingBlocks = useMemo(() => (streaming ? splitStreamingParagraphs(content) : EMPTY_STREAMING_BLOCKS), [content, streaming]);
+  const streamingSplitCacheRef = useRef<{
+    lastContent: string;
+    frozenBlocks: readonly string[];
+    tailStartIndex: number;
+  } | null>(null);
+  const streamingSplit = useMemo(() => {
+    if (!streaming) {
+      streamingSplitCacheRef.current = null;
+      return { frozenBlocks: EMPTY_STREAMING_BLOCKS, tailBlock: '', tailIndex: 0 };
+    }
+    const cached = streamingSplitCacheRef.current;
+    if (
+      cached &&
+      content.length >= cached.lastContent.length &&
+      content.startsWith(cached.lastContent)
+    ) {
+      const scanFromPara = Math.max(0, cached.tailStartIndex - 1);
+      const scanFromFence = Math.max(0, cached.tailStartIndex - 2);
+      if (
+        content.indexOf('\n\n', scanFromPara) === -1 &&
+        content.indexOf('```', scanFromFence) === -1
+      ) {
+        const tailBlock = content.slice(cached.tailStartIndex);
+        cached.lastContent = content;
+        return {
+          frozenBlocks: cached.frozenBlocks,
+          tailBlock,
+          tailIndex: cached.frozenBlocks.length,
+        };
+      }
+    }
+    const blocks = splitStreamingParagraphs(content);
+    const hasFrozen = blocks.length > 1;
+    const frozenBlocks = hasFrozen ? blocks.slice(0, -1) : EMPTY_STREAMING_BLOCKS;
+    const tailBlock = blocks[blocks.length - 1] ?? '';
+    const tailStartIndex = tailBlock ? content.lastIndexOf(tailBlock) : -1;
+    if (
+      hasFrozen &&
+      tailStartIndex > 0 &&
+      content.slice(tailStartIndex) === tailBlock &&
+      content.indexOf('\n\n', tailStartIndex) === -1 &&
+      content.indexOf('```', tailStartIndex) === -1
+    ) {
+      streamingSplitCacheRef.current = {
+        lastContent: content,
+        frozenBlocks,
+        tailStartIndex,
+      };
+    } else {
+      streamingSplitCacheRef.current = null;
+    }
+    return {
+      frozenBlocks,
+      tailBlock,
+      tailIndex: blocks.length - 1,
+    };
+  }, [content, streaming]);
 
   function clearFeedbackTimer() {
     if (feedbackTimeoutRef.current) {
@@ -1325,20 +1422,6 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
   useEffect(() => {
     return clearFeedbackTimer;
   }, []);
-
-  const lastPrewarmedContentRef = useRef('');
-  useEffect(() => {
-    if (!streaming || variant !== 'assistant') {
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (content && content.length > 20 && content !== lastPrewarmedContentRef.current) {
-        lastPrewarmedContentRef.current = content;
-        prewarmMarkdownContent(content);
-      }
-    }, 350);
-    return () => clearTimeout(timer);
-  }, [content, streaming, variant]);
 
   if (variant === 'user') {
     return <Text selectable={false} style={[styles.body, styles.userText]}>{content}</Text>;
@@ -1362,7 +1445,8 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
         );
       }
 
-      if (parsed.artifact && !degradedArtifactKeys['streaming-artifact']) {
+      const streamArtifactKey = messageId ? `${messageId}-artifact-0` : 'artifact-0';
+      if (parsed.artifact && !degradedArtifactKeys[streamArtifactKey]) {
         const { preText, artifact, postText } = parsed;
         const isReady = artifact.status === 'ready';
 
@@ -1378,13 +1462,13 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
             {/* 2. 原位极光骨架取景框：构建期纯原生 0 WebView 极光扫弦，闭合就绪后揭开画面 */}
             <AiSandboxArtifactViewfinder
               code={artifact.code}
-              id={messageId ? `${messageId}-streaming-artifact` : 'streaming-artifact'}
+              id={streamArtifactKey}
               isSandboxModalOpen={isSandboxModalOpen}
               language={artifact.language}
               lineCount={artifact.lineCount}
               messageId={messageId}
               onDegradeToCodeBlock={() =>
-                setDegradedArtifactKeys((prev) => ({ ...prev, 'streaming-artifact': true }))
+                setDegradedArtifactKeys((prev) => ({ ...prev, [streamArtifactKey]: true }))
               }
               onOpenSandbox={onOpenSandbox}
               streaming={!isReady}
@@ -1403,10 +1487,8 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
       }
     }
 
-    const hasFrozen = streamingBlocks.length > 1;
-    const frozenBlocks = hasFrozen ? streamingBlocks.slice(0, -1) : EMPTY_STREAMING_BLOCKS;
-    const tailBlock = streamingBlocks[streamingBlocks.length - 1] ?? '';
-    const tailIndex = streamingBlocks.length - 1;
+    const { frozenBlocks, tailBlock, tailIndex } = streamingSplit;
+    const hasFrozen = frozenBlocks.length > 0;
 
     return (
       <View style={styles.streamingWrap}>
@@ -1425,7 +1507,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
   if (renderWholeRichHtml) {
     // 独立可运行制品：天然具备 72dp 白卡收拢态，绝不进入长文代码块折叠流程
     if (wholeHtmlArtifactCandidate && !degradedArtifactKeys['single-html']) {
-      return isLatestMessage ? (
+      return (isLatestMessage || streaming) ? (
         <AiSandboxArtifactViewfinder
           code={wholeHtmlArtifactCandidate.code}
           id={messageId ? `${messageId}-single-html` : 'single-html'}
@@ -1437,6 +1519,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
             setDegradedArtifactKeys((prev) => ({ ...prev, 'single-html': true }))
           }
           onOpenSandbox={onOpenSandbox}
+          streaming={streaming}
           title={wholeHtmlArtifactCandidate.title}
         />
       ) : (
@@ -1451,6 +1534,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
             setDegradedArtifactKeys((prev) => ({ ...prev, 'single-html': true }))
           }
           onOpenSandbox={onOpenSandbox}
+          streaming={streaming}
           title={wholeHtmlArtifactCandidate.title}
         />
       );
@@ -1565,15 +1649,15 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
       </View>
     );
   }
-  const { blocks, footnotes, referenceLinks } = parsedMarkdown ?? getCachedMarkdownContent(content);
-  const hasComplex = useMemo(() => hasComplexMarkdownStructure(blocks, content), [blocks, content]);
+  const { blocks, footnotes, referenceLinks } = parsedMarkdown ?? getCachedMarkdownContent(normalizedContent);
+  const hasComplex = useMemo(() => hasComplexMarkdownStructure(blocks, normalizedContent), [blocks, normalizedContent]);
 
   // 计算有效视觉行数：独立可运行制品呈现为 ~50dp 小卡片，在折叠决策中仅按 2 行估算，
   // 彻底防止因 300 行制品代码将包含简短文字说明的消息误判为超长长文而触发折叠！
   const effectiveLineCount = useMemo(() => {
     let effective = 0;
     for (const block of blocks) {
-      if (block.type === 'code' && detectStandaloneArtifactCandidate(block.text, block.language)) {
+      if (block.type === 'code' && (getCachedArtifactCandidate(block) || detectStandaloneArtifactCandidate(block.text, block.language))) {
         effective += 2;
       } else if (
         block.type === 'paragraph' ||
@@ -1607,11 +1691,33 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
 
   // Virtual Slicing: when folded, only pass the first ~14 lines of blocks to React Native
   // to prevent instantiating hundreds of native views and StaticLayout computations!
-  const renderedBlocks = useMemo(() => {
-    if (!isFolded) return blocks;
+  const { renderedBlocks, hasTruncatedProseBeforeCard } = useMemo(() => {
+    if (!isFolded) return { renderedBlocks: blocks, hasTruncatedProseBeforeCard: false };
     const subset: MarkdownBlock[] = [];
     let linesAccumulated = 0;
+    let proseTruncated = false;
+    let truncatedBeforeCard = false;
+
     for (const block of blocks) {
+      if (block.type === 'code') {
+        // 独立可运行制品呈现为 4px 小卡片，两阶段保卡机制：绝不截断代码文本破坏其自包含性，即使累积超 14 行也坚决保留
+        const candidate = getCachedArtifactCandidate(block) || detectStandaloneArtifactCandidate(block.text, block.language);
+        if (candidate) {
+          if (proseTruncated) {
+            truncatedBeforeCard = true;
+          }
+          subset.push(block);
+          linesAccumulated += 2;
+          continue;
+        }
+      }
+
+      // 非制品普通内容：如果已达到或超过 14 行，标记截断并跳过，继续扫描后续是否包含可保留的制品
+      if (linesAccumulated >= 14) {
+        proseTruncated = true;
+        continue;
+      }
+
       switch (block.type) {
         case 'paragraph': {
           const lines = countMessageLines(block.text) || 1;
@@ -1619,6 +1725,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
           const slicedText = lines > remainingLines ? block.text.split('\n').slice(0, remainingLines).join('\n') : block.text;
           subset.push({ ...block, text: slicedText });
           linesAccumulated += Math.min(lines, remainingLines);
+          if (lines > remainingLines) proseTruncated = true;
           break;
         }
         case 'heading':
@@ -1629,17 +1736,12 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
           break;
         }
         case 'code': {
-          // 独立可运行制品呈现为 4px 小卡片，绝不截断代码文本破坏其自包含性
-          if (detectStandaloneArtifactCandidate(block.text, block.language)) {
-            subset.push(block);
-            linesAccumulated += 2;
-            break;
-          }
           const lines = countMessageLines(block.text);
           const remainingLines = Math.max(2, 14 - linesAccumulated);
           const slicedText = lines > remainingLines ? block.text.split('\n').slice(0, remainingLines).join('\n') : block.text;
           subset.push({ ...block, text: slicedText });
           linesAccumulated += Math.min(lines + 2, remainingLines);
+          if (lines > remainingLines) proseTruncated = true;
           break;
         }
         case 'table': {
@@ -1647,6 +1749,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
           const slicedRows = block.rows.slice(0, remainingRows);
           subset.push({ ...block, rows: slicedRows });
           linesAccumulated += slicedRows.length + 1;
+          if (block.rows.length > remainingRows) proseTruncated = true;
           break;
         }
         case 'list': {
@@ -1654,6 +1757,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
           const slicedItems = block.items.slice(0, remainingItems);
           subset.push({ ...block, items: slicedItems });
           linesAccumulated += slicedItems.length;
+          if (block.items.length > remainingItems) proseTruncated = true;
           break;
         }
         default:
@@ -1661,9 +1765,8 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
           linesAccumulated += 2;
           break;
       }
-      if (linesAccumulated >= 14) break;
     }
-    return subset;
+    return { renderedBlocks: subset, hasTruncatedProseBeforeCard: truncatedBeforeCard };
   }, [blocks, isFolded]);
 
   const trailingTargetIndex = trailingInline
@@ -1693,6 +1796,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
   }
 
   let viewfinderMountedInMessage = false;
+  let artifactIndex = 0;
 
   return (
     <View ref={cardRef} style={[styles.foldedOuter, isFolded && styles.foldedCardShell]}>
@@ -1784,31 +1888,37 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
             return <AiMarkdownImage alt={block.alt} key={key} uri={block.uri} />;
           }
           if (block.type === 'code') {
-            const candidate = detectStandaloneArtifactCandidate(block.text, block.language);
+            const candidate = getCachedArtifactCandidate(block) || detectStandaloneArtifactCandidate(block.text, block.language);
             if (candidate && !degradedArtifactKeys[key]) {
-              if (isLatestMessage && !viewfinderMountedInMessage) {
-                viewfinderMountedInMessage = true;
-                return (
-                  <AiSandboxArtifactViewfinder
-                    code={candidate.code}
-                    id={messageId ? `${messageId}-${key}` : key}
-                    isSandboxModalOpen={isSandboxModalOpen}
-                    key={key}
-                    language={candidate.language}
-                    lineCount={candidate.lineCount}
-                    messageId={messageId}
-                    onDegradeToCodeBlock={() =>
-                      setDegradedArtifactKeys((prev) => ({ ...prev, [key]: true }))
-                    }
-                    onOpenSandbox={onOpenSandbox}
-                    title={candidate.title}
-                  />
-                );
-              }
-              return (
+              const currentArtifactIdx = artifactIndex++;
+              const artifactKey = messageId ? `${messageId}-artifact-${currentArtifactIdx}` : `artifact-${currentArtifactIdx}`;
+              const showTruncatedNotice = isFolded && hasTruncatedProseBeforeCard && currentArtifactIdx === 0;
+
+              const cardElement = (isLatestMessage || streaming) && !viewfinderMountedInMessage ? (
+                (() => {
+                  viewfinderMountedInMessage = true;
+                  return (
+                    <AiSandboxArtifactViewfinder
+                      code={candidate.code}
+                      id={artifactKey}
+                      isSandboxModalOpen={isSandboxModalOpen}
+                      key={key}
+                      language={candidate.language}
+                      lineCount={candidate.lineCount}
+                      messageId={messageId}
+                      onDegradeToCodeBlock={() =>
+                        setDegradedArtifactKeys((prev) => ({ ...prev, [key]: true }))
+                      }
+                      onOpenSandbox={onOpenSandbox}
+                      streaming={streaming}
+                      title={candidate.title}
+                    />
+                  );
+                })()
+              ) : (
                 <AiSandboxArtifactCard
                   code={candidate.code}
-                  id={messageId ? `${messageId}-${key}` : key}
+                  id={artifactKey}
                   isSandboxModalOpen={isSandboxModalOpen}
                   key={key}
                   language={candidate.language}
@@ -1818,9 +1928,31 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
                     setDegradedArtifactKeys((prev) => ({ ...prev, [key]: true }))
                   }
                   onOpenSandbox={onOpenSandbox}
+                  streaming={streaming}
                   title={candidate.title}
                 />
               );
+
+              if (showTruncatedNotice) {
+                return (
+                  <View key={`wrap-${key}`} style={styles.truncatedNoticeWrap}>
+                    <Pressable
+                      accessibilityLabel="展开上方折叠内容"
+                      accessibilityRole="button"
+                      hitSlop={spacing[1]}
+                      onPress={() => handleToggleExpanded(true)}
+                      style={({ pressed }) => [styles.truncatedNoticePill, pressed && styles.pressed]}
+                    >
+                      <Ionicons color="#64748B" name="ellipsis-horizontal" size={12} />
+                      <Text style={styles.truncatedNoticeText}>展开上方折叠内容</Text>
+                      <Ionicons color="#64748B" name="chevron-down" size={11} />
+                    </Pressable>
+                    {cardElement}
+                  </View>
+                );
+              }
+
+              return cardElement;
             }
 
             if (isFolded) {
@@ -2428,6 +2560,27 @@ const styles = StyleSheet.create({
     color: aiLightColors.muted,
     fontSize: 11,
     lineHeight: 15,
+  },
+  truncatedNoticeWrap: {
+    width: '100%',
+    alignItems: 'center',
+    marginVertical: 4,
+  },
+  truncatedNoticePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'center',
+    backgroundColor: '#F1F5F9',
+    borderRadius: radius.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    marginBottom: 6,
+    gap: 4,
+  },
+  truncatedNoticeText: {
+    fontSize: 11,
+    color: '#64748B',
+    fontWeight: '500',
   },
   pressed: {
     opacity: 0.78,

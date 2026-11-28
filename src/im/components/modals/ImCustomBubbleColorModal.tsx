@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-  Modal,
   View,
   Text,
   TextInput,
@@ -11,6 +10,7 @@ import {
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { Ionicons } from '@expo/vector-icons';
+import { InWindowModal as Modal } from '../../../components/InWindowModal';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { calculateContrastingTextColor } from '../../theme/imTheme';
 
@@ -132,7 +132,7 @@ export function ImCustomBubbleColorModal({
               <Text style={styles.previewCaption}>实时视觉预览</Text>
               <View style={[styles.bubblePreview, { backgroundColor: selectedColor }]}>
                 <Text style={[styles.bubbleText, { color: previewTextColor }]}>
-                  这是一条专属气泡配色预览效果 ✨
+                  这是一条专属气泡配色预览效果
                 </Text>
               </View>
             </View>

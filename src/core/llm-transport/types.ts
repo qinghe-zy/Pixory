@@ -23,6 +23,7 @@ export interface LlmTokenUsage {
   promptTokens?: number;
   completionTokens?: number;
   cachedPromptTokens?: number;
+  cacheCreationTokens?: number;
   totalTokens?: number;
   cacheHitRatio?: number;
 }

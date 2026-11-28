@@ -16,11 +16,12 @@ import { DocumentDriverRegistry } from '../../sandbox/drivers/driverRegistry';
 import { MarkdownDriver } from '../../sandbox/drivers/markdownDriver';
 import { DocxDriver } from '../../sandbox/drivers/docxDriver';
 import { PdfDriver } from '../../sandbox/drivers/pdfDriver';
-import type {
-  IDocumentDriver,
-  DocumentBlockSkeleton,
-  PatchHunk,
-  PatchBatchResult,
+import {
+  normalizeBlockId,
+  type IDocumentDriver,
+  type DocumentBlockSkeleton,
+  type PatchHunk,
+  type PatchBatchResult,
 } from '../../sandbox/drivers/baseDriver';
 import {
   detectCyclePeriod,
@@ -31,8 +32,56 @@ import {
   type AgentRunState,
 } from './agentTelemetryBus';
 import type { VfsWorkspaceManager } from '../vfs/vfsWorkspace';
+import type { PixorySpace } from '../vfs/vfsTypes';
 import type { IVfsStorageDriver } from '../vfs/vfsStorageDriver';
 import { NodeVfsStorageDriver } from '../vfs/vfsStorageDriver';
+
+function extractBasename(uriOrPath: string): string {
+  const clean = uriOrPath.split('?')[0].split('#')[0].replace(/\\/g, '/');
+  return clean.split('/').pop() || 'document.bin';
+}
+
+function parseStepIndexFromCheckpointId(checkpointId: string | undefined): number | null {
+  if (!checkpointId || typeof checkpointId !== 'string') return null;
+  if (checkpointId === 'initial') return 0;
+  const parts = checkpointId.split('_');
+  if (parts.length >= 3 && parts[0] === 'chk') {
+    const lastSegment = parts[parts.length - 1];
+    const lastNum = Number(lastSegment);
+    // applyStepChanges 检查点格式为 chk_<runId>_<stepIndex>_<epochMs>
+    if (parts.length >= 4 && Number.isSafeInteger(lastNum) && lastNum >= 1_000_000_000_000) {
+      const stepCandidate = Number(parts[parts.length - 2]);
+      if (Number.isSafeInteger(stepCandidate) && stepCandidate >= 0) return stepCandidate;
+    }
+    // initWorkspace 检查点格式为 chk_<runId>_0
+    if (Number.isSafeInteger(lastNum) && lastNum >= 0) return lastNum;
+  }
+  const match = checkpointId.match(/^ckpt_\d+_(\d+)$/);
+  if (match) return Number(match[1]);
+  return null;
+}
+
+function computeUpdatedBlockIdMap(
+  oldSkeletons: DocumentBlockSkeleton[],
+  newSkeletons: DocumentBlockSkeleton[],
+  hunks: PatchHunk[],
+  driverMap?: Record<string, string>,
+): Record<string, string> {
+  const map: Record<string, string> = { ...(driverMap || {}) };
+  if (oldSkeletons.length === 0 || newSkeletons.length === 0) return map;
+  const touchedNorm = new Set(hunks.map((h) => normalizeBlockId(h.targetBlockId)));
+  oldSkeletons.forEach((oldBlk, idx) => {
+    const oldNorm = normalizeBlockId(oldBlk.blockId);
+    if (!touchedNorm.has(oldNorm) && !touchedNorm.has('*') && !touchedNorm.has('all')) {
+      return;
+    }
+    const candidate = newSkeletons[idx];
+    if (candidate && candidate.blockId !== oldBlk.blockId && !map[oldBlk.blockId]) {
+      map[oldBlk.blockId] = candidate.blockId;
+    }
+  });
+  return map;
+}
 
 export interface AgentToolDefinition {
   name: string;
@@ -131,6 +180,7 @@ export class AgentOrchestrator {
   private readonly telemetryBus: AgentTelemetryBus;
   private readonly trackChangesDefault: boolean;
   private readonly maxSteps: number;
+  private readonly checkpointSteps = new Map<string, number>();
 
   constructor(options?: AgentOrchestratorOptions) {
     this.registry = options?.driverRegistry || new DocumentDriverRegistry([
@@ -155,6 +205,9 @@ export class AgentOrchestrator {
       documentUri: string;
       currentContent: string | Uint8Array;
       skeletons: DocumentBlockSkeleton[];
+      space?: PixorySpace;
+      virtualPath?: string;
+      db?: Parameters<VfsWorkspaceManager['applyStepChanges']>[0]['db'];
     },
     toolName: string,
     args: Record<string, any>
@@ -217,6 +270,8 @@ export class AgentOrchestrator {
           search: h.search,
           replace: h.replace,
           trackChanges: h.trackChanges !== undefined ? h.trackChanges : this.trackChangesDefault,
+          contextBefore: h.contextBefore,
+          contextAfter: h.contextAfter,
         }));
         const atomic = args.atomic !== false;
 
@@ -226,26 +281,75 @@ export class AgentOrchestrator {
           { atomic, trackChanges: this.trackChangesDefault, skeleton: context.skeletons }
         );
 
-        const isSuccess = patchRes.appliedCount > 0 && (!atomic || patchRes.appliedCount === patchRes.totalHunks);
+        const isSuccess =
+          patchRes.validationPassed !== false &&
+          patchRes.appliedCount > 0 &&
+          (!atomic || patchRes.appliedCount === patchRes.totalHunks);
+
+        const nextContentPayload: string | Uint8Array | undefined = isSuccess
+          ? (patchRes.newBytes ?? patchRes.newContent)
+          : undefined;
 
         let createdCheckpointId: string | undefined;
-        if (isSuccess && this.workspace) {
-          createdCheckpointId = `ckpt_${Date.now()}_${context.stepIndex}`;
+        let vfsTreeHash: string | undefined;
+        const activeSpace: PixorySpace = context.space ?? 'normal';
+        const vPath = context.virtualPath || extractBasename(context.documentUri);
+
+        if (isSuccess && this.workspace && nextContentPayload !== undefined) {
+          const ckpt = await this.workspace.applyStepChanges({
+            runId: context.runId,
+            stepIndex: context.stepIndex,
+            toolName: 'doc_batch_patch',
+            toolArgs: args,
+            toolResult: {
+              appliedCount: patchRes.appliedCount,
+              totalHunks: patchRes.totalHunks,
+            },
+            updatedFiles: {
+              [vPath]: nextContentPayload,
+            },
+            space: activeSpace,
+            db: context.db,
+          });
+          createdCheckpointId = ckpt.id;
+          vfsTreeHash = ckpt.vfsTreeHash;
+          this.checkpointSteps.set(ckpt.id, ckpt.stepIndex);
           this.telemetryBus.emit('checkpoint:created', {
             runId: context.runId,
             checkpointId: createdCheckpointId,
             stepIndex: context.stepIndex,
-            vfsTreeHash: 'tree_' + createdCheckpointId,
+            vfsTreeHash: ckpt.vfsTreeHash,
             timestamp: Date.now(),
           });
         }
+
+        // 刷新骨架索引以反映最新段落，并计算新旧块 ID 映射
+        let refreshedSkeletons = context.skeletons;
+        if (isSuccess && nextContentPayload !== undefined) {
+          try {
+            refreshedSkeletons = await driver.inspectSkeleton(nextContentPayload);
+          } catch (err) {
+            void err;
+          }
+        }
+
+        const updatedBlockIdMap = computeUpdatedBlockIdMap(
+          context.skeletons,
+          refreshedSkeletons,
+          hunks,
+          patchRes.updatedBlockIdMap,
+        );
 
         const res = {
           success: isSuccess,
           appliedCount: patchRes.appliedCount,
           totalHunks: patchRes.totalHunks,
           diagnostics: patchRes.diagnostics,
+          updatedBlockIdMap,
+          validationPassed: patchRes.validationPassed ?? true,
+          validationErrors: patchRes.validationErrors,
           checkpointId: createdCheckpointId,
+          vfsTreeHash,
         };
 
         this.telemetryBus.emit('tool:result', {
@@ -256,31 +360,60 @@ export class AgentOrchestrator {
           timestamp: Date.now(),
         });
 
-        // 刷新骨架索引以反映最新段落
-        let refreshedSkeletons = context.skeletons;
-        if (isSuccess && patchRes.newContent) {
-          try {
-            refreshedSkeletons = await driver.inspectSkeleton(patchRes.newContent);
-          } catch {
-            // 骨架刷新降级
-          }
-        }
-
         return {
           result: res,
-          newContent: patchRes.newContent,
+          newContent: nextContentPayload ?? patchRes.newContent,
           newSkeletons: refreshedSkeletons,
           checkpointId: createdCheckpointId,
         };
       }
 
       if (toolName === 'doc_undo') {
-        const checkpointId = args.checkpointId;
+        const checkpointId = typeof args.checkpointId === 'string' ? args.checkpointId : undefined;
         if (!this.workspace) {
           throw new Error('未配置 VfsWorkspace，无法执行物理检查点回滚');
         }
-        await this.workspace.rollbackToCheckpoint(checkpointId);
-        const res = { success: true, restoredCheckpointId: checkpointId };
+        const activeSpace: PixorySpace = context.space ?? 'normal';
+        const vPath = context.virtualPath || extractBasename(context.documentUri);
+        const resolvedStep =
+          typeof args.targetStepIndex === 'number' && Number.isSafeInteger(args.targetStepIndex)
+            ? args.targetStepIndex
+            : (checkpointId ? this.checkpointSteps.get(checkpointId) : undefined) ??
+              parseStepIndexFromCheckpointId(checkpointId);
+        if (resolvedStep === null || resolvedStep < 0) {
+          throw new Error(`无法解析回滚目标步骤: checkpointId=${String(checkpointId)}`);
+        }
+
+        const rollbackOutcome = await this.workspace.rollbackToCheckpoint({
+          runId: context.runId,
+          targetStepIndex: resolvedStep,
+          space: activeSpace,
+          db: context.db,
+        });
+
+        const restoredBytes = await this.workspace.getWorkspaceFile(context.runId, vPath, activeSpace);
+        const isBinaryDocx = vPath.toLowerCase().endsWith('.docx') || context.documentUri.toLowerCase().endsWith('.docx');
+        const restoredContent: string | Uint8Array | undefined = restoredBytes
+          ? isBinaryDocx
+            ? restoredBytes
+            : new TextDecoder('utf-8').decode(restoredBytes)
+          : undefined;
+
+        let refreshedSkeletons = context.skeletons;
+        if (restoredContent !== undefined) {
+          try {
+            refreshedSkeletons = await driver.inspectSkeleton(restoredContent);
+          } catch (err) {
+            void err;
+          }
+        }
+
+        const res = {
+          success: rollbackOutcome.success,
+          restoredCheckpointId: rollbackOutcome.rolledBackTo.id,
+          targetStepIndex: resolvedStep,
+          treeHash: rollbackOutcome.treeHash,
+        };
         this.telemetryBus.emit('tool:result', {
           runId: context.runId,
           stepIndex: context.stepIndex,
@@ -288,7 +421,12 @@ export class AgentOrchestrator {
           result: res,
           timestamp: Date.now(),
         });
-        return { result: res };
+        return {
+          result: res,
+          newContent: restoredContent,
+          newSkeletons: refreshedSkeletons,
+          checkpointId: rollbackOutcome.rolledBackTo.id,
+        };
       }
 
       throw new Error(`未知的 Agent 文档工具: ${toolName}`);

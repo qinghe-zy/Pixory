@@ -209,6 +209,42 @@ async function collectCandidates(db: SQLiteDatabase, space: PixorySpace, ipId?: 
   return candidates;
 }
 
+const AGENT_SECRET_PREFIX = 'pixory.agent.secret.';
+
+export function containsAgentSecretPrefix(value: unknown): boolean {
+  if (typeof value === 'string') {
+    return value.includes(AGENT_SECRET_PREFIX);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsAgentSecretPrefix(item));
+  }
+  if (value && typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>).some((item) => containsAgentSecretPrefix(item));
+  }
+  return false;
+}
+
+async function assertNoAgentSecretInExportedTables(db: SQLiteDatabase): Promise<void> {
+  if (typeof db.getAllAsync !== 'function') {
+    return;
+  }
+  try {
+    const tables = await db.getAllAsync<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('agent_plugin_configs', 'agent_mcp_servers', 'app_settings', 'ai_agent_runs')`,
+    );
+    for (const row of tables ?? []) {
+      const records = await db.getAllAsync<Record<string, unknown>>(`SELECT * FROM ${quoteIdentifier(row.name)}`);
+      if (containsAgentSecretPrefix(records)) {
+        throw new Error(`备份导出被拦截：表 ${row.name} 包含受保护的密钥标识 ${AGENT_SECRET_PREFIX}`);
+      }
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes(AGENT_SECRET_PREFIX)) {
+      throw error;
+    }
+  }
+}
+
 export async function createManagedBackupManifestV2(input: {
   backupDir: string;
   databaseRelativePath: string;
@@ -217,6 +253,7 @@ export async function createManagedBackupManifestV2(input: {
   space: PixorySpace;
   assertActive?: () => void;
 }): Promise<ManagedBackupManifestV2> {
+  await assertNoAgentSecretInExportedTables(input.db);
   const filesDir = `${joinStoragePath(input.backupDir, 'files')}/`;
   await ensureLocalDirectory(filesDir);
   const candidates = await collectCandidates(input.db, input.space, input.ipId);
@@ -270,7 +307,15 @@ export async function createManagedBackupManifestV2(input: {
       space: candidate.space,
     });
   }
-  return { manifestVersion: 2, databaseRelativePath: input.databaseRelativePath, files };
+  const manifest: ManagedBackupManifestV2 = {
+    manifestVersion: 2,
+    databaseRelativePath: input.databaseRelativePath,
+    files,
+  };
+  if (containsAgentSecretPrefix(manifest)) {
+    throw new Error(`备份清单包含受保护密钥前缀 ${AGENT_SECRET_PREFIX}`);
+  }
+  return manifest;
 }
 
 export async function validateManagedBackupManifestV2(input: {
@@ -495,6 +540,7 @@ const RESTORE_TABLE_PRIORITY = [
   'ai_providers', 'ai_provider_models', 'ai_role_cards', 'ai_knowledge_bases', 'ai_threads',
   'ai_continuity_import_sessions', 'ai_messages', 'ai_documents', 'ai_chunks', 'ai_embeddings',
   'ai_message_attachments', 'ai_message_versions', 'ai_message_citations',
+  'ai_agent_runs', 'ai_agent_tool_intents', 'ai_thread_state_cards',
   'agent_runs', 'agent_step_checkpoints', 'doc_search_chunks',
 ];
 
@@ -648,6 +694,9 @@ export async function mergeManagedDatabaseRecords(input: {
           continue;
         }
         if (!row) continue;
+        if (containsAgentSecretPrefix(row)) {
+          throw new Error(`备份恢复被拦截：数据包含受保护的密钥前缀 ${AGENT_SECRET_PREFIX}`);
+        }
         const values = columns.map((column) => row?.[column] as string | number | null | Uint8Array);
         const result = await input.targetDb.runAsync(
           `INSERT OR IGNORE INTO ${quoteIdentifier(table)} (${columns.map(quoteIdentifier).join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,

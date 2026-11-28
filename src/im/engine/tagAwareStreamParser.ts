@@ -8,7 +8,7 @@
  * 4. 过滤剥离 [STATUS:...]、[MOOD:...] 等协议元数据，保留正常中文方括号。
  */
 
-const META_TAG_REGEX = /[[\[【]\s*(STATUS|MOOD|HEARTBEAT|NUDGE|NEXT_FOLLOWUP|STAGE_FOLLOWUP|PASS|PING|MEMORY_RECALL|MEMORY_NOTE)(?:[:：][^\]】\n]{0,340})?\s*[\]】]/gi;
+const META_TAG_REGEX = /[[\[【]\s*(STATUS|MOOD|HEARTBEAT|NUDGE|NEXT_FOLLOWUP|STAGE_FOLLOWUP|PASS|PING|MEMORY_RECALL|MEMORY_NOTE|IMG_DESC)(?:[:：][^\]】\n]{0,340})?\s*[\]】]/gi;
 const VALID_TAG_PREFIXES = [
   'BR]',
   'STICKER:',
@@ -24,6 +24,9 @@ const VALID_TAG_PREFIXES = [
   'MEMORY_RECALL：',
   'MEMORY_NOTE:',
   'MEMORY_NOTE：',
+  'IMG_DESC:',
+  'IMG_DESC：',
+  'IMG_DESC]',
   'VOICE:',
   'VOICE：',
   'VOICE]',
@@ -81,8 +84,11 @@ export interface TagAwareStreamOptions {
 export function isCandidateTagPrefix(tailAfterOpenBracket: string): boolean {
   if (tailAfterOpenBracket.length === 0) return true; // 刚收到 '['
   const upper = tailAfterOpenBracket.toUpperCase();
-  // [MEMORY_NOTE: SUPERSEDE | hint(<=80) | content(<=180)] 合法长度可达 300 字符以上，需防止流中提前泄密
-  const maxLen = upper.startsWith('MEMORY_NOTE') ? MAX_LONG_TAG_BUFFER_LEN : MAX_TAG_BUFFER_LEN;
+  // [MEMORY_NOTE: ...] 与 [IMG_DESC: ...] 合法长度可达 300 字符以上，需防止流中提前泄密
+  const maxLen =
+    upper.startsWith('MEMORY_NOTE') || upper.startsWith('IMG_DESC')
+      ? MAX_LONG_TAG_BUFFER_LEN
+      : MAX_TAG_BUFFER_LEN;
   if (tailAfterOpenBracket.length > maxLen) return false;
   return VALID_TAG_PREFIXES.some(
     (prefix) =>
@@ -119,10 +125,10 @@ export function stripMetaTags(
 }
 
 export const META_SENTENCE_BLACKLIST_RE =
-  /(?:现在系统|系统说|系统提示|系统事件|根据系统|按照指令|遵循设定|触发心跳|进入阶段|预定联系时间|主动发消息|主动发送消息|NEXT_FOLLOWUP|STAGE_FOLLOWUP|HEARTBEAT|MEMORY_RECALL|MEMORY_NOTE|STATUS|字数限制|个短句|口语短句|拆气泡|回复形态引导|表达节奏同调|表达纠偏|预定意图|唤醒原因|主动联系唤醒|早安问候|客服套路|气泡长短|提示词|生活情境与起念|the\s+intent\s+was|intent\s*[:：]|(?:\w+['’]s?\s+)?persona\s*[:：]|\w+\s+persona|natural\s+bubbles|keep\s+it\s+(?:short|brief|simple|natural)|\b(?:short|natural)\s+bubbles\b|system\s+prompt|system\s+instruction|the\s+context\s+says|as\s+per\s+instruction|in\s+character|she\s+asked|she\s+should|he\s+should|i\s+should\s+(?:naturally\s+)?acknowledge|he\s+didn't|did\s*n['’]?t\s+show|now\s+it's\s+\d{1,2}[:：]\d{2}|hours\s+since\s+last\s+contact|acknowledge\s+that|in\s+this\s+turn|the\s+user|the\s+companion|mild\s+dry\s+complaint|soppy|morning\s+plan)/i;
+  /(?:现在系统|系统说|系统提示|系统事件|根据系统|按照指令|遵循设定|触发心跳|进入阶段|预定联系时间|主动发消息|主动发送消息|NEXT_FOLLOWUP|STAGE_FOLLOWUP|HEARTBEAT|MEMORY_RECALL|MEMORY_NOTE|STATUS|IMG_DESC|字数限制|个短句|口语短句|拆气泡|回复形态引导|表达节奏同调|表达纠偏|预定意图|唤醒原因|主动联系唤醒|早安问候|客服套路|气泡长短|提示词|生活情境与起念|the\s+intent\s+was|intent\s*[:：]|(?:\w+['’]s?\s+)?persona\s*[:：]|\w+\s+persona|natural\s+bubbles|keep\s+it\s+(?:short|brief|simple|natural)|\b(?:short|natural)\s+bubbles\b|system\s+prompt|system\s+instruction|the\s+context\s+says|as\s+per\s+instruction|in\s+character|she\s+asked|she\s+should|he\s+should|i\s+should\s+(?:naturally\s+)?acknowledge|he\s+didn't|did\s*n['’]?t\s+show|now\s+it's\s+\d{1,2}[:：]\d{2}|hours\s+since\s+last\s+contact|acknowledge\s+that|in\s+this\s+turn|the\s+user|the\s+companion|mild\s+dry\s+complaint|soppy|morning\s+plan)/i;
 
 const TAG_PROTOCOL_STRIP_REGEX =
-  /\[(?:STATUS|HEARTBEAT|NEXT_FOLLOWUP|STAGE_FOLLOWUP|PING|NUDGE|STICKER|VOICE|BR|MEMORY_RECALL|MEMORY_NOTE)[^\]]*\]/gi;
+  /\[(?:STATUS|HEARTBEAT|NEXT_FOLLOWUP|STAGE_FOLLOWUP|PING|NUDGE|STICKER|VOICE|BR|MEMORY_RECALL|MEMORY_NOTE|IMG_DESC)[^\]]*\]/gi;
 const CLAUSE_SPLIT_REGEX = /(?<=[。！？!?\n；;]|\.\s+|\.\n)/;
 const CONSECUTIVE_NEWLINES_REGEX = /\n{3,}/g;
 const LEVEL1_PROTOCOL_ANCHOR_RE =

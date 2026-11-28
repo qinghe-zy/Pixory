@@ -68,11 +68,15 @@ function planVersions(root, target, date) {
     edit(file, [[/当前版本：[^（\r\n]+（\d{4}-\d{2}-\d{2}/g, `当前版本：${target}（${date}`]]);
   }
   for (const file of ['docs/index.html', 'docs/m.html']) {
-    edit(file, [
-    [/(id="dl-ver-num">)[^<]+/g, (_, prefix) => prefix + target],
+    const rules = [
+      [/(id="dl-ver-num">)[^<]+/g, (_, prefix) => prefix + target],
       [/https:\/\/mist01\.com\/downloads\/Pixory-v[\d.]+\.apk/g, `https://mist01.com/downloads/Pixory-v${target}.apk`],
       [/data\.latestVersion \|\| data\.version \|\| '[^']+'/g, `data.latestVersion || data.version || '${target}'`]
-    ]);
+    ];
+    if (file === 'docs/index.html') {
+      rules.push([/(id="hero-ver-num">)v[^<]+/g, (_, prefix) => prefix + 'v' + target]);
+    }
+    edit(file, rules);
   }
   edit('docs/manual.html', [
     [/(class="app-version">)v[^<]+/g, (_, prefix) => prefix + 'v' + target],

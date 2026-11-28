@@ -1,6 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
-import { LinearGradient } from 'expo-linear-gradient';
 import { Keyboard, Pressable, StyleSheet, TextInput, View } from 'react-native';
 
 import { colors, componentTokens, shadows, spacing, typography } from '../design/tokens';
@@ -41,7 +40,7 @@ export function SearchBar({ value, onChangeText, onFocus, onPress, onSubmitEditi
         value={value}
       />
       {value && !onPress ? (
-        <Pressable accessibilityLabel="清空搜索内容" hitSlop={8} onPress={() => onChangeText('')}>
+        <Pressable accessibilityLabel="清空搜索内容" accessibilityRole="button" hitSlop={8} onPress={() => onChangeText('')}>
           <Ionicons color={colors.text.placeholder} name="close-circle" size={16} />
         </Pressable>
       ) : null}
@@ -103,8 +102,6 @@ export function SearchBar({ value, onChangeText, onFocus, onPress, onSubmitEditi
 const styles = StyleSheet.create({
   wrapper: {
     ...shadows.sm,
-    shadowColor: '#3A2E1D',
-    shadowOpacity: 0.05,
     borderRadius: componentTokens.searchBar.radius,
   },
   base: {

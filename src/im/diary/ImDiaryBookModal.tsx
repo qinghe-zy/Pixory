@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState, useCallback } from 'react';
-import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { InWindowModal as Modal } from '../../components/InWindowModal';
 import type { PixorySpace } from '../../database';
 import type { DiarySpreadPair, ImCompanionDiary } from './types';
 import { getCompanionDiaries } from './repository/imDiaryRepository';
@@ -128,7 +129,7 @@ export function ImDiaryBookModal({
                   onPress={() => void handleGenerateDiary(toLocalDateStr())}
                   style={styles.generateBtn}
                 >
-                  <Ionicons color="#FFFFFF" name="sparkles" size={14} style={{ marginRight: 6 }} />
+                  <Ionicons color="#FFFFFF" name="create-outline" size={14} style={{ marginRight: 6 }} />
                   <Text style={styles.generateBtnText}>即刻补写日记</Text>
                 </Pressable>
               </View>

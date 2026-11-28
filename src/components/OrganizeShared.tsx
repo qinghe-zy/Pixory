@@ -1,9 +1,9 @@
 import { MaterialIcons } from '@expo/vector-icons';
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { typography } from '../design/tokens';
 
-export type OrganizeMode = 'groups' | 'tags';
+export type OrganizeMode = 'groups' | 'tags' | 'assets';
 
 export const protoColors = {
   primary: '#000000',
@@ -19,7 +19,7 @@ export const protoColors = {
   onSurface: '#1a1c1c',
 };
 
-export function OrganizeSegmentedControl({
+export const OrganizeSegmentedControl = memo(function OrganizeSegmentedControl({
   mode,
   onSelect,
   rightAction,
@@ -32,9 +32,12 @@ export function OrganizeSegmentedControl({
 }) {
   return (
     <View style={[styles.segmentContainer, collapsed && styles.segmentContainerCollapsed]}>
-      <View style={styles.segmentGroup}>
+      <View accessibilityRole="tablist" style={styles.segmentGroup}>
         <Pressable
-          accessibilityRole="button"
+          accessibilityLabel="分组"
+          accessibilityRole="tab"
+          accessibilityState={{ selected: mode === 'groups' }}
+          hitSlop={8}
           onPress={() => onSelect('groups')}
           style={[styles.segmentBtn, collapsed && styles.segmentBtnCollapsed, mode === 'groups' && styles.segmentBtnActive]}
         >
@@ -42,12 +45,26 @@ export function OrganizeSegmentedControl({
           <Text style={[styles.segmentText, mode === 'groups' && styles.segmentTextActive]}>分组</Text>
         </Pressable>
         <Pressable
-          accessibilityRole="button"
+          accessibilityLabel="标签"
+          accessibilityRole="tab"
+          accessibilityState={{ selected: mode === 'tags' }}
+          hitSlop={8}
           onPress={() => onSelect('tags')}
           style={[styles.segmentBtn, collapsed && styles.segmentBtnCollapsed, mode === 'tags' && styles.segmentBtnActive]}
         >
           <MaterialIcons name="label" size={14} color={mode === 'tags' ? protoColors.primary : protoColors.secondary} />
           <Text style={[styles.segmentText, mode === 'tags' && styles.segmentTextActive]}>标签</Text>
+        </Pressable>
+        <Pressable
+          accessibilityLabel="全部素材"
+          accessibilityRole="tab"
+          accessibilityState={{ selected: mode === 'assets' }}
+          hitSlop={8}
+          onPress={() => onSelect('assets')}
+          style={[styles.segmentBtn, collapsed && styles.segmentBtnCollapsed, mode === 'assets' && styles.segmentBtnActive]}
+        >
+          <MaterialIcons name="photo-library" size={14} color={mode === 'assets' ? protoColors.primary : protoColors.secondary} />
+          <Text style={[styles.segmentText, mode === 'assets' && styles.segmentTextActive]}>素材</Text>
         </Pressable>
       </View>
       {rightAction && !collapsed && (
@@ -57,13 +74,14 @@ export function OrganizeSegmentedControl({
       )}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   segmentContainer: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
     width: '100%',
   },
   segmentContainerCollapsed: {
@@ -71,6 +89,7 @@ const styles = StyleSheet.create({
   },
   segmentGroup: {
     flexDirection: 'row',
+    flexShrink: 1,
     alignItems: 'center',
     backgroundColor: protoColors.surfaceContainerLow,
     padding: 2,

@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import React from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type {
@@ -11,6 +11,7 @@ import type {
   DocumentReaderTheme,
 } from '../../ai/readers/readerTypes';
 import { layout, radius, spacing, typography } from '../../design/tokens';
+import { InWindowModal as Modal } from '../InWindowModal';
 import { aiLightColors } from '../ai/aiLightTheme';
 
 interface ReaderPreferencesSheetProps {

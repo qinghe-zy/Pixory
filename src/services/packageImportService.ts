@@ -324,7 +324,7 @@ async function getOrCreatePackageGroup(
   }
 
   const existingGroup = await groupRepository.findByIpIdAndName(db, ipId, groupName);
-  return existingGroup ?? groupRepository.create(db, { ipId, name: groupName, type: 'custom' });
+  return existingGroup ?? groupRepository.create(db, { ipId, name: groupName, type: 'uncategorized' });
 }
 
 function mergePackageGroupIds(manualGroupIds: number[] = [], packageGroupId: number | null): number[] {

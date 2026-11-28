@@ -1,8 +1,11 @@
+import { jsonrepair } from 'jsonrepair';
+
 import type {
   AiStreamEvent,
   AiToolCall,
 } from '../../../ai/providers/base';
 import type {
+  AgentCitation,
   AgentContentPart,
   AgentMessage,
   AgentTextPart,
@@ -21,14 +24,31 @@ export interface AccumulatedToolCall {
   healed?: boolean;
 }
 
+export interface AccumulatedServerToolCall {
+  callId: string;
+  name: string;
+  query?: string;
+  providerNative?: boolean;
+  status: 'in_progress' | 'searching' | 'reading' | 'completed';
+  itemsCount?: number;
+  rawBlock?: unknown;
+  citations?: AgentCitation[];
+}
+
 export interface AgentTurnOutput {
   answerText: string;
   thinking?: { thinking: string; signature?: string };
   redactedThinking?: { data: string };
   toolCalls: AccumulatedToolCall[];
+  serverToolCalls?: AccumulatedServerToolCall[];
+  citations?: AgentCitation[];
   parts: AgentContentPart[];
   finishReason?: string;
   usage?: unknown;
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, any> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -44,9 +64,10 @@ export function tryHealJson(raw: string): { ok: true; parsed: Record<string, any
   // 1. 先尝试直接解析
   try {
     const direct = JSON.parse(trimmed);
-    if (typeof direct === 'object' && direct !== null) {
+    if (isPlainJsonObject(direct)) {
       return { ok: true, parsed: direct, healed: trimmed };
     }
+    return { ok: false, error: '工具参数必须为 JSON 对象' };
   } catch {
     // 进入自愈流程
   }
@@ -112,15 +133,30 @@ export function tryHealJson(raw: string): { ok: true; parsed: Record<string, any
 
   try {
     const healedParsed = JSON.parse(candidate);
-    if (typeof healedParsed === 'object' && healedParsed !== null) {
+    if (isPlainJsonObject(healedParsed)) {
       return { ok: true, parsed: healedParsed, healed: candidate };
     }
   } catch (err) {
+    try {
+      const repaired = jsonrepair(trimmed);
+      const repairedParsed = JSON.parse(repaired);
+      if (isPlainJsonObject(repairedParsed)) {
+        return { ok: true, parsed: repairedParsed, healed: repaired };
+      }
+    } catch {
+      // Preserve original parse error below
+      void 0;
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     };
   }
+
+  return {
+    ok: false,
+    error: '工具参数必须为有效的 JSON 对象',
+  };
 
   return { ok: false, error: 'Healed JSON is not an object' };
 }
@@ -148,6 +184,9 @@ export class StreamToolAccumulator {
   private toolCallByIndex: Map<number, MutableToolCallRecord> = new Map();
   private toolCallIdToIndex: Map<string, number> = new Map();
   private nextAutoIndex = 0;
+  private serverToolOrder: string[] = [];
+  private serverToolsById: Map<string, AccumulatedServerToolCall> = new Map();
+  private citationsByKey: Map<string, AgentCitation> = new Map();
   private finishReason?: string;
   private usageMetadata?: unknown;
   private isFinalized = false;
@@ -223,6 +262,70 @@ export class StreamToolAccumulator {
         break;
       }
 
+      case 'server_tool_start': {
+        const existing = this.serverToolsById.get(event.callId);
+        if (!existing) {
+          this.serverToolOrder.push(event.callId);
+          this.serverToolsById.set(event.callId, {
+            callId: event.callId,
+            name: event.name,
+            query: event.query,
+            providerNative: event.providerNative,
+            status: 'in_progress',
+          });
+        } else {
+          existing.name = event.name || existing.name;
+          if (event.query !== undefined) existing.query = event.query;
+          if (event.providerNative !== undefined) existing.providerNative = event.providerNative;
+        }
+        break;
+      }
+
+      case 'server_tool_progress': {
+        let existing = this.serverToolsById.get(event.callId);
+        if (!existing) {
+          this.serverToolOrder.push(event.callId);
+          existing = {
+            callId: event.callId,
+            name: 'web_search',
+            status: event.status,
+          };
+          this.serverToolsById.set(event.callId, existing);
+        }
+        existing.status = event.status;
+        if (event.query !== undefined) {
+          existing.query = event.query;
+        }
+        break;
+      }
+
+      case 'server_tool_result': {
+        let existing = this.serverToolsById.get(event.callId);
+        if (!existing) {
+          this.serverToolOrder.push(event.callId);
+          existing = {
+            callId: event.callId,
+            name: event.name,
+            status: 'completed',
+          };
+          this.serverToolsById.set(event.callId, existing);
+        }
+        existing.status = 'completed';
+        if (event.itemsCount !== undefined) existing.itemsCount = event.itemsCount;
+        if (event.rawBlock !== undefined) existing.rawBlock = event.rawBlock;
+        if (event.citations && event.citations.length > 0) {
+          existing.citations = event.citations;
+          this.mergeCitations(event.citations);
+        }
+        break;
+      }
+
+      case 'citation_delta':
+        if (event.citations && event.citations.length > 0) {
+          this.mergeCitations(event.citations);
+        }
+        break;
+
       case 'provider_usage':
         this.usageMetadata = event.rawUsage;
         break;
@@ -252,6 +355,19 @@ export class StreamToolAccumulator {
   /**
    * 解析工具调用对应索引
    */
+  private mergeCitations(incoming: AgentCitation[]): void {
+    for (let i = 0; i < incoming.length; i++) {
+      const c = incoming[i];
+      const key = (c.url && c.url.trim()) || c.id;
+      if (!key) {
+        continue;
+      }
+      if (!this.citationsByKey.has(key)) {
+        this.citationsByKey.set(key, c);
+      }
+    }
+  }
+
   private resolveToolIndex(explicitIndex?: number, toolCallId?: string): number {
     if (typeof explicitIndex === 'number') {
       if (toolCallId) {
@@ -340,6 +456,25 @@ export class StreamToolAccumulator {
         text: answerText,
       });
     }
+    const serverToolCalls: AccumulatedServerToolCall[] = this.serverToolOrder
+      .map((id) => this.serverToolsById.get(id))
+      .filter((item): item is AccumulatedServerToolCall => Boolean(item));
+    for (const srv of serverToolCalls) {
+      parts.push({
+        type: 'server_tool_use',
+        id: srv.callId,
+        name: srv.name,
+        input: srv.query ? { query: srv.query } : {},
+      });
+      if (srv.rawBlock !== undefined || srv.citations) {
+        parts.push({
+          type: 'server_tool_result',
+          toolUseId: srv.callId,
+          name: `${srv.name}_tool_result`,
+          content: srv.rawBlock ?? srv.citations ?? [],
+        });
+      }
+    }
     for (const call of accumulatedCalls) {
       parts.push({
         type: 'tool_call',
@@ -351,12 +486,15 @@ export class StreamToolAccumulator {
       });
     }
 
+    const citations = Array.from(this.citationsByKey.values());
     this.isFinalized = true;
     this.cachedOutput = {
       answerText,
       thinking,
       redactedThinking,
       toolCalls: accumulatedCalls,
+      ...(serverToolCalls.length > 0 ? { serverToolCalls } : {}),
+      ...(citations.length > 0 ? { citations } : {}),
       parts,
       finishReason: this.finishReason,
       usage: this.usageMetadata,

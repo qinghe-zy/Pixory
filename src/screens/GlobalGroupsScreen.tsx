@@ -1,27 +1,47 @@
 import { Ionicons, MaterialIcons } from '@expo/vector-icons';
 import type { ReactNode } from 'react';
-import { useCallback, useEffect, useState, useMemo } from 'react';
-import { ActivityIndicator, LayoutAnimation, Pressable, SectionList, ScrollView, StyleSheet, Text, View, type NativeSyntheticEvent, type NativeScrollEvent } from 'react-native';
-import Animated, { Extrapolation, interpolate, useAnimatedStyle, useSharedValue, useAnimatedScrollHandler, runOnJS } from 'react-native-reanimated';
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  LayoutAnimation,
+  Platform,
+  Pressable,
+  SectionList,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+  type LayoutChangeEvent,
+  type SectionListData,
+} from 'react-native';
+import Animated, { Extrapolation, interpolate, runOnJS, useAnimatedStyle, useSharedValue, useAnimatedScrollHandler } from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-const AnimatedSectionList = Animated.createAnimatedComponent(SectionList);
+interface GroupSection {
+  value: string;
+  label: string;
+  description?: string;
+  data: GlobalGroupListItem[];
+}
+
+const AnimatedSectionList = Animated.createAnimatedComponent(SectionList<GlobalGroupListItem, GroupSection>);
 
 import { AnchoredContextMenu } from '../components/AnchoredContextMenu';
 import { AppDialog } from '../components/AppDialog';
-import { GroupRenameDialog } from '../components/GroupRenameDialog';
+import { FloatingFooterContext } from '../components/AppScreen';
 import { ListSkeleton } from '../components/ListSkeleton';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { IpRail } from '../components/IpRail';
 import { MediaCountMeta } from '../components/MediaCountMeta';
 import { SecureImage } from '../components/SecureImage';
-import { commonEmptyStateCopy } from '../constants/copy';
-import { getGroupTypeLabel, GROUP_TYPE_OPTIONS } from '../constants/groups';
+import { GroupCategoryManagerSheet } from '../components/taxonomy';
 import { resolvePersonalCoverBlurRadius } from '../constants/privacy';
 import { groupRepository, ipRepository, runWithDatabaseSpace, type GlobalGroupListItem, type IpListItem, type PixorySpace } from '../database';
-import { radius, spacing, typography } from '../design/tokens';
+import { radius, shadows, spacing, typography } from '../design/tokens';
 import { usePagedScreenLoad } from '../hooks/usePagedScreenLoad';
 import { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
+import { buildGroupCategorySections, emitTaxonomyChanged, subscribeTaxonomyChanged } from '../taxonomy';
 import { useToast } from '../components/AppToast';
 import { formatDate } from '../utils/formatters';
 import { getGroupedItemMoveBoundaries, moveGroupedItem } from '../utils/reorderUtils';
@@ -36,16 +56,21 @@ interface GlobalGroupsScreenProps {
   mode?: OrganizeMode;
   onSelectMode?: (mode: OrganizeMode) => void;
   onCreateFirstIp?: () => void;
-  onCreateGroup?: (ipId: number) => void;
+  onCreateGroup?: (ipId?: number) => void;
   onOpenCoverPicker: (ipId: number, groupId: number) => void;
   onEditGroup: (ipId: number, groupId: number) => void;
   onOpenGroup: (ipId: number, groupId: number) => void;
   onImportImagesToGroup?: (ipId: number, groupId: number) => void;
   onImportVideosToGroup?: (ipId: number, groupId: number) => void;
+  onBack?: () => void;
 }
 
 const GROUP_PAGE_SIZE = 30;
+const PERSONAL_GROUP_PAGE_SIZE = 10;
 const IP_SCOPE_PAGE_SIZE = 30;
+const PERSONAL_IP_SCOPE_PAGE_SIZE = 20;
+const GROUP_COVER_DECODE_NORMAL = { width: 200, height: 200 };
+const GROUP_COVER_DECODE_PERSONAL_BLUR = { width: 160, height: 160 };
 
 export function GlobalGroupsScreen({
   space = 'normal',
@@ -61,14 +86,27 @@ export function GlobalGroupsScreen({
   onOpenGroup,
   onImportImagesToGroup,
   onImportVideosToGroup,
+  onBack,
 }: GlobalGroupsScreenProps) {
   const { showToast } = useToast();
+  const insets = useSafeAreaInsets();
+  const { width: windowWidth } = useWindowDimensions();
+  const isNarrowHeader = windowWidth < 400;
+  const floatingFooterHeight = useContext(FloatingFooterContext);
+  const sectionListRef = useRef<SectionList<GlobalGroupListItem, GroupSection> | null>(null);
+  const listViewportHeightRef = useRef(0);
   const [actionGroupState, setActionGroupState] = useState<{ group: GlobalGroupListItem; anchorX: number; anchorY: number } | null>(null);
   const [deleteGroup, setDeleteGroup] = useState<GlobalGroupListItem | null>(null);
-  const [renameGroup, setRenameGroup] = useState<GlobalGroupListItem | null>(null);
   const [selectedIpId, setSelectedIpId] = useState<number | null>(null);
+  const [isCategoryManagerOpen, setIsCategoryManagerOpen] = useState(false);
+  const [hasActivated, setHasActivated] = useState(isActive);
+  const [hasLoadedInitialGroups, setHasLoadedInitialGroups] = useState(false);
+  const [isCompactHeaderRevealed, setIsCompactHeaderRevealed] = useState(false);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
 
-  const groupPageSize = space === 'personal' ? 16 : GROUP_PAGE_SIZE;
+  const groupPageSize = space === 'personal' ? PERSONAL_GROUP_PAGE_SIZE : GROUP_PAGE_SIZE;
+  const ipScopePageSize = space === 'personal' ? PERSONAL_IP_SCOPE_PAGE_SIZE : IP_SCOPE_PAGE_SIZE;
 
   const {
     items: groups,
@@ -89,7 +127,10 @@ export function GlobalGroupsScreen({
     }),
     {
       deferUntilInteractions: true,
-      requestKey: JSON.stringify([space, selectedIpId, refreshToken]),
+      deferDelayMs: space === 'personal' ? 220 : 0,
+      minSkeletonDurationMs: space === 'personal' ? 260 : 0,
+      enabled: hasActivated,
+      requestKey: JSON.stringify(['GlobalGroupsScreen:groups', space, selectedIpId, refreshToken]),
       getItemKey: (group) => group.id,
       initialMeta: null,
       formatError: (error) => {
@@ -106,12 +147,14 @@ export function GlobalGroupsScreen({
     items: ipScopes,
   } = usePagedScreenLoad<IpListItem, null>(
     (offset) => runWithDatabaseSpace(space, async (db) => {
-      const page = await ipRepository.findLibraryItemsPage(db, { includeTotalCount: false, limit: IP_SCOPE_PAGE_SIZE, offset });
+      const page = await ipRepository.findLibraryItemsPage(db, { includeTotalCount: false, limit: ipScopePageSize, offset });
       return { items: page.items, hasMore: page.hasMore };
     }),
     {
       deferUntilInteractions: true,
-      requestKey: JSON.stringify([space, refreshToken]),
+      deferDelayMs: space === 'personal' ? 250 : 0,
+      enabled: hasLoadedInitialGroups,
+      requestKey: JSON.stringify(['GlobalGroupsScreen:ipScopes', space, refreshToken]),
       getItemKey: (ip) => ip.id,
       initialMeta: null,
       onLoadMoreError: (error) => {
@@ -122,41 +165,49 @@ export function GlobalGroupsScreen({
 
   useEffect(() => {
     setSelectedIpId(null);
+    setIsCategoryManagerOpen(false);
+    setDeleteGroup(null);
+    setActionGroupState(null);
+    setHasActivated(isActiveRef.current);
+    setHasLoadedInitialGroups(false);
+    setIsCompactHeaderRevealed(false);
   }, [space]);
 
-  const groupedSections = useMemo(() => {
-    const predefinedValues = new Set(GROUP_TYPE_OPTIONS.map(o => o.value as string));
-    
-    const sections: Array<{
-      value: string;
-      label: string;
-      description?: string;
-      data: GlobalGroupListItem[];
-    }> = GROUP_TYPE_OPTIONS.map((option) => ({
-      value: option.value,
-      label: option.label,
-      description: option.description,
-      data: groups.filter((group) => group.type === option.value),
-    })).filter((section) => section.data.length > 0);
-
-    const customGroups = groups.filter(g => !predefinedValues.has(g.type));
-    const customTypes = Array.from(new Set(customGroups.map(g => g.type)));
-    
-    for (const ct of customTypes) {
-      sections.push({
-        value: ct,
-        label: getGroupTypeLabel(ct),
-        description: undefined,
-        data: customGroups.filter(g => g.type === ct),
-      });
+  useEffect(() => {
+    if (hasActivated && !isLoading && !hasLoadedInitialGroups) {
+      setHasLoadedInitialGroups(true);
     }
+  }, [hasActivated, hasLoadedInitialGroups, isLoading]);
 
-    return sections;
-  }, [groups]);
+  useEffect(() => {
+    if (isActive && !hasActivated) {
+      setHasActivated(true);
+    }
+    if (isActive) {
+      return;
+    }
+    setIsCategoryManagerOpen(false);
+    setDeleteGroup(null);
+    setActionGroupState(null);
+  }, [hasActivated, isActive]);
 
-  function getGroupCoverBlurRadius(group: GlobalGroupListItem): number | undefined {
-    return space === 'personal' && (group.ipCoverBlurEnabled ?? true) ? resolvePersonalCoverBlurRadius(group.ipCoverBlurRadius) : undefined;
-  }
+  useEffect(() => {
+    return subscribeTaxonomyChanged(space, (domain) => {
+      if (domain === 'groups' || domain === 'all') {
+        reload();
+      }
+    });
+  }, [reload, space]);
+
+  const groupedSections = useMemo<GroupSection[]>(
+    () =>
+      buildGroupCategorySections(groups).map((section) => ({
+        value: section.key,
+        label: section.label,
+        data: section.items,
+      })),
+    [groups]
+  );
 
   function confirmDeleteGroup() {
     if (!deleteGroup) {
@@ -171,8 +222,8 @@ export function GlobalGroupsScreen({
         if (deletedCount === 0) {
           throw new Error('没有找到这个分组。');
         }
+        emitTaxonomyChanged(space, 'groups');
         showToast('已删除分组');
-        reload();
       } catch (error) {
         showToast(error instanceof Error ? `删除分组失败：${error.message}` : '删除分组失败');
       }
@@ -211,44 +262,110 @@ export function GlobalGroupsScreen({
   }, [groups, space, setData, showToast, reload]);
 
   const scrollY = useSharedValue(0);
+  const compactRevealedShared = useSharedValue(false);
 
-  const { compactHeaderStyle, compactAnimatedProps } = useCompactHeaderAnimation(scrollY, {
+  const { compactHeaderStyle, compactAnimatedProps, heroAnimatedProps } = useCompactHeaderAnimation(scrollY, {
     threshold: [10, 30],
     translateYRange: [-10, 0],
   });
 
+  useEffect(() => {
+    scrollY.value = 0;
+    compactRevealedShared.value = false;
+    setIsCompactHeaderRevealed(false);
+    sectionListRef.current?.getScrollResponder()?.scrollTo({ y: 0, animated: false });
+  }, [compactRevealedShared, scrollY, selectedIpId, space]);
+
   const handleScroll = useAnimatedScrollHandler({
     onScroll: (event) => {
       'worklet';
-      scrollY.value = event.contentOffset.y;
+      const nextY = event.contentOffset.y;
+      scrollY.value = nextY;
+      if (nextY > 8 && !compactRevealedShared.value) {
+        compactRevealedShared.value = true;
+        runOnJS(setIsCompactHeaderRevealed)(true);
+      }
     },
   });
 
-  const rightAction = (
-    <View style={styles.headerActions}>
-      {selectedIpId !== null && (
+  const canCreateGroupDirectly = Boolean(onCreateGroup && (selectedIpId !== null || ipScopes.length > 0));
+
+  const rightAction = useMemo(
+    () => (
+      <View style={styles.headerActions}>
         <Pressable
-          onPress={() => onCreateGroup?.(selectedIpId)}
-          style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+          accessibilityLabel="管理分组分类"
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={() => setIsCategoryManagerOpen(true)}
+          style={({ pressed }) => [styles.categoryBtn, pressed && styles.pressed]}
         >
-          <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
-          <Text style={styles.newBtnText}>新建分组</Text>
+          <Ionicons color={protoColors.onSurface} name="options-outline" size={15} />
         </Pressable>
-      )}
-    </View>
+        {canCreateGroupDirectly ? (
+          <Pressable
+            accessibilityLabel="新建分组"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => onCreateGroup?.(selectedIpId ?? undefined)}
+            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+          >
+            <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
+            <Text style={styles.newBtnText}>{isNarrowHeader ? '新建' : '新建分组'}</Text>
+          </Pressable>
+        ) : onCreateFirstIp ? (
+          <Pressable
+            accessibilityLabel="新建 IP"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={onCreateFirstIp}
+            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+          >
+            <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
+            <Text style={styles.newBtnText}>新建 IP</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    ),
+    [canCreateGroupDirectly, isNarrowHeader, onCreateFirstIp, onCreateGroup, selectedIpId],
   );
 
-  const compactRightAction = (
-    <View style={styles.headerActions}>
-      {selectedIpId !== null && (
+  const compactRightAction = useMemo(
+    () => (
+      <View style={styles.headerActions}>
         <Pressable
-          onPress={() => onCreateGroup?.(selectedIpId)}
-          style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+          accessibilityLabel="管理分组分类"
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={() => setIsCategoryManagerOpen(true)}
+          style={({ pressed }) => [styles.categoryBtn, pressed && styles.pressed]}
         >
-          <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
+          <Ionicons color={protoColors.onSurface} name="options-outline" size={15} />
         </Pressable>
-      )}
-    </View>
+        {canCreateGroupDirectly ? (
+          <Pressable
+            accessibilityLabel="新建分组"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => onCreateGroup?.(selectedIpId ?? undefined)}
+            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+          >
+            <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
+          </Pressable>
+        ) : onCreateFirstIp ? (
+          <Pressable
+            accessibilityLabel="新建 IP"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={onCreateFirstIp}
+            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+          >
+            <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
+          </Pressable>
+        ) : null}
+      </View>
+    ),
+    [canCreateGroupDirectly, onCreateFirstIp, onCreateGroup, selectedIpId],
   );
 
   const expandedHeaderStyle = useAnimatedStyle(() => {
@@ -258,39 +375,78 @@ export function GlobalGroupsScreen({
 
   const allOptionBadgeCount = useMemo(() => ipScopes.reduce((acc, ip) => acc + ip.groupCount, 0), [ipScopes]);
 
-  const expandedHeader = (
-    <Animated.View style={[styles.topSection, expandedHeaderStyle]}>
-      {mode && onSelectMode && (
-        <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} rightAction={rightAction} collapsed={false} />
-      )}
-      <IpRail
-        ips={ipScopes}
-        selectedIpId={selectedIpId}
-        onSelectIp={setSelectedIpId}
-        allOptionBadgeCount={allOptionBadgeCount}
-        onCreateIp={onCreateFirstIp}
-        style={{ marginHorizontal: -16 }}
-        railId="globalGroups"
-      />
-    </Animated.View>
-  );
-
-  const compactHeader = (
-    <Animated.View style={[styles.headerContainer, compactHeaderStyle]} animatedProps={compactAnimatedProps}>
-      <View style={styles.topSectionCollapsed}>
-        {mode && onSelectMode && (
-          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} rightAction={compactRightAction} collapsed={true} />
+  const expandedHeader = useMemo(
+    () => (
+      <Animated.View animatedProps={heroAnimatedProps} style={[styles.topSection, expandedHeaderStyle]}>
+        {mode && onSelectMode ? (
+          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} rightAction={rightAction} collapsed={false} />
+        ) : (
+          <View style={styles.standaloneHeaderRow}>
+            <View style={styles.standaloneHeaderLeft}>
+              {onBack ? (
+                <Pressable
+                  accessibilityLabel="返回"
+                  accessibilityRole="button"
+                  hitSlop={10}
+                  onPress={onBack}
+                  style={({ pressed }) => [styles.standaloneBackBtn, pressed && styles.pressed]}
+                >
+                  <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
+                </Pressable>
+              ) : null}
+              <Text style={styles.standaloneTitle}>分组</Text>
+            </View>
+            {rightAction}
+          </View>
         )}
         <IpRail
           ips={ipScopes}
           selectedIpId={selectedIpId}
           onSelectIp={setSelectedIpId}
           allOptionBadgeCount={allOptionBadgeCount}
-          onCreateIp={onCreateFirstIp}
-          style={styles.ipScrollCollapsed}
-          contentContainerStyle={styles.ipRailCollapsed}
+          style={styles.ipRailExpanded}
           railId="globalGroups"
         />
+      </Animated.View>
+    ),
+    [allOptionBadgeCount, expandedHeaderStyle, heroAnimatedProps, ipScopes, mode, onBack, onSelectMode, rightAction, selectedIpId],
+  );
+
+  const compactHeader = (
+    <Animated.View style={[styles.headerContainer, compactHeaderStyle]} animatedProps={compactAnimatedProps}>
+      <View pointerEvents="box-none" style={styles.topSectionCollapsed}>
+        {mode && onSelectMode ? (
+          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} collapsed={true} />
+        ) : (
+          <View style={styles.standaloneHeaderLeft}>
+            {onBack ? (
+              <Pressable
+                accessibilityLabel="返回"
+                accessibilityRole="button"
+                hitSlop={10}
+                onPress={onBack}
+                style={({ pressed }) => [styles.standaloneBackBtn, pressed && styles.pressed]}
+              >
+                <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
+              </Pressable>
+            ) : null}
+            <Text style={styles.standaloneTitleCompact}>分组</Text>
+          </View>
+        )}
+        {isCompactHeaderRevealed ? (
+          <IpRail
+            ips={ipScopes}
+            selectedIpId={selectedIpId}
+            onSelectIp={setSelectedIpId}
+            allOptionBadgeCount={allOptionBadgeCount}
+            sortable={false}
+            style={styles.ipScrollCollapsed}
+            contentContainerStyle={styles.ipRailCollapsed}
+            railId="globalGroups"
+          />
+        ) : (
+          <View style={styles.ipScrollCollapsed} />
+        )}
         {compactRightAction}
       </View>
     </Animated.View>
@@ -300,9 +456,192 @@ export function GlobalGroupsScreen({
     return getGroupedItemMoveBoundaries(groups, actionGroupState?.group);
   }, [groups, actionGroupState]);
 
+  const scrollHandlers = useMemo(() => createScrollHandlers(), []);
+  const keyExtractor = useCallback((group: GlobalGroupListItem) => String(group.id), []);
+  const onOpenGroupRef = useRef(onOpenGroup);
+  onOpenGroupRef.current = onOpenGroup;
+  const handleOpenGroupStable = useCallback(
+    (ipId: number, groupId: number) => onOpenGroupRef.current(ipId, groupId),
+    [],
+  );
+  const handleOpenGroupMenu = useCallback(
+    (group: GlobalGroupListItem, anchorX: number, anchorY: number) => {
+      setActionGroupState({ group, anchorX, anchorY });
+    },
+    [],
+  );
+
+  const renderGroupItem = useCallback(
+    ({ item: group }: { item: GlobalGroupListItem }) => {
+      const blurRadius =
+        space === 'personal' && (group.ipCoverBlurEnabled ?? true)
+          ? resolvePersonalCoverBlurRadius(group.ipCoverBlurRadius)
+          : undefined;
+      return (
+        <GlobalGroupCard
+          blurRadius={blurRadius}
+          group={group}
+          onOpenGroup={handleOpenGroupStable}
+          onOpenMenu={handleOpenGroupMenu}
+          space={space}
+        />
+      );
+    },
+    [handleOpenGroupMenu, handleOpenGroupStable, space],
+  );
+
+  const renderSectionHeader = useCallback(
+    ({ section }: { section: SectionListData<GlobalGroupListItem, GroupSection> }) => (
+      <View style={styles.sectionHeader}>
+        <Text style={styles.sectionTitle}>分组归档 · {section.data.length}</Text>
+        <Text style={styles.sectionType}>{section.label}</Text>
+      </View>
+    ),
+    [],
+  );
+
+  const listEmptyElement = useMemo(() => {
+    if (isLoading) {
+      return <ListSkeleton active={isActive} showHeader={false} />;
+    }
+    if (groups.length > 0) {
+      return null;
+    }
+    if (selectedIpId !== null) {
+      return (
+        <View style={styles.emptyInline}>
+          <MaterialIcons name="folder-open" size={32} color={protoColors.outlineVariant} />
+          <Text style={styles.emptyInlineTitle}>当前 IP 还没有分组</Text>
+          <Text style={styles.emptyInlineDesc}>为这个 IP 新建分组后，可以按场景或主题整理素材。</Text>
+          {onCreateGroup ? (
+            <Pressable
+              accessibilityLabel="新建分组"
+              accessibilityRole="button"
+              hitSlop={8}
+              onPress={() => onCreateGroup(selectedIpId)}
+              style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.emptyActionBtnText}>新建分组</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      );
+    }
+    return (
+      <View style={styles.emptyInline}>
+        <MaterialIcons name="folder-open" size={32} color={protoColors.outlineVariant} />
+        <Text style={styles.emptyInlineTitle}>还没有分组</Text>
+        <Text style={styles.emptyInlineDesc}>分组需要先归属于一个 IP。先创建或打开 IP，再在详情页新建分组。</Text>
+        {onCreateFirstIp ? (
+          <Pressable
+            accessibilityLabel="前往 IP 库"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={onCreateFirstIp}
+            style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
+          >
+            <Text style={styles.emptyActionBtnText}>前往 IP 库</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  }, [groups.length, isActive, isLoading, onCreateFirstIp, onCreateGroup, selectedIpId]);
+
+  const listContentStyle = useMemo(
+    () => [
+      styles.list,
+      { paddingBottom: Math.max(floatingFooterHeight, insets.bottom) + spacing[4] },
+    ],
+    [floatingFooterHeight, insets.bottom],
+  );
+
+  const handleListLayout = useCallback((event: LayoutChangeEvent) => {
+    listViewportHeightRef.current = event.nativeEvent.layout.height;
+  }, []);
+
+  const handleListContentSizeChange = useCallback(
+    (_width: number, contentHeight: number) => {
+      if (listViewportHeightRef.current > 0 && contentHeight <= listViewportHeightRef.current) {
+        scrollY.value = 0;
+      }
+    },
+    [scrollY],
+  );
+
+  const actionMenuActions = useMemo(
+    () =>
+      actionGroupState
+        ? [
+            {
+              key: 'move-up',
+              label: '上移',
+              icon: 'arrow-up-outline' as const,
+              disabled: !canGlobalGroupMoveUp,
+              onPress: () => handleMoveGlobalGroupUp(actionGroupState.group),
+            },
+            {
+              key: 'move-down',
+              label: '下移',
+              icon: 'arrow-down-outline' as const,
+              disabled: !canGlobalGroupMoveDown,
+              onPress: () => handleMoveGlobalGroupDown(actionGroupState.group),
+            },
+            {
+              key: 'cover',
+              label: actionGroupState.group.coverSource === 'custom' ? '更换封面' : '选择封面',
+              icon: 'image-outline' as const,
+              onPress: () => onOpenCoverPicker(actionGroupState.group.ipId, actionGroupState.group.id),
+            },
+            {
+              key: 'edit',
+              label: '编辑分组',
+              icon: 'create-outline' as const,
+              onPress: () => onEditGroup(actionGroupState.group.ipId, actionGroupState.group.id),
+            },
+            {
+              key: 'pin',
+              label: actionGroupState.group.isPinned ? '取消置顶' : '置顶分组',
+              icon: (actionGroupState.group.isPinned ? 'pin' : 'pin-outline') as 'pin' | 'pin-outline',
+              onPress: () => {
+                const target = actionGroupState.group;
+                const nextPinned = !target.isPinned;
+                void (async () => {
+                  try {
+                    await runWithDatabaseSpace(space, (db) => groupRepository.updatePinned(db, target.id, nextPinned));
+                    emitTaxonomyChanged(space, 'groups');
+                    showToast(nextPinned ? '已置顶' : '已取消置顶');
+                  } catch (error) {
+                    showToast(error instanceof Error ? `置顶操作失败：${error.message}` : '置顶操作失败');
+                  }
+                })();
+              },
+            },
+            {
+              key: 'delete',
+              label: '删除分组',
+              icon: 'trash-outline' as const,
+              danger: true,
+              onPress: () => setDeleteGroup(actionGroupState.group),
+            },
+          ]
+        : [],
+    [
+      actionGroupState,
+      canGlobalGroupMoveDown,
+      canGlobalGroupMoveUp,
+      handleMoveGlobalGroupDown,
+      handleMoveGlobalGroupUp,
+      onEditGroup,
+      onOpenCoverPicker,
+      reload,
+      showToast,
+      space,
+    ],
+  );
+
   return (
     <>
-    <ScreenScaffold showHeader={false} backgroundColor={protoColors.surface} contentContainerStyle={{ paddingHorizontal: 16 }} decorativeTitle={undefined} footer={footer} title="">
+    <ScreenScaffold showHeader={false} backgroundColor={protoColors.surface} contentContainerStyle={{ paddingHorizontal: spacing[4], gap: 0 }} decorativeTitle={undefined} footer={footer} title="">
       <PageStateBlock
         errorMessage={errorMessage}
         isEmpty={false} emptyTitle="" emptyDescription=""
@@ -312,126 +651,40 @@ export function GlobalGroupsScreen({
       >
         {compactHeader}
         <AnimatedSectionList
-          {...createScrollHandlers()}
-          contentContainerStyle={styles.list}
+          {...scrollHandlers}
+          contentContainerStyle={listContentStyle}
+          initialNumToRender={space === 'personal' ? 6 : 10}
+          maxToRenderPerBatch={space === 'personal' ? 4 : 8}
+          onContentSizeChange={handleListContentSizeChange}
+          onLayout={handleListLayout}
           onScroll={handleScroll}
+          ref={sectionListRef}
+          removeClippedSubviews={Platform.OS === 'android'}
           scrollEventThrottle={16}
-          keyExtractor={(group: any) => String(group.id)}
+          keyExtractor={keyExtractor}
           ListHeaderComponent={expandedHeader}
-          ListEmptyComponent={
-            isLoading ? (
-              <ListSkeleton active={isActive} showHeader={false} />
-            ) : groups.length === 0 ? (
-              <View style={styles.emptyInline}>
-                <MaterialIcons name="folder-open" size={32} color={protoColors.outlineVariant} />
-                <Text style={styles.emptyInlineTitle}>还没有分组</Text>
-                <Text style={styles.emptyInlineDesc}>分组需要先归属于一个 IP。先创建或打开 IP，再在详情页新建分组。</Text>
-                {onCreateFirstIp ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={onCreateFirstIp}
-                    style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.emptyActionBtnText}>前往 IP 库</Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            ) : null
-          }
+          ListEmptyComponent={listEmptyElement}
           ListFooterComponent={isLoadingMore ? <ActivityIndicator color={protoColors.primary} style={styles.loadingMore} /> : null}
           onEndReached={loadMore}
           onEndReachedThreshold={0.5}
-          renderItem={({ item }: { item: any }) => {
-            const group = item as GlobalGroupListItem;
-            return (
-              <View style={styles.groupCardWrapper}>
-                <Pressable
-                  onLongPress={(e) => {
-                    if (globalScrollState.isScrolling) return;
-                    setActionGroupState({ group, anchorX: e.nativeEvent.pageX, anchorY: e.nativeEvent.pageY });
-                  }}
-                  onPress={() => onOpenGroup(group.ipId, group.id)}
-                  style={({ pressed }) => [styles.groupCardFloating, pressed && styles.pressedCard]}
-                >
-                  <View style={styles.groupCardInner}>
-                    {group.isPinned && (
-                      <View style={styles.pinBadge}>
-                        <MaterialIcons name="push-pin" size={12} color="#747878" />
-                      </View>
-                    )}
-                    <View style={styles.coverWrap}>
-                      <View style={[StyleSheet.absoluteFill, styles.coverLayer2]} />
-                      <View style={[StyleSheet.absoluteFill, styles.coverLayer1]} />
-                      <View style={styles.coverImageContainer}>
-                        {group.coverThumbnailFileUri ? (
-                          <SecureImage blurRadius={getGroupCoverBlurRadius(group)} contentFit="cover" decodeFormat="rgb" space={space} style={styles.coverImage} uri={group.coverThumbnailFileUri} />
-                        ) : (
-                          <View style={styles.coverEmpty}><MaterialIcons color={protoColors.outlineVariant} name="image" size={22} /></View>
-                        )}
-                      </View>
-                    </View>
-                    <GroupCardCopy group={group} onOpenGroup={onOpenGroup} onOpenMenu={(group, anchorX, anchorY) => setActionGroupState({ group, anchorX, anchorY })} />
-                  </View>
-                </Pressable>
-              </View>
-            );
-          }}
-          renderSectionHeader={({ section }: { section: any }) => (
-            <View style={styles.sectionHeader}>
-              <Text style={styles.sectionTitle}>ARCHIVE GROUPS ({section.data.length})</Text>
-              <Text style={styles.sectionType}>{section.label}</Text>
-            </View>
-          )}
+          renderItem={renderGroupItem}
+          renderSectionHeader={renderSectionHeader}
           sections={groupedSections}
           showsVerticalScrollIndicator={false}
           style={styles.listViewport}
+          updateCellsBatchingPeriod={space === 'personal' ? 80 : 50}
+          windowSize={space === 'personal' ? 4 : 7}
         />
       </PageStateBlock>
     </ScreenScaffold>
     <AnchoredContextMenu
-      actions={actionGroupState ? [
-        {
-          key: 'move-up',
-          label: '上移',
-          icon: 'arrow-up-outline',
-          disabled: !canGlobalGroupMoveUp,
-          onPress: () => handleMoveGlobalGroupUp(actionGroupState.group),
-        },
-        {
-          key: 'move-down',
-          label: '下移',
-          icon: 'arrow-down-outline',
-          disabled: !canGlobalGroupMoveDown,
-          onPress: () => handleMoveGlobalGroupDown(actionGroupState.group),
-        },
-        { key: 'cover', label: actionGroupState.group.coverSource === 'custom' ? '更换封面' : '选择封面', icon: 'image-outline', onPress: () => onOpenCoverPicker(actionGroupState.group.ipId, actionGroupState.group.id) },
-        { key: 'edit', label: '编辑分组', icon: 'create-outline', onPress: () => onEditGroup(actionGroupState.group.ipId, actionGroupState.group.id) },
-        {
-          key: 'pin',
-          label: actionGroupState.group.isPinned ? '取消置顶' : '置顶分组',
-          icon: actionGroupState.group.isPinned ? 'pin' : 'pin-outline',
-          onPress: () => {
-            void (async () => {
-              await runWithDatabaseSpace(space, (db) => groupRepository.updatePinned(db, actionGroupState.group.id, !actionGroupState.group.isPinned));
-              showToast(actionGroupState.group.isPinned ? '已取消置顶' : '已置顶');
-              reload();
-            })();
-          },
-        },
-        { key: 'delete', label: '删除分组', icon: 'trash-outline', danger: true, onPress: () => setDeleteGroup(actionGroupState.group) },
-      ] : []}
+      actions={actionMenuActions}
       anchorX={actionGroupState?.anchorX ?? 0}
       anchorY={actionGroupState?.anchorY ?? 0}
       dismissAccessibilityLabel="关闭分组菜单"
       onClose={() => setActionGroupState(null)}
-      visible={Boolean(actionGroupState)}
-    />
-    <GroupRenameDialog
-      group={renameGroup}
-      onClose={() => setRenameGroup(null)}
-      onRenamed={reload}
       space={space}
-      visible={Boolean(renameGroup)}
+      visible={Boolean(actionGroupState)}
     />
     <AppDialog
       danger
@@ -439,19 +692,86 @@ export function GlobalGroupsScreen({
       onClose={() => setDeleteGroup(null)}
       onPrimary={confirmDeleteGroup}
       primaryLabel="确认删除"
+      space={space}
       title="删除分组"
       visible={Boolean(deleteGroup)}
+    />
+    <GroupCategoryManagerSheet
+      onChanged={(msg) => {
+        showToast(msg);
+      }}
+      onClose={() => setIsCategoryManagerOpen(false)}
+      space={space}
+      visible={isCategoryManagerOpen}
     />
     </>
   );
 }
 
-function GroupCardCopy({ group, onOpenGroup, onOpenMenu }: { group: GlobalGroupListItem, onOpenGroup: (ipId: number, groupId: number) => void, onOpenMenu: (group: GlobalGroupListItem, anchorX: number, anchorY: number) => void }) {
+const GlobalGroupCard = memo(function GlobalGroupCard({
+  group,
+  space,
+  blurRadius,
+  onOpenGroup,
+  onOpenMenu,
+}: {
+  group: GlobalGroupListItem;
+  space: PixorySpace;
+  blurRadius?: number;
+  onOpenGroup: (ipId: number, groupId: number) => void;
+  onOpenMenu: (group: GlobalGroupListItem, anchorX: number, anchorY: number) => void;
+}) {
+  return (
+    <View style={styles.groupCardWrapper}>
+      <Pressable
+        accessibilityLabel={`打开分组 ${group.name}，所属 ${group.ipName}`}
+        accessibilityRole="button"
+        onLongPress={(e) => {
+          if (globalScrollState.isScrolling) return;
+          onOpenMenu(group, e.nativeEvent.pageX, e.nativeEvent.pageY);
+        }}
+        onPress={() => onOpenGroup(group.ipId, group.id)}
+        style={({ pressed }) => [styles.groupCardFloating, pressed && styles.pressedCard]}
+      >
+        <View style={styles.groupCardInner}>
+          {group.isPinned && (
+            <View style={styles.pinBadge}>
+              <MaterialIcons name="push-pin" size={12} color="#747878" />
+            </View>
+          )}
+          <View style={styles.coverWrap}>
+            <View style={[StyleSheet.absoluteFill, styles.coverLayer2]} />
+            <View style={[StyleSheet.absoluteFill, styles.coverLayer1]} />
+            <View style={styles.coverImageContainer}>
+              {group.coverThumbnailFileUri ? (
+                <SecureImage
+                  blurRadius={blurRadius}
+                  contentFit="cover"
+                  decodeFormat="rgb"
+                  decodeTargetSize={blurRadius !== undefined ? GROUP_COVER_DECODE_PERSONAL_BLUR : GROUP_COVER_DECODE_NORMAL}
+                  recyclingKey={`group-cover-${space}-${group.id}`}
+                  space={space}
+                  style={styles.coverImage}
+                  uri={group.coverThumbnailFileUri}
+                />
+              ) : (
+                <View style={styles.coverEmpty}><MaterialIcons color={protoColors.outlineVariant} name="image" size={22} /></View>
+              )}
+            </View>
+          </View>
+          <GroupCardCopy group={group} onOpenMenu={onOpenMenu} />
+        </View>
+      </Pressable>
+    </View>
+  );
+});
+
+const GroupCardCopy = memo(function GroupCardCopy({ group, onOpenMenu }: { group: GlobalGroupListItem; onOpenMenu: (group: GlobalGroupListItem, anchorX: number, anchorY: number) => void }) {
   return (
     <View style={styles.groupBody}>
       <View>
         <View style={styles.groupHeader}>
-          <Text numberOfLines={1} style={styles.groupName}>
+          <Text numberOfLines={1} style={[styles.groupName, group.isPinned && styles.groupNamePinned]}>
             {group.name}
           </Text>
         </View>
@@ -493,7 +813,7 @@ function GroupCardCopy({ group, onOpenGroup, onOpenMenu }: { group: GlobalGroupL
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   pressed: {
@@ -509,19 +829,64 @@ const styles = StyleSheet.create({
     right: -16,
     zIndex: 10,
     backgroundColor: protoColors.surface,
+    borderBottomColor: 'rgba(15, 17, 21, 0.08)',
+    borderBottomWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 16,
   },
+  ipRailExpanded: {
+    marginHorizontal: -16,
+  },
   topSection: {
-    paddingBottom: 4,
-    paddingTop: 2,
-    gap: 8,
+    paddingBottom: spacing[1],
+    paddingTop: 2, // Intentional tight header offset matching TagsOverviewScreen
+    gap: spacing[2],
+  },
+  standaloneHeaderRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  standaloneHeaderLeft: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+  },
+  standaloneBackBtn: {
+    alignItems: 'center',
+    backgroundColor: protoColors.surfaceContainerLowest,
+    borderColor: protoColors.outlineVariant,
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 28,
+    justifyContent: 'center',
+    width: 28,
+  },
+  categoryBtn: {
+    alignItems: 'center',
+    backgroundColor: protoColors.surfaceContainerLowest,
+    borderColor: protoColors.outlineVariant,
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 28,
+    justifyContent: 'center',
+    width: 28,
+    ...shadows.sm,
+  },
+  standaloneTitle: {
+    ...typography.textStyles.navTitle,
+    color: protoColors.onSurface,
+  },
+  standaloneTitleCompact: {
+    ...typography.textStyles.bodyStrong,
+    color: protoColors.onSurface,
   },
   topSectionCollapsed: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingBottom: 4,
+    justifyContent: 'space-between',
+    paddingBottom: spacing[1],
     paddingTop: 2,
-    gap: 8,
+    gap: spacing[2],
   },
   headerActions: {
     flexDirection: 'row',
@@ -546,12 +911,6 @@ const styles = StyleSheet.create({
     color: protoColors.onPrimary,
     fontWeight: '600',
   },
-  ipRail: {
-    gap: 6,
-    paddingVertical: 2,
-    alignItems: 'center',
-    paddingHorizontal: 16,
-  },
   ipRailCollapsed: {
     paddingHorizontal: 0,
   },
@@ -560,72 +919,6 @@ const styles = StyleSheet.create({
     marginHorizontal: 0,
     maxWidth: '62%',
     marginLeft: 'auto',
-  },
-  ipPill: {
-    height: 28,
-    paddingHorizontal: 12,
-    borderRadius: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  ipPillActive: {
-    backgroundColor: protoColors.primary,
-  },
-  ipPillInactive: {
-    backgroundColor: protoColors.surfaceContainerLowest,
-    borderColor: 'rgba(196,199,199,0.3)', // outline-variant/30
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  ipPillCreate: {
-    backgroundColor: protoColors.primary,
-    borderColor: protoColors.primary,
-  },
-  ipPillTextCreate: {
-    color: protoColors.onPrimary,
-  },
-  ipPillDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: protoColors.primary,
-  },
-  ipPillText: {
-    fontFamily: typography.family.base,
-    fontSize: 11,
-    lineHeight: 14,
-    letterSpacing: 0.66,
-    fontWeight: '600',
-  },
-  ipPillTextActive: {
-    color: protoColors.onPrimary,
-  },
-  ipPillTextInactive: {
-    color: protoColors.onSurface,
-  },
-  ipPillBadgeActive: {
-    backgroundColor: 'rgba(255,255,255,0.2)',
-    paddingHorizontal: 4,
-    paddingVertical: 1,
-    borderRadius: 4,
-  },
-  ipPillBadgeInactive: {
-    backgroundColor: protoColors.surfaceContainerLow,
-    paddingHorizontal: 4,
-    paddingVertical: 1,
-    borderRadius: 4,
-  },  ipPillBadgeText: {
-    fontFamily: typography.family.mono,
-    fontSize: 9,
-    lineHeight: 10,
-    fontWeight: '500',
-    letterSpacing: 0.72, // 0.08em
-  },
-  ipPillBadgeTextActive: {
-    color: protoColors.onPrimary,
-  },
-  ipPillBadgeTextInactive: {
-    color: protoColors.secondary,
   },
   list: {
     gap: 10,
@@ -700,6 +993,7 @@ const styles = StyleSheet.create({
     // paddingBottom wrapper removed, gap covers it
   },
   groupCardFloating: {
+    ...shadows.sm,
     backgroundColor: protoColors.surfaceContainerLowest,
     borderColor: 'rgba(0,0,0,0.04)', // border-black/[0.04]
     borderRadius: 12,
@@ -771,20 +1065,8 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingRight: 8,
   },
-  groupTypeBadge: {
-    fontFamily: typography.family.mono,
-    fontSize: 9,
-    lineHeight: 10,
-    fontWeight: '500',
-    letterSpacing: 0.72, // 0.08em
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-    backgroundColor: protoColors.surfaceContainerLow,
-    color: protoColors.secondary,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(196,199,199,0.3)', // outline-variant/30
-    overflow: 'hidden',
+  groupNamePinned: {
+    paddingRight: 28,
   },
   groupIpName: {
     fontFamily: typography.family.base,
@@ -838,14 +1120,6 @@ const styles = StyleSheet.create({
     height: 24,
     borderRadius: 6,
     backgroundColor: protoColors.surfaceContainerLow,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  groupActionBtnPrimary: {
-    width: 24,
-    height: 24,
-    borderRadius: 6,
-    backgroundColor: protoColors.primary,
     alignItems: 'center',
     justifyContent: 'center',
   },

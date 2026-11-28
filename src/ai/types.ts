@@ -115,6 +115,7 @@ export interface AiThreadRecord {
   replyPreference: AiReplyPreference;
   contextHistoryRoundLimit: number;
   thinkingDisabled: boolean;
+  webSearchEnabled: boolean;
   boundaryMode: AiBoundaryMode;
   systemPrompt: string;
   materialRulesSnapshot: string | null;
@@ -128,6 +129,7 @@ export interface AiThreadRecord {
   updatedAt: string;
   archivedAt: string | null;
   isPinned: boolean;
+  cacheAnchorMessageId?: string | null;
 }
 
 export interface AiCitationRecord {

@@ -1,8 +1,9 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 
-import { imageRepository, runWithDatabaseSpace, type ImageListItem, type PixorySpace } from '../database';
+import { imageRepository, ipRepository, runWithDatabaseSpace, type ImageListItem, type PixorySpace } from '../database';
 import { createTimestamp } from '../database/utils';
 import { deleteLocalFile, getOriginalsDir, getThumbnailsDir } from './fileStorageService';
+import { permanentlyDeleteIp } from './ipDeletionService';
 
 export type TrashClearFileRole = 'original' | 'thumbnail' | 'cover';
 export const TRASH_RETENTION_DAYS = 30;
@@ -23,6 +24,7 @@ export interface ClearTrashResult {
   clearedCount: number;
   remainingCount: number;
   failures: TrashClearFileFailure[];
+  ipDeletedCount?: number;
 }
 
 function isManagedTrashFileUri(fileUri: string, space: PixorySpace): boolean {
@@ -171,7 +173,34 @@ export async function clearTrashItems(imageIds: number[], space: PixorySpace = '
 
 export async function clearExpiredTrashOnIdle(space: PixorySpace = 'normal'): Promise<ClearTrashResult> {
   const expiredItems = await findExpiredTrashItems(space);
-  return clearTrashItems(expiredItems.map((image) => image.id), space);
+  const imageResult = await clearTrashItems(expiredItems.map((image) => image.id), space);
+
+  const threshold = Date.now() - TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const expiredIpIds = await runWithDatabaseSpace(space, async (db) => {
+    const deletedIps = await ipRepository.findDeletedRecords(db);
+    return deletedIps
+      .filter((ip) => {
+        if (!ip.deletedAt) {
+          return false;
+        }
+        const deletedTime = new Date(ip.deletedAt).getTime();
+        return Number.isFinite(deletedTime) && deletedTime <= threshold;
+      })
+      .map((ip) => ip.id);
+  });
+
+  let ipDeletedCount = 0;
+  for (const ipId of expiredIpIds) {
+    const res = await permanentlyDeleteIp(ipId, space).catch(() => ({ ipDeletedCount: 0 }));
+    if ((res?.ipDeletedCount ?? 0) > 0) {
+      ipDeletedCount += res.ipDeletedCount;
+    }
+  }
+
+  return {
+    ...imageResult,
+    ipDeletedCount,
+  };
 }
 
 export async function clearTrash(space: PixorySpace = 'normal'): Promise<ClearTrashResult> {
@@ -196,6 +225,21 @@ export async function clearTrash(space: PixorySpace = 'normal'): Promise<ClearTr
       await recordTrashCleanupFailure(db, failure, 'file');
     }
 
+    let ipDeletedCount = 0;
+    if (shouldDeleteFiles && fileFailures.length === 0) {
+      const deletedIps = await ipRepository.findDeletedRecords(db);
+      for (const ip of deletedIps) {
+        const remainingCountRow = await db.getFirstAsync<{ count: number }>(
+          'SELECT COUNT(*) AS count FROM image_assets WHERE ipId = ?',
+          ip.id
+        );
+        if ((remainingCountRow?.count ?? 0) === 0) {
+          const deleted = await ipRepository.deletePermanentlyById(db, ip.id);
+          ipDeletedCount += deleted.ipDeletedCount;
+        }
+      }
+    }
+
     const clearedCount = databaseDeletedCount;
     const remainingCount = Math.max(0, deletedImages.length - databaseDeletedCount);
 
@@ -207,6 +251,7 @@ export async function clearTrash(space: PixorySpace = 'normal'): Promise<ClearTr
       clearedCount,
       remainingCount,
       failures: fileFailures,
+      ipDeletedCount,
     };
   });
 }

@@ -426,7 +426,7 @@ export function AiRoleLibraryScreen({
             key: 'chat',
             label: '深度长聊 (剧情)',
             meta: '长文本剧情对话与角色专属指令',
-            icon: 'sparkles-outline',
+            icon: 'chatbubble-ellipses-outline',
             onPress: () => {
               if (chatChoiceCard) {
                 void onStartChatWithRole(chatChoiceCard.id);

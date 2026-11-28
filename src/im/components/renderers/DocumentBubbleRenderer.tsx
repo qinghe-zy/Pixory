@@ -234,16 +234,18 @@ const MemoizedDocumentBubbleRenderer = React.memo(function DocumentBubbleRendere
         <ImBubbleBeak customColor="#FFFFFF" direction={isUser ? 'right' : 'left'} offsetTop={14} />
         <DocumentBubbleCard
           accessibilityHint="轻触打开文档预览，点击即开即读"
-          title={docTitle}
-          sizeBytes={docMeta.sizeBytes ?? docMeta.size}
           charCount={docMeta.charCount ?? (!isDocx && !isPdf && typeof rawContent === 'string' ? rawContent.length : undefined)}
-          pageCount={docMeta.pageCount}
           hasRevisions={hasRevisions}
           isDerived={isDerived}
-          outlineChips={outlineChips}
+          localUri={docUri}
+          mimeType={docMeta.mimeType}
+          onLongPress={handleLongPress as any}
           onPress={handleCardPress}
           onShare={handleShare}
-          onLongPress={handleLongPress as any}
+          outlineChips={outlineChips}
+          pageCount={docMeta.pageCount}
+          sizeBytes={docMeta.sizeBytes ?? docMeta.size}
+          title={docTitle}
         />
       </View>
 

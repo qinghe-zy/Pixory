@@ -39,7 +39,7 @@ test('IP cover metadata supports custom cover and personal blur fallback', () =>
   const ipRepositorySource = readProjectFile('src/database/repositories/ipRepository.ts');
   const secureImageSource = readProjectFile('src/components/SecureImage.tsx');
 
-  assert.match(schemaSource, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|7[0-9])/);
+  assert.match(schemaSource, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|[78][0-9])/);
   assert.match(schemaSource, /ALTER TABLE ips ADD COLUMN coverImageAssetId INTEGER/);
   assert.match(schemaSource, /ALTER TABLE ips ADD COLUMN coverBlurEnabled INTEGER/);
   assert.match(schemaSource, /ALTER TABLE ips ADD COLUMN coverBlurRadius INTEGER/);
@@ -111,8 +111,9 @@ test('image viewer supports zoom gestures and reverse order', () => {
   const viewerSource = readProjectFile('src/screens/ImageViewerScreen.tsx');
 
   assert.match(viewerSource, /function ZoomableImage/);
-  assert.match(viewerSource, /onTouchStart/);
-  assert.match(viewerSource, /lastTapAtRef/);
+  assert.match(viewerSource, /GestureDetector/);
+  assert.match(viewerSource, /Gesture\.Pinch\(\)/);
+  assert.match(viewerSource, /Gesture\.Tap\(\)/);
   assert.match(viewerSource, /DOUBLE_TAP_ZOOM_SCALE/);
   assert.match(viewerSource, /scrollEnabled=\{isPagingEnabled\}/);
   assert.match(viewerSource, /handleReverseOrder/);

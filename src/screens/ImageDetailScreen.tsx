@@ -1,4 +1,4 @@
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
@@ -11,11 +11,12 @@ import { AppScreen } from '../components/AppScreen';
 import { ContentCard } from '../components/ContentCard';
 import { Header } from '../components/Header';
 import { SecureImage } from '../components/SecureImage';
-import { TagChip } from '../components/TagChip';
-import { getGroupTypeLabel } from '../constants/groups';
+import { EntityBadgeStrip } from '../components/taxonomy';
 import { imageRepository, runWithDatabaseSpace, tagRepository, type GroupRecord, type ImageDetailRecord, type ImageListItem, type PixorySpace, type TagRecord } from '../database';
 import { colors, componentTokens, radius, rhythm, spacing, typography } from '../design/tokens';
+import { emitAssetDeleted, emitAssetPatched } from '../services/assetMutationEvents';
 import { getFileInfo } from '../services/fileStorageService';
+import { setLastViewedAssetId } from '../services/globalViewState';
 import { saveImageToSystemAlbum } from '../services/mediaLibraryService';
 import { devLog } from '../utils/dev';
 import { formatImageAssetCode } from '../utils/imageAssetCode';
@@ -34,6 +35,9 @@ interface ImageDetailScreenProps {
   onMoveGroup: (imageId: number) => void;
   onNavigateImage: (imageId: number, context?: ImageViewerContext) => void;
   onOpenViewer: (imageId: number, context?: ImageViewerContext) => void;
+  onOpenIp?: (ipId: number) => void;
+  onOpenGroup?: (ipId: number, groupId: number) => void;
+  onOpenTag?: (tagId: number) => void;
   onDeleted: () => void;
 }
 
@@ -48,6 +52,9 @@ export function ImageDetailScreen({
   onMoveGroup,
   onNavigateImage,
   onOpenViewer,
+  onOpenIp,
+  onOpenGroup,
+  onOpenTag,
   onDeleted,
 }: ImageDetailScreenProps) {
   const insets = useSafeAreaInsets();
@@ -64,6 +71,7 @@ export function ImageDetailScreen({
   const [isLoading, setIsLoading] = useState(true);
   const [isSavingToAlbum, setIsSavingToAlbum] = useState(false);
   const [isUpdatingFavorite, setIsUpdatingFavorite] = useState(false);
+  const isUpdatingFavoriteRef = useRef(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const onRefreshedRef = useRef(onRefreshed);
   onRefreshedRef.current = onRefreshed;
@@ -77,7 +85,7 @@ export function ImageDetailScreen({
 
       try {
         const [detail, tagItems] = await runWithDatabaseSpace(routeSpace, (db) => Promise.all([
-          imageRepository.findDetailById(db, imageId),
+          imageRepository.findDetailById(db, imageId, { mediaType: 'all' }),
           tagRepository.findByImageId(db, imageId),
         ]));
 
@@ -96,6 +104,10 @@ export function ImageDetailScreen({
           detail.thumbnailFileUri ? getFileInfo(detail.thumbnailFileUri) : Promise.resolve(null),
         ]);
 
+        if (!isMounted) {
+          return;
+        }
+
         setImage(detail);
         setTags(tagItems);
         setGroups(groupItems);
@@ -104,6 +116,7 @@ export function ImageDetailScreen({
           originalExists: originalInfo.exists && !originalInfo.isDirectory,
           thumbnailExists: detail.thumbnailFileUri ? Boolean(thumbnailInfo?.exists && !thumbnailInfo.isDirectory) : true,
         });
+        setLastViewedAssetId(routeSpace, imageId);
         void runWithDatabaseSpace(routeSpace, (db) => imageRepository.touchLastViewedAt(db, imageId));
         devLog('Pixory image detail readback:', {
           imageId: detail.id,
@@ -137,12 +150,18 @@ export function ImageDetailScreen({
   const previousImage = contextIndex > 0 ? contextImages[contextIndex - 1] : null;
   const nextImage = contextIndex >= 0 && contextIndex < contextImages.length - 1 ? contextImages[contextIndex + 1] : null;
 
+  const handleToggleFavoriteRef = useRef<() => Promise<void>>(async () => {});
+
   const rightSlot = useMemo(
     () =>
       image ? (
         <Pressable
           accessibilityLabel={image.isFavorite ? '取消收藏' : '收藏'}
-          onPress={handleToggleFavorite}
+          accessibilityRole="button"
+          accessibilityState={{ selected: image.isFavorite }}
+          disabled={isUpdatingFavorite}
+          hitSlop={8}
+          onPress={() => void handleToggleFavoriteRef.current()}
           style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}
         >
           <Ionicons
@@ -152,14 +171,15 @@ export function ImageDetailScreen({
           />
         </Pressable>
       ) : null,
-    [image]
+    [image, isUpdatingFavorite]
   );
 
   async function handleToggleFavorite() {
-    if (!image || isUpdatingFavorite) {
+    if (!image || isUpdatingFavoriteRef.current) {
       return;
     }
 
+    isUpdatingFavoriteRef.current = true;
     setIsUpdatingFavorite(true);
 
     try {
@@ -171,15 +191,18 @@ export function ImageDetailScreen({
           isFavorite: updated.isFavorite,
           updatedAt: updated.updatedAt,
         });
-        onRefreshed();
+        emitAssetPatched(routeSpace, image.id, { isFavorite: updated.isFavorite });
+        onRefreshedRef.current();
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : '未知错误';
       showToast(`收藏状态更新失败：${message}`);
     } finally {
+      isUpdatingFavoriteRef.current = false;
       setIsUpdatingFavorite(false);
     }
   }
+  handleToggleFavoriteRef.current = handleToggleFavorite;
 
   function handleDelete() {
     if (!image) {
@@ -229,6 +252,7 @@ export function ImageDetailScreen({
         })
       );
 
+      emitAssetDeleted(routeSpace, image.id);
       showUndoSnackbar({
         message: '已移入回收站',
         onUndo: () => {
@@ -277,7 +301,7 @@ export function ImageDetailScreen({
         `大小：${formatFileSize(image.fileSize)}`,
         `MIME：${image.mimeType}`,
         `所属 IP：${image.ipName}`,
-        `分组：${image.groupName ?? '未分组'}`,
+        `分组：${groups.length > 0 ? groups.map((group) => group.name).join('、') : image.groupName ?? '未分组'}`,
         `原图路径：${image.originalFileUri}`,
         `缩略图路径：${image.thumbnailFileUri ?? '无'}`,
       ].join('\n')
@@ -286,7 +310,7 @@ export function ImageDetailScreen({
   }
 
   return (
-    <AppScreen backgroundDimmed backgroundColor="#f9f9f9" scrollable>
+    <AppScreen backgroundDimmed backgroundColor={colors.background.page} scrollable>
       <Header onBack={onBack} rightSlot={rightSlot} title={image ? (image.originalFilename || image.internalFilename).replace(/\.[^.]+$/, '') : "图片详情"} />
 
       {errorMessage ? <Text style={styles.errorText}>{errorMessage}</Text> : null}
@@ -310,17 +334,45 @@ export function ImageDetailScreen({
           <ContentCard style={styles.detailCard}>
             <View style={styles.infoRow}>
               <Text style={styles.infoLabel}>归属</Text>
-              <Text numberOfLines={1} style={[styles.infoValue, styles.infoValueLong]}>
-                {image.ipName} · {image.groupName ? (image.groupCount > 1 ? image.groupName : `${image.groupName} (${getGroupTypeLabel(image.groupType)})`) : '未分组'}
-              </Text>
+              <View style={styles.entityValueWrap}>
+                <EntityBadgeStrip
+                  emptyGroupText="未分组"
+                  groups={groups.map((g) => ({
+                    id: g.id,
+                    ipId: g.ipId,
+                    name: g.name,
+                    type: g.type,
+                  }))}
+                  ip={{ id: image.ipId, name: image.ipName }}
+                  onPressGroup={
+                    onOpenGroup
+                      ? (groupId, targetIpId) => onOpenGroup(targetIpId ?? image.ipId, groupId)
+                      : undefined
+                  }
+                  onPressIp={onOpenIp}
+                  theme="light"
+                />
+              </View>
             </View>
 
             {tags.length > 0 ? (
               <View style={styles.infoRow}>
                 <Text style={styles.infoLabel}>标签</Text>
-                <Text numberOfLines={1} style={[styles.infoValue, styles.infoValueLong]}>
-                  {tags.map((t) => t.name).join(' · ')}
-                </Text>
+                <View style={styles.entityValueWrap}>
+                  <EntityBadgeStrip
+                    onPressTag={
+                      onOpenTag
+                        ? (tag) => {
+                            if (tag.id != null) {
+                              onOpenTag(tag.id);
+                            }
+                          }
+                        : undefined
+                    }
+                    tags={tags.map((t) => ({ id: t.id, name: t.name }))}
+                    theme="light"
+                  />
+                </View>
               </View>
             ) : null}
 
@@ -384,6 +436,7 @@ export function ImageDetailScreen({
           { key: 'delete', label: '删除到回收站', icon: 'trash-outline', danger: true, onPress: handleDelete },
         ]}
         onClose={() => setIsMoreSheetVisible(false)}
+        space={routeSpace}
         title="更多操作"
         visible={isMoreSheetVisible}
       />
@@ -393,6 +446,7 @@ export function ImageDetailScreen({
         onClose={() => setIsDeleteDialogVisible(false)}
         onPrimary={confirmDelete}
         primaryLabel="确认删除"
+        space={routeSpace}
         title="确认删除到回收站"
         visible={isDeleteDialogVisible}
       />
@@ -423,6 +477,16 @@ async function loadDetailContextImages(context: ImageViewerContext): Promise<Ima
       if (filter.type === 'group') return imageRepository.findByGroupId(db, filter.groupId);
       if (filter.type === 'tag') return imageRepository.findByIpId(db, context.ipId, { tagId: filter.tagId });
       return imageRepository.findByIpId(db, context.ipId);
+    }
+    if (context.type === 'media-query') {
+      const page = await imageRepository.findFilteredCursorPage(db, {
+        ...context.request,
+        direction: 'after',
+        limit: 200,
+        mediaType: 'all',
+        orderBy: context.orderBy ?? context.request.orderBy,
+      });
+      return page.items;
     }
     if (context.type === 'group') return imageRepository.findByGroupId(db, context.groupId);
     if (context.type === 'tag') return imageRepository.findByTagId(db, context.tagId);
@@ -567,6 +631,10 @@ const styles = StyleSheet.create({
   },
   infoValueLong: {
     textAlign: 'left',
+  },
+  entityValueWrap: {
+    flex: 1,
+    minWidth: 0,
   },
   noteValueExpanded: {
     lineHeight: 22,

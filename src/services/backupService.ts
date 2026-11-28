@@ -18,6 +18,7 @@ import {
   type PixorySpace,
 } from '../database';
 import { formatImageAssetCode } from '../utils/imageAssetCode';
+import { buildPaletteSlots, parsePaletteJsonSwatches } from '../utils/oklabColor';
 import { copyFileToSafWithProgress } from '../native/pixoryMediaModule';
 import {
   copyLocalFile,
@@ -35,6 +36,8 @@ import {
 import { verifyPersonalPassword } from './personalSystemService';
 import { assertPersonalTaskActive, type PersonalTaskToken } from './personalTaskToken';
 import { invalidateStorageUsageSnapshot } from './storageUsageSnapshotCache';
+import { invalidateVisualFeatureIndex } from './visualFeatureIndexService';
+import { emitTaxonomyChanged } from '../taxonomy';
 import {
   createManagedBackupManifestV2,
   mergeManagedDatabaseRecords,
@@ -116,6 +119,7 @@ type ExportData = {
   images: Array<Awaited<ReturnType<typeof imageRepository.findAll>>[number] & { groupIds: number[]; tagNames: string[] }>;
   importBatches: Awaited<ReturnType<typeof importBatchRepository.findByIpId>>;
   importBatchItemsByBatchId: Record<string, Awaited<ReturnType<typeof importBatchRepository.findItemsByBatchId>>>;
+  moodboardConfigs?: Awaited<ReturnType<typeof settingsRepository.listAllCollectionMoodboardConfigs>>;
 };
 
 function toBase64(bytes: Uint8Array): string {
@@ -258,8 +262,21 @@ async function buildExportData(db: SQLiteDatabase, ipId?: number): Promise<Expor
   const importBatchItemsByBatchId = Object.fromEntries(
     importBatches.map((batch) => [String(batch.id), batchItems.get(batch.id) ?? []])
   );
+  const filteredGroupIds = new Set(filteredGroups.map((group) => group.id));
+  const allMoodboards = await settingsRepository.listAllCollectionMoodboardConfigs(db);
+  const moodboardConfigs = allMoodboards.filter((entry) =>
+    entry.targetType === 'group' ? filteredGroupIds.has(entry.targetId) : ipId == null
+  );
 
-  return { ips: filteredIps, groups: filteredGroups, tags, images: imagesWithRelations, importBatches, importBatchItemsByBatchId };
+  return {
+    ips: filteredIps,
+    groups: filteredGroups,
+    tags,
+    images: imagesWithRelations,
+    importBatches,
+    importBatchItemsByBatchId,
+    moodboardConfigs,
+  };
 }
 
 async function calculateDirectorySize(directoryUri: string): Promise<number> {
@@ -876,6 +893,22 @@ export async function importPlainBackupPackage({
           previewStatus: image.previewStatus ?? 'ready',
           contentHash: image.contentHash,
           visualHash: image.visualHash,
+          dominantHex: image.dominantHex ?? null,
+          dominantHue: image.dominantHue ?? null,
+          dominantL: image.dominantL ?? null,
+          dominantS: image.dominantS ?? null,
+          dominantOkHue: image.dominantOkHue ?? null,
+          paletteVec: image.paletteVec ?? null,
+          paletteJson: image.paletteJson ?? null,
+          visualPHash: image.visualPHash ?? null,
+          visualPHashFlip: image.visualPHashFlip ?? null,
+          visualCldL: image.visualCldL ?? null,
+          visualCldAb: image.visualCldAb ?? null,
+          visualMiniEhd: image.visualMiniEhd ?? null,
+          visualFeaturesVersion: image.visualFeaturesVersion ?? null,
+          paletteSlots: image.paletteJson
+            ? buildPaletteSlots(parsePaletteJsonSwatches(image.paletteJson))
+            : undefined,
         });
         imageIdMap.set(image.id, createdImage.id);
         const tagIds = [];
@@ -906,6 +939,36 @@ export async function importPlainBackupPackage({
         await groupRepository.update(txn, nextGroupId, {
           coverImageAssetId: group.coverImageAssetId != null ? imageIdMap.get(group.coverImageAssetId) ?? null : null,
         });
+      }
+
+      if ((exportData?.moodboardConfigs?.length ?? 0) > 0) {
+        const tagNameBySourceId = new Map((exportData?.tags ?? []).map((tag) => [tag.id, tag.name]));
+        for (const entry of exportData?.moodboardConfigs ?? []) {
+          assertPersonalTaskActive(taskToken);
+          let nextTargetId: number | undefined;
+          if (entry.targetType === 'group') {
+            nextTargetId = groupIdMap.get(entry.targetId);
+          } else {
+            const tagName = tagNameBySourceId.get(entry.targetId);
+            if (tagName) {
+              const targetTag = await tagRepository.findByName(txn, tagName);
+              nextTargetId = targetTag?.id;
+            }
+          }
+          if (!nextTargetId) {
+            continue;
+          }
+          const existingConfig = await settingsRepository.getCollectionMoodboardConfig(txn, entry.targetType, nextTargetId);
+          if (existingConfig) {
+            continue;
+          }
+          await settingsRepository.setCollectionMoodboardConfig(txn, entry.targetType, nextTargetId, {
+            templateId: entry.config.templateId,
+            slotAssetIds: entry.config.slotAssetIds.map((assetId) =>
+              assetId != null ? (imageIdMap.get(assetId) ?? null) : null
+            ),
+          });
+        }
       }
 
       for (const batch of exportData?.importBatches ?? []) {
@@ -942,6 +1005,10 @@ export async function importPlainBackupPackage({
       }
     }));
 
+    if (importedIpCount > 0 || importedImageCount > 0) {
+      emitTaxonomyChanged(space, 'all');
+    }
+
     return {
       importedIpCount,
       importedImageCount,
@@ -952,6 +1019,7 @@ export async function importPlainBackupPackage({
       missingOptionalFileCount,
     };
   } catch (error) {
+    invalidateVisualFeatureIndex(space);
     await Promise.allSettled([...new Set(stagedDestinationUris)].map((uri) => deleteLocalFile(uri)));
     throw error;
   } finally {

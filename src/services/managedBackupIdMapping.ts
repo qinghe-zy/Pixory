@@ -29,6 +29,11 @@ const DECLARED_REFERENCE_TABLES: Record<string, string> = {
   'ai_continuity_import_sessions.preImportBranchRootMessageId': 'ai_messages',
   'ai_continuity_import_sessions.importedBranchRootMessageId': 'ai_messages',
   'ai_continuity_import_sessions.importAnchorMessageId': 'ai_messages',
+  'ai_agent_runs.messageId': 'ai_messages',
+  'ai_agent_runs.threadId': 'ai_threads',
+  'ai_agent_runs.generationId': 'ai_generation_ids',
+  'ai_agent_tool_intents.runId': 'ai_agent_runs',
+  'ai_thread_state_cards.threadId': 'ai_threads',
   'agent_step_checkpoints.runId': 'agent_runs',
 };
 const DECLARED_ARRAY_REFERENCE_TABLES: Record<string, string> = {

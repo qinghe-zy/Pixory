@@ -213,7 +213,7 @@ export function AiRoleCardDetailScreen({
         >
           <Ionicons
             color={aiLightColors.primaryActive}
-            name={promptDisplayMode === 'cleaned' ? 'sparkles-outline' : 'code-slash-outline'}
+            name={promptDisplayMode === 'cleaned' ? 'document-text-outline' : 'code-slash-outline'}
             size={13}
           />
           <Text style={styles.modeToggleText}>
@@ -300,7 +300,7 @@ export function AiRoleCardDetailScreen({
                     pressed && styles.pressed,
                   ]}
                 >
-                  <Ionicons color={aiLightColors.ink} name="sparkles-outline" size={15} />
+                  <Ionicons color={aiLightColors.ink} name="chatbubble-ellipses-outline" size={15} />
                   <Text style={styles.exportButtonText}>长文本剧情</Text>
                 </Pressable>
               )}

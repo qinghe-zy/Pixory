@@ -608,3 +608,26 @@ export function parseMemoryNoteTags(text: string): ParsedMemoryNoteTag[] {
   }
   return results;
 }
+
+const IMG_DESC_TAG_REGEX = /[[\[【]\s*IMG_DESC\s*[:：]\s*([^\]】\n]{1,340})\s*[\]】]/i;
+
+export interface ParsedImageDescTag {
+  desc: string;
+  rawTag: string;
+}
+
+/**
+ * 解析伴侣模型针对用户发送图片发回的语义化客观描述协议标签：[IMG_DESC: 描述]
+ */
+export function parseImageDescTag(text: string): ParsedImageDescTag | null {
+  if (!text || typeof text !== 'string') return null;
+  const bounded = text.slice(-4000);
+  const match = bounded.match(IMG_DESC_TAG_REGEX);
+  if (!match) return null;
+  const desc = (match[1] || '').trim().slice(0, 300);
+  if (!desc) return null;
+  return {
+    desc,
+    rawTag: match[0],
+  };
+}

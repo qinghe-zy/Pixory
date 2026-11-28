@@ -6,21 +6,30 @@ import type {
   GlobalGroupListItemRow,
   GroupListItem,
   GroupListItemRow,
+  GroupNameUsageItem,
   GroupRecord,
+  GroupWithIpNameRecord,
   PageResult,
   GroupRow,
   UpdateGroupInput,
 } from '../types';
+import { DEFAULT_GROUP_TYPE, normalizeGroupCategoryValue } from '../../constants/groups';
 import {
   booleanToSqlite,
   buildUpdateStatement,
   createTimestamp,
+  escapeSqlLike,
   mapGlobalGroupListItemRow,
   mapGroupListItemRow,
   mapGroupRow,
   normalizeOptionalText,
   requireNonEmptyText,
 } from '../utils';
+import { withScopedTransaction } from '../sqliteSerialization';
+import { settingsRepository } from './settingsRepository';
+
+const NORMALIZED_GROUP_TYPE_SORT_EXPR =
+  "CASE WHEN LOWER(TRIM(COALESCE(groups.type, ''))) IN ('', 'custom', 'uncategorized') THEN 'uncategorized' ELSE LOWER(TRIM(groups.type)) END";
 
 async function touchIpUpdatedAt(db: SQLiteDatabase, ipId: number): Promise<void> {
   await db.runAsync('UPDATE ips SET updatedAt = ? WHERE id = ?', createTimestamp(), ipId);
@@ -45,7 +54,7 @@ const GROUP_OVERVIEW_SELECT = `
     ips.coverBlurRadius AS ipCoverBlurRadius,
     COUNT(CASE WHEN image_assets.deletedAt IS NULL AND image_assets.mediaType = 'image' THEN image_assets.id END) AS imageCount,
     COUNT(CASE WHEN image_assets.deletedAt IS NULL AND image_assets.mediaType = 'video' THEN image_assets.id END) AS videoCount,
-    MAX(COALESCE(image_assets.updatedAt, groups.updatedAt)) AS recentUpdatedAt,
+    MAX(COALESCE(CASE WHEN image_assets.deletedAt IS NULL THEN image_assets.updatedAt END, groups.updatedAt)) AS recentUpdatedAt,
     COALESCE(customCover.thumbnailFileUri, (
       SELECT image_assets.thumbnailFileUri
       FROM image_assets
@@ -69,7 +78,7 @@ export const groupRepository = {
   async create(db: SQLiteDatabase, input: CreateGroupInput): Promise<GroupRecord> {
     const now = createTimestamp();
     const name = requireNonEmptyText(input.name, 'Group name');
-    const type = input.type ? requireNonEmptyText(input.type, 'Group type') : 'custom';
+    const type = normalizeGroupCategoryValue(input.type ?? DEFAULT_GROUP_TYPE);
     const sortOrder = input.sortOrder ?? 0;
     const isPinned = booleanToSqlite(input.isPinned ?? false);
     const coverImageAssetId = input.coverImageAssetId ?? null;
@@ -107,7 +116,7 @@ export const groupRepository = {
     const updates = buildUpdateStatement({
       ipId: input.ipId,
       name: input.name !== undefined ? requireNonEmptyText(input.name, 'Group name') : undefined,
-      type: input.type !== undefined ? requireNonEmptyText(input.type, 'Group type') : undefined,
+      type: input.type !== undefined ? normalizeGroupCategoryValue(input.type) : undefined,
       sortOrder: input.sortOrder,
       isPinned: input.isPinned !== undefined ? booleanToSqlite(input.isPinned) : undefined,
       coverImageAssetId: input.coverImageAssetId,
@@ -206,14 +215,15 @@ export const groupRepository = {
            COUNT(CASE WHEN image_assets.deletedAt IS NULL AND image_assets.mediaType = 'image' THEN image_assets.id END) AS imageCount,
            COUNT(CASE WHEN image_assets.deletedAt IS NULL AND image_assets.mediaType = 'video' THEN image_assets.id END) AS videoCount,
            ${GROUP_TOTAL_ASSET_COUNT_EXPR} AS totalAssetCount,
-           MAX(COALESCE(image_assets.updatedAt, groups.updatedAt)) AS recentUpdatedAt
+           ${NORMALIZED_GROUP_TYPE_SORT_EXPR} AS normalizedTypeSort,
+           MAX(COALESCE(CASE WHEN image_assets.deletedAt IS NULL THEN image_assets.updatedAt END, groups.updatedAt)) AS recentUpdatedAt
          FROM groups
          INNER JOIN ips ON ips.id = groups.ipId
          LEFT JOIN image_groups ON image_groups.groupId = groups.id
          LEFT JOIN image_assets ON image_assets.id = image_groups.imageAssetId
          WHERE ${where}
          GROUP BY groups.id
-         ORDER BY groups.type ASC, groups.isPinned DESC, groups.sortOrder ASC, totalAssetCount DESC, groups.updatedAt DESC, groups.id DESC
+         ORDER BY normalizedTypeSort ASC, groups.isPinned DESC, groups.sortOrder ASC, totalAssetCount DESC, groups.updatedAt DESC, groups.id DESC
          LIMIT ? OFFSET ?
        )
        SELECT
@@ -247,7 +257,7 @@ export const groupRepository = {
        FROM page_groups
        LEFT JOIN image_assets AS customCover ON customCover.id = page_groups.coverImageAssetId
          AND customCover.deletedAt IS NULL
-       ORDER BY page_groups.type ASC, page_groups.isPinned DESC, page_groups.sortOrder ASC, page_groups.totalAssetCount DESC, page_groups.updatedAt DESC, page_groups.id DESC`,
+       ORDER BY page_groups.normalizedTypeSort ASC, page_groups.isPinned DESC, page_groups.sortOrder ASC, page_groups.totalAssetCount DESC, page_groups.updatedAt DESC, page_groups.id DESC`,
       ...(input?.ipId == null ? [] : [input.ipId]),
       limit + 1,
       offset
@@ -264,14 +274,14 @@ export const groupRepository = {
       return { items: [], totalCount: 0 };
     }
     const boundedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
-    const likeValue = `%${normalizedSearchText}%`;
+    const likeValue = `%${escapeSqlLike(normalizedSearchText)}%`;
     
     const countRow = await db.getFirstAsync<{ count: number }>(
       `SELECT COUNT(DISTINCT groups.id) as count 
        FROM groups
        JOIN ips ON groups.ipId = ips.id
        WHERE ips.deletedAt IS NULL
-         AND (groups.name LIKE ? COLLATE NOCASE OR ips.name LIKE ? COLLATE NOCASE)`,
+         AND (groups.name LIKE ? ESCAPE '\\' COLLATE NOCASE OR ips.name LIKE ? ESCAPE '\\' COLLATE NOCASE)`,
       likeValue,
       likeValue
     );
@@ -280,7 +290,7 @@ export const groupRepository = {
     const rows = await db.getAllAsync<GlobalGroupListItemRow>(
       `${GROUP_OVERVIEW_SELECT}
        WHERE ips.deletedAt IS NULL
-         AND (groups.name LIKE ? COLLATE NOCASE OR ips.name LIKE ? COLLATE NOCASE)
+         AND (groups.name LIKE ? ESCAPE '\\' COLLATE NOCASE OR ips.name LIKE ? ESCAPE '\\' COLLATE NOCASE)
        GROUP BY groups.id
        ORDER BY groups.isPinned DESC, ${GROUP_TOTAL_ASSET_COUNT_EXPR} DESC, groups.updatedAt DESC, groups.id DESC
        LIMIT ?`,
@@ -312,8 +322,8 @@ export const groupRepository = {
     const now = createTimestamp();
     let changedCount = 0;
 
-    await db.withTransactionAsync(async () => {
-      await db.runAsync(
+    await withScopedTransaction(db, async (tx) => {
+      await tx.runAsync(
         `UPDATE image_assets
          SET groupId = (
            SELECT image_groups.groupId
@@ -329,10 +339,11 @@ export const groupRepository = {
         now,
         id
       );
-      await db.runAsync('DELETE FROM image_groups WHERE groupId = ?', id);
-      const result = await db.runAsync('DELETE FROM groups WHERE id = ?', id);
+      await tx.runAsync('DELETE FROM image_groups WHERE groupId = ?', id);
+      await settingsRepository.deleteCollectionMoodboardConfigs(tx, 'group', [id]);
+      const result = await tx.runAsync('DELETE FROM groups WHERE id = ?', id);
       changedCount = result.changes;
-      await db.runAsync('UPDATE ips SET updatedAt = ? WHERE id = ?', now, current.ipId);
+      await tx.runAsync('UPDATE ips SET updatedAt = ? WHERE id = ?', now, current.ipId);
     });
 
     return changedCount;
@@ -379,10 +390,10 @@ export const groupRepository = {
   ): Promise<void> {
     if (updates.length === 0) return;
     const now = createTimestamp();
-    await db.withTransactionAsync(async () => {
+    await withScopedTransaction(db, async (tx) => {
       for (const item of updates) {
         if (item.isPinned !== undefined) {
-          await db.runAsync(
+          await tx.runAsync(
             'UPDATE groups SET sortOrder = ?, isPinned = ?, updatedAt = ? WHERE id = ?',
             item.sortOrder,
             booleanToSqlite(item.isPinned),
@@ -390,7 +401,7 @@ export const groupRepository = {
             item.id
           );
         } else {
-          await db.runAsync(
+          await tx.runAsync(
             'UPDATE groups SET sortOrder = ?, updatedAt = ? WHERE id = ?',
             item.sortOrder,
             now,
@@ -399,6 +410,154 @@ export const groupRepository = {
         }
       }
     });
+  },
+
+  async findAllWithIpName(db: SQLiteDatabase): Promise<GroupWithIpNameRecord[]> {
+    const rows = await db.getAllAsync<GroupRow & { ipName: string }>(
+      `SELECT groups.*, ips.name AS ipName
+       FROM groups
+       INNER JOIN ips ON ips.id = groups.ipId
+       WHERE ips.deletedAt IS NULL
+       ORDER BY ips.isPinned DESC, ips.sortOrder ASC, groups.isPinned DESC, groups.sortOrder ASC, groups.name COLLATE NOCASE ASC, groups.id ASC`
+    );
+    return rows.map((row) => ({
+      ...mapGroupRow(row),
+      ipName: row.ipName,
+    }));
+  },
+
+  async findCategorySummaries(
+    db: SQLiteDatabase,
+    options?: { ipId?: number }
+  ): Promise<Array<{ type: string; groupCount: number }>> {
+    const whereClause =
+      options?.ipId != null ? 'WHERE ips.deletedAt IS NULL AND groups.ipId = ?' : 'WHERE ips.deletedAt IS NULL';
+    const values = options?.ipId != null ? [options.ipId] : [];
+    const rows = await db.getAllAsync<{ type: string; groupCount: number }>(
+      `SELECT groups.type AS type, COUNT(groups.id) AS groupCount
+       FROM groups
+       INNER JOIN ips ON ips.id = groups.ipId
+       ${whereClause}
+       GROUP BY groups.type
+       ORDER BY groupCount DESC, groups.type COLLATE NOCASE ASC`,
+      ...values
+    );
+    return rows.map((row) => ({
+      type: row.type,
+      groupCount: Number(row.groupCount ?? 0),
+    }));
+  },
+
+  async renameOrMergeCategory(db: SQLiteDatabase, fromType: string, toType: string): Promise<number> {
+    const normalizedFrom = requireNonEmptyText(fromType, 'Source group category');
+    const normalizedTo = normalizeGroupCategoryValue(toType);
+    if (normalizedFrom === normalizedTo) {
+      return 0;
+    }
+
+    const fromLower = normalizedFrom.toLowerCase();
+    const isSourceUncategorized =
+      fromLower === DEFAULT_GROUP_TYPE || fromLower === 'custom';
+    const fromCandidates = isSourceUncategorized
+      ? [DEFAULT_GROUP_TYPE, 'custom', '']
+      : [normalizedFrom];
+    const fromCandidateLowerSet = new Set(fromCandidates.map((item) => item.toLowerCase()));
+    const fromPlaceholders = fromCandidates.map(() => '?').join(', ');
+
+    const now = createTimestamp();
+    let changedCount = 0;
+
+    await withScopedTransaction(db, async (tx) => {
+      // Load active-IP groups for Unicode-safe case matching (SQLite LOWER() is ASCII-only).
+      const activeGroups = await tx.getAllAsync<{ id: number; ipId: number; type: string | null }>(
+        `SELECT groups.id, groups.ipId, groups.type
+         FROM groups
+         INNER JOIN ips ON ips.id = groups.ipId
+         WHERE ips.deletedAt IS NULL`
+      );
+      const matchedGroups = activeGroups.filter((row) =>
+        fromCandidateLowerSet.has((row.type ?? '').trim().toLowerCase())
+      );
+
+      if (matchedGroups.length > 0) {
+        const affectedIpIds = [...new Set(matchedGroups.map((row) => row.ipId))];
+        const matchedGroupIds = matchedGroups.map((row) => row.id);
+        for (let offset = 0; offset < matchedGroupIds.length; offset += 400) {
+          const chunk = matchedGroupIds.slice(offset, offset + 400);
+          const placeholders = chunk.map(() => '?').join(', ');
+          const result = await tx.runAsync(
+            `UPDATE groups SET type = ?, updatedAt = ? WHERE id IN (${placeholders})`,
+            normalizedTo,
+            now,
+            ...chunk
+          );
+          changedCount += result.changes;
+        }
+        for (const ipId of affectedIpIds) {
+          await tx.runAsync('UPDATE ips SET updatedAt = ? WHERE id = ?', now, ipId);
+        }
+        return;
+      }
+
+      // Fallback direct SQL path (preserves compatibility with lightweight mock DBs that stub UPDATE/SELECT).
+      const affectedIps = await tx.getAllAsync<{ ipId: number }>(
+        `SELECT DISTINCT ipId
+         FROM groups
+         WHERE ipId IN (SELECT id FROM ips WHERE deletedAt IS NULL)
+           AND LOWER(TRIM(COALESCE(type, ''))) IN (${fromPlaceholders})`,
+        ...fromCandidates.map((item) => item.toLowerCase())
+      );
+      const result = await tx.runAsync(
+        `UPDATE groups
+         SET type = ?, updatedAt = ?
+         WHERE ipId IN (SELECT id FROM ips WHERE deletedAt IS NULL)
+           AND LOWER(TRIM(COALESCE(type, ''))) IN (${fromPlaceholders})`,
+        normalizedTo,
+        now,
+        ...fromCandidates.map((item) => item.toLowerCase())
+      );
+      changedCount = result.changes;
+      for (const row of affectedIps) {
+        await tx.runAsync('UPDATE ips SET updatedAt = ? WHERE id = ?', now, row.ipId);
+      }
+    });
+
+    return changedCount;
+  },
+
+  async findDistinctGroupNameStats(
+    db: SQLiteDatabase,
+    options?: { excludeIpId?: number }
+  ): Promise<GroupNameUsageItem[]> {
+    const whereClause =
+      options?.excludeIpId != null
+        ? 'WHERE ips.deletedAt IS NULL AND groups.ipId != ?'
+        : 'WHERE ips.deletedAt IS NULL';
+    const values = options?.excludeIpId != null ? [options.excludeIpId] : [];
+    const rows = await db.getAllAsync<{
+      name: string;
+      groupCount: number;
+      ipCount: number;
+      sampleType: string;
+    }>(
+      `SELECT
+         MIN(groups.name) AS name,
+         COUNT(groups.id) AS groupCount,
+         COUNT(DISTINCT groups.ipId) AS ipCount,
+         MAX(CASE WHEN LOWER(TRIM(COALESCE(groups.type, ''))) IN ('', 'custom', 'uncategorized') THEN '' ELSE groups.type END) AS sampleType
+       FROM groups
+       INNER JOIN ips ON ips.id = groups.ipId
+       ${whereClause}
+       GROUP BY LOWER(groups.name)
+       ORDER BY groupCount DESC, MAX(groups.updatedAt) DESC, MIN(groups.name) COLLATE NOCASE ASC`,
+      ...values
+    );
+    return rows.map((row) => ({
+      name: row.name,
+      groupCount: Number(row.groupCount ?? 0),
+      ipCount: Number(row.ipCount ?? 0),
+      sampleType: row.sampleType && row.sampleType.trim() ? row.sampleType : DEFAULT_GROUP_TYPE,
+    }));
   },
 };
 

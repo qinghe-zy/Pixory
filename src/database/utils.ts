@@ -51,6 +51,10 @@ export function requireNonEmptyText(value: string, fieldName: string): string {
   return trimmed;
 }
 
+export function escapeSqlLike(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
 export function booleanToSqlite(value: boolean): number {
   return value ? 1 : 0;
 }
@@ -79,6 +83,19 @@ export function mapImageAssetRow(row: ImageAssetRow): ImageAssetRecord {
     previewStatus: normalizePreviewStatus(row.previewStatus),
     contentHash: row.contentHash ?? null,
     visualHash: row.visualHash ?? null,
+    dominantHex: row.dominantHex ?? null,
+    dominantHue: row.dominantHue ?? null,
+    dominantL: row.dominantL ?? null,
+    dominantS: row.dominantS ?? null,
+    dominantOkHue: row.dominantOkHue ?? null,
+    paletteVec: row.paletteVec ?? null,
+    paletteJson: row.paletteJson ?? null,
+    visualPHash: row.visualPHash ?? null,
+    visualPHashFlip: row.visualPHashFlip ?? null,
+    visualCldL: row.visualCldL ?? null,
+    visualCldAb: row.visualCldAb ?? null,
+    visualMiniEhd: row.visualMiniEhd ?? null,
+    visualFeaturesVersion: row.visualFeaturesVersion ?? null,
   };
 }
 

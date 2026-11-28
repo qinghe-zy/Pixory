@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import {
   FlatList,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -9,6 +8,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { InWindowModal as Modal } from '../../../components/InWindowModal';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { PixorySpace } from '../../../database';
 import { SecureImage } from '../../../components/SecureImage';

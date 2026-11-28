@@ -1,6 +1,6 @@
-import { type ComponentProps, type ReactNode, useEffect, useMemo, useState } from 'react';
+import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Modal,
+  BackHandler,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,7 +11,11 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import type { PixorySpace } from '../database';
 import { colors, metrics, radius, shadows, spacing, typography } from '../design/tokens';
+import { InWindowModal } from './InWindowModal';
+import { PersonalStealthCurtain } from './PersonalStealthCurtain';
+import { RootOverlayPortal } from './RootOverlayPortal';
 import { resolveContextMenuPosition } from './contextMenuPosition';
 
 export type AnchoredContextMenuAction = {
@@ -30,7 +34,10 @@ export type AnchoredContextMenuProps = {
   anchorX: number;
   anchorY: number;
   dismissAccessibilityLabel: string;
+  layout?: 'list' | 'grid';
   onClose: () => void;
+  presentation?: 'modal' | 'portal';
+  space?: PixorySpace;
   timeLabel?: string;
   visible: boolean;
 };
@@ -40,24 +47,64 @@ type MenuSize = {
   width: number;
 };
 
+const GRID_COLUMNS = 4;
+
+function chunkGridActions(
+  actions: AnchoredContextMenuAction[],
+  columns: number,
+): AnchoredContextMenuAction[][] {
+  const rows: AnchoredContextMenuAction[][] = [];
+  for (let index = 0; index < actions.length; index += columns) {
+    rows.push(actions.slice(index, index + columns));
+  }
+  return rows;
+}
+
 export function AnchoredContextMenu({
   actions,
   anchorX,
   anchorY,
   dismissAccessibilityLabel,
+  layout = 'list',
   onClose,
+  presentation = 'modal',
+  space = 'normal',
   timeLabel,
   visible,
 }: AnchoredContextMenuProps) {
   const insets = useSafeAreaInsets();
   const viewport = useWindowDimensions();
   const [menuSize, setMenuSize] = useState<MenuSize>({ height: 0, width: 0 });
+  const deferredActionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isGrid = layout === 'grid';
+  const isPortal = presentation === 'portal';
+  const gridMenuWidth = Math.min(256, Math.max(224, viewport.width - spacing[4] * 2));
 
   useEffect(() => {
     if (visible) {
       setMenuSize({ height: 0, width: 0 });
     }
-  }, [anchorX, anchorY, visible]);
+  }, [anchorX, anchorY, layout, visible]);
+
+  useEffect(() => {
+    return () => {
+      if (deferredActionTimerRef.current !== null) {
+        clearTimeout(deferredActionTimerRef.current);
+        deferredActionTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isPortal || !visible) {
+      return;
+    }
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      onClose();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [isPortal, onClose, visible]);
 
   const position = useMemo(
     () =>
@@ -65,9 +112,10 @@ export function AnchoredContextMenu({
         anchorX,
         anchorY,
         bottomInset: insets.bottom,
-        horizontalMargin: spacing[2],
+        gap: isGrid ? spacing[1.5] : undefined,
+        horizontalMargin: isGrid ? spacing[3] : spacing[2],
         menuHeight: menuSize.height,
-        menuWidth: menuSize.width,
+        menuWidth: isGrid ? gridMenuWidth : menuSize.width,
         topInset: insets.top,
         viewportHeight: viewport.height,
         viewportWidth: viewport.width,
@@ -75,113 +123,209 @@ export function AnchoredContextMenu({
     [
       anchorX,
       anchorY,
+      gridMenuWidth,
       insets.bottom,
       insets.top,
+      isGrid,
       menuSize.height,
       menuSize.width,
       viewport.height,
       viewport.width,
     ],
   );
-  const actionListMaxHeight = Math.max(0, position.maxHeight - spacing[8]);
+  const actionListMaxHeight = Math.max(0, position.maxHeight - (timeLabel ? spacing[8] : 0));
+  const gridRows = useMemo(
+    () => (isGrid ? chunkGridActions(actions, GRID_COLUMNS) : []),
+    [actions, isGrid],
+  );
+
+  const handleActionPress = (action: AnchoredContextMenuAction) => {
+    onClose();
+    if (deferredActionTimerRef.current !== null) {
+      clearTimeout(deferredActionTimerRef.current);
+    }
+    // Defer navigation slightly: Modal needs fade-out completion; portal closes in-window.
+    const delayMs = isPortal ? 60 : 250;
+    deferredActionTimerRef.current = setTimeout(() => {
+      deferredActionTimerRef.current = null;
+      action.onPress();
+    }, delayMs);
+  };
+
+  const renderMenuBody = () => {
+    if (isGrid) {
+      return (
+        <ScrollView
+          bounces={false}
+          showsVerticalScrollIndicator={false}
+          style={[styles.actionList, { maxHeight: actionListMaxHeight }]}
+        >
+          {gridRows.map((row, rowIndex) => (
+            <View key={`row-${rowIndex}`}>
+              {rowIndex > 0 ? <View style={styles.gridRowDivider} /> : null}
+              <View style={styles.gridRow}>
+                {row.map((action) => {
+                  const iconColor = action.danger
+                    ? colors.semantic.danger
+                    : action.selected
+                      ? colors.text.gold
+                      : colors.text.primary;
+                  return (
+                    <Pressable
+                      accessibilityLabel={action.label}
+                      accessibilityRole="menuitem"
+                      accessibilityState={{
+                        disabled: Boolean(action.disabled),
+                        selected: Boolean(action.selected),
+                      }}
+                      disabled={action.disabled}
+                      key={action.key}
+                      onPress={() => handleActionPress(action)}
+                      style={({ pressed }) => [
+                        styles.gridItem,
+                        action.disabled && styles.disabled,
+                        pressed && !action.disabled && styles.gridItemPressed,
+                      ]}
+                    >
+                      <View style={styles.gridIconSlot}>
+                        {action.renderIcon ? (
+                          action.renderIcon({ color: iconColor, size: metrics.iconSizeSm })
+                        ) : action.icon ? (
+                          <Ionicons color={iconColor} name={action.icon} size={metrics.iconSizeSm} />
+                        ) : null}
+                      </View>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.gridLabel,
+                          action.selected && styles.gridLabelSelected,
+                          action.danger && { color: colors.semantic.danger },
+                        ]}
+                      >
+                        {action.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          ))}
+        </ScrollView>
+      );
+    }
+
+    return (
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        style={[styles.actionList, { maxHeight: Math.max(0, position.maxHeight - spacing[8]) }]}
+      >
+        {actions.map((action, index) => (
+          <Pressable
+            accessibilityLabel={action.label}
+            accessibilityRole="menuitem"
+            accessibilityState={{
+              disabled: Boolean(action.disabled),
+              selected: Boolean(action.selected),
+            }}
+            disabled={action.disabled}
+            key={action.key}
+            onPress={() => handleActionPress(action)}
+            style={({ pressed }) => [
+              styles.actionRow,
+              index > 0 && styles.divider,
+              action.disabled && styles.disabled,
+              pressed && !action.disabled && styles.pressed,
+            ]}
+          >
+            {action.renderIcon ? (
+              action.renderIcon({
+                color: action.danger
+                  ? colors.semantic.danger
+                  : (action.selected
+                    ? (action.key === 'favorite' ? '#F59E0B' : colors.primary.active)
+                    : colors.text.secondary),
+                size: metrics.iconSizeMd,
+              })
+            ) : action.icon ? (
+              <Ionicons
+                color={action.danger ? colors.semantic.danger : (action.selected ? colors.primary.active : colors.text.primary)}
+                name={action.icon}
+                size={metrics.iconSizeMd}
+              />
+            ) : null}
+            <Text
+              style={[
+                styles.actionLabel,
+                action.selected && styles.selectedActionLabel,
+                action.danger && { color: colors.semantic.danger },
+              ]}
+            >
+              {action.label}
+            </Text>
+          </Pressable>
+        ))}
+      </ScrollView>
+    );
+  };
+
+  const overlayContent = (
+    <View style={[styles.overlay, isGrid && styles.gridOverlayScrim]}>
+      <Pressable
+        accessibilityLabel={dismissAccessibilityLabel}
+        accessibilityRole="button"
+        onPress={onClose}
+        style={StyleSheet.absoluteFill}
+      />
+      <View
+        accessibilityRole="menu"
+        onLayout={(event) => {
+          const { height, width } = event.nativeEvent.layout;
+          if (height !== menuSize.height || width !== menuSize.width) {
+            setMenuSize({ height, width });
+          }
+        }}
+        style={[
+          styles.menu,
+          isGrid && [styles.gridMenu, { width: gridMenuWidth }],
+          {
+            left: position.left,
+            maxHeight: position.maxHeight,
+            opacity: menuSize.height > 0 ? 1 : 0,
+            top: position.top,
+          },
+        ]}
+      >
+        {renderMenuBody()}
+        {timeLabel ? (
+          <View accessibilityRole="text" style={[styles.timeRow, styles.divider]}>
+            <Text style={styles.timeText}>{timeLabel}</Text>
+          </View>
+        ) : null}
+      </View>
+      {!isPortal ? <PersonalStealthCurtain space={space} /> : null}
+    </View>
+  );
+
+  if (isPortal) {
+    return (
+      <RootOverlayPortal order={50} visible={visible}>
+        {overlayContent}
+      </RootOverlayPortal>
+    );
+  }
 
   return (
-    <Modal
+    <InWindowModal
       animationType="fade"
       navigationBarTranslucent
       onRequestClose={onClose}
+      overlayOrder={50}
       statusBarTranslucent
       transparent
       visible={visible}
     >
-      <View style={styles.overlay}>
-        <Pressable
-          accessibilityLabel={dismissAccessibilityLabel}
-          accessibilityRole="button"
-          onPress={onClose}
-          style={StyleSheet.absoluteFill}
-        />
-        <View
-          accessibilityRole="menu"
-          onLayout={(event) => {
-            const { height, width } = event.nativeEvent.layout;
-            if (height !== menuSize.height || width !== menuSize.width) {
-              setMenuSize({ height, width });
-            }
-          }}
-          style={[
-            styles.menu,
-            {
-              left: position.left,
-              maxHeight: position.maxHeight,
-              opacity: menuSize.height > 0 ? 1 : 0,
-              top: position.top,
-            },
-          ]}
-        >
-          <ScrollView
-            showsVerticalScrollIndicator={false}
-            style={[styles.actionList, { maxHeight: actionListMaxHeight }]}
-          >
-            {actions.map((action, index) => (
-              <Pressable
-                accessibilityLabel={action.label}
-                accessibilityRole="menuitem"
-                accessibilityState={{
-                  disabled: Boolean(action.disabled),
-                  selected: Boolean(action.selected),
-                }}
-                disabled={action.disabled}
-                key={action.key}
-                onPress={() => {
-                  onClose();
-                  // Defer navigation so the Modal fade-out animation completes
-                  // before a route change can unmount this component tree.
-                  setTimeout(() => action.onPress(), 250);
-                }}
-                style={({ pressed }) => [
-                  styles.actionRow,
-                  index > 0 && styles.divider,
-                  action.disabled && styles.disabled,
-                  pressed && !action.disabled && styles.pressed,
-                ]}
-              >
-                {action.renderIcon ? (
-                  action.renderIcon({
-                    color: action.danger
-                      ? colors.semantic.danger
-                      : (action.selected
-                        ? (action.key === 'favorite' ? '#F59E0B' : colors.primary.active)
-                        : colors.text.secondary),
-                    size: metrics.iconSizeMd,
-                  })
-                ) : action.icon ? (
-                  <Ionicons
-                    color={action.danger ? colors.semantic.danger : (action.selected ? colors.primary.active : colors.text.primary)}
-                    name={action.icon}
-                    size={metrics.iconSizeMd}
-                  />
-                ) : null}
-                <Text
-                  style={[
-                    styles.actionLabel,
-                    action.selected && styles.selectedActionLabel,
-                    action.danger && { color: colors.semantic.danger },
-                  ]}
-                >
-                  {action.label}
-                </Text>
-              </Pressable>
-            ))}
-          </ScrollView>
-          {timeLabel ? (
-            <View accessibilityRole="text" style={[styles.timeRow, styles.divider]}>
-              <Text style={styles.timeText}>{timeLabel}</Text>
-            </View>
-          ) : null}
-        </View>
-      </View>
-    </Modal>
+      {overlayContent}
+    </InWindowModal>
   );
 }
 
@@ -189,8 +333,12 @@ const styles = StyleSheet.create({
   overlay: {
     ...StyleSheet.absoluteFillObject,
   },
+  gridOverlayScrim: {
+    // Softer than colors.overlay.scrim so underlying IP cards stay clear while elevating the menu.
+    backgroundColor: 'rgba(26, 28, 28, 0.10)',
+  },
   menu: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: colors.background.surface,
     borderColor: colors.border.subtle,
     borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
@@ -199,6 +347,51 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     position: 'absolute',
     ...shadows.floating,
+  },
+  gridMenu: {
+    ...shadows.sm,
+    borderColor: colors.border.default,
+    minWidth: 0,
+    paddingHorizontal: spacing[2],
+    paddingVertical: spacing[1],
+  },
+  gridRow: {
+    flexDirection: 'row',
+  },
+  gridRowDivider: {
+    backgroundColor: colors.border.subtle,
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: spacing[2],
+  },
+  gridItem: {
+    alignItems: 'center',
+    borderRadius: radius.sm,
+    gap: spacing[1],
+    justifyContent: 'center',
+    minHeight: metrics.minTouchSize,
+    paddingHorizontal: spacing[1],
+    paddingVertical: spacing[1.5],
+    width: '25%',
+  },
+  gridItemPressed: {
+    backgroundColor: colors.background.soft,
+  },
+  gridIconSlot: {
+    alignItems: 'center',
+    height: 20,
+    justifyContent: 'center',
+    width: 20,
+  },
+  gridLabel: {
+    ...typography.textStyles.micro,
+    color: colors.text.primary,
+    fontWeight: '500',
+    lineHeight: 14,
+    textAlign: 'center',
+  },
+  gridLabelSelected: {
+    color: colors.text.gold,
+    fontWeight: '600',
   },
   actionRow: {
     alignItems: 'center',
@@ -233,7 +426,7 @@ const styles = StyleSheet.create({
     color: colors.text.secondary,
   },
   disabled: {
-    opacity: 0.36,
+    opacity: 0.34,
   },
   pressed: {
     backgroundColor: colors.background.soft,

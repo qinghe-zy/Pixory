@@ -73,6 +73,8 @@ export interface RetrieveRelevantMemoriesOptions {
   skipFtsQuery?: boolean;
   /** 仅用于前瞻注入预检索：禁止在模型实际回复/回显前提前递增 hit_count，避免与 verifyAndRecordEchoHits 重复累加 */
   skipHitRecording?: boolean;
+  currentThreadId?: string;
+  currentEpochVersion?: number;
 }
 
 export async function retrieveRelevantMemories(
@@ -146,6 +148,20 @@ export async function retrieveRelevantMemories(
   const candidates: MemoryRecallCandidate[] = [];
   const now = Date.now();
   for (const mem of memories) {
+    // 跨会话隔离与世代门禁：
+    // 只有属于当前会话由它自己提炼出的记忆，才受 currentEpochVersion 约束；
+    // 老数据 (sourceThreadId 为空/NULL) 或跨会话记忆，其产生来源必然不在当前会话 Layer 3 活跃视窗内，直接放行
+    const isBlockedByCurrentEpoch =
+      mem.sourceThreadId != null &&
+      options?.currentThreadId &&
+      mem.sourceThreadId === options.currentThreadId &&
+      options?.currentEpochVersion !== undefined &&
+      (mem.availableFromEpoch ?? 0) > options.currentEpochVersion;
+
+    if (isBlockedByCurrentEpoch) {
+      continue;
+    }
+
     const scored = scoreCompanionMemory(mem, userInput, now, ftsIds, terms, pprEntityScores);
     if (!scored) continue;
 

@@ -485,3 +485,180 @@ test('role creation policy recognizes 直接生成这张卡, 确认, and authori
   });
   assert.equal(next2?.authorizedMessageId, 'msg_2');
 });
+
+test('runtime isolates task locks per message, reports blocked continuation errors, retries select_ip/batch-manage-images, and enforces navigation preconditions', async () => {
+  const { navigateSystemAssistant, canExecuteSystemNavigation } = load(`${base}systemAssistantNavigation.ts`);
+  const { isIpRequiredSystemRoute } = load(`${base}systemAssistantRegistry.ts`);
+
+  assert.equal(isIpRequiredSystemRoute('all-images'), true);
+  assert.equal(isIpRequiredSystemRoute('batch-manage-images'), true);
+
+  let finishContinue;
+  let continueStarted;
+  const continueReady = new Promise(resolve => { continueStarted = resolve; });
+  const errors = [];
+  const tasks = new Map([
+    ['msg-a', { version: 1, taskId: 'system-task:msg-a', assistantMessageId: 'msg-a', originMessageId: 'u1',
+      requestText: '打开素材', space: 'normal', status: 'waiting_for_ip', action: { type: 'select_ip' },
+      selectedIp: null, steps: [], error: null, undo: null, updatedAt: new Date().toISOString() }],
+    ['msg-b', { version: 1, taskId: 'system-task:msg-b', assistantMessageId: 'msg-b', originMessageId: 'u2',
+      requestText: '打开设置', space: 'normal', status: 'completed', action: { type: 'navigate', route: 'settings' },
+      selectedIp: null, steps: [], error: null, undo: null, updatedAt: new Date().toISOString() }],
+  ]);
+  const navigated = [];
+  const runtime = createSystemAssistantRuntime({
+    space: 'normal',
+    load: async id => structuredClone(tasks.get(id) ?? null),
+    save: async next => { tasks.set(next.assistantMessageId, next); },
+    validateIp: async ipId => ({ space: 'normal', ipId, ipNameSnapshot: '夏日', expiresAt: new Date(Date.now() + 60000).toISOString() }),
+    continueTask: () => { continueStarted(); return new Promise(resolve => { finishContinue = resolve; }); },
+    stopTask: async () => {},
+    navigate: cmd => navigated.push(cmd),
+    rename: async () => null,
+    undoRename: async () => {},
+    isActive: () => true,
+    canContinue: () => true,
+    changed: () => {},
+    reportError: msg => errors.push(msg),
+  });
+
+  const pendingA = runtime.resolveInput('msg-a', 7);
+  await continueReady;
+  // Different completed navigation task in same space can still respond while msg-a awaits continuation.
+  await runtime.approve('msg-b');
+  assert.equal(navigated.length, 1);
+  assert.equal(navigated[0].route, 'settings');
+  assert.equal(navigated[0].ipId, undefined);
+  // Repeated tap on the same busy task provides user feedback.
+  await runtime.resolveInput('msg-a', 7);
+  assert.equal(errors.at(-1), '该任务正在处理中，请稍候。');
+  finishContinue();
+  await pendingA;
+
+  // Retry resets failed/expired select_ip and all-images/batch-manage-images back to waiting_for_ip.
+  tasks.set('msg-select-failed', {
+    version: 1, taskId: 'system-task:msg-select-failed', assistantMessageId: 'msg-select-failed', originMessageId: 'u3',
+    requestText: '选卡', space: 'normal', status: 'expired', action: { type: 'select_ip' },
+    selectedIp: null, steps: [], error: null, undo: null, updatedAt: new Date().toISOString(),
+  });
+  await runtime.retry('msg-select-failed');
+  assert.equal(tasks.get('msg-select-failed').status, 'waiting_for_ip');
+
+  tasks.set('msg-batch', {
+    version: 1, taskId: 'system-task:msg-batch', assistantMessageId: 'msg-batch', originMessageId: 'u4',
+    requestText: '批量管理', space: 'normal', status: 'failed', requiresIp: false,
+    action: { type: 'navigate', route: 'batch-manage-images' },
+    selectedIp: null, steps: [], error: null, undo: null, updatedAt: new Date().toISOString(),
+  });
+  await runtime.retry('msg-batch');
+  assert.equal(tasks.get('msg-batch').status, 'waiting_for_ip');
+
+  // Blocked continuation reports an actionable message instead of silent no-op.
+  const blockedErrors = [];
+  const blockedRuntime = createSystemAssistantRuntime({
+    space: 'normal',
+    load: async () => ({ version: 1, taskId: 't', assistantMessageId: 'a', originMessageId: 'u', requestText: 'r',
+      space: 'normal', status: 'waiting_for_ip', action: { type: 'select_ip' }, selectedIp: null, steps: [], error: null, undo: null, updatedAt: new Date().toISOString() }),
+    save: async () => {}, validateIp: async () => ({}), continueTask: async () => {}, stopTask: async () => {},
+    navigate: () => {}, rename: async () => null, undoRename: async () => {},
+    isActive: () => true, canContinue: () => false, changed: () => {},
+    reportError: msg => blockedErrors.push(msg),
+  });
+  await blockedRuntime.resolveInput('a', 1);
+  assert.equal(blockedErrors.length, 1);
+
+  // Navigation preconditions: batch-manage-images gets default source, and lock-personal-space when locked cancels cleanly with feedback.
+  const globalRoutes = [];
+  const navAdapter = {
+    lockPersonal: () => false,
+    canLockPersonal: () => false,
+    global: (route, params) => globalRoutes.push([route, params]),
+  };
+  navigateSystemAssistant(navAdapter, { route: 'batch-manage-images', ipId: 9 });
+  assert.equal(globalRoutes.length, 1);
+  assert.equal(globalRoutes[0][0], 'batch-manage-images');
+  assert.equal(globalRoutes[0][1].ipId, 9);
+  assert.equal(globalRoutes[0][1].source, 'all-images');
+  assert.throws(() => navigateSystemAssistant(navAdapter, { route: 'batch-manage-images' }), /目标 IP/);
+  assert.equal(canExecuteSystemNavigation(navAdapter, { route: 'lock-personal-space' }).cancelled, true);
+
+  const lockErrors = [];
+  tasks.set('msg-lock', {
+    version: 1, taskId: 'system-task:msg-lock', assistantMessageId: 'msg-lock', originMessageId: 'u5',
+    requestText: '锁定隐私空间', space: 'normal', status: 'waiting_for_approval',
+    action: { type: 'navigate', route: 'lock-personal-space' },
+    selectedIp: null, steps: [], error: null, undo: null, updatedAt: new Date().toISOString(),
+  });
+  const lockRuntime = createSystemAssistantRuntime({
+    space: 'normal',
+    load: async id => structuredClone(tasks.get(id) ?? null),
+    save: async next => { tasks.set(next.assistantMessageId, next); },
+    validateIp: async () => ({}), continueTask: async () => {}, stopTask: async () => {},
+    navigate: cmd => navigateSystemAssistant(navAdapter, cmd),
+    canNavigate: cmd => canExecuteSystemNavigation(navAdapter, cmd),
+    rename: async () => null, undoRename: async () => {},
+    isActive: () => true, canContinue: () => true, changed: () => {},
+    reportError: msg => lockErrors.push(msg),
+  });
+  await lockRuntime.approve('msg-lock');
+  assert.equal(tasks.get('msg-lock').status, 'cancelled');
+  assert.equal(lockErrors[0], '当前未解锁隐私空间，无需锁定。');
+});
+
+test('adapter refreshTasks syncs multiple assistant messages without overwriting newer snapshots and triggers IP reload', async () => {
+  const states = [];
+  const ipLoads = [];
+  const effects = [];
+  let loadedFromDb = [];
+  const react = {
+    useRef: value => ({ current: value }),
+    useMemo: factory => factory(),
+    useEffect: callback => effects.push(callback),
+    useState: initial => {
+      const slot = states.length;
+      const val = typeof initial === 'function' ? initial() : initial;
+      states.push(val);
+      return [val, next => { states[slot] = typeof next === 'function' ? next(states[slot]) : next; }];
+    },
+  };
+  const { useSystemAssistantAdapter } = load('src/screens/useSystemAssistantAdapter.ts', {
+    react,
+    'react-native': { AppState: { addEventListener: () => ({ remove: () => {} }) } },
+    '../ai/systemAssistant/systemAssistantExecutor': { listSystemAssistantIps: () => new Promise(resolve => ipLoads.push(resolve)) },
+    '../ai/systemAssistant/systemAssistantPersistence': {
+      loadSystemTask: async () => null,
+      loadSystemTasks: async () => loadedFromDb,
+      saveSystemTask: async () => {},
+    },
+    '../ai/systemAssistant/systemAssistantEvents': { subscribeSystemTasks: () => () => {} },
+    '../ai/systemAssistant/systemAssistantNavigation': {
+      navigateSystemAssistant: () => {},
+      canExecuteSystemNavigation: () => ({ ok: true }),
+    },
+    '../ai/systemAssistant/systemAssistantRuntime': { createSystemAssistantRuntime: () => ({ recover: async () => {} }) },
+    '../ai/aiGenerationManager': { aiGenerationManager: {} },
+  });
+
+  const adapter = useSystemAssistantAdapter({
+    threadId: 'pixory-system-assistant',
+    isFocused: true,
+    space: 'normal',
+    messageIds: ['a1', 'a2'],
+    navigation: {},
+    continueTask: async () => {},
+    stopTask: async () => {},
+    canContinue: () => true,
+    changed: () => {},
+    reportError: () => {},
+  });
+  effects.forEach(effect => effect());
+  loadedFromDb = [
+    { version: 1, taskId: 't1', assistantMessageId: 'a1', space: 'normal', status: 'waiting_for_ip', action: { type: 'select_ip' }, steps: [], updatedAt: '2026-11-25T10:00:00.000Z' },
+    { version: 1, taskId: 't2', assistantMessageId: 'a2', space: 'normal', status: 'completed', action: { type: 'navigate', route: 'settings' }, steps: [], updatedAt: '2026-11-25T10:01:00.000Z' },
+  ];
+  const initialIpLoadCount = ipLoads.length;
+  await adapter.refreshTasks();
+  assert.equal(states[0].a1.status, 'waiting_for_ip');
+  assert.equal(states[0].a2.status, 'completed');
+  assert.equal(ipLoads.length, initialIpLoadCount + 1);
+});

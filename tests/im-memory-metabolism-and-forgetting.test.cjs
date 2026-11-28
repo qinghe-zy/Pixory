@@ -126,7 +126,9 @@ test('AC-2: State Evolution Supersede & FTS Sync', async () => {
       expires_at INTEGER DEFAULT NULL,
       superseded_by TEXT DEFAULT NULL,
       deleted_at INTEGER DEFAULT NULL,
-      confidence REAL NOT NULL DEFAULT 0.85
+      confidence REAL NOT NULL DEFAULT 0.85,
+      available_from_epoch INTEGER DEFAULT 0,
+      source_thread_id TEXT DEFAULT NULL
     );
     CREATE VIRTUAL TABLE ai_companion_memories_fts USING fts5(
       memory_id UNINDEXED,
@@ -326,7 +328,9 @@ test('AC-5: In-Memory Inverted Index Episode Folding', async () => {
       expires_at INTEGER DEFAULT NULL,
       superseded_by TEXT DEFAULT NULL,
       deleted_at INTEGER DEFAULT NULL,
-      confidence REAL NOT NULL DEFAULT 0.85
+      confidence REAL NOT NULL DEFAULT 0.85,
+      available_from_epoch INTEGER DEFAULT 0,
+      source_thread_id TEXT DEFAULT NULL
     );
     CREATE VIRTUAL TABLE ai_companion_memories_fts USING fts5(
       memory_id UNINDEXED,

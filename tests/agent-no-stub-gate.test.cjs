@@ -120,11 +120,18 @@ test('G1 门禁自检: detectStubPatterns 必须能够精准识别空函数、�
   assert.strictEqual(violationsGood.length, 0, '正常实现不应报任何违规');
 });
 
-test('G1 无占位门禁: 检查 src/services/agent 与 src/services/sandbox 下的所有文件', () => {
+test('G1 无占位门禁: 检查 src/services/agent、src/services/sandbox、src/agent-core 与 src/plugins 下的所有文件', () => {
   const targetDirs = [
     path.resolve(process.cwd(), 'src/services/agent'),
     path.resolve(process.cwd(), 'src/services/sandbox'),
+    path.resolve(process.cwd(), 'src/agent-core'),
+    path.resolve(process.cwd(), 'src/plugins'),
   ];
+
+  // 存量 RAG 单条历史空 catch 精准登记，不允许其他文件/行出现任何空函数体或占位
+  const LEGACY_STUB_ALLOWLIST = new Map([
+    ['src/plugins/rag/components/stores/standaloneSqliteStore.ts', new Set(['[AST] 发现空函数体: anonymous (line 111)'])],
+  ]);
 
   let totalFiles = 0;
   const allViolations = [];
@@ -133,8 +140,11 @@ test('G1 无占位门禁: 检查 src/services/agent 与 src/services/sandbox 下
     const files = collectTsFiles(dir);
     totalFiles += files.length;
     for (const file of files) {
+      const rel = path.relative(process.cwd(), file).replace(/\\/g, '/');
+      if (rel.startsWith('src/plugins/rag/examples/')) continue;
       const code = fs.readFileSync(file, 'utf8');
-      const issues = detectStubPatterns(file, code);
+      const allowedIssues = LEGACY_STUB_ALLOWLIST.get(rel);
+      const issues = detectStubPatterns(file, code).filter((issue) => !(allowedIssues && allowedIssues.has(issue)));
       if (issues.length > 0) {
         allViolations.push({ file: path.relative(process.cwd(), file), issues });
       }

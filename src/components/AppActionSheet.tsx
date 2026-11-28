@@ -1,8 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
-import { Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useRef } from 'react';
+import { Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { colors, layout, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
+import type { PixorySpace } from '../database';
+import { colors, layout, metrics, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
+import { InWindowModal as Modal } from './InWindowModal';
+import { PersonalStealthCurtain } from './PersonalStealthCurtain';
 
 const actionSheetPatternImage = require('../../assets/black.png');
 
@@ -25,23 +29,55 @@ interface AppActionSheetProps {
   onClose: () => void;
   closeOnSelect?: boolean;
   cancelLabel?: string;
+  space?: PixorySpace;
 }
 
-export function AppActionSheet({ visible, title, message, items, onClose, closeOnSelect = true, cancelLabel = '取消' }: AppActionSheetProps) {
+export function AppActionSheet({ visible, title, message, items, onClose, closeOnSelect = true, cancelLabel = '取消', space = 'normal' }: AppActionSheetProps) {
   const insets = useSafeAreaInsets();
+  const selectedLockRef = useRef(false);
+  const deferredTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (visible) {
+      selectedLockRef.current = false;
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    return () => {
+      if (deferredTimerRef.current) {
+        clearTimeout(deferredTimerRef.current);
+        deferredTimerRef.current = null;
+      }
+    };
+  }, []);
 
   return (
-    <Modal animationType="fade" onRequestClose={onClose} transparent visible={visible}>
+    <Modal animationType="fade" onRequestClose={onClose} statusBarTranslucent transparent visible={visible}>
       <View style={styles.overlay}>
-        <Pressable accessibilityLabel="关闭操作面板" onPress={onClose} style={StyleSheet.absoluteFill} />
-        <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing[3] }]}>
+        <Pressable accessibilityLabel="关闭操作面板" accessibilityRole="button" onPress={onClose} style={StyleSheet.absoluteFill} />
+        <View
+          style={[
+            styles.sheet,
+            {
+              paddingBottom: insets.bottom + spacing[3],
+              paddingLeft: Math.max(layout.pagePaddingHorizontal, insets.left + spacing[3]),
+              paddingRight: Math.max(layout.pagePaddingHorizontal, insets.right + spacing[3]),
+            },
+          ]}
+        >
           <Image resizeMode="stretch" source={actionSheetPatternImage} style={styles.patternImage} />
           <View style={styles.handle} />
           <View style={styles.copy}>
             <Text numberOfLines={2} style={styles.title}>{title}</Text>
             {message ? <Text numberOfLines={3} style={styles.message}>{message}</Text> : null}
           </View>
-          <View style={styles.list}>
+          <ScrollView
+            bounces={false}
+            contentContainerStyle={styles.list}
+            showsVerticalScrollIndicator={false}
+            style={styles.listScroll}
+          >
             {items.map((item) => (
               <Pressable
                 accessibilityRole="button"
@@ -49,10 +85,20 @@ export function AppActionSheet({ visible, title, message, items, onClose, closeO
                 key={item.key}
                 onPress={() => {
                   if (closeOnSelect) {
+                    if (selectedLockRef.current) {
+                      return;
+                    }
+                    selectedLockRef.current = true;
                     onClose();
+                    if (deferredTimerRef.current) {
+                      clearTimeout(deferredTimerRef.current);
+                    }
                     // Defer navigation so the Modal fade-out animation completes
                     // before a route change can unmount this component tree.
-                    setTimeout(() => item.onPress(), 250);
+                    deferredTimerRef.current = setTimeout(() => {
+                      deferredTimerRef.current = null;
+                      item.onPress();
+                    }, 250);
                   } else {
                     item.onPress();
                   }
@@ -83,11 +129,12 @@ export function AppActionSheet({ visible, title, message, items, onClose, closeO
                 />
               </Pressable>
             ))}
-          </View>
-          <Pressable onPress={onClose} style={({ pressed }) => [styles.cancel, pressed && styles.pressed]}>
+          </ScrollView>
+          <Pressable accessibilityRole="button" onPress={onClose} style={({ pressed }) => [styles.cancel, pressed && styles.pressed]}>
             <Text style={styles.cancelText}>{cancelLabel}</Text>
           </Pressable>
         </View>
+        <PersonalStealthCurtain space={space} />
       </View>
     </Modal>
   );
@@ -105,9 +152,13 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: radius.xxl,
     borderTopRightRadius: radius.xxl,
     gap: rhythm.listCardGap,
+    maxHeight: '88%',
     overflow: 'hidden',
     paddingHorizontal: layout.pagePaddingHorizontal,
     paddingTop: spacing[2],
+  },
+  listScroll: {
+    flexShrink: 1,
   },
   patternImage: {
     ...StyleSheet.absoluteFillObject,
@@ -175,7 +226,7 @@ const styles = StyleSheet.create({
   },
   cancel: {
     alignItems: 'center',
-    minHeight: 42,
+    minHeight: metrics.minTouchSize,
     justifyContent: 'center',
   },
   cancelText: {

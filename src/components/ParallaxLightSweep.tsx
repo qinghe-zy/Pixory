@@ -4,6 +4,7 @@ import Animated, {
   cancelAnimation,
   Easing,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withRepeat,
   withTiming,
@@ -52,7 +53,8 @@ export function ParallaxLightSweep({
   variant = 'default',
 }: ParallaxLightSweepProps) {
   const { width } = useWindowDimensions();
-  const animationActive = active ?? visible;
+  const reducedMotion = useReducedMotion();
+  const animationActive = (active ?? visible) && !reducedMotion;
   
   const p1 = useSharedValue(0);
   const p2 = useSharedValue(0);
@@ -119,6 +121,10 @@ export function ParallaxLightSweep({
   const containerStyle = useAnimatedStyle(() => ({
     opacity: opacityVal.value,
   }));
+
+  if (reducedMotion) {
+    return null;
+  }
 
   return (
     <Animated.View style={[styles.container, containerStyle]} pointerEvents="none">

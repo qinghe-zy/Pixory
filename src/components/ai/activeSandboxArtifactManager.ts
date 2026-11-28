@@ -10,20 +10,64 @@
 
 type ActiveViewfinderSubscriber = (activeId: string | null) => void;
 
+interface ActiveRegistration {
+  key: string;
+  token: number;
+}
+
 export class ActiveSandboxArtifactManager {
-  private activeId: string | null = null;
+  private current: ActiveRegistration | null = null;
+  private nextToken = 1;
   private subscribers = new Set<ActiveViewfinderSubscriber>();
 
   getActiveId(): string | null {
-    return this.activeId;
+    return this.current?.key ?? null;
   }
 
+  /**
+   * 按稳定业务键 (如 `${messageId}:${artifactIndex}`) + 实例唯一 Token 声明活跃取景框
+   * 若注册相同业务键（如流式生成结束组件切换为静态视图），视为平滑接管，不触发收拢广播
+   */
+  claimActive(key: string): number {
+    const token = this.nextToken++;
+    const previous = this.current;
+    this.current = { key, token };
+
+    if (!previous || previous.key !== key) {
+      this.notifySubscribers(key);
+    }
+    return token;
+  }
+
+  /**
+   * 卸载或主动收拢时注销活跃占用
+   * 仅当 currentToken === myToken 时才真正释放占用，防止后执行的旧实例 cleanup 把新实例清空
+   */
+  releaseActive(key: string, token: number): void {
+    if (this.current && this.current.key === key && this.current.token === token) {
+      this.current = null;
+      this.notifySubscribers(null);
+    }
+  }
+
+  /**
+   * 兼容旧接口：直接设置 activeId
+   */
   setActiveId(id: string | null): void {
-    if (this.activeId === id) return;
-    this.activeId = id;
+    if (id === null) {
+      if (this.current !== null) {
+        this.current = null;
+        this.notifySubscribers(null);
+      }
+      return;
+    }
+    this.claimActive(id);
+  }
+
+  private notifySubscribers(activeId: string | null): void {
     this.subscribers.forEach((subscriber) => {
       try {
-        subscriber(id);
+        subscriber(activeId);
       } catch {
         // 忽略异常，确保其他订阅者正常接收
       }
@@ -38,7 +82,7 @@ export class ActiveSandboxArtifactManager {
   }
 
   reset(): void {
-    this.activeId = null;
+    this.current = null;
     this.subscribers.clear();
   }
 }

@@ -1,11 +1,15 @@
-import type { ReactNode } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, type ReactNode } from 'react';
+import { BackHandler, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 
+import type { PixorySpace } from '../database';
 import type { PageBackgroundVariant } from '../design/backgrounds';
 import { colors, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
 import { aiLightColors } from './ai/aiLightTheme';
+import { InWindowModal } from './InWindowModal';
+import { PersonalStealthCurtain } from './PersonalStealthCurtain';
 import { PrimaryButton } from './PrimaryButton';
+import { RootOverlayPortal } from './RootOverlayPortal';
 
 interface AppDialogProps {
   visible: boolean;
@@ -26,7 +30,9 @@ interface AppDialogProps {
   accent?: 'default' | 'ai';
   dismissible?: boolean;
   appearance?: 'default' | 'opaqueMonochrome';
+  presentation?: 'modal' | 'portal';
   scrollable?: boolean;
+  space?: PixorySpace;
 }
 
 export function AppDialog({
@@ -47,88 +53,123 @@ export function AppDialog({
   accent = 'default',
   dismissible = true,
   appearance = 'opaqueMonochrome',
+  presentation = 'modal',
   scrollable = true,
+  space = 'normal',
 }: AppDialogProps) {
+  const isPortal = presentation === 'portal';
+
+  useEffect(() => {
+    if (!isPortal || !visible) {
+      return;
+    }
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (dismissible) {
+        onClose();
+      }
+      return true;
+    });
+    return () => subscription.remove();
+  }, [dismissible, isPortal, onClose, visible]);
+
   const isOpaqueMonochrome = appearance === 'opaqueMonochrome';
   const splitSecondaryActions = actionLayout === 'primaryThenSplit' && Boolean(tertiaryLabel && onTertiary);
   const primaryTone = accent === 'ai' ? (danger ? 'danger' : 'ai') : (danger ? 'danger' : 'default');
   const secondaryTone = accent === 'ai' ? 'ai' : 'default';
   const computedActionLayout = actionLayout !== 'stack' ? actionLayout : ((secondaryLabel && !tertiaryLabel) ? 'horizontal' : 'stack');
 
+  if (!visible) {
+    return null;
+  }
+
+  const dialogContent = (
+    <KeyboardAvoidingView
+      behavior="padding"
+      style={styles.keyboardAvoiding}
+    >
+      <View style={styles.overlay}>
+        {dismissible ? <Pressable accessibilityLabel="关闭弹窗" accessibilityRole="button" onPress={onClose} style={StyleSheet.absoluteFill} /> : null}
+        <View style={[styles.panel, accent === 'ai' ? styles.aiPanel : null, isOpaqueMonochrome ? styles.opaqueMonochromePanel : null]}>
+          <View style={styles.header}>
+            <Text style={[styles.title, accent === 'ai' ? styles.aiTitle : danger ? styles.dangerTitle : null]}>{title}</Text>
+          </View>
+          {scrollable ? (
+            <ScrollView
+              bounces={false}
+              contentContainerStyle={styles.scrollContentContainer}
+              keyboardDismissMode="on-drag"
+              keyboardShouldPersistTaps="handled"
+              nestedScrollEnabled={true}
+              showsVerticalScrollIndicator={true}
+              style={styles.scrollArea}
+            >
+              {message ? <Text style={[styles.message, accent === 'ai' ? styles.aiMessage : null]}>{message}</Text> : null}
+              {children ? <View style={styles.body}>{children}</View> : null}
+            </ScrollView>
+          ) : (
+            <>
+              {message ? <Text style={[styles.message, accent === 'ai' ? styles.aiMessage : null]}>{message}</Text> : null}
+              {children ? <View style={styles.body}>{children}</View> : null}
+            </>
+          )}
+          <View style={[styles.actions, compactActions ? styles.compactActions : null, computedActionLayout === 'horizontal' ? styles.secondaryActionRow : null]}>
+            {computedActionLayout === 'horizontal' ? (
+              <>
+                {secondaryLabel ? (
+                  <View style={styles.secondaryActionItem}>
+                    <PrimaryButton compact={compactActions} label={secondaryLabel} onPress={onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" />
+                  </View>
+                ) : null}
+                <View style={styles.secondaryActionItem}>
+                    <PrimaryButton compact={compactActions} disabled={primaryDisabled} label={primaryLabel} onPress={onPrimary} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={danger ? 'danger' : isOpaqueMonochrome ? 'dark' : primaryTone} />
+                </View>
+              </>
+            ) : (
+              <>
+                <PrimaryButton compact={compactActions} disabled={primaryDisabled} label={primaryLabel} onPress={onPrimary} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={danger ? 'danger' : isOpaqueMonochrome ? 'dark' : primaryTone} />
+                {splitSecondaryActions ? (
+                  <View style={styles.secondaryActionRow}>
+                    <View style={styles.secondaryActionItem}>
+                      <PrimaryButton compact={compactActions} label={tertiaryLabel ?? ''} onPress={onTertiary ?? onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" />
+                    </View>
+                    <View style={styles.secondaryActionItem}>
+                      {secondaryLabel ? <PrimaryButton compact={compactActions} label={secondaryLabel} onPress={onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" /> : null}
+                    </View>
+                  </View>
+                ) : (
+                  <>
+                    {tertiaryLabel && onTertiary ? <PrimaryButton compact={compactActions} label={tertiaryLabel} onPress={onTertiary} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" /> : null}
+                    {secondaryLabel ? <PrimaryButton compact={compactActions} label={secondaryLabel} onPress={onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" /> : null}
+                  </>
+                )}
+              </>
+            )}
+          </View>
+        </View>
+      </View>
+      {!isPortal ? <PersonalStealthCurtain space={space} /> : null}
+    </KeyboardAvoidingView>
+  );
+
+  if (isPortal) {
+    return (
+      <RootOverlayPortal order={60} visible={visible}>
+        {dialogContent}
+      </RootOverlayPortal>
+    );
+  }
+
   return (
-    <Modal
+    <InWindowModal
       animationType="fade"
       onRequestClose={dismissible ? onClose : undefined}
+      overlayOrder={60}
       statusBarTranslucent
       transparent
       visible={visible}
     >
-      <KeyboardAvoidingView
-        behavior="padding"
-        style={styles.keyboardAvoiding}
-      >
-        <View style={styles.overlay}>
-          {dismissible ? <Pressable accessibilityLabel="关闭弹窗" onPress={onClose} style={StyleSheet.absoluteFill} /> : null}
-          <View style={[styles.panel, accent === 'ai' ? styles.aiPanel : null, isOpaqueMonochrome ? styles.opaqueMonochromePanel : null]}>
-            <View style={styles.header}>
-              <Text style={[styles.title, accent === 'ai' ? styles.aiTitle : danger ? styles.dangerTitle : null]}>{title}</Text>
-            </View>
-            {scrollable ? (
-              <ScrollView
-                bounces={false}
-                contentContainerStyle={styles.scrollContentContainer}
-                keyboardDismissMode="on-drag"
-                keyboardShouldPersistTaps="handled"
-                nestedScrollEnabled={true}
-                showsVerticalScrollIndicator={true}
-                style={styles.scrollArea}
-              >
-                {message ? <Text style={[styles.message, accent === 'ai' ? styles.aiMessage : null]}>{message}</Text> : null}
-                {children ? <View style={styles.body}>{children}</View> : null}
-              </ScrollView>
-            ) : (
-              <>
-                {message ? <Text style={[styles.message, accent === 'ai' ? styles.aiMessage : null]}>{message}</Text> : null}
-                {children ? <View style={styles.body}>{children}</View> : null}
-              </>
-            )}
-            <View style={[styles.actions, compactActions ? styles.compactActions : null, computedActionLayout === 'horizontal' ? styles.secondaryActionRow : null]}>
-              {computedActionLayout === 'horizontal' ? (
-                <>
-                  {secondaryLabel ? (
-                    <View style={styles.secondaryActionItem}>
-                      <PrimaryButton compact={compactActions} label={secondaryLabel} onPress={onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" />
-                    </View>
-                  ) : null}
-                  <View style={styles.secondaryActionItem}>
-                      <PrimaryButton compact={compactActions} disabled={primaryDisabled} label={primaryLabel} onPress={onPrimary} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : primaryTone} />
-                  </View>
-                </>
-              ) : (
-                <>
-                  <PrimaryButton compact={compactActions} disabled={primaryDisabled} label={primaryLabel} onPress={onPrimary} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : primaryTone} />
-                  {splitSecondaryActions ? (
-                    <View style={styles.secondaryActionRow}>
-                      <View style={styles.secondaryActionItem}>
-                        <PrimaryButton compact={compactActions} label={tertiaryLabel ?? ''} onPress={onTertiary ?? onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" />
-                      </View>
-                      <View style={styles.secondaryActionItem}>
-                        {secondaryLabel ? <PrimaryButton compact={compactActions} label={secondaryLabel} onPress={onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" /> : null}
-                      </View>
-                    </View>
-                  ) : (
-                    <>
-                      {tertiaryLabel && onTertiary ? <PrimaryButton compact={compactActions} label={tertiaryLabel} onPress={onTertiary} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" /> : null}
-                      {secondaryLabel ? <PrimaryButton compact={compactActions} label={secondaryLabel} onPress={onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" /> : null}
-                    </>
-                  )}
-                </>
-              )}
-            </View>
-          </View>
-        </View>
-      </KeyboardAvoidingView>
-    </Modal>
+      {dialogContent}
+    </InWindowModal>
   );
 }
 

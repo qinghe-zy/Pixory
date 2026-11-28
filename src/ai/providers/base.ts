@@ -1,22 +1,21 @@
 import type { AiProviderCachePolicy } from '../aiPromptCache';
-import { classifyAiProviderError, toUserProviderErrorMessage } from '../aiProviderErrorClassifier';
-import type { AgentMessage } from '../../services/agent/kernel/agentTypes';
+import { classifyAiProviderError, redactProviderErrorText, toUserProviderErrorMessage } from '../aiProviderErrorClassifier';
+import type {
+  AgentCitation,
+  AgentMessage,
+  AgentNativeToolConfig,
+  AgentStreamEvent,
+  AgentThinkingBlock,
+  AgentToolCall,
+  AgentToolDefinition,
+  AgentTurnRequest as NeutralAgentTurnRequest,
+} from '../../agent-core/protocol/types';
 
-export type AiThinkingBlock =
-  | { type: 'thinking'; thinking: string; signature?: string }
-  | { type: 'redacted_thinking'; data: string };
+export type AiThinkingBlock = AgentThinkingBlock;
 
-export interface AiToolCall {
-  id: string;
-  name: string;
-  arguments: string; // JSON 字符串
-}
+export type AiToolCall = AgentToolCall;
 
-export interface AiToolDefinition {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>; // JSON Schema
-}
+export type AiToolDefinition = AgentToolDefinition;
 
 export type AiStreamEvent =
   | { type: 'answer_delta'; text: string }
@@ -25,9 +24,18 @@ export type AiStreamEvent =
   | { type: 'thinking_signature'; signature: string }
   | { type: 'tool_call_delta'; toolCallId?: string; index?: number; name?: string; argumentsDelta?: string }
   | { type: 'tool_call_complete'; toolCall: AiToolCall }
+  | { type: 'server_tool_start'; callId: string; name: string; query?: string; providerNative?: boolean }
+  | { type: 'server_tool_progress'; callId: string; status: 'in_progress' | 'searching' | 'reading' | 'completed'; query?: string }
+  | { type: 'server_tool_result'; callId: string; name: string; itemsCount?: number; rawBlock?: unknown; citations?: AgentCitation[] }
+  | { type: 'citation_delta'; citations: AgentCitation[] }
   | { type: 'provider_usage'; rawUsage: unknown }
   | { type: 'completed'; finishReason?: string }
   | { type: 'error'; message: string };
+
+export type AssertAgentStreamEventEquivalence =
+  [AiStreamEvent] extends [AgentStreamEvent]
+    ? ([AgentStreamEvent] extends [AiStreamEvent] ? true : never)
+    : never;
 
 export type AiStreamEventHandler = (event: AiStreamEvent) => void | Promise<void>;
 
@@ -78,6 +86,8 @@ export interface AgentTurnRequest {
   systemPrompt?: string;
   messages: AgentMessage[];
   tools?: AiToolDefinition[];
+  nativeTools?: AgentNativeToolConfig;
+  attachments?: AiChatAttachment[];
   providerCachePolicy?: AiProviderCachePolicy;
   thinkingBudget?: number;
   thinkingDisabled?: boolean;
@@ -85,6 +95,9 @@ export interface AgentTurnRequest {
   temperature?: number;
   signal?: AbortSignal;
 }
+
+export type AssertAgentTurnRequestCompatible =
+  AgentTurnRequest extends NeutralAgentTurnRequest ? true : never;
 
 export interface AiProviderAdapter {
   listModels(input: { apiKey: string; baseUrl: string; signal?: AbortSignal }): Promise<string[]>;
@@ -122,6 +135,53 @@ export function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'AbortError' || /aborted/i.test(error.message));
 }
 
+export type ProviderHttpErrorCode =
+  | 'CONTEXT_WINDOW_EXCEEDED'
+  | 'BAD_REQUEST'
+  | 'RATE_LIMIT'
+  | 'AUTH'
+  | 'NOT_FOUND'
+  | 'UPSTREAM';
+
+export interface ProviderHttpError extends Error {
+  status?: number;
+  code?: ProviderHttpErrorCode;
+  rawDetail?: string;
+}
+
+const CONTEXT_OVERFLOW_PATTERN =
+  /context.{0,24}(length|window|limit|size|exceed)|maximum.{0,16}context|too many tokens|prompt is too long|input.{0,16}too long|token limit/i;
+
+function resolveProviderHttpErrorCode(status: number, detail: string, kind: string): ProviderHttpErrorCode {
+  if (CONTEXT_OVERFLOW_PATTERN.test(detail)) {
+    return 'CONTEXT_WINDOW_EXCEEDED';
+  }
+  if (status === 401 || status === 403 || kind === 'auth') {
+    return 'AUTH';
+  }
+  if (status === 404) {
+    return 'NOT_FOUND';
+  }
+  if (status === 429 || kind === 'rate_limit') {
+    return 'RATE_LIMIT';
+  }
+  if (status === 400 || status === 422 || kind === 'model' || kind === 'bad_shape') {
+    return 'BAD_REQUEST';
+  }
+  return 'UPSTREAM';
+}
+
+export function isNativeDowngradeError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const err = error as ProviderHttpError;
+  if (err.code === 'CONTEXT_WINDOW_EXCEEDED' || err.code === 'AUTH' || err.code === 'RATE_LIMIT' || err.code === 'UPSTREAM') {
+    return false;
+  }
+  return err.status === 400 || err.status === 404 || err.status === 422 || err.code === 'BAD_REQUEST' || err.code === 'NOT_FOUND';
+}
+
 export async function assertOkResponse(response: Response, fallbackMessage: string): Promise<void> {
   if (response.ok) {
     return;
@@ -133,5 +193,12 @@ export async function assertOkResponse(response: Response, fallbackMessage: stri
     detail = '';
   }
   const reason = classifyAiProviderError({ body: detail, status: response.status });
-  throw new Error(toUserProviderErrorMessage(reason) || fallbackMessage);
+  const error = new Error(toUserProviderErrorMessage(reason) || fallbackMessage) as ProviderHttpError;
+  error.status = response.status;
+  error.code = resolveProviderHttpErrorCode(response.status, detail, reason.kind);
+  const redactedDetail = redactProviderErrorText(detail);
+  if (redactedDetail) {
+    error.rawDetail = redactedDetail;
+  }
+  throw error;
 }

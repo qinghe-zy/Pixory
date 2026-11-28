@@ -1,7 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { metrics, radius, rhythm, spacing, typography } from '../../design/tokens';
+import { InWindowModal as Modal } from '../InWindowModal';
 import { aiLightColors } from './aiLightTheme';
 
 export type AiMaterialSourceKind = 'ip' | 'file' | 'manual_text';

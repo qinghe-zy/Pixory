@@ -1,6 +1,7 @@
 export {
   getDatabase,
   initDatabase,
+  isDatabaseSpaceActive,
   checkpointDatabase,
   rebuildAiMemoryFtsIndex,
   resetDatabaseSpaceCache,
@@ -42,4 +43,17 @@ export {
 export { tagRepository } from './repositories/tagRepository';
 export { customStickerRepository } from './repositories/customStickerRepository';
 export { voiceRepository } from './repositories/voiceRepository';
+export {
+  agentRunRepository,
+  createSqliteToolIntentStore,
+  type AiAgentRunRow,
+  type AiThreadStateCardRecord,
+} from './repositories/agentRunRepository';
+export {
+  agentPluginConfigRepository,
+  assertNoSecretFieldsInSettings,
+  type AgentMcpServerRecord,
+  type AgentPluginConfigRecord,
+  type AgentToolGrantRecord,
+} from './repositories/agentPluginConfigRepository';
 export type * from './types';

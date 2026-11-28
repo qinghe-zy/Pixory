@@ -7,7 +7,7 @@ import { listSystemAssistantIps, renameSystemAssistant, undoSystemAssistantRenam
 import { loadSystemTask, loadSystemTasks, saveSystemTask } from '../ai/systemAssistant/systemAssistantPersistence';
 import { aiGenerationManager } from '../ai/aiGenerationManager';
 import { createSystemAssistantRuntime } from '../ai/systemAssistant/systemAssistantRuntime';
-import { navigateSystemAssistant, type SystemAssistantNavigationAdapter } from '../ai/systemAssistant/systemAssistantNavigation';
+import { navigateSystemAssistant, canExecuteSystemNavigation, type SystemAssistantNavigationAdapter } from '../ai/systemAssistant/systemAssistantNavigation';
 import type { SystemTaskSnapshot } from '../ai/systemAssistant/systemAssistantTypes';
 import type { IpRecord } from '../database/types';
 import { cancelSystemRoleTask, undoSystemRoleCreation } from '../ai/systemAssistant/systemAssistantRoleCreation';
@@ -37,6 +37,7 @@ export function useSystemAssistantAdapter(input: {
   const [tasks, setTasks] = useState<Record<string, SystemTaskSnapshot>>(() => taskMemoryCache.get(input.space) ?? {});
   const [ips, setIps] = useState<IpRecord[]>([]);
   const [ipsSpace, setIpsSpace] = useState<PixorySpace | null>(null);
+  const refreshIpsRef = useRef<(() => void) | null>(null);
   const space = input.space;
   const idsKey = input.messageIds.join('|');
   const runtime = useMemo(() => {
@@ -55,6 +56,7 @@ export function useSystemAssistantAdapter(input: {
       },
       stopTask: task => current.current.stopTask(task),
       navigate: command => navigateSystemAssistant(current.current.navigation, command),
+      canNavigate: command => canExecuteSystemNavigation(current.current.navigation, command),
       rename: renameSystemAssistant, undoRename: undoSystemAssistantRename, isActive,
       cancelRoleTask: cancelSystemRoleTask, undoRoleCreation: undoSystemRoleCreation,
       canContinue: () => current.current.canContinue(), changed: () => current.current.changed(),
@@ -86,7 +88,7 @@ export function useSystemAssistantAdapter(input: {
   const waitingKey = Object.values(tasks).filter(task => task.space === space && task.status === 'waiting_for_ip')
     .map(task => `${task.assistantMessageId}:${task.updatedAt}`).join('|');
   useEffect(() => {
-    if (!active) return;
+    if (!active) { refreshIpsRef.current = null; return; }
     let live = true;
     let request = 0;
     const refresh = () => {
@@ -95,52 +97,67 @@ export function useSystemAssistantAdapter(input: {
         if (live && token === request) { setIps(value); setIpsSpace(space); }
       }).catch(() => { if (live && token === request) { setIps([]); setIpsSpace(space); } });
     };
+    refreshIpsRef.current = refresh;
     refresh();
     const subscription = AppState.addEventListener('change', state => { if (state === 'active') refresh(); });
-    return () => { live = false; subscription.remove(); };
+    return () => { live = false; refreshIpsRef.current = null; subscription.remove(); };
   }, [active, space, waitingKey]);
+
+  const syncLoadedTasks = async (targetIds: string[], checkLive: () => boolean) => {
+    if (!enabled || targetIds.length === 0) return;
+    const values = await loadSystemTasks(space, targetIds);
+    if (!checkLive()) return;
+    let hasWaitingForIp = false;
+    for (let i = 0; i < values.length; i++) {
+      const task = values[i];
+      if (!checkLive()) return;
+      if (['planning', 'executing', 'undoing'].includes(task.status)) {
+        await runtime?.recover(task.assistantMessageId);
+        values[i] = await loadSystemTask(space, task.assistantMessageId) ?? task;
+      }
+      if (values[i]?.status === 'waiting_for_ip') {
+        hasWaitingForIp = true;
+      }
+    }
+    if (!checkLive()) return;
+    setTasks(previous => {
+      const next = { ...previous };
+      let changed = false;
+      for (const value of values) {
+        if (value && (!next[value.assistantMessageId] || next[value.assistantMessageId].updatedAt <= value.updatedAt)) {
+          next[value.assistantMessageId] = value;
+          changed = true;
+        }
+      }
+      if (!changed) return previous;
+      taskMemoryCache.set(space, next);
+      return next;
+    });
+    if (hasWaitingForIp && current.current.isFocused !== false) {
+      refreshIpsRef.current?.();
+    }
+  };
 
   useEffect(() => {
     if (!active) return;
     let live = true;
-    void loadSystemTasks(space, input.messageIds).then(async values => {
-      if (!live) return;
-      for (let i = 0; i < values.length; i++) {
-        const task = values[i];
-        if (!live) return;
-        if (['planning', 'executing', 'undoing'].includes(task.status)) {
-          await runtime?.recover(task.assistantMessageId);
-          values[i] = await loadSystemTask(space, task.assistantMessageId) ?? task;
-        }
-      }
-      if (!live) return;
-      setTasks(previous => {
-        const next = { ...previous };
-        for (const value of values) {
-          if (value && (!next[value.assistantMessageId] || next[value.assistantMessageId].updatedAt <= value.updatedAt)) next[value.assistantMessageId] = value;
-        }
-        taskMemoryCache.set(space, next);
-        return next;
-      });
-    }).catch(() => {});
+    void syncLoadedTasks(input.messageIds, () => live).catch(() => {});
     return () => { live = false; };
   }, [active, space, idsKey, runtime]);
 
-  const refreshTask = async (assistantMessageId: string) => {
+  const refreshTasks = async (targetIds?: string[]) => {
+    if (!enabled) return;
+    const ids = targetIds && targetIds.length > 0 ? targetIds : current.current.messageIds;
+    if (ids.length === 0) return;
     try {
-      const task = await loadSystemTask(space, assistantMessageId);
-      if (task) {
-        setTasks(previous => {
-          const next = { ...previous, [assistantMessageId]: task };
-          taskMemoryCache.set(space, next);
-          return next;
-        });
-      }
+      await syncLoadedTasks(ids, () => mounted.current && current.current.space === space);
     } catch {}
   };
+
+  const refreshTask = (assistantMessageId: string) => refreshTasks([assistantMessageId]);
 
   const visibleTasks = useMemo(() => enabled
     ? Object.fromEntries(Object.entries(tasks).filter(([, task]) => task.space === space))
     : EMPTY_TASKS, [enabled, tasks, space]);
-  return { tasks: visibleTasks, ips: enabled && ipsSpace === space ? ips : EMPTY_IPS, runtime, refreshTask };
+  return { tasks: visibleTasks, ips: enabled && ipsSpace === space ? ips : EMPTY_IPS, runtime, refreshTask, refreshTasks };
 }

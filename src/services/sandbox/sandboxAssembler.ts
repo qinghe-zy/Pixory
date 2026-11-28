@@ -1,17 +1,35 @@
 import { SINGLE_LINE_RUNTIME_SHIM, getSandboxBaseUrl } from './sandboxRuntimeShims';
 import type { SandboxAssemblyResult, SearchReplaceDiffBlock, SearchReplaceResult } from './sandboxTypes';
 
-export function assembleSandboxHtml(rawHtml: string): string {
+function buildCspMetaTag(cspPolicy?: string): string {
+  if (!cspPolicy || !cspPolicy.trim()) return '';
+  const escaped = cspPolicy.trim().replace(/"/g, '&quot;');
+  return `<meta http-equiv="Content-Security-Policy" content="${escaped}">`;
+}
+
+export function assembleSandboxHtml(rawHtml: string, cspPolicy?: string): string {
+  const cspMeta = buildCspMetaTag(cspPolicy);
   if (!rawHtml || typeof rawHtml !== 'string') {
-    return `<script>${SINGLE_LINE_RUNTIME_SHIM}</script>`;
+    return `${cspMeta}<script>${SINGLE_LINE_RUNTIME_SHIM}</script>`;
+  }
+
+  let output = rawHtml;
+  if (cspMeta) {
+    if (/<head\b[^>]*>/i.test(output)) {
+      output = output.replace(/<head\b[^>]*>/i, (match) => `${match}${cspMeta}`);
+    } else if (/^[ \t]*<!DOCTYPE html>/i.test(output)) {
+      output = output.replace(/^[ \t]*<!DOCTYPE html>/i, (match) => `${match}${cspMeta}`);
+    } else {
+      output = `${cspMeta}${output}`;
+    }
   }
 
   // 匹配首行水平空白 + <!DOCTYPE html>，严禁使用 \s* 以防吞掉 \n
-  if (/^[ \t]*<!DOCTYPE html>/i.test(rawHtml)) {
-    return rawHtml.replace(/^[ \t]*<!DOCTYPE html>/i, (match) => `${match}<script>${SINGLE_LINE_RUNTIME_SHIM}</script>`);
+  if (/^[ \t]*<!DOCTYPE html>/i.test(output)) {
+    return output.replace(/^[ \t]*<!DOCTYPE html>/i, (match) => `${match}<script>${SINGLE_LINE_RUNTIME_SHIM}</script>`);
   }
 
-  return `<script>${SINGLE_LINE_RUNTIME_SHIM}</script>${rawHtml}`;
+  return `<script>${SINGLE_LINE_RUNTIME_SHIM}</script>${output}`;
 }
 
 export function parseSearchReplaceBlocks(diffText: string): SearchReplaceDiffBlock[] {
@@ -160,10 +178,11 @@ export function buildSandboxAssembly(params: {
   language?: string;
   artifactId?: string;
   title?: string;
+  cspPolicy?: string;
 }): SandboxAssemblyResult {
   const artifactId = params.artifactId || `art_${Date.now().toString(36)}`;
   const title = params.title || extractArtifactTitle(params.code, params.language);
-  const html = assembleSandboxHtml(params.code);
+  const html = assembleSandboxHtml(params.code, params.cspPolicy);
   const baseUrl = getSandboxBaseUrl(artifactId);
 
   return {

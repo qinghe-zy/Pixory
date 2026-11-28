@@ -1,7 +1,6 @@
 import React, { memo, useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,6 +11,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { InjectedDocumentItem } from '../../ai/aiDocumentPinService';
 import { metrics, radius, rhythm, spacing, typography } from '../../design/tokens';
 import { DocumentBubbleCard } from '../document/DocumentBubbleCard';
+import { InWindowModal as Modal } from '../InWindowModal';
 import { aiLightColors } from './aiLightTheme';
 
 export interface AiLoreOverflowSheetProps {
@@ -148,6 +148,8 @@ export const AiLoreOverflowSheet = memo(function AiLoreOverflowSheet({
                       charCount={doc.charCount}
                       flatStyle
                       fullWidth
+                      localUri={doc.localUri}
+                      mimeType={doc.mimeType}
                       onPress={() => toggleRemove(doc.id)}
                       onPressPin={() => toggleRemove(doc.id)}
                       pinState={isMarkedRemoved ? 'none' : 'red'}

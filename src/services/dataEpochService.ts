@@ -1,4 +1,4 @@
-export type DataEpochDomain = 'ipLibrary' | 'media' | `chatThread:${string}`;
+export type DataEpochDomain = 'ipLibrary' | 'media' | 'mediaColorInput' | `chatThread:${string}`;
 export type DataEpochScope = 'global' | 'normal' | 'personal';
 
 const dataEpochs = new Map<string, number>();

@@ -1,9 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useState, useMemo } from 'react';
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View, Alert } from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View, Alert } from 'react-native';
 
 import { PET_MODELS, type PetModel } from '../../config/petModels';
 import { radius, spacing, typography } from '../../design/tokens';
+import { InWindowModal as Modal } from '../InWindowModal';
 import { aiLightColors } from './aiLightTheme';
 import { live2dManagerService } from '../../services/live2dManagerService';
 import { Live2DPetView } from './Live2DPetView';

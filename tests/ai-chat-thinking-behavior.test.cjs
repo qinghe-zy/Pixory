@@ -7,29 +7,35 @@ const ts = require('typescript');
 
 function fixture() {
   const slots = [];
-  const frames = new Map();
   let cursor = 0;
-  let frameId = 0;
   let dirty = false;
   let effects = [];
   let tree;
   let props;
   let clock = Date.parse('2026-10-14T00:00:06Z');
-  let headerY = 200;
-  const pendingMeasurements = [];
-  let deferMeasurement = false;
+  const sharedValues = [];
+
   const react = {
+    memo(component) {
+      return component;
+    },
     useRef(value) {
       const index = cursor++;
-      return slots[index] ??= { current: value };
+      return (slots[index] ??= { current: value });
     },
     useState(initial) {
       const index = cursor++;
-      if (!(index in slots)) slots[index] = initial;
-      return [slots[index], value => {
-        const next = typeof value === 'function' ? value(slots[index]) : value;
-        if (!Object.is(next, slots[index])) { slots[index] = next; dirty = true; }
-      }];
+      if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
+      return [
+        slots[index],
+        (value) => {
+          const next = typeof value === 'function' ? value(slots[index]) : value;
+          if (!Object.is(next, slots[index])) {
+            slots[index] = next;
+            dirty = true;
+          }
+        },
+      ];
     },
     useMemo(fn, deps) {
       const index = cursor++;
@@ -40,6 +46,7 @@ function fixture() {
       return slots[index].value;
     },
   };
+
   function effect(fn, deps) {
     const index = cursor++;
     const previous = slots[index];
@@ -52,62 +59,141 @@ function fixture() {
   }
   react.useEffect = effect;
   react.useLayoutEffect = effect;
-  const colors = { mutedReadable: '#636366', muted: '#8E8E93' };
+
   const mocks = {
     react,
-    'react/jsx-runtime': { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) },
-    'react-native': { Pressable: 'Pressable', Text: 'Text', View: 'View', StyleSheet: { create: value => value } },
+    'react/jsx-runtime': {
+      Fragment: 'Fragment',
+      jsx: (type, p) => ({ type, props: p }),
+      jsxs: (type, p) => ({ type, props: p }),
+    },
+    'react-native': {
+      Pressable: 'Pressable',
+      Text: 'Text',
+      View: 'View',
+      StyleSheet: { create: (v) => v },
+    },
     '@expo/vector-icons': { Ionicons: 'Ionicons' },
     'expo-linear-gradient': { LinearGradient: 'LinearGradient' },
-    '../../design/tokens': { rhythm: { microGap: 2 }, spacing: { 1: 4, 1.5: 6, 2: 8, 3: 12 },
-      typography: { textStyles: { body: { fontSize: 14 }, caption: { fontSize: 12 } } } },
-    './aiLightTheme': { aiLightColors: colors },
+    'react-native-reanimated': {
+      default: { View: 'AnimatedView' },
+      useSharedValue: (val) => {
+        const idx = cursor++;
+        if (!sharedValues[idx]) sharedValues[idx] = { value: val };
+        return sharedValues[idx];
+      },
+      useAnimatedStyle: (fn) => fn(),
+      cancelAnimation: () => {},
+      withTiming: (val) => val,
+    },
+    '../../services/aiChatPreferences': {
+      getCachedAiStreamingPacingMode: () => 'continuous',
+    },
+    '../../utils/streamingParagraphSplitter': {
+      splitStreamingParagraphs: (content) => {
+        const blocks = String(content).split(/\n{2,}/).filter(Boolean);
+        return blocks.length > 0 ? blocks : [''];
+      },
+    },
+    './AiStreamingHeightAbsorberB': {
+      AiStreamingHeightAbsorberB: ({ children }) => children,
+    },
+    '../agent/AgentIcons': {
+      AgentIcon: 'AgentIcon',
+      AgentStateIndicator: 'AgentStateIndicator',
+    },
+    '../agent/agentStepPresentation': {
+      formatDeepSeekInlineStepTitle: (step) => {
+        if (step.status === 'failed') return `${step.toolName || '工具'}失败`;
+        if (step.status === 'running' && step.detail) return step.detail;
+        return step.resultSummary || step.toolName || '执行步骤';
+      },
+      resolveStepIconName: (step) => (step.toolName === 'js_eval' ? 'code' : 'search'),
+    },
+    './SourceFaviconCluster': {
+      SourceFaviconCluster: 'SourceFaviconCluster',
+    },
+    '../../design/tokens': {
+      colors: {
+        border: { default: '#e2e2e2', subtle: '#f3f3f4', strong: '#c4c7c7' },
+        text: { primary: '#1a1c1c', secondary: '#747878', tertiary: '#c4c7c7', muted: '#8E8E93' },
+        background: { surface: '#ffffff', soft: '#f3f3f4', page: '#f9f9f9' },
+        semantic: { danger: '#C96F5F', warning: '#B8945A' },
+      },
+      rhythm: { microGap: 2 },
+      spacing: { 1: 4, 1.5: 6, 2: 8, 3: 12 },
+      typography: { textStyles: { body: { fontSize: 14 }, caption: { fontSize: 12 } } },
+    },
+    './aiLightTheme': {
+      aiLightColors: {
+        canvas: '#FFFFFF',
+        surface: '#FFFFFF',
+        primary: '#5B9CF6',
+        mutedReadable: '#636366',
+        muted: '#8E8E93',
+        mutedSoft: '#C7C7CC',
+      },
+    },
   };
+
   class Clock extends Date {
-    constructor(value) { super(value ?? clock); }
-    static now() { return clock; }
+    constructor(value) {
+      super(value ?? clock);
+    }
+    static now() {
+      return clock;
+    }
   }
+
   const module = { exports: {} };
-  const source = ts.transpileModule(fs.readFileSync(path.resolve(__dirname, '../src/components/ai/AiThinkingBlock.tsx'), 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
+  const source = ts.transpileModule(
+    fs.readFileSync(path.resolve(__dirname, '../src/components/ai/AiThinkingBlock.tsx'), 'utf8'),
+    {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        jsx: ts.JsxEmit.ReactJSX,
+        target: ts.ScriptTarget.ES2022,
+      },
+    },
+  ).outputText;
+
   vm.runInNewContext(source, {
-    module, exports: module.exports, require: name => {
+    module,
+    exports: module.exports,
+    require: (name) => {
       assert.ok(mocks[name], `unexpected dependency ${name}`);
       return mocks[name];
-    }, Date: Clock,
-    requestAnimationFrame: callback => { frames.set(++frameId, callback); return frameId; },
-    cancelAnimationFrame: id => frames.delete(id),
+    },
+    Date: Clock,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
   });
+
   function render(nextProps = props) {
     props = nextProps;
     let passes = 0;
     do {
-      assert.ok(++passes < 10, 'render settles without an effect loop');
+      assert.ok(++passes < 12, 'render settles without an effect loop');
       dirty = false;
       cursor = 0;
       effects = [];
       tree = module.exports.AiThinkingBlock(props);
-      for (const node of flatten(tree)) {
-        if (node.type === 'Pressable' && node.props.ref) {
-          node.props.ref.current = { measureInWindow: callback => {
-            const y = headerY;
-            const measure = () => callback(0, y, 240, 36);
-            if (deferMeasurement) pendingMeasurements.push(measure);
-            else measure();
-          } };
-        }
-      }
-      effects.forEach(run => run());
+      effects.forEach((run) => run());
     } while (dirty);
     return tree;
   }
-  return { render, setClock: value => { clock = Date.parse(value); },
-    setHeaderY: value => { headerY = value; },
-    deferMeasurement() { deferMeasurement = true; },
-    flushMeasurements() { pendingMeasurements.splice(0).forEach(fn => fn()); },
-    flushFrames() { const queued = [...frames.values()]; frames.clear(); queued.forEach(fn => fn()); },
-    unmount() { slots.forEach(slot => slot?.cleanup?.()); },
+
+  return {
+    exports: module.exports,
+    render,
+    setClock: (value) => {
+      clock = Date.parse(value);
+    },
+    unmount() {
+      slots.forEach((slot) => slot?.cleanup?.());
+    },
   };
 }
 
@@ -116,291 +202,368 @@ function flatten(node) {
   if (Array.isArray(node)) return node.flatMap(flatten);
   return [node, ...flatten(node.props?.children)];
 }
-function style(value) { return Object.assign({}, ...[value].flat(Infinity).filter(Boolean)); }
-function button(tree) { return flatten(tree).find(node => node.type === 'Pressable'); }
-function content(tree) { return flatten(tree).find(node => style(node.props.style).transform); }
-function measure(tree, height, lineHeight = 18) {
-  const lines = Number.isFinite(height) && height > 0
-    ? Array.from({ length: Math.ceil(height / lineHeight) }, (_, i) => ({ y: i * lineHeight, height: Math.min(lineHeight, height - i * lineHeight) }))
-    : [{ y: 0, height }];
-  flatten(tree).find(node => node.props.onTextLayout).props.onTextLayout({ nativeEvent: { lines } });
+
+function style(value) {
+  return Object.assign({}, ...[value].flat(Infinity).filter(Boolean));
 }
-function offset(tree) { return style(content(tree).props.style).transform[0].translateY; }
+
+function headerButton(tree) {
+  return flatten(tree).find(
+    (node) => node.type === 'Pressable' && (node.props.accessibilityLabel === '展开思考过程' || node.props.accessibilityLabel === '折叠思考过程'),
+  );
+}
+
+function animatedContainer(tree) {
+  return flatten(tree).find((node) => node.type === 'AnimatedView');
+}
+
+function wrapView(tree) {
+  return flatten(tree).find((node) => node.type === 'View' && typeof node.props.onLayout === 'function' && node.props.collapsable === false);
+}
+
+function findPreviewLayoutNode(tree) {
+  const anim = animatedContainer(tree);
+  if (!anim) return null;
+  return flatten(anim).find((node) => node.type === 'View' && typeof node.props.onLayout === 'function');
+}
+
+function measurePreview(tree, height) {
+  const node = findPreviewLayoutNode(tree);
+  assert.ok(node, 'preview measurement node should exist');
+  node.props.onLayout({ nativeEvent: { layout: { height } } });
+}
+
+function measureWrap(tree, height) {
+  const node = wrapView(tree);
+  assert.ok(node, 'wrap view should exist');
+  node.props.onLayout({ nativeEvent: { layout: { height } } });
+}
+
+function previewOffset(tree) {
+  return style(animatedContainer(tree).props.style).transform[0].translateY;
+}
+
 function text(node) {
   if (node == null || typeof node === 'boolean') return '';
   if (typeof node !== 'object') return String(node);
   if (Array.isArray(node)) return node.map(text).join('');
   return text(node.props?.children);
 }
-const base = { createdAt: '2026-10-14T00:00:00Z', status: 'generating', reasoningText: '一行思考', thinkingActive: true };
 
-test('thinking header has body typography, no chrome or left icon, and no live seconds', () => {
+const base = {
+  messageId: 'msg_1',
+  createdAt: '2026-10-14T00:00:00Z',
+  status: 'generating',
+  reasoningText: '正在分析用户输入的核心条件…',
+  thinkingActive: true,
+};
+
+test('thinking header uses clean body styling, frozen elapsed duration, and no internal ScrollView', () => {
   const f = fixture();
-  const tree = f.render(base);
-  const header = button(tree);
-  const nodes = flatten(header);
+  let tree = f.render(base);
+  const header = headerButton(tree);
   assert.equal(style(header.props.style({ pressed: false })).backgroundColor, undefined);
-  assert.equal(nodes.filter(node => node.type === 'Text').length, 1);
-  assert.equal(style(nodes.find(node => node.type === 'Text').props.style).fontSize, 15);
-  assert.equal(nodes.filter(node => node.type === 'Ionicons').length, 1);
-  assert.equal(nodes.find(node => node.type === 'Ionicons').props.name, 'chevron-down');
-  assert.equal(text(header).includes('秒'), false);
-  const preview = flatten(tree).find(node => style(node.props.style).maxHeight != null);
-  assert.equal(style(preview.props.style).height, undefined);
-  assert.equal(style(preview.props.style).maxHeight, 161);
-  assert.equal(style(preview.props.style).justifyContent, undefined);
-  assert.equal(flatten(tree).filter(node => node.type === 'ScrollView').length, 0);
-});
+  assert.ok(text(header).startsWith('正在思考中…'));
+  assert.equal(flatten(header).find((n) => n.type === 'Ionicons').props.name, 'chevron-down');
+  assert.equal(flatten(tree).filter((n) => n.type === 'ScrollView').length, 0);
 
-test('completed thinking shows frozen duration, opens fully, and never uses internal scrolling', () => {
-  const f = fixture();
-  const props = { ...base, status: 'completed', completedAt: '2026-10-14T00:00:04Z' };
-  let tree = f.render(props);
-  assert.equal(text(button(tree)), '已深度思考（用时 4.0 秒）');
-  button(tree).props.onPress();
+  tree = f.render({ ...base, status: 'completed', completedAt: '2026-10-14T00:00:04Z', thinkingActive: false });
+  assert.equal(text(headerButton(tree)), '已思考（用时 4 秒）');
+  headerButton(tree).props.onPress();
   tree = f.render();
-  assert.equal(button(tree).props.accessibilityState.expanded, true);
-  assert.equal(flatten(tree).filter(node => node.type === 'ScrollView').length, 0);
-  assert.ok(flatten(tree).some(node => node.type === 'Text' && text(node) === base.reasoningText));
-  assert.equal(flatten(tree).some(node => style(node.props.style).maxHeight != null), false);
+  assert.equal(headerButton(tree).props.accessibilityState.expanded, true);
+  assert.ok(flatten(tree).some((n) => n.type === 'Text' && text(n) === base.reasoningText));
+
   f.setClock('2026-10-14T00:05:00Z');
-  assert.equal(text(button(f.render())), '已深度思考（用时 4.0 秒）');
+  assert.equal(text(headerButton(f.render())), '已思考（用时 4 秒）');
 });
 
-test('compact thinking follows new lines internally without allowing manual scrolling', () => {
-  const f = fixture();
-  let tree = f.render({ ...base, reasoningText: '一行\n二行\n三行\n四行\n五行\n六行\n七行\n八行\n九行' });
-  measure(tree, 162);
-  tree = f.render();
-  assert.equal(offset(tree), -36, 'nine native lines expose the newest seven');
-  tree = f.render({ ...base, reasoningText: `${base.reasoningText}\n${'继续输出\n'.repeat(20)}` });
-  measure(tree, 378);
-  tree = f.render();
-  assert.equal(offset(tree), -252, 'subsequent native layout advances the tail instead of freezing at seven lines');
-  assert.equal(378 + offset(tree), 126, 'the newest text edge stays at the bottom of the fixed viewport');
-  assert.equal(style(content(tree).props.style).flexShrink, 0, 'measure the full content rather than the clipped viewport');
-  assert.equal(flatten(tree).some(node => node.type === 'ScrollView' || node.props.onTouchMove || node.props.onScroll), false);
-  assert.equal(style(flatten(tree).find(node => style(node.props.style).maxHeight).props.style).maxHeight, 126);
-});
-
-test('short thinking has natural height with no early fades, and wrapping or shrinking recalculates its tail', () => {
+test('collapsed preview follows tail height, resets on messageId cell reuse, and renders without gray tint fades', () => {
   const f = fixture();
   let tree = f.render(base);
-  for (const height of [18, 54, 90, 126]) {
-    measure(tree, height);
-    tree = f.render();
-    assert.equal(Math.abs(offset(tree)), 0);
-    assert.equal(flatten(tree).filter(node => node.type === 'LinearGradient').length, 0);
-    const viewport = flatten(tree).find(node => style(node.props.style).maxHeight);
-    assert.equal(style(viewport.props.style).height, undefined, 'never reserve seven lines for short text');
+
+  // Short content (<= 110px): no fades, translateY = 0
+  measurePreview(tree, 66);
+  tree = f.render();
+  assert.equal(Math.abs(previewOffset(tree)), 0);
+  assert.equal(flatten(tree).filter((n) => n.type === 'LinearGradient').length, 0);
+
+  // Overflowing content (> 112px): scrolls tail up and reveals top & bottom pure white fades
+  measurePreview(tree, 220);
+  tree = f.render();
+  assert.ok(previewOffset(tree) < 0, 'overflowing preview must scroll to newest tail');
+  const fades = flatten(tree).filter((n) => n.type === 'LinearGradient');
+  assert.equal(fades.length, 2, 'scrolled-up overflowing preview has both top and bottom fades');
+  for (const fade of fades) {
+    assert.ok(
+      fade.props.colors.every((c) => c.startsWith('rgba(255, 255, 255,')),
+      'all fade gradient stops must stay pure #FFFFFF same-hue without gray discoloration',
+    );
+    assert.equal(fade.props.pointerEvents, 'none');
   }
-  for (const height of [234, 180, 144, 18]) {
-    measure(tree, height);
-    tree = f.render();
-    assert.equal(Math.abs(offset(tree)), Math.max(0, height - 126));
-  }
-  measure(tree, NaN);
-  measure(tree, -1);
-  assert.equal(Math.abs(offset(f.render())), 0, 'invalid native measurements cannot corrupt the offset');
+
+  // Cell reuse with new messageId resets translateY immediately to 0 and hides fades
+  tree = f.render({
+    ...base,
+    messageId: 'msg_2',
+    createdAt: '2026-10-14T00:01:00Z',
+    reasoningText: '新消息简短思考',
+  });
+  assert.equal(Math.abs(previewOffset(tree)), 0);
+  assert.equal(flatten(tree).filter((n) => n.type === 'LinearGradient').length, 0);
 });
 
-test('only an overflowing compact preview has a soft bottom edge, while guide is consistently present', () => {
+test('inline tool steps render and are inspectable in both collapsed preview and expanded timeline, including failure state', () => {
   const f = fixture();
-  let tree = f.render(base);
-  measure(tree, 180);
+  const inspected = [];
+  const steps = [
+    {
+      id: 'step_1',
+      index: 0,
+      kind: 'tool_call',
+      status: 'running',
+      toolName: 'artifact_create',
+      title: '正在生成交互视图',
+      detail: '正在生成「对比卡」交互视图（已写 42 行）…',
+      startedAt: '2026-10-14T00:00:01Z',
+    },
+    {
+      id: 'step_2',
+      index: 1,
+      kind: 'tool_call',
+      status: 'failed',
+      toolName: 'js_eval',
+      title: 'js_eval',
+      errorMessage: 'syntax error',
+      startedAt: '2026-10-14T00:00:02Z',
+    },
+  ];
+
+  let tree = f.render({
+    ...base,
+    searchSteps: steps,
+    onInspectSearchStep: (s) => inspected.push(s),
+  });
+
+  // Collapsed preview exposes clickable tool rows without pointerEvents="none" wrapper blocking them
+  const compactToolPressables = flatten(tree).filter(
+    (n) => n.type === 'Pressable' && n !== headerButton(tree),
+  );
+  assert.equal(compactToolPressables.length, 2, 'both compact tool rows should be pressable');
+  assert.ok(text(compactToolPressables[0]).includes('已写 42 行'));
+  assert.ok(text(compactToolPressables[1]).includes('js_eval失败'));
+
+  compactToolPressables[0].props.onPress();
+  compactToolPressables[1].props.onPress();
+  assert.deepEqual(inspected.map((s) => s.id), ['step_1', 'step_2']);
+
+  // Expand timeline and verify failed step renders warning icon and can also be inspected
+  headerButton(tree).props.onPress();
   tree = f.render();
-  const fades = flatten(tree).filter(node => node.type === 'LinearGradient');
-  assert.equal(fades.length, 2);
-  assert.equal(style(fades[0].props.style).top, 0);
-  assert.equal(style(fades[0].props.style).height, 24);
-  assert.equal(fades[0].props.pointerEvents, 'none');
-  assert.equal(style(fades[1].props.style).bottom, 0);
-  assert.equal(style(fades[1].props.style).height, 24);
-  assert.equal(fades[1].props.pointerEvents, 'none');
-  assert.equal(flatten(tree).filter(node => style(node.props.style).borderLeftWidth).length, 1);
-  const compactPadding = style(content(tree).props.style).paddingLeft;
-  button(tree).props.onPress();
-  tree = f.render();
-  assert.equal(flatten(tree).some(node => node.type === 'LinearGradient'), false);
-  assert.equal(flatten(tree).filter(node => style(node.props.style).borderLeftWidth).length, 1);
-  assert.equal(style(content(tree).props.style).paddingLeft, compactPadding, 'toggling does not rewrap the text');
-  assert.equal(Math.abs(offset(tree)), 0, 'expanded text starts at the beginning');
-  assert.equal(flatten(tree).some(node => style(node.props.style).maxHeight), false);
-  measure(tree, 360);
-  tree = f.render();
-  assert.equal(Math.abs(offset(tree)), 0, 'expanded streaming does not move text internally');
-  button(tree).props.onPress();
-  tree = f.render();
-  assert.equal(offset(tree), -234, 'folding immediately reveals the newest measured tail');
+  const timelineIcons = flatten(tree).filter((n) => n.type === 'AgentIcon');
+  assert.ok(timelineIcons.some((ic) => ic.props.name === 'warning'), 'failed step shows warning icon');
+  const expandedToolButtons = flatten(tree).filter(
+    (n) => n.type === 'Pressable' && n !== headerButton(tree),
+  );
+  assert.equal(expandedToolButtons.length, 2);
 });
 
-test('a new generation cannot inherit a previous generation preview offset', () => {
-  const f = fixture();
-  let tree = f.render(base);
-  const oldTextLayout = flatten(tree).find(node => node.props.onTextLayout).props.onTextLayout;
-  measure(tree, 360);
-  tree = f.render();
-  assert.equal(offset(tree), -234);
-  tree = f.render({ ...base, createdAt: '2026-10-14T00:00:05Z', reasoningText: '新一轮' });
-  assert.equal(Math.abs(offset(tree)), 0);
-  measure(tree, 18);
-  assert.equal(Math.abs(offset(f.render())), 0);
-  oldTextLayout({ nativeEvent: { lines: [{ y: 234, height: 126 }] } });
-  assert.equal(Math.abs(offset(f.render())), 0, 'late native layout from the replaced generation is ignored');
-});
-
-test('seven-line preview uses native line metrics when Android text containers are clamped or fonts scale', () => {
-  const f = fixture();
-  let tree = f.render(base);
-  measure(tree, 216, 24);
-  tree = f.render();
-  assert.equal(offset(tree), -48);
-  assert.equal(style(content(tree).props.style).height, 216, 'explicit full height prevents native container clamping');
-  assert.equal(style(flatten(tree).find(node => style(node.props.style).maxHeight).props.style).maxHeight, 168,
-    'seven scaled native lines remain visible');
-  measure(tree, 288, 24);
-  tree = f.render();
-  assert.equal(offset(tree), -120);
-  button(tree).props.onPress();
-  tree = f.render();
-  assert.equal(style(content(tree).props.style).height, undefined, 'expanded text always has natural page height');
-});
-
-test('thinking ends and folds when answer starts, and opening it later stays open', () => {
-  const f = fixture();
-  let tree = f.render({ ...base, defaultExpanded: true });
-  assert.equal(button(tree).props.accessibilityState.expanded, true);
-  tree = f.render({ ...base, defaultExpanded: true, thinkingActive: false });
-  assert.equal(button(tree).props.accessibilityState.expanded, false);
-  assert.equal(text(button(tree)), '已深度思考（用时 6.0 秒）');
-  button(tree).props.onPress();
-  tree = f.render();
-  assert.equal(button(tree).props.accessibilityState.expanded, true);
-  f.setClock('2026-10-14T00:00:20Z');
-  tree = f.render({ ...base, defaultExpanded: true, thinkingActive: false, status: 'completed', completedAt: '2026-10-14T00:00:20Z' });
-  assert.equal(text(button(tree)), '已深度思考（用时 6.0 秒）');
-});
-
-test('expansion compensates actual upward header movement and ignores unmounted work', () => {
+test('intrinsic wrap height delta drives purely downward expansion and exact in-place collapse without rebound', () => {
   const f = fixture();
   const shifts = [];
-  let tree = f.render({ ...base, onHeaderAnchorShift: value => shifts.push(value) });
-  button(tree).props.onPress();
-  f.setHeaderY(80);
-  tree = f.render();
-  assert.deepEqual(shifts, [120], 'anchor correction runs in the layout commit without waiting for a frame');
-  assert.deepEqual(shifts, [120]);
-  button(tree).props.onPress();
-  f.render();
-  f.flushFrames();
-  assert.deepEqual(shifts, [120], 'native anchoring with no movement needs no duplicate compensation');
-  button(f.render()).props.onPress();
-  f.render();
-  f.unmount();
-  f.flushFrames();
-  assert.deepEqual(shifts, [120]);
-});
+  const props = {
+    ...base,
+    status: 'completed',
+    completedAt: '2026-10-14T00:00:05Z',
+    thinkingActive: false,
+    onHeaderAnchorShift: (delta) => shifts.push(delta),
+  };
 
-test('persisted reasoning boundary excludes a long answer and survives a component remount', () => {
-  const f = fixture();
-  const props = { ...base, thinkingEndedAt: '2026-10-14T00:00:03Z', completedAt: '2026-10-14T00:03:00Z', status: 'completed' };
   let tree = f.render(props);
-  assert.equal(text(button(tree)), '已深度思考（用时 3.0 秒）');
-  button(tree).props.onPress();
+  measureWrap(tree, 32);
+
+  // User taps expand: 32 -> 180 (+148), then secondary layout pass 180 -> 260 (+80)
+  headerButton(tree).props.onPress();
   tree = f.render();
-  const reasoningSlot = content(tree).props.children[1];
-  button(tree).props.onPress();
+  measureWrap(tree, 180);
+  measureWrap(tree, 260);
+  assert.deepEqual(shifts, [148, 80], 'multi-pass expand accumulates cleanly downward with zero negative rebound');
+
+  // Re-layout at same height triggers no duplicate shift
+  measureWrap(tree, 260);
+  assert.deepEqual(shifts, [148, 80]);
+
+  // User taps collapse: 260 -> 32 (-228)
+  headerButton(tree).props.onPress();
   tree = f.render();
-  assert.equal(content(tree).props.children[1].type, reasoningSlot.type, 'folding preserves the native text slot');
-  assert.equal(text(content(tree).props.children[1]), text(reasoningSlot));
-  assert.equal(text(button(fixture().render(props))), '已深度思考（用时 3.0 秒）');
+  measureWrap(tree, 32);
+  assert.deepEqual(shifts, [148, 80, -228], 'collapse returns exact inverse delta to pin header in place');
+
+  // Auto-collapse when thinkingActive flips false must NOT emit scroll shift
+  shifts.length = 0;
+  let liveTree = f.render({ ...base, defaultExpanded: true, onHeaderAnchorShift: (d) => shifts.push(d) });
+  measureWrap(liveTree, 240);
+  liveTree = f.render({ ...base, defaultExpanded: true, thinkingActive: false, onHeaderAnchorShift: (d) => shifts.push(d) });
+  assert.equal(headerButton(liveTree).props.accessibilityState.expanded, false);
+  measureWrap(liveTree, 32);
+  assert.deepEqual(shifts, [], 'automatic fold when answer starts must not jerk scroll offset');
 });
 
-test('a delayed press measurement cannot reopen thinking after it has ended', () => {
+test('multi-turn timeline deduplicates trimmed thinking segments and extinguishes cursor during active tool step', () => {
   const f = fixture();
-  const props = { ...base, onHeaderAnchorShift() {} };
-  const tree = f.render(props);
-  f.deferMeasurement();
-  button(tree).props.onPress();
-  f.render({ ...props, thinkingActive: false });
-  f.flushMeasurements();
-  assert.equal(button(f.render()).props.accessibilityState.expanded, false);
-  button(f.render()).props.onPress();
-  f.flushMeasurements();
-  assert.equal(button(f.render()).props.accessibilityState.expanded, true, 'the next press opens after an interrupted expansion');
-});
+  const steps = [
+    {
+      id: 'step_think_0',
+      index: 0,
+      kind: 'thinking',
+      status: 'completed',
+      title: '思考过程',
+      detail: '第一轮分析销量口径',
+      startedAt: '2026-10-14T00:00:01Z',
+      completedAt: '2026-10-14T00:00:02Z',
+    },
+    {
+      id: 'step_1_js',
+      index: 1,
+      kind: 'tool_call',
+      status: 'completed',
+      toolName: 'js_eval',
+      title: '已完成脚本计算',
+      startedAt: '2026-10-14T00:00:02Z',
+      completedAt: '2026-10-14T00:00:03Z',
+    },
+    {
+      id: 'step_think_1',
+      index: 2,
+      kind: 'thinking',
+      status: 'completed',
+      title: '思考过程',
+      detail: '好，写代码。\n开始。',
+      startedAt: '2026-10-14T00:00:03Z',
+      completedAt: '2026-10-14T00:00:04Z',
+    },
+    {
+      id: 'step_2_art',
+      index: 3,
+      kind: 'tool_call',
+      status: 'running',
+      toolName: 'artifact_create',
+      title: '正在生成交互视图',
+      detail: '正在生成「对比卡」交互视图（已写 12 行）…',
+      startedAt: '2026-10-14T00:00:04Z',
+    },
+  ];
 
-test('rapid toggles use the latest intent while native measurements are pending', () => {
-  const f = fixture();
-  const tree = f.render({ ...base, onHeaderAnchorShift() {} });
-  f.deferMeasurement();
-  button(tree).props.onPress();
-  button(tree).props.onPress();
-  f.flushMeasurements();
-  assert.equal(button(f.render()).props.accessibilityState.expanded, false);
-});
+  // UniversalAgentLoop joins multi-turn thinking with newline; cursor alignment must NOT emit a ghost "开始。" duplicate
+  let tree = f.render({
+    ...base,
+    reasoningText: '第一轮分析销量口径\n好，写代码。\n开始。',
+    searchSteps: steps,
+  });
 
-test('multi-stage native text layout continues compensating upward shift until layout height is positive', () => {
-  const f = fixture();
-  const shifts = [];
-  let tree = f.render({ ...base, onHeaderAnchorShift: value => shifts.push(value) });
-  button(tree).props.onPress();
-  f.setHeaderY(150);
+  const renderedTexts = flatten(tree)
+    .filter((n) => n.type === 'Text')
+    .map((n) => text(n));
+
+  assert.equal(
+    renderedTexts.filter((t) => t.includes('开始。')).length,
+    1,
+    'must not emit duplicate phantom trailing thinking node across multi-turn delimiter',
+  );
+  assert.equal(
+    renderedTexts.some((t) => t.includes('▍')),
+    false,
+    'must extinguish blinking cursor on thinking text while a tool step is running',
+  );
+
+  // Tapping preview thinking text expands timeline
+  const previewTextNode = flatten(tree).find(
+    (n) => n.type === 'Text' && typeof n.props?.onPress === 'function' && text(n).includes('开始。'),
+  );
+  assert.ok(previewTextNode, 'collapsed preview text should support tap-to-expand');
+  previewTextNode.props.onPress();
   tree = f.render();
-  assert.deepEqual(shifts, [50], 'first pass compensates partial height');
-  f.setHeaderY(30);
-  measure(tree, 240);
-  tree = f.render();
-  assert.deepEqual(shifts, [50, 120], 'second pass after text layout completes compensates remaining delta and settles anchor');
-  f.setHeaderY(10);
-  tree = f.render();
-  assert.deepEqual(shifts, [50, 120], 'settled anchor ignores further spurious shift');
-});
+  assert.equal(headerButton(tree).props.accessibilityState.expanded, true);
 
-test('collapsed long thinking slices tail with 300-char step-windowing and shows dual gradients', () => {
-  const f = fixture();
-  // 1. Text <= 800 chars is not sliced
-  const text700 = 'A'.repeat(700);
-  let tree = f.render({ ...base, reasoningText: text700 });
-  const textNode700 = flatten(tree).find(node => node.type === 'Text' && node.props.onTextLayout);
-  assert.equal(text(textNode700), text700);
+  // Expanding during active streaming only commits initial expand delta and releases anchor before new streaming tokens
+  const expandShifts = [];
+  const fLive = fixture();
+  let streamTree = fLive.render({
+    ...base,
+    searchSteps: [],
+    onHeaderAnchorShift: (d) => expandShifts.push(d),
+  });
+  measureWrap(streamTree, 48);
+  headerButton(streamTree).props.onPress();
+  streamTree = fLive.render();
+  measureWrap(streamTree, 160);
+  assert.deepEqual(expandShifts, [112]);
 
-  // 2. Text > 800 chars is sliced to tail in 300-char quantized windows
-  const text1200 = 'B'.repeat(1200);
-  tree = f.render({ ...base, reasoningText: text1200 });
-  const textNode1200 = flatten(tree).find(node => node.type === 'Text' && node.props.onTextLayout);
-  assert.ok(text(textNode1200).length < 1200, 'tail is sliced');
-  // Both top and bottom fades can appear when overflowing
-  measure(tree, 250);
-  tree = f.render();
-  const fades = flatten(tree).filter(node => node.type === 'LinearGradient');
-  assert.equal(fades.length, 2, 'both top and bottom gradients are present for overflowing sliced tail');
-});
+  // New streaming token arrives after expansion: must NOT push scroll offset further
+  streamTree = fLive.render({
+    ...base,
+    reasoningText: base.reasoningText + '\n追加新的流式思考内容…',
+    searchSteps: [],
+    onHeaderAnchorShift: (d) => expandShifts.push(d),
+  });
+  measureWrap(streamTree, 210);
+  assert.deepEqual(expandShifts, [112], 'streaming growth after manual expand must not hijack scroll offset');
 
-test('expanding long thinking locks viewport at preview height until full text layout settles in a single stage', () => {
-  const f = fixture();
-  const longText = 'C'.repeat(1200);
-  let tree = f.render({ ...base, reasoningText: longText });
-  // Measure the collapsed tail slice (e.g. 200px)
-  measure(tree, 200);
-  tree = f.render();
+  // Truncated >4000-char thinking step uses rawDetailLength so remainder of turn 0 never leaks into trailing node
+  const longTurn0 = '甲'.repeat(4500) + '乙'.repeat(1500);
+  const clippedTurn0 = longTurn0.slice(0, 4000) + '…[已截断]';
+  const timeline = f.exports.buildInterleavedTimeline(
+    [
+      {
+        id: 'step_think_0',
+        index: 0,
+        kind: 'thinking',
+        status: 'completed',
+        title: '思考过程',
+        detail: clippedTurn0,
+        rawDetailLength: longTurn0.length,
+        startedAt: '2026-10-14T00:00:00Z',
+      },
+      {
+        id: 'step_0_tc_1',
+        index: 1,
+        kind: 'tool_call',
+        status: 'completed',
+        title: '计算',
+        toolName: 'js_eval',
+        startedAt: '2026-10-14T00:00:01Z',
+      },
+    ],
+    `${longTurn0}\n工具后补充推演`,
+    false,
+  );
+  const trailingNodes = timeline.filter((item) => item.id === 'thinking_trailing');
+  assert.equal(trailingNodes.length, 1);
+  assert.equal(trailingNodes[0].text, '工具后补充推演');
 
-  // User taps expand
-  button(tree).props.onPress();
-  f.setHeaderY(150);
-  tree = f.render();
+  // Expanded streaming multi-paragraph thinking stays flat (0 ScrollViews), freezes prefix paragraphs, and keeps user manual expand open when answer starts
+  const fManual = fixture();
+  let manualTree = fManual.render({
+    ...base,
+    reasoningText: '第一段推理分析。\n\n第二段推理推演中',
+    searchSteps: [],
+  });
+  headerButton(manualTree).props.onPress();
+  manualTree = fManual.render();
+  assert.equal(headerButton(manualTree).props.accessibilityState.expanded, true);
+  assert.equal(flatten(manualTree).filter((n) => n.type === 'ScrollView').length, 0);
+  const frozenNode = flatten(manualTree).find((n) => typeof n.type === 'function' && n.type.name === 'FrozenThinkingParagraphs');
+  assert.ok(frozenNode, 'expanded streaming thinking renders FrozenThinkingParagraphs for immutable prefix');
 
-  // While waiting for full text layout, container stays locked at previewHeight
-  const viewport = flatten(tree).find(node => style(node.props.style).maxHeight);
-  assert.ok(viewport, 'viewport is clamped during waitingForFullTextLayout');
-  assert.equal(style(viewport.props.style).maxHeight, 110, 'held at measured preview height');
-
-  // Full text onTextLayout arrives
-  measure(tree, 800);
-  f.setHeaderY(50);
-  tree = f.render();
-
-  // Now viewport has no maxHeight clamp and expands to full content in a single stage
-  const expandedViewport = flatten(tree).find(node => style(node.props.style).maxHeight);
-  assert.equal(expandedViewport, undefined, 'maxHeight removed once full text layout settles');
+  manualTree = fManual.render({
+    ...base,
+    reasoningText: '第一段推理分析。\n\n第二段推理推演完成',
+    thinkingActive: false,
+    searchSteps: [],
+  });
+  assert.equal(
+    headerButton(manualTree).props.accessibilityState.expanded,
+    true,
+    'manually expanded thinking block must stay open instead of collapsing abruptly when answer tokens start',
+  );
 });

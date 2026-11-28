@@ -1,9 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { useEffect, useState } from 'react';
-import { Image, Modal, Pressable, StyleSheet, Text, View, Switch, ToastAndroid, Platform } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, View, Switch, ToastAndroid, Platform } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 
+import { InWindowModal as Modal } from '../components/InWindowModal';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { colors, radius, spacing, typography } from '../design/tokens';
 import {

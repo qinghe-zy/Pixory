@@ -19,7 +19,33 @@ import type {
   AiContinuitySyntheticMessageKind,
 } from '../../ai/aiContinuityImportTypes';
 import type { PixorySpace } from '../db';
+import type { AiAgentRunRow, AiThreadStateCardRecord } from './agentRunRepository';
 import { booleanToSqlite, buildUpdateStatement, createTimestamp, normalizeOptionalText, sqliteToBoolean } from '../utils';
+
+function sanitizeAgentStepsForSpaceMove(stepsJson: string): string {
+  try {
+    const parsed = JSON.parse(stepsJson);
+    if (!Array.isArray(parsed)) {
+      return '[]';
+    }
+    const skeleton = parsed
+      .filter((step): step is Record<string, unknown> => Boolean(step) && typeof step === 'object')
+      .map((step) => ({
+        id: step.id,
+        index: step.index,
+        kind: step.kind,
+        status: step.status,
+        title: step.title,
+        ...(typeof step.toolName === 'string' ? { toolName: step.toolName } : {}),
+        ...(typeof step.durationMs === 'number' ? { durationMs: step.durationMs } : {}),
+        startedAt: step.startedAt,
+        ...(typeof step.completedAt === 'string' ? { completedAt: step.completedAt } : {}),
+      }));
+    return JSON.stringify(skeleton);
+  } catch {
+    return '[]';
+  }
+}
 import { formatMessagePreview } from '../../utils/formatMessagePreview';
 import {
   deleteRoleV2MemoryData,
@@ -367,12 +393,13 @@ export type AiMessageVersionRow = Omit<AiMessageVersionRecord, 'citations'> & {
   citationsJson: string;
 };
 
-export type AiThreadRow = Omit<AiThreadRecord, 'includeIpDocuments' | 'thinkingDisabled' | 'isPinned'> & {
+export type AiThreadRow = Omit<AiThreadRecord, 'includeIpDocuments' | 'thinkingDisabled' | 'webSearchEnabled' | 'isPinned'> & {
   includeIpDocuments: number;
   modelSnapshotJson: string;
   roleCardId: string | null;
   roleSnapshotJson: string;
   thinkingDisabled: number;
+  webSearchEnabled?: number;
   isPinned: number;
 };
 
@@ -401,6 +428,7 @@ export interface CreateAiThreadInput {
   replyPreference?: AiReplyPreference;
   contextHistoryRoundLimit?: number;
   thinkingDisabled?: boolean;
+  webSearchEnabled?: boolean;
   systemPrompt?: string;
   materialRulesSnapshot?: string | null;
   pinnedLoreSnapshot?: string | null;
@@ -458,6 +486,7 @@ export type UpdateAiThreadPatch = Partial<
     | 'replyPreference'
     | 'contextHistoryRoundLimit'
     | 'thinkingDisabled'
+    | 'webSearchEnabled'
     | 'systemPrompt'
     | 'materialRulesSnapshot'
     | 'pinnedLoreSnapshot'
@@ -470,6 +499,7 @@ export type UpdateAiThreadPatch = Partial<
   currentBranchRootMessageId?: string | null;
   currentBranchVersionIndex?: number | null;
   archivedAt?: string | null;
+  cacheAnchorMessageId?: string | null;
 };
 
 export interface CreateAiMessageInput {
@@ -709,6 +739,8 @@ export interface AiThreadExportSnapshot {
   v2Evidence?: MemoryEvidenceSnapshotRow[];
   v2ClaimFeedback?: MemoryClaimFeedbackSnapshotRow[];
   v2CurrentTurnObservations?: MemoryCurrentTurnObservationSnapshotRow[];
+  agentStateCards?: AiThreadStateCardRecord[];
+  agentRuns?: AiAgentRunRow[];
   v2Profiles?: MemoryProfileSnapshotRow[];
   v2RelationalStates?: MemoryRelationalStateSnapshotRow[];
 }
@@ -760,6 +792,7 @@ function mapThreadRow(row: AiThreadRow): AiThreadRecord {
       ? Math.max(1, Math.floor(row.contextHistoryRoundLimit))
       : 30,
     thinkingDisabled: sqliteToBoolean(row.thinkingDisabled),
+    webSearchEnabled: row.webSearchEnabled === undefined ? true : sqliteToBoolean(row.webSearchEnabled),
     boundaryMode: row.boundaryMode,
     systemPrompt: row.systemPrompt,
     materialRulesSnapshot: row.materialRulesSnapshot ?? null,
@@ -773,6 +806,7 @@ function mapThreadRow(row: AiThreadRow): AiThreadRecord {
     updatedAt: row.updatedAt,
     archivedAt: row.archivedAt ?? null,
     isPinned: sqliteToBoolean(row.isPinned),
+    cacheAnchorMessageId: row.cacheAnchorMessageId ?? null,
   };
 }
 
@@ -1099,6 +1133,15 @@ export const aiThreadRepository = {
     await db.withTransactionAsync(async () => {
       await db.runAsync('DELETE FROM ai_message_fts WHERE threadId = ?', threadId);
       await db.runAsync('DELETE FROM ai_message_version_fts WHERE threadId = ?', threadId);
+      if (await hasMemoryV2Table(db, 'ai_agent_tool_intents')) {
+        await db.runAsync('DELETE FROM ai_agent_tool_intents WHERE runId IN (SELECT id FROM ai_agent_runs WHERE threadId = ?)', threadId);
+      }
+      if (await hasMemoryV2Table(db, 'ai_agent_runs')) {
+        await db.runAsync('DELETE FROM ai_agent_runs WHERE threadId = ?', threadId);
+      }
+      if (await hasMemoryV2Table(db, 'ai_thread_state_cards')) {
+        await db.runAsync('DELETE FROM ai_thread_state_cards WHERE threadId = ?', threadId);
+      }
       await db.runAsync('DELETE FROM ai_message_citations WHERE messageId IN (SELECT id FROM ai_messages WHERE threadId = ?)', threadId);
       await db.runAsync('DELETE FROM ai_message_versions WHERE originalMessageId IN (SELECT id FROM ai_messages WHERE threadId = ?)', threadId);
       await db.runAsync('DELETE FROM ai_messages WHERE threadId = ?', threadId);
@@ -1351,6 +1394,7 @@ export const aiThreadRepository = {
         replyPreference,
         contextHistoryRoundLimit,
         thinkingDisabled,
+        webSearchEnabled,
         systemPrompt,
         materialRulesSnapshot,
         pinnedLoreSnapshot,
@@ -1361,7 +1405,7 @@ export const aiThreadRepository = {
         updatedAt,
         archivedAt,
         isPinned
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       input.id,
       input.space,
       input.contextType,
@@ -1382,6 +1426,7 @@ export const aiThreadRepository = {
       input.replyPreference ?? 'auto',
       input.contextHistoryRoundLimit ?? 30,
       booleanToSqlite(input.thinkingDisabled ?? false),
+      booleanToSqlite(input.webSearchEnabled ?? true),
       input.systemPrompt ?? '',
       input.materialRulesSnapshot ?? null,
       input.pinnedLoreSnapshot ?? null,
@@ -1422,6 +1467,7 @@ export const aiThreadRepository = {
         ? undefined
         : Math.max(1, Math.floor(patch.contextHistoryRoundLimit)),
       thinkingDisabled: patch.thinkingDisabled === undefined ? undefined : booleanToSqlite(patch.thinkingDisabled),
+      webSearchEnabled: patch.webSearchEnabled === undefined ? undefined : booleanToSqlite(patch.webSearchEnabled),
       isPinned: patch.isPinned === undefined ? undefined : booleanToSqlite(patch.isPinned),
       systemPrompt: patch.systemPrompt,
       materialRulesSnapshot: patch.materialRulesSnapshot,
@@ -1432,6 +1478,7 @@ export const aiThreadRepository = {
       currentBranchRootMessageId: patch.currentBranchRootMessageId,
       currentBranchVersionIndex: patch.currentBranchVersionIndex,
       archivedAt: patch.archivedAt,
+      cacheAnchorMessageId: patch.cacheAnchorMessageId,
       updatedAt: createTimestamp(),
     });
     if (!updates.setClause) {
@@ -1752,7 +1799,21 @@ export const aiThreadRepository = {
         threadId
       );
     }
+    const agentStateCards = (await hasMemoryV2Table(db, 'ai_thread_state_cards'))
+      ? await db.getAllAsync<AiThreadStateCardRecord>(
+          'SELECT * FROM ai_thread_state_cards WHERE threadId = ? ORDER BY updatedAt ASC, id ASC',
+          threadId
+        )
+      : [];
+    const agentRuns = (await hasMemoryV2Table(db, 'ai_agent_runs'))
+      ? await db.getAllAsync<AiAgentRunRow>(
+          'SELECT * FROM ai_agent_runs WHERE threadId = ? ORDER BY createdAt ASC, id ASC',
+          threadId
+        )
+      : [];
     return {
+      ...(agentRuns.length > 0 ? { agentRuns } : {}),
+      ...(agentStateCards.length > 0 ? { agentStateCards } : {}),
       attachments,
       branchRouteMetadata,
       citations,
@@ -1819,6 +1880,7 @@ export const aiThreadRepository = {
         replyPreference,
         contextHistoryRoundLimit,
         thinkingDisabled,
+        webSearchEnabled,
         systemPrompt,
         materialRulesSnapshot,
         pinnedLoreSnapshot,
@@ -1830,7 +1892,7 @@ export const aiThreadRepository = {
         createdAt,
         updatedAt,
         archivedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       snapshot.thread.id,
       targetSpace,
       snapshot.thread.contextType,
@@ -1850,6 +1912,7 @@ export const aiThreadRepository = {
       snapshot.thread.replyPreference ?? 'auto',
       snapshot.thread.contextHistoryRoundLimit ?? 30,
       snapshot.thread.thinkingDisabled ?? 0,
+      snapshot.thread.webSearchEnabled ?? 1,
       snapshot.thread.systemPrompt,
       snapshot.thread.materialRulesSnapshot ?? null,
       snapshot.thread.pinnedLoreSnapshot ?? null,
@@ -2531,6 +2594,64 @@ export const aiThreadRepository = {
         );
       }
     }
+
+    if (
+      (snapshot.agentStateCards?.length ?? 0) > 0 &&
+      (await hasMemoryV2Table(db, 'ai_thread_state_cards'))
+    ) {
+      for (const card of snapshot.agentStateCards!) {
+        await db.runAsync(
+          `INSERT OR IGNORE INTO ai_thread_state_cards (
+            id, threadId, branchRouteHash, lineageVersion, kind, stateJson,
+            sourceMessageVersionHash, tokenEstimate, version, updatedAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          card.id,
+          snapshot.thread.id,
+          card.branchRouteHash,
+          card.lineageVersion,
+          card.kind,
+          card.stateJson,
+          card.sourceMessageVersionHash,
+          card.tokenEstimate,
+          card.version,
+          card.updatedAt
+        );
+      }
+    }
+
+    if (
+      (snapshot.agentRuns?.length ?? 0) > 0 &&
+      (await hasMemoryV2Table(db, 'ai_agent_runs'))
+    ) {
+      for (const run of snapshot.agentRuns!) {
+        if (!movedMessageIdSet.has(run.messageId)) {
+          continue;
+        }
+        const sanitizedStepsJson = sanitizeAgentStepsForSpaceMove(run.stepsJson);
+        await db.runAsync(
+          `INSERT OR IGNORE INTO ai_agent_runs (
+            id, space, messageId, threadId, generationId, profileId, schemaVersion,
+            status, taintLevel, toolSetHash, stepsJson, citationsJson, artifactsJson,
+            pendingApprovalJson, usageJson, createdAt, updatedAt, completedAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', NULL, ?, ?, ?, ?)`,
+          run.id,
+          targetSpace,
+          run.messageId,
+          snapshot.thread.id,
+          run.generationId ?? null,
+          run.profileId,
+          run.schemaVersion ?? 1,
+          run.status,
+          run.taintLevel ?? 0,
+          run.toolSetHash ?? null,
+          sanitizedStepsJson,
+          run.usageJson ?? '{}',
+          run.createdAt,
+          run.updatedAt,
+          run.completedAt ?? null
+        );
+      }
+    }
   },
 
   async restoreMessageAttachmentDocumentLinks(
@@ -2591,6 +2712,15 @@ export const aiThreadRepository = {
         );
       }
       await deleteThreadV2MemoryData(db, threadId, thread?.space ?? null);
+      if (await hasMemoryV2Table(db, 'ai_agent_tool_intents')) {
+        await db.runAsync('DELETE FROM ai_agent_tool_intents WHERE runId IN (SELECT id FROM ai_agent_runs WHERE threadId = ?)', threadId);
+      }
+      if (await hasMemoryV2Table(db, 'ai_agent_runs')) {
+        await db.runAsync('DELETE FROM ai_agent_runs WHERE threadId = ?', threadId);
+      }
+      if (await hasMemoryV2Table(db, 'ai_thread_state_cards')) {
+        await db.runAsync('DELETE FROM ai_thread_state_cards WHERE threadId = ?', threadId);
+      }
       await this.deleteUserProfilesBoundToThreads(db, [threadId]);
       const result = await db.runAsync('DELETE FROM ai_threads WHERE id = ?', threadId);
       deletedCount += result.changes;
@@ -4492,11 +4622,33 @@ export const aiThreadRepository = {
     db: SQLiteDatabase,
     threadId: string,
     beforeMessageId: string,
-    branchScopes?: AiBranchScope[]
+    branchScopes?: AiBranchScope[],
+    options?: { includePromptSnapshot?: boolean }
   ): Promise<AiMessageRecord[]> {
     const visibleBranchClause = buildVisibleBranchClause('candidate', branchScopes);
+    const promptSnapshotColumn = options?.includePromptSnapshot
+      ? 'candidate.promptSnapshotJson'
+      : "'{}' AS promptSnapshotJson";
     const rows = await db.getAllAsync<AiMessageRecord>(
-      `SELECT candidate.*
+      `SELECT
+         candidate.id,
+         candidate.threadId,
+         candidate.branchRootMessageId,
+         candidate.branchVersionIndex,
+         candidate.role,
+         candidate.status,
+         candidate.content,
+         NULL AS reasoningText,
+         NULL AS errorMessage,
+         candidate.providerId,
+         candidate.modelId,
+         '{}' AS modelSnapshotJson,
+         ${promptSnapshotColumn},
+         candidate.continuityImportSessionId,
+         candidate.continuitySyntheticKind,
+         candidate.createdAt,
+         candidate.updatedAt,
+         candidate.completedAt
        FROM ai_messages target
        JOIN ai_messages candidate ON candidate.threadId = target.threadId
        WHERE target.id = ?

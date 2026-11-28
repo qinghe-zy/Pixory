@@ -1,23 +1,36 @@
 import { fetch as expoFetch } from 'expo/fetch';
 import {
+  buildProviderCapabilityCacheKey,
+  defaultProviderCapabilityCache,
+  ProviderCapabilityCache,
+  resolveProviderCapabilities,
+  shouldAttemptNativeSearch,
+} from '../../../agent-core/protocol/providerCapabilities';
+import {
   assertOkResponse,
+  isNativeDowngradeError,
   providerEndpoint,
   type AgentTurnRequest,
   type AiStreamEvent,
   type AiStreamEventHandler,
   type AiToolDefinition,
 } from '../../../ai/providers/base';
-import type {
-  AgentMessage,
-  AgentContentPart,
-  AgentToolCall,
-} from '../kernel/agentTypes';
+import type { AgentCitation } from '../kernel/agentTypes';
 import {
+  buildWebCitation,
+  collectAttachmentsForMessage,
   extractTextContent,
   extractToolResult,
+  fetchWithTtfbTimeout,
+  findLastUserMessageIndex,
   parseJsonSafely,
 } from './agentTransportUtils';
 import { streamSseReader } from './sseStreamReader';
+
+export interface GeminiAgentTurnOptions {
+  disableNativeSearch?: boolean;
+  capabilityCache?: ProviderCapabilityCache;
+}
 
 /**
  * 组装 Google Gemini (GenAI REST API) 专用的 HTTP 请求 Payload
@@ -26,10 +39,19 @@ import { streamSseReader } from './sseStreamReader';
  * 1. 结构化 functionDeclarations 声明；
  * 2. 区分 user 与 model 角色（Gemini 不接受 assistant/system 角色名）；
  * 3. 严格回传 functionCall 与 functionResponse（functionResponse.name 严格对齐函数声明名）；
- * 4. 附着保留 thoughtSignature（避免多轮上下文丢失思考签名）。
+ * 4. 附着保留 thoughtSignature，条件注入 google_search 原生检索与多模态 inlineData。
  */
-export function buildGeminiAgentPayload(input: AgentTurnRequest): Record<string, unknown> {
+export function buildGeminiAgentPayload(
+  input: AgentTurnRequest,
+  options?: { disableNativeSearch?: boolean },
+): Record<string, unknown> {
+  const profile = resolveProviderCapabilities({
+    baseUrl: input.baseUrl,
+    modelId: input.modelId,
+    apiStyle: 'gemini',
+  });
   const contents: Array<{ role: 'user' | 'model'; parts: any[] }> = [];
+  const lastUserIndex = findLastUserMessageIndex(input.messages);
 
   // 构建 toolCallId -> functionName 快速映射表，保证 functionResponse.name 严格对齐 Gemini 规范
   const toolCallIdToNameMap = new Map<string, string>();
@@ -59,18 +81,28 @@ export function buildGeminiAgentPayload(input: AgentTurnRequest): Record<string,
     }
   }
 
-  for (const msg of input.messages) {
+  for (let idx = 0; idx < input.messages.length; idx++) {
+    const msg = input.messages[idx];
     if (msg.role === 'system') {
-      // 系统提示词独立在 systemInstruction，历史中的系统信息并入 user
       contents.push({
         role: 'user',
         parts: [{ text: extractTextContent(msg.content) }],
       });
     } else if (msg.role === 'user') {
+      const trailingAttachments = collectAttachmentsForMessage(input, idx, lastUserIndex);
       if (typeof msg.content === 'string') {
+        const parts: any[] = [];
+        if (msg.content || trailingAttachments.length === 0) {
+          parts.push({ text: msg.content });
+        }
+        for (const att of trailingAttachments) {
+          if (att.type === 'input_image') {
+            parts.push({ inlineData: { mimeType: att.mimeType, data: att.base64Data } });
+          }
+        }
         contents.push({
           role: 'user',
-          parts: [{ text: msg.content }],
+          parts,
         });
       } else {
         const parts: any[] = [];
@@ -78,6 +110,8 @@ export function buildGeminiAgentPayload(input: AgentTurnRequest): Record<string,
           const p = msg.content[i];
           if (p.type === 'text') {
             parts.push({ text: p.text });
+          } else if (p.type === 'image') {
+            parts.push({ inlineData: { mimeType: p.mimeType, data: p.base64Data } });
           } else if (p.type === 'tool_result') {
             const funcName = toolCallIdToNameMap.get(p.toolCallId) || p.toolCallId || 'unnamed_tool';
             const resObj = parseJsonSafely(p.content);
@@ -87,6 +121,11 @@ export function buildGeminiAgentPayload(input: AgentTurnRequest): Record<string,
                 response: { output: resObj, isError: p.isError || false },
               },
             });
+          }
+        }
+        for (const att of trailingAttachments) {
+          if (att.type === 'input_image') {
+            parts.push({ inlineData: { mimeType: att.mimeType, data: att.base64Data } });
           }
         }
         contents.push({ role: 'user', parts });
@@ -177,16 +216,26 @@ export function buildGeminiAgentPayload(input: AgentTurnRequest): Record<string,
     };
   }
 
+  const toolsPayload: Array<Record<string, unknown>> = [];
   if (input.tools && input.tools.length > 0) {
-    payload.tools = [
-      {
-        functionDeclarations: input.tools.map((t: AiToolDefinition) => ({
-          name: t.name,
-          description: t.description,
-          parameters: t.parameters,
-        })),
-      },
-    ];
+    toolsPayload.push({
+      functionDeclarations: input.tools.map((t: AiToolDefinition) => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      })),
+    });
+  }
+
+  if (
+    profile.nativeSearchStrategy === 'gemini_google_search' &&
+    shouldAttemptNativeSearch(profile, input.nativeTools, options?.disableNativeSearch)
+  ) {
+    toolsPayload.push({ google_search: {} });
+  }
+
+  if (toolsPayload.length > 0) {
+    payload.tools = toolsPayload;
   }
 
   const generationConfig: Record<string, unknown> = {};
@@ -206,6 +255,30 @@ export function buildGeminiAgentPayload(input: AgentTurnRequest): Record<string,
   }
 
   return payload;
+}
+
+function extractGeminiGroundingCitations(groundingMetadata: Record<string, any>): AgentCitation[] {
+  const chunks = groundingMetadata.groundingChunks;
+  if (!Array.isArray(chunks)) {
+    return [];
+  }
+  const citations: AgentCitation[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    if (!chunk?.web) {
+      continue;
+    }
+    const citation = buildWebCitation({
+      idPrefix: 'gemini_grd',
+      index: i,
+      url: chunk.web.uri ?? chunk.web.url,
+      title: chunk.web.title,
+    });
+    if (citation) {
+      citations.push(citation);
+    }
+  }
+  return citations;
 }
 
 /**
@@ -264,6 +337,35 @@ export function parseGeminiAgentChunk(chunk: unknown): AiStreamEvent[] {
     }
   }
 
+  // 4. Google Search Grounding 元数据 (queries + citations)
+  const grounding = candidate.groundingMetadata;
+  if (grounding && typeof grounding === 'object') {
+    const queries = Array.isArray(grounding.webSearchQueries)
+      ? grounding.webSearchQueries.filter((q: unknown): q is string => typeof q === 'string' && q.length > 0)
+      : [];
+    if (queries.length > 0) {
+      events.push({
+        type: 'server_tool_start',
+        callId: 'gemini_search_0',
+        name: 'google_search',
+        query: queries[0],
+        providerNative: true,
+      });
+    }
+    const citations = extractGeminiGroundingCitations(grounding);
+    if (citations.length > 0) {
+      events.push({
+        type: 'server_tool_result',
+        callId: 'gemini_search_0',
+        name: 'google_search',
+        itemsCount: citations.length,
+        citations,
+        rawBlock: grounding,
+      });
+      events.push({ type: 'citation_delta', citations });
+    }
+  }
+
   if (candidate.finishReason) {
     events.push({ type: 'completed', finishReason: candidate.finishReason });
   }
@@ -291,23 +393,25 @@ export function parseGeminiAgentStreamLine(line: string): AiStreamEvent[] {
   }
 }
 
-/**
- * 执行 Gemini 协议的 Agent 单轮流式会话
- */
-export async function streamGeminiAgentTurn(
+async function postGeminiStream(
   input: AgentTurnRequest,
   onEvent: AiStreamEventHandler,
-  fetchImpl: typeof fetch = (expoFetch as unknown as typeof fetch),
+  fetchImpl: typeof fetch,
+  disableNativeSearch: boolean,
 ): Promise<void> {
-  const payload = buildGeminiAgentPayload(input);
+  const payload = buildGeminiAgentPayload(input, { disableNativeSearch });
+  // P-3 安全修复：API Key 严格走 Header (`x-goog-api-key`)，禁止拼入 URL QueryString
   const endpoint = providerEndpoint(
     input.baseUrl,
-    `/v1beta/models/${encodeURIComponent(input.modelId)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(input.apiKey)}`,
+    `/v1beta/models/${encodeURIComponent(input.modelId)}:streamGenerateContent?alt=sse`,
   );
 
-  const response = await fetchImpl(endpoint, {
+  const response = await fetchWithTtfbTimeout(fetchImpl, endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': input.apiKey,
+    },
     body: JSON.stringify(payload),
     signal: input.signal,
   });
@@ -318,5 +422,48 @@ export async function streamGeminiAgentTurn(
     throw new Error('Gemini 响应体为空');
   }
 
-  await streamSseReader(response.body, parseGeminiAgentStreamLine, onEvent);
+  await streamSseReader(response.body, parseGeminiAgentStreamLine, onEvent, {
+    signal: input.signal,
+  });
+}
+
+/**
+ * 执行 Gemini 协议的 Agent 单轮流式会话
+ */
+export async function streamGeminiAgentTurn(
+  input: AgentTurnRequest,
+  onEvent: AiStreamEventHandler,
+  fetchImpl: typeof fetch = (expoFetch as unknown as typeof fetch),
+  options?: GeminiAgentTurnOptions,
+): Promise<void> {
+  const cache = options?.capabilityCache ?? defaultProviderCapabilityCache;
+  const profile = resolveProviderCapabilities({
+    baseUrl: input.baseUrl,
+    modelId: input.modelId,
+    apiStyle: 'gemini',
+  });
+  const cacheKey = buildProviderCapabilityCacheKey({
+    baseUrl: input.baseUrl,
+    modelId: input.modelId,
+    apiStyle: 'gemini',
+  });
+
+  const attemptNativeSearch =
+    profile.nativeSearchStrategy === 'gemini_google_search' &&
+    shouldAttemptNativeSearch(
+      profile,
+      input.nativeTools,
+      options?.disableNativeSearch || cache.isDowngraded(cacheKey, 'native_search'),
+    );
+
+  try {
+    await postGeminiStream(input, onEvent, fetchImpl, !attemptNativeSearch);
+  } catch (error) {
+    if (attemptNativeSearch && isNativeDowngradeError(error) && !input.signal?.aborted) {
+      cache.markDowngraded(cacheKey, 'native_search');
+      await postGeminiStream(input, onEvent, fetchImpl, true);
+      return;
+    }
+    throw error;
+  }
 }

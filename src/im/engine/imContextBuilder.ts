@@ -466,6 +466,7 @@ export function buildImProtocolPrompt(
     `4. 【交互与状态标签（置于回复最末尾，系统会自动剥离不展示给用户，严禁正文暴露语法）】
    - 伴侣生活状态跑马灯 [STATUS]：仅在你的手头小事、场景或负荷发生实质变化（或当前尚无具体状态）时附带，无需每轮回合机械打卡：
      [STATUS: 此刻生活状态与随想(14~32字) | load=free|occupied|sleeping | privacy=private|public | device=available|limited|away | alter=增量(-1~+1)]
+   - 图像客观描述 [IMG_DESC]：当本轮对方发送了图片/照片时，请在回复的最末尾附带客观画面描述（格式：[IMG_DESC: 20字以内客观画面描述]），系统会自动剥离并在后台回填，严禁正文提及标签；
    - 短时紧凑追聊 (3分钟内)：仅当话题意犹未尽、确需补发一句自然接话时才附带 [HEARTBEAT: 延迟秒数(如 20s, 35s) | 追聊短句]（若对方未秒回，到点将自动弹出该气泡），无需强行发问；
    - 静默与追问节奏 [PASS] / [NEXT_FOLLOWUP]：当收到时间流逝或主动唤醒提示、或话题已自然收束而按你的性格此刻不打算开口时，直接输出 [PASS] 保持沉默即可；若期望稍后继续留意，可附带 [NEXT_FOLLOWUP: 30s|1m|2m]；若当前需要结束追聊并保持静默，可在回复末尾附带 [NEXT_FOLLOWUP: pass]；
    - 预约后续联络 (15分钟以上)：当互动情境确有跨越一段时间的后续预约需求时，可附带 [PING: 时间点或相对时间 | 简短联络意图]（如 [PING: +45m | 问问事情忙完没有] 或 [PING: 明早08:30 | 早间问候]）；仅填写简短联络意图，勿提前写出具体台词；
@@ -844,6 +845,35 @@ function groupDetailedBurstTurns(detailed: CoalescedBurstTurn[]): GroupedBurstTu
   return groups;
 }
 
+/**
+ * 校验目标回合切片边界是否处于未闭合的工具调用配对中间 (Tool-Pairing Boundary Guard)
+ */
+export function isInsideToolPair(allTurns: Array<{ messages?: any[] }>, targetTurnIdx: number): boolean {
+  if (!allTurns || targetTurnIdx < 0 || targetTurnIdx >= allTurns.length) return false;
+  const currentTurn = allTurns[targetTurnIdx];
+  const firstMsg = currentTurn?.messages?.[0];
+  if (!firstMsg) return false;
+
+  if (firstMsg.role === 'tool' || firstMsg.type === 'tool' || firstMsg.metadata?.toolCallId) {
+    return true;
+  }
+
+  let pendingToolCalls = 0;
+  for (let t = 0; t < targetTurnIdx; t++) {
+    const msgs = allTurns[t]?.messages || [];
+    for (const m of msgs) {
+      if (m.role === 'assistant' && (m.metadata?.toolCalls || m.metadata?.tool_calls)) {
+        const calls = m.metadata.toolCalls || m.metadata.tool_calls;
+        pendingToolCalls += Array.isArray(calls) ? calls.length : 1;
+      } else if (m.role === 'tool' || m.type === 'tool' || m.metadata?.toolCallId) {
+        if (pendingToolCalls > 0) pendingToolCalls--;
+      }
+    }
+  }
+
+  return pendingToolCalls > 0;
+}
+
 export function sliceAnchoredHistory(
   messages: ImMessage[],
   windowN: number,
@@ -870,8 +900,12 @@ export function sliceAnchoredHistory(
         turnGroups.length - foundGroupIdx > maxTurnItems
           ? Math.max(0, turnGroups.length - maxTurnItems)
           : foundGroupIdx;
-      // 中段切片首条若落到 assistant 气泡，顺延到下一个 user 回合，防止平白垫入 [系统事件: 会话开始]
-      if (startGroupIdx > 0 && startGroupIdx < turnGroups.length - 1 && turnGroups[startGroupIdx].role === 'assistant') {
+      // 中段切片首条若落到 assistant 气泡或处于未闭合 tool pair 内部，顺延到下一个安全回合
+      while (
+        startGroupIdx > 0 &&
+        startGroupIdx < turnGroups.length - 1 &&
+        (turnGroups[startGroupIdx].role === 'assistant' || isInsideToolPair(turnGroups as any, startGroupIdx))
+      ) {
         startGroupIdx += 1;
       }
       return roleSanitizerPipeline(coalesced.slice(turnGroups[startGroupIdx].startDetailedIdx));
@@ -880,7 +914,10 @@ export function sliceAnchoredHistory(
 
   if (turnGroups.length <= maxTurnItems) return roleSanitizerPipeline(coalesced);
   let startGroupIdx = Math.max(0, turnGroups.length - maxTurnItems);
-  if (startGroupIdx < turnGroups.length - 1 && turnGroups[startGroupIdx].role === 'assistant') {
+  while (
+    startGroupIdx < turnGroups.length - 1 &&
+    (turnGroups[startGroupIdx].role === 'assistant' || isInsideToolPair(turnGroups as any, startGroupIdx))
+  ) {
     startGroupIdx += 1;
   }
   return roleSanitizerPipeline(coalesced.slice(turnGroups[startGroupIdx].startDetailedIdx));
@@ -894,7 +931,10 @@ export function reAnchorHistory(messages: ImMessage[], newN: number): string | u
   const targetItems = Math.max(2, newN * 2);
   if (turnGroups.length <= targetItems) return turnGroups[0]?.firstMessageId ?? messages[0]?.id;
   let targetIndex = Math.max(0, turnGroups.length - targetItems);
-  if (targetIndex < turnGroups.length - 1 && turnGroups[targetIndex].role === 'assistant') {
+  while (
+    targetIndex < turnGroups.length - 1 &&
+    (turnGroups[targetIndex].role === 'assistant' || isInsideToolPair(turnGroups as any, targetIndex))
+  ) {
     targetIndex += 1;
   }
   return turnGroups[targetIndex]?.firstMessageId ?? messages[messages.length - 1]?.id;
@@ -1038,10 +1078,12 @@ function buildContinuousLayer2Node(
 export function escapeXmlDelimiters(text: string): string {
   if (!text) return '';
   return text.replace(
-    /<\s*\/?\s*(memory_data|memories|memory|context_anchor|system_action|system|instructions|prompt|artifact|thought|think)\b[^>]*>/gi,
+    /<\s*\/?\s*(scene_and_memory|memory_data|memories|memory|context_anchor|system_action|system|instructions|prompt|artifact|thought|think)\b[^>]*>/gi,
     (tag) => tag.replace(/</g, '&lt;').replace(/>/g, '&gt;')
   );
 }
+
+export const escapeReservedProtocolTags = escapeXmlDelimiters;
 
 function sanitizeXmlAttr(val: unknown): string {
   return String(val ?? '')
@@ -1145,33 +1187,82 @@ export function formatLivingStateAnchor(
 }
 
 /**
- * 为大模型安全提纯消息内容（将内部 JSON 语音消息解构为自然对白，杜绝模型误读/复读 JSON 契约）
+ * 按模型上下文窗口静态裁剪单气泡，防止极端超长文本撑爆上下文（8000 / 4000 字符档位）
+ * 严格按比例计算 Head (70%) 与 Tail (25%)，防止小模型档位算出负省略字数
  */
-export function resolveMessageContentForLlm(m: { role: string; content: string; type?: string; voice?: any }): string {
+export function truncateBubbleContent(text: string, maxChars: number = 8000): string {
+  if (!text || text.length <= maxChars) return text;
+  const headChars = Math.floor(maxChars * 0.7);
+  const tailChars = Math.floor(maxChars * 0.25);
+  const omittedChars = text.length - headChars - tailChars;
+  return `${text.slice(0, headChars)}\n[...已精简省略 ${omittedChars} 字符...]\n${text.slice(-tailChars)}`;
+}
+
+/**
+ * 提炼前更激进的单气泡裁剪（Head 400 + Tail 150），防止万字长文撑爆预提炼 Prompt 引起死循环
+ */
+export function truncateCompactionBubbleContent(text: string, head: number = 400, tail: number = 150): string {
+  if (!text || text.length <= head + tail + 50) return text;
+  const omitted = text.length - head - tail;
+  return `${text.slice(0, head)}\n[...正文超长省略 ${omitted} 字...]\n${text.slice(-tail)}`;
+}
+
+/**
+ * 为大模型安全提纯消息内容（将内部 JSON 语音消息解构为自然对白，杜绝模型误读/复读 JSON 契约；并对协议标签转义与长文本入窗裁剪）
+ */
+export function resolveMessageContentForLlm(
+  m: { role: string; content: string; type?: string; voice?: any; metadata?: any; boundIpName?: string | null },
+  maxCharsOrTurnDistance: number = 8000
+): string {
+  const maxChars = maxCharsOrTurnDistance > 100 ? maxCharsOrTurnDistance : 8000;
+  let raw = m.content || '';
   if (m.type === 'voice') {
     if (m.voice?.transcription && String(m.voice.transcription).trim()) {
-      return `[VOICE: ${String(m.voice.transcription).trim()}]`;
-    }
-    if (m.content && m.content.startsWith('{"type":"voice"')) {
+      raw = `[VOICE: ${String(m.voice.transcription).trim()}]`;
+    } else if (m.content && m.content.startsWith('{"type":"voice"')) {
       try {
         const parsed = JSON.parse(m.content);
         if (parsed.transcription && String(parsed.transcription).trim()) {
-          return `[VOICE: ${String(parsed.transcription).trim()}]`;
+          raw = `[VOICE: ${String(parsed.transcription).trim()}]`;
         }
       } catch {}
+      raw = '[发送了一条语音消息]';
+    } else {
+      raw = '[发送了一条语音消息]';
     }
-    return '[发送了一条语音消息]';
-  }
-  if (m.content && m.content.startsWith('{"type":"voice"')) {
+  } else if (m.content && m.content.startsWith('{"type":"voice"')) {
     try {
       const parsed = JSON.parse(m.content);
       if (parsed.transcription && String(parsed.transcription).trim()) {
-        return `[VOICE: ${String(parsed.transcription).trim()}]`;
+        raw = `[VOICE: ${String(parsed.transcription).trim()}]`;
       }
     } catch {}
-    return '[发送了一条语音消息]';
+    if (raw === m.content) raw = '[发送了一条语音消息]';
+  } else if (m.type === 'image') {
+    const desc = m.metadata?.imageDesc;
+    const boundIp = m.boundIpName;
+    if (desc && String(desc).trim()) {
+      raw = boundIp ? `[图片·${boundIp}: ${String(desc).trim()}]` : `[图片: ${String(desc).trim()}]`;
+    } else {
+      raw = boundIp ? `[图片·${boundIp}]` : (m.content || '[图片]');
+    }
+  } else if (m.content && m.content.startsWith('{"imageUri":')) {
+    try {
+      const parsed = JSON.parse(m.content);
+      const desc = parsed.imageDesc || m.metadata?.imageDesc;
+      if (desc && String(desc).trim()) {
+        raw = parsed.boundIpName ? `[图片·${parsed.boundIpName}: ${String(desc).trim()}]` : `[图片: ${String(desc).trim()}]`;
+      } else if (parsed.boundIpName) {
+        raw = `[图片·${parsed.boundIpName}]`;
+      } else {
+        raw = parsed.text || '[图片]';
+      }
+    } catch {}
+    if (raw === m.content) raw = '[图片]';
   }
-  return m.content;
+
+  const escaped = escapeXmlDelimiters(raw);
+  return truncateBubbleContent(escaped, maxChars);
 }
 
 export const PROACTIVE_TIME_ELAPSED_LAYER5_PROMPT =
@@ -1395,6 +1486,11 @@ export function buildChatPayload(
     layer4Text = `${layer4Text}\n\n${currentUserInput.trim()}`.trim();
   }
 
+  // 图像语义描述引导注入：若本轮用户发送了照片，在 Layer 4 瞬态场记注入单轮指令
+  if (options.currentImageBase64 && !isProactiveTrigger && !isFollowupContinuation) {
+    layer4Text = `${layer4Text}\n[系统附加指令：本轮对方发送了照片，请在自然回复的绝对末尾附带 [IMG_DESC: 20字以内客观画面描述]，严禁在正文对白中泄露语法]`.trim();
+  }
+
   // 末尾人设稳态锚点 (Persona Terminal Anchor)：始终置于 Layer 4 场记最末尾，以最高注意力近因权重抵消提示词漂移
   if (personaAnchorNotice) {
     layer4Text = `${layer4Text}\n${personaAnchorNotice.trim()}`.trim();
@@ -1420,7 +1516,10 @@ export function buildChatPayload(
   // Layer 2: 多源融合连续记忆快照 (无内容时彻底不生成此节点，0噪音)
   const layer2 = buildContinuousLayer2Node(options, budgets);
 
-  const layer3: LlmTransportMessage[] = sliced.map((m) => ({ role: m.role, content: resolveMessageContentForLlm(m) }));
+  const layer3: LlmTransportMessage[] = sliced.map((m) => ({
+    role: m.role,
+    content: resolveMessageContentForLlm(m, 8000),
+  }));
 
   // 组装返回标准 Layer 1 ~ Layer 5 五层夹心
   const payload: LlmTransportMessage[] = [layer1];
@@ -1458,7 +1557,10 @@ export function buildShadowCompactionPayload(options: ContextBuilderOptions): Ll
   });
 
   const sliced = sliceAnchoredHistory(sanitizedHistory, windowN, options.anchorMessageId);
-  const layer3: LlmTransportMessage[] = sliced.map((m) => ({ role: m.role, content: resolveMessageContentForLlm(m) }));
+  const layer3: LlmTransportMessage[] = sliced.map((m) => ({
+    role: m.role,
+    content: truncateCompactionBubbleContent(resolveMessageContentForLlm(m, 8000)),
+  }));
   const compactionDirective: LlmTransportMessage = {
     role: 'user',
     content: `[System Maintenance Mode: 暂停角色扮演，切勿输出任何 [STATUS:] 标签或日常对话回复。严格输出增量记忆压缩 JSON。将 Zone 3 中滑出窗口的前 4~5 轮提炼入 narrative_summary。为 L2 提取的实体生成广泛口语化同义词/代称(如煤球->小猫/逆子/小祖宗)。

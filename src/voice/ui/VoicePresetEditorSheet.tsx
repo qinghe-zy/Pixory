@@ -2,7 +2,6 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
+import { InWindowModal as Modal } from '../../components/InWindowModal';
 import { colors, radius, spacing, typography } from '../../design/tokens';
 import type { PixorySpace } from '../../database';
 import type { VoicePresetRecord, VoiceEngineKind } from '../types';

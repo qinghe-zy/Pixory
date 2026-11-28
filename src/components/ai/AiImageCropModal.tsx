@@ -17,7 +17,6 @@ import {
   ActivityIndicator,
   Dimensions,
   Image as RNImage,
-  Modal,
   PanResponder,
   Pressable,
   StyleSheet,
@@ -29,6 +28,7 @@ import { Image } from 'expo-image';
 
 import { aiLightColors } from './aiLightTheme';
 import { spacing, typography } from '../../design/tokens';
+import { InWindowModal as Modal } from '../InWindowModal';
 
 // ─── 常量 ──────────────────────────────────────────────────────────────────
 

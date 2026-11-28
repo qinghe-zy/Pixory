@@ -11,7 +11,6 @@ import {
   FlatList,
   Image,
   Keyboard,
-  Modal,
   Platform,
   Pressable,
   StatusBar,
@@ -21,6 +20,7 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native';
+import { InWindowModal as Modal } from '../components/InWindowModal';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 

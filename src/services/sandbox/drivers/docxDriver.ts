@@ -25,7 +25,134 @@ import { normalizeBlockId } from './baseDriver';
 import { applyBatchSafely } from '../diff/fuzzyPatcher';
 import { OoxmlRunSplicer, defaultOoxmlIdGenerator } from '../docx/ooxmlRunSplicer';
 import { TableGridNormalizer } from '../docx/tableGridNormalizer';
-import { NodeDocxZipAdapter, type IDocxZipAdapter } from '../docx/docxZipAdapter';
+import {
+  NodeDocxZipAdapter,
+  UniversalDocxZipAdapter,
+  type IDocxZipAdapter,
+} from '../docx/docxZipAdapter';
+
+function escapeXmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function validateDocumentXmlStructure(xml: string): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (!xml.includes('<w:document') || !xml.includes('</w:document>')) {
+    errors.push('缺少完整的 <w:document>...</w:document> 根节点');
+  }
+  if (!xml.includes('<w:body') || !xml.includes('</w:body>')) {
+    errors.push('缺少完整的 <w:body>...</w:body> 正文节点');
+  }
+
+  const criticalTags = ['w:p', 'w:tbl', 'w:tr', 'w:tc', 'w:r'];
+  for (const tag of criticalTags) {
+    const selfClosingRe = new RegExp(`<${tag}(?:\\s[^>]*)?\\/>`, 'g');
+    const stripped = xml.replace(selfClosingRe, '');
+    const openMatches = stripped.match(new RegExp(`<${tag}(?:\\s[^>]*)?>`, 'g')) || [];
+    const closeMatches = stripped.match(new RegExp(`<\\/${tag}>`, 'g')) || [];
+    if (openMatches.length !== closeMatches.length) {
+      errors.push(`OOXML 标签 <${tag}> 开闭数量不匹配 (${openMatches.length} vs ${closeMatches.length})`);
+    }
+  }
+
+  // 检查每个表格内行跨度总和是否与表头最大列数一致
+  let tblStart = 0;
+  let tblIndex = 0;
+  while ((tblStart = xml.indexOf('<w:tbl', tblStart)) !== -1) {
+    const ch = xml[tblStart + 6];
+    if (ch !== ' ' && ch !== '>') {
+      tblStart += 6;
+      continue;
+    }
+    const tblEnd = xml.indexOf('</w:tbl>', tblStart);
+    if (tblEnd === -1) {
+      errors.push(`第 ${tblIndex + 1} 个表格缺少闭合标签 </w:tbl>`);
+      break;
+    }
+    const tblXml = xml.slice(tblStart, tblEnd + 8);
+    const rowSpans: number[] = [];
+    let rowPos = 0;
+    while ((rowPos = tblXml.indexOf('<w:tr', rowPos)) !== -1) {
+      const rch = tblXml[rowPos + 5];
+      if (rch !== ' ' && rch !== '>') {
+        rowPos += 5;
+        continue;
+      }
+      const rowEnd = tblXml.indexOf('</w:tr>', rowPos);
+      if (rowEnd === -1) break;
+      const rowXml = tblXml.slice(rowPos, rowEnd + 7);
+      let spanSum = 0;
+      let cellPos = 0;
+      while ((cellPos = rowXml.indexOf('<w:tc', cellPos)) !== -1) {
+        const cch = rowXml[cellPos + 5];
+        if (cch !== ' ' && cch !== '>') {
+          cellPos += 5;
+          continue;
+        }
+        const cellEnd = rowXml.indexOf('</w:tc>', cellPos);
+        if (cellEnd === -1) break;
+        const cellXml = rowXml.slice(cellPos, cellEnd + 7);
+        const gsMatch = cellXml.match(/<w:gridSpan\s+[^>]*w:val="(\d+)"/);
+        const gs = gsMatch ? Math.max(1, Number.parseInt(gsMatch[1], 10) || 1) : 1;
+        spanSum += gs;
+        cellPos = cellEnd + 7;
+      }
+      rowSpans.push(spanSum);
+      rowPos = rowEnd + 7;
+    }
+    if (rowSpans.length > 1) {
+      const maxSpan = Math.max(...rowSpans);
+      if (rowSpans.some((s) => s !== maxSpan)) {
+        errors.push(`第 ${tblIndex + 1} 个表格行列跨度不守恒: [${rowSpans.join(', ')}]`);
+      }
+    }
+    tblIndex += 1;
+    tblStart = tblEnd + 8;
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+export async function buildMinimalDocxBytes(title: string, paragraphs: string[]): Promise<Uint8Array> {
+  const safeParagraphs = (paragraphs.length > 0 ? paragraphs : [title || '']).map((line) => {
+    const trimmed = line.replace(/\r/g, '');
+    return `<w:p><w:r><w:t xml:space="preserve">${escapeXmlText(trimmed)}</w:t></w:r></w:p>`;
+  });
+  const docXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+    `<w:body>${safeParagraphs.join('')}<w:sectPr/></w:body>` +
+    '</w:document>';
+
+  const contentTypesXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+    '</Types>';
+
+  const relsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
+    '</Relationships>';
+
+  const enc = new TextEncoder();
+  const entries = new Map<string, Uint8Array>([
+    ['[Content_Types].xml', enc.encode(contentTypesXml)],
+    ['_rels/.rels', enc.encode(relsXml)],
+    ['word/document.xml', enc.encode(docXml)],
+  ]);
+
+  const adapter = new UniversalDocxZipAdapter();
+  return adapter.writeDocx(entries);
+}
 
 function bytesToHex(bytes: Uint8Array): string {
   let hex = '';
@@ -59,17 +186,24 @@ export interface DocxDriverCustomOptions extends DocumentDriverOptions {
 export class DocxDriver implements IDocumentDriver {
   public readonly supportedExtensions = ['.docx'] as const;
   private readonly defaultZipAdapter: IDocxZipAdapter;
+  private readonly customZipAdapter?: IDocxZipAdapter;
 
   constructor(customZipAdapter?: IDocxZipAdapter) {
-    this.defaultZipAdapter = customZipAdapter || new NodeDocxZipAdapter();
+    this.customZipAdapter = customZipAdapter;
+    this.defaultZipAdapter = customZipAdapter || new UniversalDocxZipAdapter();
   }
 
   /**
    * 辅助：获取当前生效的 Zip 适配器
    */
-  private getZipAdapter(options?: DocumentDriverOptions): IDocxZipAdapter {
+  private getZipAdapter(options?: DocumentDriverOptions, contentOrUri?: string | Uint8Array): IDocxZipAdapter {
     const custom = options as DocxDriverCustomOptions | undefined;
-    return custom?.zipAdapter || this.defaultZipAdapter;
+    if (custom?.zipAdapter) return custom.zipAdapter;
+    if (this.customZipAdapter) return this.customZipAdapter;
+    if (typeof contentOrUri === 'string' && !options?.storage?.readBytes) {
+      return new NodeDocxZipAdapter();
+    }
+    return this.defaultZipAdapter;
   }
 
   /**
@@ -84,7 +218,7 @@ export class DocxDriver implements IDocumentDriver {
       return { documentXml: contentOrUri, entries: null, isRawXml: true };
     }
 
-    const adapter = this.getZipAdapter(options);
+    const adapter = this.getZipAdapter(options, contentOrUri);
     let entries: Map<string, Uint8Array>;
 
     if (typeof contentOrUri === 'string' && options?.storage && typeof options.storage.readBytes === 'function') {
@@ -109,7 +243,7 @@ export class DocxDriver implements IDocumentDriver {
    * 1. 骨架解析与结构化索引
    */
   public async inspectSkeleton(
-    contentOrUri: string,
+    contentOrUri: string | Uint8Array,
     options?: DocumentDriverOptions
   ): Promise<DocumentBlockSkeleton[]> {
     const { documentXml } = await this.loadDocumentXmlAndEntries(contentOrUri, options);
@@ -147,7 +281,7 @@ export class DocxDriver implements IDocumentDriver {
    * 2. 按块 ID 局部按需读取 (绝不全量加载或重新遍历)
    */
   public async readBlocks(
-    contentOrUri: string,
+    contentOrUri: string | Uint8Array,
     blockIds: string[],
     options?: DocumentDriverOptions
   ): Promise<Record<string, string>> {
@@ -182,10 +316,10 @@ export class DocxDriver implements IDocumentDriver {
   }
 
   /**
-   * 3. 批量事务修补 (原位区间手术替换 + 修订留痕 + 网格守恒)
+   * 3. 批量事务修补 (原位区间手术替换 + 修订留痕 + 网格守恒 + 写后 XML 结构校验)
    */
   public async applyPatchBatch(
-    contentOrUri: string,
+    contentOrUri: string | Uint8Array,
     hunks: PatchHunk[],
     options?: DocumentPatchOptions
   ): Promise<PatchBatchResult> {
@@ -198,16 +332,20 @@ export class DocxDriver implements IDocumentDriver {
         appliedCount: 0,
         totalHunks: 0,
         diagnostics: [],
+        updatedBlockIdMap: {},
+        validationPassed: true,
       };
     }
 
     const skeleton = options?.skeleton || (await this.inspectSkeleton(originalDocXml, options));
 
     const blockMap = new Map<string, DocumentBlockSkeleton>();
-    for (const b of skeleton) {
+    const blockIndexMap = new Map<DocumentBlockSkeleton, number>();
+    skeleton.forEach((b, idx) => {
       blockMap.set(normalizeBlockId(b.blockId), b);
       blockMap.set(b.blockId, b);
-    }
+      blockIndexMap.set(b, idx);
+    });
 
     interface ResolvedParaHunk {
       hunk: PatchHunk;
@@ -220,6 +358,16 @@ export class DocxDriver implements IDocumentDriver {
 
     const resolvedList: ResolvedParaHunk[] = [];
     const diagnostics: PatchDiagnostic[] = [];
+
+    const buildNeighborContext = (target: DocumentBlockSkeleton, currentText: string) => {
+      const idx = blockIndexMap.get(target) ?? -1;
+      return {
+        blockId: target.blockId,
+        currentText: currentText.slice(0, 500),
+        prevBlockPreview: idx > 0 ? skeleton[idx - 1].previewText : undefined,
+        nextBlockPreview: idx >= 0 && idx + 1 < skeleton.length ? skeleton[idx + 1].previewText : undefined,
+      };
+    };
 
     // 逐 hunk 定位并验证
     for (const hunk of hunks) {
@@ -245,6 +393,13 @@ export class DocxDriver implements IDocumentDriver {
             applied: false,
             error: 'AMBIGUOUS_MATCH',
             warning: `全局搜索 "${hunk.search}" 在多个 Word 段落中命中，触发二义性拦截`,
+            neighborContext: {
+              blockId: matches[0].blockId,
+              currentText: matches
+                .slice(0, 3)
+                .map((m) => `${m.blockId}: ${m.previewText}`)
+                .join(' | '),
+            },
           });
           continue;
         }
@@ -256,6 +411,12 @@ export class DocxDriver implements IDocumentDriver {
           applied: false,
           error: 'BLOCK_NOT_FOUND',
           warning: `未找到目标 Word 块 ID: "${hunk.targetBlockId}"`,
+          neighborContext: skeleton[0]
+            ? {
+                blockId: skeleton[0].blockId,
+                currentText: skeleton.slice(0, 4).map((s) => `${s.blockId}: ${s.previewText}`).join('\n'),
+              }
+            : undefined,
         });
         continue;
       }
@@ -290,6 +451,7 @@ export class DocxDriver implements IDocumentDriver {
           applied: false,
           error: diag?.status || 'NOT_FOUND',
           warning: diag?.message || `在 Word 段落中未找到匹配文本: "${hunk.search}"`,
+          neighborContext: buildNeighborContext(targetBlock, virtualText),
         });
       }
     }
@@ -310,11 +472,14 @@ export class DocxDriver implements IDocumentDriver {
         appliedCount: 0,
         totalHunks: hunks.length,
         diagnostics,
+        updatedBlockIdMap: {},
+        validationPassed: true,
       };
     }
 
     // 收集待替换的段落切片：严格按 paragraph blockStart 降序从后往前替换
     const blockReplacements: Array<{
+      block: DocumentBlockSkeleton;
       blockStart: number;
       blockEnd: number;
       splicedXml: string;
@@ -342,6 +507,7 @@ export class DocxDriver implements IDocumentDriver {
         }
 
         blockReplacements.push({
+          block,
           blockStart: bStart,
           blockEnd: bEnd,
           splicedXml: finalParaXml,
@@ -382,31 +548,73 @@ export class DocxDriver implements IDocumentDriver {
       }
     }
 
-    // 若包含 zip 容器，重新打包为全新的 DOCX 文件
+    // 写后结构合法性自检：防止写出损坏的 OOXML
+    const structuralCheck = validateDocumentXmlStructure(updatedDocXml);
+    if (!structuralCheck.valid) {
+      return {
+        newContent: originalDocXml,
+        appliedCount: 0,
+        totalHunks: hunks.length,
+        validationPassed: false,
+        validationErrors: structuralCheck.errors,
+        updatedBlockIdMap: {},
+        diagnostics: [
+          ...diagnostics,
+          {
+            blockId: '*',
+            applied: false,
+            error: 'XML_STRUCTURAL_VALIDATION_FAILED',
+            warning: structuralCheck.errors.join('; '),
+          },
+        ],
+      };
+    }
+
+    // 计算旧块 ID -> 新块 ID 映射，避免连续修补出现块 ID 漂移
+    const updatedBlockIdMap: Record<string, string> = {};
+    try {
+      const refreshedSkeleton = await this.inspectSkeleton(updatedDocXml, options);
+      for (const rep of blockReplacements) {
+        const idx = blockIndexMap.get(rep.block);
+        if (idx !== undefined && refreshedSkeleton[idx]) {
+          if (refreshedSkeleton[idx].blockId !== rep.block.blockId) {
+            updatedBlockIdMap[rep.block.blockId] = refreshedSkeleton[idx].blockId;
+          }
+        }
+      }
+    } catch (err) {
+      void err;
+    }
+
+    // 若包含 zip 容器，重新打包为全新的 DOCX 字节流
     let newVfsUri: string | undefined;
+    let newBytes: Uint8Array | undefined;
     if (entries && !isRawXml) {
       const textEncoder = new TextEncoder();
       entries.set('word/document.xml', textEncoder.encode(updatedDocXml));
 
-      const adapter = this.getZipAdapter(options);
+      const adapter = this.getZipAdapter(options, contentOrUri);
       const targetPath = typeof contentOrUri === 'string' ? contentOrUri : undefined;
 
       if (targetPath && options?.storage && typeof options.storage.writeBytes === 'function') {
-        const newZipBytes = await adapter.writeDocx(entries);
-        await options.storage.writeBytes(targetPath, newZipBytes);
+        newBytes = await adapter.writeDocx(entries);
+        await options.storage.writeBytes(targetPath, newBytes);
         newVfsUri = targetPath;
       } else {
-        await adapter.writeDocx(entries, targetPath);
+        newBytes = await adapter.writeDocx(entries, targetPath);
         newVfsUri = targetPath;
       }
     }
 
     return {
       newContent: updatedDocXml,
+      newBytes,
       newVfsUri,
       appliedCount,
       totalHunks: hunks.length,
       diagnostics,
+      updatedBlockIdMap,
+      validationPassed: true,
     };
   }
 }

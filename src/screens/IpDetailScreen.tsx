@@ -1,34 +1,35 @@
 import { Ionicons, MaterialIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppActionSheet } from '../components/AppActionSheet';
 import { AppDialog } from '../components/AppDialog';
-import { AssetDetailRow } from '../components/AssetDetailRow';
+import { AssetPeekModal } from '../components/AssetPeekModal';
+import { GalleryStatusBarShield } from '../components/GalleryHeaders';
 import { GroupRenameDialog } from '../components/GroupRenameDialog';
 import { IpDetailDrawer } from '../components/IpDetailDrawer';
 import { MediaCountMeta } from '../components/MediaCountMeta';
 import { PageStateBlock } from '../components/PageStateBlock';
+import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { SectionHeader } from '../components/SectionHeader';
 import { SecureImage } from '../components/SecureImage';
 import { SwitchSettingRow } from '../components/SwitchSettingRow';
 import { ThumbnailTile } from '../components/ThumbnailTile';
 import { commonButtonCopy, commonEmptyStateCopy } from '../constants/copy';
-import { getGroupTypeLabel } from '../constants/groups';
+import { getGroupTypeLabel, normalizeGroupCategoryValue } from '../constants/groups';
 import { PERSONAL_COVER_BLUR_OPTIONS, resolvePersonalCoverBlurRadius } from '../constants/privacy';
 import { groupRepository, imageRepository, importBatchRepository, ipRepository, runWithDatabaseSpace, type GroupListItem, type ImageListItem, type ImportBatchSummary, type IpDetailRecord, type PixorySpace } from '../database';
-import { colors, componentTokens, layout, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
+import { colors, layout, radius, rhythm, spacing, typography } from '../design/tokens';
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { useToast } from '../components/AppToast';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
-import { formatDateTime, formatDuration, formatUpdatedLabel, getIpInitials } from '../utils/formatters';
-import { computeJustifiedLayout, JUSTIFIED_GAP } from '../utils/justifiedLayout';
-import { useAssetListPreferences } from '../services/assetListPreferences';
-import { VirtualizedAssetCollection } from '../components/VirtualizedAssetCollection';
-import { Dimensions } from 'react-native';
+import { emitAssetPatched, subscribeAssetMutations } from '../services/assetMutationEvents';
+import { emitTaxonomyChanged } from '../taxonomy';
+import { useLastViewedAssetId } from '../services/globalViewState';
+import { formatDateTime, getIpInitials } from '../utils/formatters';
+import type { GalleryDensityTokens } from '../utils/galleryDensityPolicy';
 
 interface IpDetailScreenProps {
   ipId: number;
@@ -52,12 +53,32 @@ interface IpDetailScreenProps {
   onChanged: () => void;
 }
 
-const QUICK_ACTIONS = [
+const RECENT_GRID_COLUMNS = 3;
+const RECENT_GRID_MAX_ITEMS = 9;
+const RECENT_GRID_DENSITY_TOKENS: GalleryDensityTokens = {
+  columns: RECENT_GRID_COLUMNS,
+  gap: 0,
+  rowGap: 0,
+  horizontalPadding: 0,
+  borderRadius: 0,
+  maxHeightRatio: 1,
+  showSecondaryBadges: true,
+  showNoteIndicator: true,
+  allowPanoramaSpan: false,
+  allowAnnotationFooter: false,
+};
+
+const QUICK_ACTIONS: ReadonlyArray<{
+  key: 'import' | 'create-group' | 'all-images' | 'batch';
+  label: string;
+  subtitle: string;
+  icon: ComponentProps<typeof MaterialIcons>['name'];
+}> = [
   { key: 'import', label: '导入素材', subtitle: '本地相册 / 云盘', icon: 'cloud-upload' },
   { key: 'create-group', label: '新建分组', subtitle: '', icon: 'create-new-folder' },
   { key: 'all-images', label: '全部素材', subtitle: '', icon: 'collections-bookmark' },
   { key: 'batch', label: '批量管理', subtitle: '移动 / 导出 / 标签', icon: 'folder-special' },
-] as const;
+];
 
 export function IpDetailScreen({
   ipId,
@@ -81,12 +102,33 @@ export function IpDetailScreen({
   onChanged,
 }: IpDetailScreenProps) {
   const { showToast } = useToast();
-  const insets = useSafeAreaInsets();
+  const lastViewedImageId = useLastViewedAssetId(space);
   const [actionGroup, setActionGroup] = useState<GroupListItem | null>(null);
-  const [actionImage, setActionImage] = useState<ImageListItem | null>(null);
+  const [peekImage, setPeekImage] = useState<ImageListItem | null>(null);
   const [deleteGroup, setDeleteGroup] = useState<GroupListItem | null>(null);
   const [renameGroup, setRenameGroup] = useState<GroupListItem | null>(null);
   const [isDrawerVisible, setIsDrawerVisible] = useState(false);
+  const drawerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (drawerTimerRef.current) {
+        clearTimeout(drawerTimerRef.current);
+        drawerTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  function runAfterDrawerClose(action: () => void) {
+    setIsDrawerVisible(false);
+    if (drawerTimerRef.current) {
+      clearTimeout(drawerTimerRef.current);
+    }
+    drawerTimerRef.current = setTimeout(() => {
+      drawerTimerRef.current = null;
+      action();
+    }, 300);
+  }
   const { data, isLoading, errorMessage, reload, setData } = useScreenLoad<{
     ip: IpDetailRecord;
     groups: GroupListItem[];
@@ -99,7 +141,7 @@ export function IpDetailScreen({
       const [ip, groups, recentImages, recentImportBatches, needsOrganizingCount, organizationProgress] = await runWithDatabaseSpace(space, (db) => Promise.all([
         ipRepository.findDetailById(db, ipId),
         groupRepository.findOverviewPreviewByIpId(db, ipId, 4),
-        imageRepository.findRecentByIpId(db, ipId, 15, { mediaType: 'all' }),
+        imageRepository.findRecentByIpId(db, ipId, RECENT_GRID_MAX_ITEMS, { mediaType: 'all' }),
         importBatchRepository.findByIpId(db, ipId, 3),
         imageRepository.countNeedsOrganizing(db, ipId),
         imageRepository.getOrganizationProgress(db, ipId),
@@ -119,6 +161,27 @@ export function IpDetailScreen({
       },
     }
   );
+
+  useEffect(() => {
+    return subscribeAssetMutations(space, (event) => {
+      setData((current) => {
+        if (!current) return current;
+        if (event.type === 'deleted') {
+          const nextRecent = current.recentImages.filter((item) => item.id !== event.imageId);
+          return nextRecent.length === current.recentImages.length
+            ? current
+            : { ...current, recentImages: nextRecent };
+        }
+        let changed = false;
+        const nextRecent = current.recentImages.map((item) => {
+          if (item.id !== event.imageId) return item;
+          changed = true;
+          return { ...item, ...event.patch };
+        });
+        return changed ? { ...current, recentImages: nextRecent } : current;
+      });
+    });
+  }, [setData, space]);
 
   const panResponder = useMemo(
     () =>
@@ -146,20 +209,21 @@ export function IpDetailScreen({
   const activeCoverBlurRadius = resolvePersonalCoverBlurRadius(ip?.coverBlurRadius);
   const personalCoverBlurRadius = space === 'personal' && (ip?.coverBlurEnabled ?? true) ? activeCoverBlurRadius : undefined;
   const groupCoverBlurRadius = personalCoverBlurRadius;
-  const { viewMode } = useAssetListPreferences(space);
-  
-  const { displayImages, justifiedRows } = useMemo(() => {
-    if (viewMode === 'grid') return { displayImages: recentImages.slice(0, 9), justifiedRows: [] };
-    if (viewMode === 'detail') return { displayImages: recentImages.slice(0, 3), justifiedRows: [] };
-    
-    // Justified: compute layout for all 15, slice to 3 rows
-    const windowWidth = Dimensions.get('window').width;
-    const contentWidth = windowWidth - layout.pagePaddingHorizontal * 2;
-    const layoutInfo = computeJustifiedLayout(recentImages, { containerWidth: contentWidth });
-    const maxRows = Math.min(layoutInfo.length, 3);
-    const rows = layoutInfo.slice(0, maxRows);
-    return { displayImages: [], justifiedRows: rows };
-  }, [recentImages, viewMode]);
+  const recentImagesRef = useRef(recentImages);
+  recentImagesRef.current = recentImages;
+
+  const recentGridRows = useMemo(() => {
+    const capped = recentImages.slice(0, RECENT_GRID_MAX_ITEMS);
+    const rows: Array<Array<ImageListItem | null>> = [];
+    for (let i = 0; i < capped.length; i += RECENT_GRID_COLUMNS) {
+      const row: Array<ImageListItem | null> = capped.slice(i, i + RECENT_GRID_COLUMNS);
+      while (row.length < RECENT_GRID_COLUMNS) {
+        row.push(null);
+      }
+      rows.push(row);
+    }
+    return rows;
+  }, [recentImages]);
 
   function handleQuickAction(key: (typeof QUICK_ACTIONS)[number]['key']) {
     if (key === 'import') {
@@ -193,51 +257,91 @@ export function IpDetailScreen({
         if (deletedCount === 0) {
           throw new Error('没有找到这个分组。');
         }
+        emitTaxonomyChanged(space, 'groups');
         showToast('已删除分组');
         reload();
+        onChanged();
       } catch (error) {
         showToast(error instanceof Error ? `删除分组失败：${error.message}` : '删除分组失败');
       }
     })();
   }
 
-  function handleOpenRecentImage(imageId: number) {
-    const image = recentImages.find((item) => item.id === imageId);
+  const handleOpenRecentImage = useCallback((imageId: number) => {
+    const image = recentImagesRef.current.find((item) => item.id === imageId);
     if (image?.mediaType === 'video') {
       onOpenImageDetail(imageId);
       return;
     }
-    if (image?.importBatchId != null) {
-      onOpenImage(imageId, { type: 'import-batch', ipId, importBatchId: image.importBatchId, space });
-      return;
-    }
 
-    onOpenImage(imageId, { type: 'ip-all', ipId, filter: { type: 'all' }, space });
-  }
+    onOpenImage(imageId, { type: 'ip-all', ipId, filter: { type: 'all' }, orderBy: 'createdAtDesc', space });
+  }, [ipId, onOpenImage, onOpenImageDetail, space]);
 
   async function handleCoverPlayPress() {
     if (!ip) return;
     try {
-      let targetVideoId = ip.coverImageAssetId;
-      if (!targetVideoId) {
-        const row = await runWithDatabaseSpace(space, (db) => 
-          db.getFirstAsync<{id: number}>(`SELECT id FROM image_assets WHERE ipId = ? AND deletedAt IS NULL ORDER BY updatedAt DESC, id DESC LIMIT 1`, ip.id)
+      let targetVideoId: number | null = null;
+      if (ip.coverImageAssetId != null) {
+        const coverRow = await runWithDatabaseSpace(space, (db) =>
+          db.getFirstAsync<{ id: number }>(
+            `SELECT id FROM image_assets WHERE id = ? AND mediaType = 'video' AND deletedAt IS NULL LIMIT 1`,
+            ip.coverImageAssetId,
+          ),
         );
-        if (row) {
-          targetVideoId = row.id;
-        }
+        targetVideoId = coverRow?.id ?? null;
+      }
+      if (!targetVideoId) {
+        const row = await runWithDatabaseSpace(space, (db) =>
+          db.getFirstAsync<{ id: number }>(
+            `SELECT id FROM image_assets WHERE ipId = ? AND mediaType = 'video' AND deletedAt IS NULL ORDER BY updatedAt DESC, id DESC LIMIT 1`,
+            ip.id,
+          ),
+        );
+        targetVideoId = row?.id ?? null;
       }
       if (targetVideoId) {
         onOpenImageDetail(targetVideoId);
+      } else {
+        showToast('当前无可播放视频');
       }
     } catch (error) {
-      console.error('Failed to open cover video:', error);
+      showToast(error instanceof Error ? `打开视频失败：${error.message}` : '打开视频失败');
     }
   }
 
-  function handleImageLongPress(image: ImageListItem) {
-    setActionImage(image);
-  }
+  const handleRecentTileLongPress = useCallback((imageId: number) => {
+    const asset = recentImagesRef.current.find((item) => item.id === imageId);
+    if (asset) {
+      setPeekImage(asset);
+    }
+  }, []);
+
+  const handleTogglePeekFavorite = useCallback((image: ImageListItem) => {
+    void (async () => {
+      try {
+        const nextFav = !image.isFavorite;
+        await runWithDatabaseSpace(space, (db) =>
+          imageRepository.update(db, image.id, { isFavorite: nextFav, mediaType: image.mediaType }),
+        );
+        setData((current) =>
+          current
+            ? {
+                ...current,
+                recentImages: current.recentImages.map((item) =>
+                  item.id === image.id ? { ...item, isFavorite: nextFav } : item,
+                ),
+              }
+            : undefined,
+        );
+        setPeekImage((prev) => (prev && prev.id === image.id ? { ...prev, isFavorite: nextFav } : prev));
+        emitAssetPatched(space, image.id, { isFavorite: nextFav });
+        onChanged();
+        showToast(nextFav ? '已收藏' : '已取消收藏');
+      } catch (error) {
+        showToast(error instanceof Error ? `收藏状态更新失败：${error.message}` : '收藏状态更新失败');
+      }
+    })();
+  }, [onChanged, setData, showToast, space]);
 
   function handleCoverBlurChange(enabled: boolean) {
     void (async () => {
@@ -265,7 +369,20 @@ export function IpDetailScreen({
 
   return (
     <View style={{ flex: 1 }} {...panResponder.panHandlers}>
-    <ScreenScaffold backgroundColor="#f9f9f9" scrollable showHeader={false}>
+    <ScreenScaffold backgroundColor="#f9f9f9" contentContainerStyle={styles.scaffoldContent} scrollable showHeader={false}>
+      {!ip ? (
+        <View style={[styles.fallbackTopBar, styles.pageInset]}>
+          <Pressable
+            accessibilityLabel="返回"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={onBack}
+            style={({ pressed }) => [styles.fallbackBackButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.text.heading} name="chevron-back" size={22} />
+          </Pressable>
+        </View>
+      ) : null}
       <PageStateBlock
         emptyDescription=""
         emptyTitle=""
@@ -279,8 +396,11 @@ export function IpDetailScreen({
       >
         {ip ? (
           <>
+            <View style={[styles.heroCardWrap, styles.pageInset]}>
             <View style={styles.heroCard}>
               <Pressable
+                accessibilityLabel={ip.videoCount > 0 && ip.imageCount === 0 ? `播放 ${ip.name} 封面视频` : `更换 ${ip.name} 封面`}
+                accessibilityRole="button"
                 style={styles.heroImageContainer}
                 onPress={ip.videoCount > 0 && ip.imageCount === 0 ? handleCoverPlayPress : onOpenCoverPicker}
               >
@@ -305,10 +425,28 @@ export function IpDetailScreen({
                 ) : null}
 
                 <LinearGradient
+                  colors={['rgba(0,0,0,0.34)', 'transparent']}
+                  pointerEvents="none"
+                  style={styles.heroTopScrim}
+                />
+
+                <LinearGradient
                   colors={['transparent', 'rgba(0,0,0,0.25)', 'rgba(0,0,0,0.8)']}
                   locations={[0, 0.5, 1]}
                   style={styles.heroGradient}
                 />
+
+                <View style={styles.heroTopLeftBar}>
+                  <Pressable
+                    accessibilityLabel="返回"
+                    accessibilityRole="button"
+                    hitSlop={8}
+                    onPress={onBack}
+                    style={({ pressed }) => [styles.heroMoreButton, pressed && styles.pressed]}
+                  >
+                    <Ionicons color="#ffffff" name="chevron-back" size={18} />
+                  </Pressable>
+                </View>
 
                 <View style={styles.heroTopBadges}>
                   {ip.isFavorite ? (
@@ -316,7 +454,13 @@ export function IpDetailScreen({
                       <Ionicons color="#fff" name="star" size={14} />
                     </View>
                   ) : <View />}
-                  <Pressable onPress={() => setIsDrawerVisible(true)} style={({ pressed }) => [styles.heroMoreButton, pressed && styles.pressed]}>
+                  <Pressable
+                    accessibilityLabel="更多 IP 选项"
+                    accessibilityRole="button"
+                    hitSlop={8}
+                    onPress={() => setIsDrawerVisible(true)}
+                    style={({ pressed }) => [styles.heroMoreButton, pressed && styles.pressed]}
+                  >
                     <MaterialIcons color="#ffffff" name="more-vert" size={18} />
                   </Pressable>
                 </View>
@@ -335,8 +479,9 @@ export function IpDetailScreen({
                 </View>
               </Pressable>
             </View>
+            </View>
             {space === 'personal' ? (
-              <>
+              <View style={[styles.pageInset, styles.personalBlurWrap]}>
               <SwitchSettingRow
                 hint="只模糊隐私空间中的 IP 封面预览，不修改原图。"
                 label="封面模糊"
@@ -366,9 +511,9 @@ export function IpDetailScreen({
                   </View>
                 </View>
               ) : null}
-              </>
+              </View>
             ) : null}
-            <View style={styles.quickGrid}>
+            <View style={[styles.quickGrid, styles.pageInset]}>
               {QUICK_ACTIONS.map((action) => {
                 let subtitle: string = action.subtitle;
                 if (action.key === 'create-group') subtitle = `${ip.groupCount} 个现有分组`;
@@ -377,11 +522,13 @@ export function IpDetailScreen({
                 return (
                   <Pressable
                     key={action.key}
+                    accessibilityLabel={`${action.label}，${subtitle}`}
+                    accessibilityRole="button"
                     onPress={() => handleQuickAction(action.key)}
                     style={({ pressed }) => [styles.quickCard, pressed && styles.pressed]}
                   >
                     <View style={styles.quickIcon}>
-                      <MaterialIcons color="#1a1c1c" name={action.icon as any} size={18} />
+                      <MaterialIcons color="#1a1c1c" name={action.icon} size={18} />
                     </View>
                     <View style={styles.quickTextContainer}>
                       <Text numberOfLines={1} style={styles.quickLabel}>{action.label}</Text>
@@ -392,110 +539,87 @@ export function IpDetailScreen({
               })}
             </View>
 
-            <View style={styles.recentSectionHeader}>
-              <View style={styles.recentSectionHeaderLeft}>
-                <Text style={styles.recentSectionTitle}>最近素材</Text>
-                <Text style={styles.recentSectionSubtitle}>RECENTLY SYNCED</Text>
-              </View>
-              {recentImages.length > 0 ? (
-                <Pressable onPress={onOpenAllImages} style={({ pressed }) => [styles.recentSectionAction, pressed && styles.pressed]}>
-                  <Text style={styles.recentSectionActionText}>全部素材</Text>
-                  <MaterialIcons color="#767676" name="chevron-right" size={14} />
-                </Pressable>
-              ) : null}
-            </View>
-
-            <PageStateBlock
-              emptyActionLabel={commonButtonCopy.importImages}
-              emptyDescription="导入第一批素材后，这里会显示最近导入的图片和视频。"
-              emptyIconName="image-outline"
-              emptyTitle={commonEmptyStateCopy.noImagesTitle}
-              isEmpty={recentImages.length === 0}
-              loading={false}
-              onEmptyAction={onImportImages}
-            >
-              <View style={viewMode === 'detail' ? styles.recentList : styles.recentGrid}>
-                {viewMode === 'justified' ? (
-                  justifiedRows.map((row, rowIndex) => (
-                    <View key={`row-${rowIndex}`} style={{ flexDirection: 'row', gap: JUSTIFIED_GAP, marginBottom: rowIndex < justifiedRows.length - 1 ? JUSTIFIED_GAP : 0 }}>
-                      {row.cells.map((cell) => (
-                        <View key={cell.item.id} style={{ width: cell.renderedWidth, height: row.height }}>
-                          <ThumbnailTile
-                            aspectRatio="auto"
-                            image={cell.item as ImageListItem}
-                            onLongPress={() => handleImageLongPress(cell.item as ImageListItem)}
-                            onPress={handleOpenRecentImage}
-                            space={space}
-                          />
-                        </View>
-                      ))}
-                    </View>
-                  ))
-                ) : viewMode === 'detail' ? (
-                  displayImages.map((image) => (
-                    <AssetDetailRow
-                      image={image}
-                      key={image.id}
-                      onLongPress={() => handleImageLongPress(image)}
-                      onPress={handleOpenRecentImage}
-                      space={space}
-                    />
-                  ))
-                ) : (
-                  <>
-                    {displayImages.map((image) => {
-                      const isVideo = image.mediaType === 'video';
-                      return (
-                        <Pressable 
-                          key={image.id} 
-                          onLongPress={() => handleImageLongPress(image)} 
-                          onPress={() => handleOpenRecentImage(image.id)}
-                          style={({ pressed }) => [styles.recentCard, pressed && styles.pressed]}
-                        >
-                          <View style={styles.recentImageContainer}>
-                            {image.thumbnailFileUri ? (
-                              <SecureImage contentFit="cover" space={space} style={styles.coverImage} uri={image.thumbnailFileUri} />
-                            ) : (
-                              <View style={styles.coverFallback}>
-                                <MaterialIcons color="#767676" name={isVideo ? "videocam" : "image"} size={22} />
-                              </View>
-                            )}
-                            <LinearGradient
-                              colors={['transparent', 'rgba(0,0,0,0.6)']}
-                              locations={[0.3, 1]}
-                              style={styles.recentGradient}
-                            />
-                            {isVideo && (
-                              <View style={styles.recentVideoBadge}>
-                                <MaterialIcons color="#fff" name="play-arrow" size={12} />
-                                <Text style={styles.recentVideoTime}>{formatDuration(image.durationMs)}</Text>
-                              </View>
-                            )}
-                          </View>
-                        </Pressable>
-                      );
-                    })}
-                  </>
-                )}
-              </View>
-              {recentImages.length > 0 ? (
-                <View style={styles.recentViewAllDivider}>
-                  <Pressable onPress={onOpenAllImages} style={({ pressed }) => [styles.viewAllPrompt, pressed && styles.pressed]}>
-                    <Text style={styles.viewAllPromptText}>查看全部 {totalMaterialCount} 项素材</Text>
-                    <MaterialIcons color="#1a1c1c" name="arrow-forward" size={15} />
-                  </Pressable>
+            <View style={styles.recentSection}>
+              <View style={[styles.recentSectionHeader, styles.pageInset]}>
+                <View style={styles.recentSectionHeaderLeft}>
+                  <Text style={styles.recentSectionTitle}>最近素材</Text>
+                  <Text style={styles.recentSectionSubtitle}>RECENTLY SYNCED</Text>
                 </View>
-              ) : null}
-            </PageStateBlock>
+                {recentImages.length > 0 ? (
+                  <Pressable
+                    accessibilityLabel="查看全部素材"
+                    accessibilityRole="button"
+                    hitSlop={8}
+                    onPress={onOpenAllImages}
+                    style={({ pressed }) => [styles.recentSectionAction, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.recentSectionActionText}>全部素材</Text>
+                    <MaterialIcons color="#767676" name="chevron-right" size={14} />
+                  </Pressable>
+                ) : null}
+              </View>
+
+              <PageStateBlock
+                emptyActionLabel={commonButtonCopy.importImages}
+                emptyDescription="导入第一批素材后，这里会显示最近导入的图片和视频。"
+                emptyIconName="image-outline"
+                emptyTitle={commonEmptyStateCopy.noImagesTitle}
+                isEmpty={recentImages.length === 0}
+                loading={false}
+                onEmptyAction={onImportImages}
+              >
+                <View style={{ gap: rhythm.cardContentGap }}>
+                  <View style={styles.recentGrid}>
+                    {recentGridRows.map((row, rowIdx) => (
+                      <View key={`recent-row-${rowIdx}`} style={styles.recentGridRow}>
+                        {row.map((image, colIdx) => (
+                          <View
+                            key={image ? image.id : `recent-empty-${rowIdx}-${colIdx}`}
+                            style={styles.recentGridCell}
+                          >
+                            {image ? (
+                              <ThumbnailTile
+                                aspectRatio={1}
+                                cardPresentation="pure"
+                                densityTokens={RECENT_GRID_DENSITY_TOKENS}
+                                image={image}
+                                isLastViewed={lastViewedImageId === image.id}
+                                onLongPress={handleRecentTileLongPress}
+                                onPress={handleOpenRecentImage}
+                                space={space}
+                              />
+                            ) : null}
+                          </View>
+                        ))}
+                      </View>
+                    ))}
+                  </View>
+                  {recentImages.length > 0 ? (
+                    <View style={[styles.recentViewAllDivider, styles.pageInset]}>
+                      <Pressable
+                        accessibilityLabel={`查看全部 ${totalMaterialCount} 项素材`}
+                        accessibilityRole="button"
+                        onPress={onOpenAllImages}
+                        style={({ pressed }) => [styles.viewAllPrompt, pressed && styles.pressed]}
+                      >
+                        <Text style={styles.viewAllPromptText}>查看全部 {totalMaterialCount} 项素材</Text>
+                        <MaterialIcons color="#1a1c1c" name="arrow-forward" size={15} />
+                      </Pressable>
+                    </View>
+                  ) : null}
+                </View>
+              </PageStateBlock>
+            </View>
           </>
         ) : null}
       </PageStateBlock>
     </ScreenScaffold>
-    <IpDetailDrawer onClose={() => setIsDrawerVisible(false)} visible={isDrawerVisible}>
+    <GalleryStatusBarShield />
+    <IpDetailDrawer onClose={() => setIsDrawerVisible(false)} space={space} visible={isDrawerVisible}>
       {ip ? (
         <>
           <SectionHeader title="基础操作" />
-          <Pressable onPress={() => { setIsDrawerVisible(false); setTimeout(() => onEdit(), 300); }} style={({ pressed }) => [styles.drawerActionBtn, pressed && styles.pressed]}>
+          <Pressable onPress={() => runAfterDrawerClose(onEdit)} style={({ pressed }) => [styles.drawerActionBtn, pressed && styles.pressed]}>
             <View style={styles.drawerActionIcon}>
               <Ionicons color={colors.primary.active} name="create-outline" size={20} />
             </View>
@@ -511,9 +635,9 @@ export function IpDetailScreen({
             </View>
             {managementSummary ? (
               <>
-              <SectionHeader actionLabel={recentImportBatches.length > 0 ? '全部批次' : undefined} onActionPress={recentImportBatches.length > 0 ? () => { setIsDrawerVisible(false); setTimeout(() => onOpenImportBatches(), 300); } : undefined} title="管理摘要" />
+              <SectionHeader actionLabel={recentImportBatches.length > 0 ? '全部批次' : undefined} onActionPress={recentImportBatches.length > 0 ? () => runAfterDrawerClose(onOpenImportBatches) : undefined} title="管理摘要" />
               {needsOrganizingCount > 0 ? (
-                <Pressable onPress={() => { setIsDrawerVisible(false); setTimeout(() => onOpenNeedsOrganizing(), 300); }} style={({ pressed }) => [styles.needsPanel, pressed && styles.pressed]}>
+                <Pressable onPress={() => runAfterDrawerClose(onOpenNeedsOrganizing)} style={({ pressed }) => [styles.needsPanel, pressed && styles.pressed]}>
                   <View style={styles.needsCopy}>
                     <Text style={styles.needsTitle}>待整理 {needsOrganizingCount} 项</Text>
                   </View>
@@ -522,7 +646,7 @@ export function IpDetailScreen({
               ) : null}
 
               {organizationProgress ? (
-                <Pressable onPress={() => { setIsDrawerVisible(false); setTimeout(() => onOpenNeedsOrganizing(), 300); }} style={({ pressed }) => [styles.progressPanel, pressed && styles.pressed]}>
+                <Pressable onPress={() => runAfterDrawerClose(onOpenNeedsOrganizing)} style={({ pressed }) => [styles.progressPanel, pressed && styles.pressed]}>
                   <View style={styles.progressHeader}>
                     <Text style={styles.progressTitle}>当前 IP 整理度 {organizationProgress.organizationPercent}%</Text>
                     <Text style={styles.progressMeta}>{organizationProgress.organizedCount}/{organizationProgress.totalCount}</Text>
@@ -543,7 +667,7 @@ export function IpDetailScreen({
                   {recentImportBatches.slice(0, 2).map((batch) => {
                     const percent = batch.activeCount > 0 ? Math.round((batch.organizedCount / batch.activeCount) * 100) : 100;
                     return (
-                      <Pressable key={batch.id} onPress={() => { setIsDrawerVisible(false); setTimeout(() => onOpenImportBatches(), 300); }} style={({ pressed }) => [styles.batchRow, pressed && styles.pressed]}>
+                      <Pressable key={batch.id} onPress={() => runAfterDrawerClose(onOpenImportBatches)} style={({ pressed }) => [styles.batchRow, pressed && styles.pressed]}>
                         <View style={styles.batchCopy}>
                           <Text numberOfLines={1} style={styles.batchTitle}>{batch.name}</Text>
                           <Text numberOfLines={1} style={styles.batchMeta}>
@@ -561,14 +685,14 @@ export function IpDetailScreen({
           </View>
 
           <View style={styles.groupSection}>
-            <SectionHeader actionLabel={commonButtonCopy.viewAll} onActionPress={() => { setIsDrawerVisible(false); setTimeout(() => onOpenGroups(), 300); }} title="分组入口" />
+            <SectionHeader actionLabel={commonButtonCopy.viewAll} onActionPress={() => runAfterDrawerClose(onOpenGroups)} title="分组入口" />
             {groups.length > 0 ? (
               <View style={styles.groupEntryList}>
                 {groups.map((group) => (
                   <Pressable
                     key={group.id}
-                    onLongPress={() => { setIsDrawerVisible(false); setActionGroup(group); }}
-                    onPress={() => { setIsDrawerVisible(false); setTimeout(() => onOpenGroup(group.id), 300); }}
+                    onLongPress={() => runAfterDrawerClose(() => setActionGroup(group))}
+                    onPress={() => runAfterDrawerClose(() => onOpenGroup(group.id))}
                     style={({ pressed }) => [styles.groupEntry, pressed && styles.pressed]}
                   >
                     <View style={styles.groupEntryCover}>
@@ -604,7 +728,7 @@ export function IpDetailScreen({
                 ))}
               </View>
             ) : (
-              <Pressable onPress={() => { setIsDrawerVisible(false); setTimeout(() => onCreateGroup(), 300); }} style={({ pressed }) => [styles.emptyGroupEntry, pressed && styles.pressed]}>
+              <Pressable onPress={() => runAfterDrawerClose(onCreateGroup)} style={({ pressed }) => [styles.emptyGroupEntry, pressed && styles.pressed]}>
                 <Ionicons color={colors.primary.default} name="folder-open-outline" size={18} />
                 <Text style={styles.emptyGroupText}>还没有分组，点击新建</Text>
               </Pressable>
@@ -625,19 +749,28 @@ export function IpDetailScreen({
           icon: 'pin-outline',
           onPress: () => {
             void (async () => {
-              await runWithDatabaseSpace(space, (db) => groupRepository.updatePinned(db, actionGroup.id, !actionGroup.isPinned));
-              showToast(actionGroup.isPinned ? '已取消置顶' : '已置顶');
-              setData((current) => {
-                if (!current) return current;
-                const newGroups = current.groups.map(g => g.id === actionGroup.id ? { ...g, isPinned: !actionGroup.isPinned } : g);
-                newGroups.sort((a, b) => {
-                  if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-                  if (a.type !== b.type) return a.type.localeCompare(b.type);
-                  if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-                  return (b.imageCount + b.videoCount) - (a.imageCount + a.videoCount);
+              const nextPinned = !actionGroup.isPinned;
+              try {
+                await runWithDatabaseSpace(space, (db) => groupRepository.updatePinned(db, actionGroup.id, nextPinned));
+                emitTaxonomyChanged(space, 'groups');
+                showToast(nextPinned ? '已置顶' : '已取消置顶');
+                setData((current) => {
+                  if (!current) return current;
+                  const newGroups = current.groups.map(g => g.id === actionGroup.id ? { ...g, isPinned: nextPinned } : g);
+                  newGroups.sort((a, b) => {
+                    if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+                    const typeA = normalizeGroupCategoryValue(a.type);
+                    const typeB = normalizeGroupCategoryValue(b.type);
+                    if (typeA !== typeB) return typeA.localeCompare(typeB);
+                    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+                    return (b.imageCount + b.videoCount) - (a.imageCount + a.videoCount);
+                  });
+                  return { ...current, groups: newGroups };
                 });
-                return { ...current, groups: newGroups };
-              });
+              } catch (error) {
+                const message = error instanceof Error ? error.message : '未知错误';
+                showToast(`置顶操作失败：${message}`);
+              }
             })();
           },
         },
@@ -645,6 +778,7 @@ export function IpDetailScreen({
       ] : []}
       message="删除分组不会删除图片，图片会保留在当前 IP 中。"
       onClose={() => setActionGroup(null)}
+      space={space}
       title={actionGroup?.name ?? '分组操作'}
       visible={Boolean(actionGroup)}
     />
@@ -662,14 +796,16 @@ export function IpDetailScreen({
       space={space}
       visible={Boolean(renameGroup)}
     />
-    <AppActionSheet
-      items={actionImage ? [
-        { key: 'detail', label: '查看详情', icon: 'information-circle-outline', onPress: () => onOpenImageDetail(actionImage.id) },
-        { key: 'organize', label: '整理', icon: 'albums-outline' as const, onPress: () => onOpenBatchManagement(actionImage.id) },
-      ] : []}
-      onClose={() => setActionImage(null)}
-      title={actionImage?.originalFilename ?? '图片操作'}
-      visible={Boolean(actionImage)}
+    <AssetPeekModal
+      image={peekImage}
+      onClose={() => setPeekImage(null)}
+      onEnterMultiSelect={(item) => onOpenBatchManagement(item.id)}
+      onOpenDetail={(item) => onOpenImageDetail(item.id)}
+      onOpenViewer={(item) => handleOpenRecentImage(item.id)}
+      onToggleFavorite={handleTogglePeekFavorite}
+      showIpChip={false}
+      space={space}
+      visible={Boolean(peekImage)}
     />
     <AppDialog
       danger
@@ -677,9 +813,11 @@ export function IpDetailScreen({
       onClose={() => setDeleteGroup(null)}
       onPrimary={confirmDeleteGroup}
       primaryLabel="确认删除"
+      space={space}
       title="删除分组"
       visible={Boolean(deleteGroup)}
     />
+    <PersonalStealthCurtain space={space} />
     </View>
   );
 }
@@ -696,19 +834,20 @@ function StatBlock({ label, value }: { label: string; value: string }) {
 }
 
 const styles = StyleSheet.create({
-  headerAction: {
-    ...shadows.sm,
-    alignItems: 'center',
-    backgroundColor: colors.background.surface,
-    borderColor: colors.border.default,
-    borderRadius: componentTokens.iconButton.radius,
-    borderWidth: StyleSheet.hairlineWidth,
-    height: componentTokens.iconButton.size,
-    justifyContent: 'center',
-    width: componentTokens.iconButton.size,
-  },
   pressed: {
     opacity: 0.8,
+  },
+  scaffoldContent: {
+    paddingHorizontal: 0,
+  },
+  pageInset: {
+    paddingHorizontal: layout.pagePaddingHorizontal,
+  },
+  heroCardWrap: {
+    width: '100%',
+  },
+  personalBlurWrap: {
+    gap: rhythm.listCardGap,
   },
   heroCard: {
     width: '100%',
@@ -750,8 +889,38 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     zIndex: 10,
   },
+  heroTopScrim: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: 48,
+  },
   heroGradient: {
     ...StyleSheet.absoluteFillObject,
+  },
+  heroTopLeftBar: {
+    position: 'absolute',
+    top: 12,
+    left: 12,
+  },
+  fallbackTopBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingBottom: spacing[1],
+  },
+  fallbackBackButton: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: colors.background.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border.subtle,
+  },
+  recentFullBleed: {
+    marginHorizontal: -layout.pagePaddingHorizontal,
   },
   heroTopBadges: {
     position: 'absolute',
@@ -789,9 +958,9 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   heroTitle: {
-    fontFamily: 'Newsreader',
+    fontFamily: typography.family.base,
     fontSize: 22,
-    fontWeight: '500',
+    fontWeight: '600',
     letterSpacing: -0.22,
     color: '#ffffff',
     textShadowColor: 'rgba(0,0,0,0.3)',
@@ -917,9 +1086,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing[2],
     paddingVertical: spacing[1],
   },
-  batchSection: {
-    gap: rhythm.listCardGap,
-  },
   managementSummary: {
     backgroundColor: colors.background.surface,
     borderColor: colors.border.subtle,
@@ -975,8 +1141,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-    marginTop: rhythm.screenSectionGap,
-    rowGap: 10, // gap-2.5
+    rowGap: 10,
   },
   quickCard: {
     backgroundColor: '#ffffff',
@@ -1007,14 +1172,14 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   quickLabel: {
-    fontFamily: 'Geist',
+    fontFamily: typography.family.base,
     fontSize: 13.5,
     fontWeight: '500',
     color: '#1a1c1c',
     letterSpacing: -0.07,
   },
   quickSubtitle: {
-    fontFamily: 'Geist',
+    fontFamily: typography.family.base,
     fontSize: 10.5,
     color: '#767676',
     marginTop: 2,
@@ -1088,11 +1253,14 @@ const styles = StyleSheet.create({
     ...typography.textStyles.caption,
     color: colors.primary.active,
   },
+  recentSection: {
+    gap: rhythm.listCardGap,
+  },
   recentSectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingTop: 8,
+    paddingTop: 4,
     paddingBottom: 2,
   },
   recentSectionHeaderLeft: {
@@ -1101,14 +1269,14 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   recentSectionTitle: {
-    fontFamily: 'Newsreader',
+    fontFamily: typography.family.base,
     fontSize: 18,
-    fontWeight: '500',
+    fontWeight: '600',
     color: '#1a1c1c',
     letterSpacing: -0.18,
   },
   recentSectionSubtitle: {
-    fontFamily: 'Geist',
+    fontFamily: typography.family.base,
     fontSize: 10,
     fontWeight: '500',
     color: 'rgba(118, 118, 118, 0.8)',
@@ -1121,66 +1289,25 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   recentSectionActionText: {
-    fontFamily: 'Geist',
+    fontFamily: typography.family.base,
     fontSize: 12,
     color: '#767676',
   },
   recentGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    rowGap: 10,
-  },
-  recentList: {
     flexDirection: 'column',
-    gap: rhythm.listCardGap,
-  },
-  recentCard: {
-    width: '48.5%',
-    backgroundColor: '#ffffff',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(0,0,0,0.05)',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.02,
-    shadowRadius: 4,
-    elevation: 1,
-    overflow: 'hidden',
-  },
-  recentImageContainer: {
     width: '100%',
-    aspectRatio: 4 / 3,
-    backgroundColor: '#f3f3f4',
-    position: 'relative',
-    overflow: 'hidden',
   },
-  recentGradient: {
-    ...StyleSheet.absoluteFillObject,
-  },
-  recentVideoBadge: {
-    position: 'absolute',
-    bottom: 8,
-    right: 8,
+  recentGridRow: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-    backgroundColor: 'rgba(0,0,0,0.65)',
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.1)',
+    width: '100%',
   },
-  recentVideoTime: {
-    fontFamily: 'Geist',
-    fontSize: 10.5,
-    color: '#ffffff',
+  recentGridCell: {
+    aspectRatio: 1,
+    flex: 1,
+    minWidth: 0,
   },
   recentViewAllDivider: {
     alignItems: 'center',
-    paddingTop: 8,
-    paddingBottom: 8,
   },
   viewAllPrompt: {
     flexDirection: 'row',
@@ -1200,7 +1327,7 @@ const styles = StyleSheet.create({
     elevation: 1,
   },
   viewAllPromptText: {
-    fontFamily: 'Geist',
+    fontFamily: typography.family.base,
     fontSize: 13,
     fontWeight: '500',
     color: '#1a1c1c',

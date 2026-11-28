@@ -38,6 +38,8 @@ interface RawMemoryRow {
   superseded_by?: string | null;
   deleted_at?: number | null;
   confidence?: number | null;
+  available_from_epoch?: number | null;
+  source_thread_id?: string | null;
 }
 
 function parseJsonArray(str: string | null): string[] {
@@ -70,6 +72,8 @@ function mapRow(row: RawMemoryRow): CompanionMemoryRecord {
     supersededBy: row.superseded_by ?? null,
     deletedAt: row.deleted_at ?? null,
     confidence: row.confidence ?? 0.85,
+    availableFromEpoch: row.available_from_epoch ?? 0,
+    sourceThreadId: row.source_thread_id ?? null,
   };
 }
 
@@ -377,8 +381,8 @@ export const memoryRepository = {
     const writeOps = async (targetDb: CompanionMemoryDb) => {
       await targetDb.runAsync(
         `INSERT INTO ai_companion_memories
-         (id, role_card_id, space, tier, category, content, trigger_keywords, entities, importance, hit_count, is_pinned, created_at, last_accessed_at, source_mode, expires_at, superseded_by, deleted_at, confidence)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (id, role_card_id, space, tier, category, content, trigger_keywords, entities, importance, hit_count, is_pinned, created_at, last_accessed_at, source_mode, expires_at, superseded_by, deleted_at, confidence, available_from_epoch, source_thread_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            category = excluded.category,
            content = excluded.content,
@@ -391,7 +395,9 @@ export const memoryRepository = {
            expires_at = excluded.expires_at,
            superseded_by = excluded.superseded_by,
            deleted_at = excluded.deleted_at,
-           confidence = excluded.confidence;`,
+           confidence = excluded.confidence,
+           available_from_epoch = excluded.available_from_epoch,
+           source_thread_id = excluded.source_thread_id;`,
         recordToSave.id,
         recordToSave.roleCardId,
         space,
@@ -409,7 +415,9 @@ export const memoryRepository = {
         recordToSave.expiresAt ?? null,
         recordToSave.supersededBy ?? null,
         recordToSave.deletedAt ?? null,
-        recordToSave.confidence ?? 0.85
+        recordToSave.confidence ?? 0.85,
+        recordToSave.availableFromEpoch ?? 0,
+        recordToSave.sourceThreadId ?? null
       );
 
       // 同步 FTS 索引
@@ -479,7 +487,13 @@ export const memoryRepository = {
     roleCardId: string,
     space: PixorySpace,
     compaction: FourDCompactionResult,
-    options?: { skipL1?: boolean; skipPrefetchInvalidation?: boolean; db?: CompanionMemoryDb }
+    options?: {
+      skipL1?: boolean;
+      skipPrefetchInvalidation?: boolean;
+      db?: CompanionMemoryDb;
+      available_from_epoch?: number;
+      source_thread_id?: string;
+    }
   ): Promise<void> {
     const db = options?.db ?? (await initDatabase(space));
     const now = Date.now();
@@ -653,6 +667,8 @@ export const memoryRepository = {
                   sourceMode: 'im',
                   expiresAt: admission.expiresAt ?? null,
                   confidence: l2.confidence ?? 0.85,
+                  availableFromEpoch: options?.available_from_epoch ?? 0,
+                  sourceThreadId: options?.source_thread_id ?? null,
                 },
                 space,
                 { alreadySieved: true, skipPrefetchInvalidation: true, db: txDb }
@@ -702,6 +718,8 @@ export const memoryRepository = {
                   sourceMode: 'im',
                   expiresAt: admission.expiresAt ?? null,
                   confidence: l2.confidence ?? 0.85,
+                  availableFromEpoch: options?.available_from_epoch ?? 0,
+                  sourceThreadId: options?.source_thread_id ?? null,
                 },
                 space,
                 { alreadySieved: true, skipPrefetchInvalidation: true, db: txDb }
@@ -774,6 +792,8 @@ export const memoryRepository = {
             sourceMode: 'im',
             expiresAt: admission.expiresAt ?? null,
             confidence: l2.confidence ?? 0.9,
+            availableFromEpoch: options?.available_from_epoch ?? 0,
+            sourceThreadId: options?.source_thread_id ?? null,
           };
 
           if (l2.targetId) {

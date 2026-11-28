@@ -64,7 +64,7 @@ test('quick organize still surfaces missing organization fields and supports imp
 });
 
 test('batch manage same-prefix selection ignores weak filename prefixes', () => {
-  const source = readProjectFile('src/screens/BatchManageImagesScreen.tsx');
+  const source = readProjectFile('src/utils/batchSelectionRules.ts');
 
   assert.match(source, /WEAK_FILENAME_PREFIXES/);
   assert.match(source, /screenshot/i);
@@ -86,16 +86,16 @@ test('batch operations capture undo snapshots for composite metadata changes', (
   assert.match(batchSource, /套用模板/);
 });
 
-test('batch manage opens images on tap and enters selection from long press', () => {
+test('batch manage opens images on tap and uses horizontal swipe selection + peek modal on long press', () => {
   const appSource = readProjectFile('App.tsx');
   const batchSource = readProjectFile('src/screens/BatchManageImagesScreen.tsx');
 
   assert.match(appSource, /onOpenImage=\{openImageViewer\}/);
-  assert.match(batchSource, /onOpenImage:\s*\(imageId: number, context: ImageViewerContext\) => void/);
+  assert.match(batchSource, /onOpenImage:\s*\(imageId: number, context: ImageViewerContext(?:,\s*heroOriginRect\?: HeroSourceRect \| null)?\) => void/);
   assert.match(batchSource, /function handleOpenImage\(imageId: number\)/);
   assert.match(batchSource, /selectedCount > 0/);
-  assert.match(batchSource, /enterImageSelection\(image\.id\)/);
-  assert.match(batchSource, /beginSwipeSelection\(image\.id\)/);
+  assert.match(batchSource, /isSelectionMode=\{true\}/);
+  assert.match(batchSource, /handlePeekImage/);
 });
 
 test.skip('batch rule selection supports multi-rule intersection with selected chips', () => {
@@ -325,6 +325,10 @@ test('batch panel exposes original-file save to album and grid pages expose sele
   assert.match(batchSource, /AlbumSaveDialog/);
   assert.match(batchSource, /isSavingToAlbum/);
 
+  const selectionActionsSource = readProjectFile('src/components/GallerySelectionActions.tsx');
+  assert.match(selectionActionsSource, /全选/);
+  assert.match(selectionActionsSource, /取消全选/);
+
   for (const relativePath of [
     'src/screens/GroupImagesScreen.tsx',
     'src/screens/TagResultScreen.tsx',
@@ -332,7 +336,7 @@ test('batch panel exposes original-file save to album and grid pages expose sele
   ]) {
     const source = readProjectFile(relativePath);
     assert.match(source, /toggleSelectAll/);
-    assert.match(source, /全选/);
+    assert.match(source, /GallerySelectionModeActions|GalleryToolbarRow/);
   }
 });
 
@@ -357,7 +361,7 @@ test('import templates are local user-managed records used by import and batch f
   const importScreenSource = readProjectFile('src/screens/ImportImagesScreen.tsx');
   const batchSource = readProjectFile('src/screens/BatchManageImagesScreen.tsx');
 
-  assert.match(schemaSource, /DATABASE_VERSION\s*=\s*(?:5[1-9]|6[0-9]|7[0-9])/);
+  assert.match(schemaSource, /DATABASE_VERSION\s*=\s*(?:5[1-9]|6[0-9]|[78][0-9])/);
   assert.match(schemaSource, /CREATE TABLE IF NOT EXISTS import_templates/);
   assert.match(schemaSource, /seedDefaultImportTemplates/);
   assert.match(dbSource, /ensureImportTemplatesSchema/);

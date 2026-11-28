@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { PanResponder, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { AppDialog } from '../components/AppDialog';
@@ -7,13 +7,14 @@ import { GallerySkeleton } from '../components/GallerySkeleton';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { SecureImage } from '../components/SecureImage';
-import { TagMultiSelectPanel } from '../components/TagMultiSelectPanel';
+import { QuickCreateGroupDialog, UnifiedTagPicker } from '../components/taxonomy';
 import { getGroupTypeLabel } from '../constants/groups';
-import { groupRepository, imageRepository, runWithDatabaseSpace, tagRepository, type GroupRecord, type ImageListItem, type PixorySpace, type TagUsageItem } from '../database';
+import { groupRepository, imageRepository, runWithDatabaseSpace, tagRepository, type GroupRecord, type ImageListItem, type PixorySpace } from '../database';
 import { colors, radius, rhythm, spacing, typography } from '../design/tokens';
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { useToast } from '../components/AppToast';
-import { mergeDelimitedDraftTagNames } from '../utils/tagDrafts';
+import { emitTaxonomyChanged } from '../taxonomy';
+import { mergeDelimitedDraftTagNames, normalizeDraftTagNames } from '../utils/tagDrafts';
 import { formatDuration } from '../utils/formatters';
 import { formatImageAssetCode } from '../utils/imageAssetCode';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
@@ -43,14 +44,20 @@ export function QuickOrganizeScreen({
   onOpenImageDetail,
 }: QuickOrganizeScreenProps) {
   const { showToast } = useToast();
-  const { data, isLoading, errorMessage, reload, setData } = useScreenLoad<{ images: ImageListItem[]; groups: GroupRecord[]; tags: TagUsageItem[] }>(
+  const { data, isLoading, errorMessage, reload, setData } = useScreenLoad<{
+    images: ImageListItem[];
+    groups: GroupRecord[];
+    groupIdsByImageId: Record<number, number[]>;
+  }>(
     async () => {
-      const [images, groups, tags] = await runWithDatabaseSpace(space, (db) => Promise.all([
+      const [images, groups] = await runWithDatabaseSpace(space, (db) => Promise.all([
         imageRepository.findNeedsOrganizing(db, { ipId, importBatchId }),
         ipId != null ? groupRepository.findByIpId(db, ipId) : groupRepository.findAll(db),
-        ipId != null ? tagRepository.findUsageOverviewByIpId(db, ipId) : tagRepository.findUsageOverview(db),
       ]));
-      return { images, groups, tags };
+      const groupIdsByImageId = images.length > 0
+        ? await runWithDatabaseSpace(space, (db) => imageRepository.findGroupIdsByImageIds(db, images.map((item) => item.id)))
+        : {};
+      return { images, groups, groupIdsByImageId };
     },
     [importBatchId, ipId, space],
     {
@@ -58,24 +65,45 @@ export function QuickOrganizeScreen({
         const message = error instanceof Error ? error.message : '未知错误';
         return `读取待整理队列失败：${message}`;
       },
-      initialData: { images: [], groups: [], tags: [] },
+      initialData: { images: [], groups: [], groupIdsByImageId: {} },
       deferUntilInteractions: true,
     }
   );
   const images = data?.images ?? [];
   const groups = data?.groups ?? [];
-  const tags = data?.tags ?? [];
+  const groupIdsByImageId = data?.groupIdsByImageId ?? {};
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [editedGroupIdsByImageId, setEditedGroupIdsByImageId] = useState<Record<number, number | null>>({});
+  const [editedGroupIdsByImageId, setEditedGroupIdsByImageId] = useState<Record<number, number[]>>({});
   const [editedTagNamesByImageId, setEditedTagNamesByImageId] = useState<Record<number, string[]>>({});
+  const [isCreateGroupVisible, setIsCreateGroupVisible] = useState(false);
+  const [isMutating, setIsMutating] = useState(false);
+  const isMutatingRef = useRef(false);
+  const sessionRef = useRef(0);
   const current = images[currentIndex] ?? null;
-  const currentGroups = current ? groups.filter((group) => group.ipId === current.ipId).slice(0, 8) : [];
-  const currentGroupId = current ? editedGroupIdsByImageId[current.id] ?? current.groupId : null;
+  const currentImageIdRef = useRef<number | null>(null);
+  currentImageIdRef.current = current?.id ?? null;
+  const currentGroups = current ? groups.filter((group) => group.ipId === current.ipId) : [];
+  const currentGroupIds = current
+    ? editedGroupIdsByImageId[current.id] ?? groupIdsByImageId[current.id] ?? (current.groupId != null ? [current.groupId] : [])
+    : [];
   const currentSelectedTagNames = current ? editedTagNamesByImageId[current.id] ?? current.tagNames : [];
   const bulkTagTargetCount = Math.min(20, Math.max(images.length - currentIndex, 0));
   const [tagInput, setTagInput] = useState('');
   const [lastAction, setLastAction] = useState<LastOrganizeAction | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ImageListItem | null>(null);
+
+  useEffect(() => {
+    sessionRef.current += 1;
+    isMutatingRef.current = false;
+    setIsMutating(false);
+    setCurrentIndex(0);
+    setEditedGroupIdsByImageId({});
+    setEditedTagNamesByImageId({});
+    setTagInput('');
+    setLastAction(null);
+    setDeleteTarget(null);
+    setIsCreateGroupVisible(false);
+  }, [importBatchId, ipId, space]);
 
   useEffect(() => {
     if (images.length === 0) {
@@ -144,163 +172,339 @@ export function QuickOrganizeScreen({
 
   async function applyActionToImage(image: ImageListItem, action: LastOrganizeAction) {
     if (action.type === 'group') {
-      await runWithDatabaseSpace(space, (db) => imageRepository.setImageGroups(db, image.id, [action.groupId]));
+      await runWithDatabaseSpace(space, (db) => imageRepository.addManyToGroup(db, [image.id], action.groupId));
+      emitTaxonomyChanged(space, 'groups');
       return;
     }
 
     if (action.type === 'tags') {
       await runWithDatabaseSpace(space, (db) => tagRepository.addTagsToImages(db, [image.id], action.tags));
+      emitTaxonomyChanged(space, 'tags');
       return;
     }
 
     await runWithDatabaseSpace(space, (db) => imageRepository.updateFavorite(db, image.id, true));
   }
 
-  async function handleSetGroup(groupId: number) {
-    if (!current) {
+  async function handleToggleGroup(groupId: number, newlyCreatedGroup?: GroupRecord) {
+    if (!current || isMutatingRef.current) {
       return;
     }
 
-    await runWithDatabaseSpace(space, (db) => imageRepository.setImageGroups(db, current.id, [groupId]));
-    const group = groups.find((item) => item.id === groupId);
-    setLastAction({ type: 'group', groupId, label: group ? `分组：${group.name}` : '分组操作' });
-    setEditedGroupIdsByImageId((currentGroupsByImageId) => ({ ...currentGroupsByImageId, [current.id]: groupId }));
-    patchCurrentImage(current.id, { groupCount: 1, groupName: group?.name ?? current.groupName, groupId });
-    showToast('已加入分组');
-    onChanged();
+    const requestSession = sessionRef.current;
+    const targetImage = current;
+    const exists = currentGroupIds.includes(groupId);
+    const nextGroupIds = exists
+      ? currentGroupIds.filter((id) => id !== groupId)
+      : [...currentGroupIds, groupId];
+
+    const availableGroups =
+      newlyCreatedGroup && !groups.some((g) => g.id === newlyCreatedGroup.id)
+        ? [newlyCreatedGroup, ...groups]
+        : groups;
+    const group = availableGroups.find((item) => item.id === groupId);
+    const nextNames = nextGroupIds
+      .map((id) => availableGroups.find((g) => g.id === id)?.name)
+      .filter(Boolean)
+      .join('、');
+
+    isMutatingRef.current = true;
+    setIsMutating(true);
+    setEditedGroupIdsByImageId((prev) => ({ ...prev, [targetImage.id]: nextGroupIds }));
+    patchCurrentImage(targetImage.id, {
+      groupCount: nextGroupIds.length,
+      groupName: nextNames || null,
+      groupId: nextGroupIds[0] ?? null,
+    });
+
+    try {
+      await runWithDatabaseSpace(space, (db) =>
+        exists
+          ? imageRepository.removeManyFromGroup(db, [targetImage.id], groupId)
+          : imageRepository.addManyToGroup(db, [targetImage.id], groupId)
+      );
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      emitTaxonomyChanged(space, 'groups');
+      if (!exists) {
+        setLastAction({ type: 'group', groupId, label: group ? `分组：${group.name}` : '分组操作' });
+      }
+      showToast(exists ? '已移出分组' : '已加入分组');
+      onChanged();
+    } catch (error) {
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      showToast({
+        message: error instanceof Error ? `更新分组失败：${error.message}` : '更新分组失败',
+        tone: 'error',
+      });
+      reload();
+    } finally {
+      if (sessionRef.current === requestSession) {
+        isMutatingRef.current = false;
+        setIsMutating(false);
+      }
+    }
   }
 
   async function handleAutoSaveTags(nextTagNames: string[]) {
-    if (!current) {
+    if (!current || isMutatingRef.current) {
       return;
     }
 
-    const tags = mergeDelimitedDraftTagNames([], nextTagNames.join(' '));
+    const requestSession = sessionRef.current;
+    const targetImage = current;
+    const tags = normalizeDraftTagNames(nextTagNames);
     if (areSameTagNames(tags, currentSelectedTagNames)) {
       return;
     }
 
-    const savedTags = await runWithDatabaseSpace(space, (db) => tagRepository.setImageTags(db, current.id, tags));
-    if (tags.length > 0) {
-      setLastAction({ type: 'tags', tags, label: `标签：${tags.join('、')}` });
-    }
-    setEditedTagNamesByImageId((currentTagsByImageId) => ({ ...currentTagsByImageId, [current.id]: tags }));
-    patchCurrentImage(current.id, { tagCount: tags.length, tagNames: tags });
-    setData((currentData) => {
-      if (!currentData || savedTags.length === 0) {
-        return currentData;
+    isMutatingRef.current = true;
+    setIsMutating(true);
+    setEditedTagNamesByImageId((currentTagsByImageId) => ({ ...currentTagsByImageId, [targetImage.id]: tags }));
+    patchCurrentImage(targetImage.id, { tagCount: tags.length, tagNames: tags });
+
+    try {
+      await runWithDatabaseSpace(space, (db) => tagRepository.setImageTags(db, targetImage.id, tags));
+      if (sessionRef.current !== requestSession) {
+        return;
       }
-
-      const existingKeys = new Set(currentData.tags.map((tag) => tag.name.toLowerCase()));
-      const createdUsageItems = savedTags
-        .filter((tag) => !existingKeys.has(tag.name.toLowerCase()))
-        .map((tag) => ({ ...tag, imageCount: 1, lastUsedAt: new Date().toISOString() }));
-
-      return createdUsageItems.length > 0 ? { ...currentData, tags: [...createdUsageItems, ...currentData.tags] } : currentData;
-    });
-    setTagInput('');
-    onChanged();
+      emitTaxonomyChanged(space, 'tags');
+      if (tags.length > 0) {
+        setLastAction({ type: 'tags', tags, label: `标签：${tags.join('、')}` });
+      }
+      if (currentImageIdRef.current === targetImage.id) {
+        setTagInput('');
+      }
+      onChanged();
+    } catch (error) {
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      showToast({
+        message: error instanceof Error ? `更新标签失败：${error.message}` : '更新标签失败',
+        tone: 'error',
+      });
+      reload();
+    } finally {
+      if (sessionRef.current === requestSession) {
+        isMutatingRef.current = false;
+        setIsMutating(false);
+      }
+    }
   }
 
   async function handleFavorite() {
-    if (!current) {
+    if (!current || isMutatingRef.current) {
       return;
     }
 
-    await runWithDatabaseSpace(space, (db) => imageRepository.updateFavorite(db, current.id, true));
-    setLastAction({ type: 'favorite', label: '收藏' });
-    patchCurrentImage(current.id, { isFavorite: true });
-    showToast('已收藏');
-    onChanged();
+    const requestSession = sessionRef.current;
+    const targetImage = current;
+    isMutatingRef.current = true;
+    setIsMutating(true);
+    try {
+      await runWithDatabaseSpace(space, (db) => imageRepository.updateFavorite(db, targetImage.id, true));
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      setLastAction({ type: 'favorite', label: '收藏' });
+      patchCurrentImage(targetImage.id, { isFavorite: true });
+      showToast('已收藏');
+      onChanged();
+    } catch (error) {
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      showToast({
+        message: error instanceof Error ? `收藏失败：${error.message}` : '收藏失败',
+        tone: 'error',
+      });
+    } finally {
+      if (sessionRef.current === requestSession) {
+        isMutatingRef.current = false;
+        setIsMutating(false);
+      }
+    }
   }
 
   async function handleRepeatLastAction() {
-    if (!current || !lastAction) {
+    if (!current || !lastAction || isMutatingRef.current) {
       return;
     }
 
-    await applyActionToImage(current, lastAction);
-    if (lastAction.type === 'group') {
-      const group = groups.find((item) => item.id === lastAction.groupId);
-      setEditedGroupIdsByImageId((currentGroupsByImageId) => ({ ...currentGroupsByImageId, [current.id]: lastAction.groupId }));
-      patchCurrentImage(current.id, { groupCount: 1, groupName: group?.name ?? current.groupName, groupId: lastAction.groupId });
-    } else if (lastAction.type === 'tags') {
-      const nextTagNames = mergeDelimitedDraftTagNames(current.tagNames, lastAction.tags.join(' '));
-      setEditedTagNamesByImageId((currentTagsByImageId) => ({ ...currentTagsByImageId, [current.id]: nextTagNames }));
-      patchCurrentImage(current.id, { tagCount: Math.max(current.tagCount, nextTagNames.length), tagNames: nextTagNames });
-    } else {
-      patchCurrentImage(current.id, { isFavorite: true });
+    const requestSession = sessionRef.current;
+    const targetImage = current;
+    const pendingAction = lastAction;
+    isMutatingRef.current = true;
+    setIsMutating(true);
+    try {
+      await applyActionToImage(targetImage, pendingAction);
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      if (pendingAction.type === 'group') {
+        const group = groups.find((item) => item.id === pendingAction.groupId);
+        const nextGroupIds = currentGroupIds.includes(pendingAction.groupId)
+          ? currentGroupIds
+          : [...currentGroupIds, pendingAction.groupId];
+        setEditedGroupIdsByImageId((prev) => ({ ...prev, [targetImage.id]: nextGroupIds }));
+        patchCurrentImage(targetImage.id, {
+          groupCount: nextGroupIds.length,
+          groupName: group?.name ?? targetImage.groupName,
+          groupId: nextGroupIds[0] ?? pendingAction.groupId,
+        });
+      } else if (pendingAction.type === 'tags') {
+        const nextTagNames = normalizeDraftTagNames([...targetImage.tagNames, ...pendingAction.tags]);
+        setEditedTagNamesByImageId((currentTagsByImageId) => ({ ...currentTagsByImageId, [targetImage.id]: nextTagNames }));
+        patchCurrentImage(targetImage.id, { tagCount: Math.max(targetImage.tagCount, nextTagNames.length), tagNames: nextTagNames });
+      } else {
+        patchCurrentImage(targetImage.id, { isFavorite: true });
+      }
+      showToast(`已沿用上一操作：${pendingAction.label}`);
+      onChanged();
+    } catch (error) {
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      showToast({
+        message: error instanceof Error ? `沿用操作失败：${error.message}` : '沿用操作失败',
+        tone: 'error',
+      });
+      reload();
+    } finally {
+      if (sessionRef.current === requestSession) {
+        isMutatingRef.current = false;
+        setIsMutating(false);
+      }
     }
-    showToast(`已沿用上一操作：${lastAction.label}`);
-    onChanged();
   }
 
   async function handleApplyTagsToNext20() {
+    if (isMutatingRef.current) {
+      return;
+    }
     const tags = lastAction?.type === 'tags' ? lastAction.tags : mergeDelimitedDraftTagNames(currentSelectedTagNames, tagInput);
     if (tags.length === 0 || images.length === 0) {
       showToast('请先输入或沿用一组标签');
       return;
     }
 
+    const requestSession = sessionRef.current;
     const targets = images.slice(currentIndex, currentIndex + 20);
-    await runWithDatabaseSpace(space, (db) => tagRepository.addTagsToImages(db, targets.map((image) => image.id), tags));
-    setLastAction({ type: 'tags', tags, label: `标签：${tags.join('、')}` });
-    setEditedTagNamesByImageId((currentTagsByImageId) => {
-      const next = { ...currentTagsByImageId };
-      for (const image of targets) {
-        next[image.id] = mergeDelimitedDraftTagNames(image.tagNames, tags.join(' '));
+    isMutatingRef.current = true;
+    setIsMutating(true);
+    try {
+      await runWithDatabaseSpace(space, (db) => tagRepository.addTagsToImages(db, targets.map((image) => image.id), tags));
+      if (sessionRef.current !== requestSession) {
+        return;
       }
-      return next;
-    });
-    setTagInput('');
-    setData((currentData) =>
-      currentData
-        ? {
-            ...currentData,
-            images: currentData.images.map((image) =>
-              targets.some((target) => target.id === image.id)
-                ? {
-                    ...image,
-                    tagCount: Math.max(image.tagCount, mergeDelimitedDraftTagNames(image.tagNames, tags.join(' ')).length),
-                    tagNames: mergeDelimitedDraftTagNames(image.tagNames, tags.join(' ')),
-                  }
-                : image
-            ),
-          }
-        : currentData
-    );
-    showToast(`已把 #${tags.join(' #')} 加到当前起 ${targets.length} 项`);
-    onChanged();
+      emitTaxonomyChanged(space, 'tags');
+      setLastAction({ type: 'tags', tags, label: `标签：${tags.join('、')}` });
+      setEditedTagNamesByImageId((currentTagsByImageId) => {
+        const next = { ...currentTagsByImageId };
+        for (const image of targets) {
+          next[image.id] = normalizeDraftTagNames([...image.tagNames, ...tags]);
+        }
+        return next;
+      });
+      setTagInput('');
+      setData((currentData) =>
+        currentData
+          ? {
+              ...currentData,
+              images: currentData.images.map((image) =>
+                targets.some((target) => target.id === image.id)
+                  ? {
+                      ...image,
+                      tagCount: Math.max(image.tagCount, normalizeDraftTagNames([...image.tagNames, ...tags]).length),
+                      tagNames: normalizeDraftTagNames([...image.tagNames, ...tags]),
+                    }
+                  : image
+              ),
+            }
+          : currentData
+      );
+      showToast(`已把 #${tags.join(' #')} 加到当前起 ${targets.length} 项`);
+      onChanged();
+    } catch (error) {
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      showToast({
+        message: error instanceof Error ? `批量加标签失败：${error.message}` : '批量加标签失败',
+        tone: 'error',
+      });
+      reload();
+    } finally {
+      if (sessionRef.current === requestSession) {
+        isMutatingRef.current = false;
+        setIsMutating(false);
+      }
+    }
   }
 
   async function confirmDelete() {
-    if (!deleteTarget) {
+    if (!deleteTarget || isMutatingRef.current) {
       return;
     }
 
+    const requestSession = sessionRef.current;
     const target = deleteTarget;
     setDeleteTarget(null);
-    await runWithDatabaseSpace(space, (db) => imageRepository.softDeleteMany(db, [target.id]));
-    removeImageFromQueue(target.id);
-    showToast({
-      message: '已移入回收站',
-      actionLabel: '撤销',
-      durationMs: 5200,
-      onAction: () => {
-        void (async () => {
-          await runWithDatabaseSpace(space, (db) => imageRepository.restoreMany(db, [target.id]));
-          onChanged();
-          reload();
-          showToast('已恢复');
-        })();
-      },
-    });
-    onChanged();
+    isMutatingRef.current = true;
+    setIsMutating(true);
+    try {
+      await runWithDatabaseSpace(space, (db) => imageRepository.softDeleteMany(db, [target.id]));
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      emitTaxonomyChanged(space, 'all');
+      removeImageFromQueue(target.id);
+      showToast({
+        message: '已移入回收站',
+        actionLabel: '撤销',
+        durationMs: 5200,
+        onAction: () => {
+          void (async () => {
+            try {
+              await runWithDatabaseSpace(space, (db) => imageRepository.restoreMany(db, [target.id]));
+              emitTaxonomyChanged(space, 'all');
+              onChanged();
+              reload();
+              showToast('已恢复');
+            } catch (error) {
+              showToast({
+                message: error instanceof Error ? `恢复失败：${error.message}` : '恢复失败',
+                tone: 'error',
+              });
+            }
+          })();
+        },
+      });
+      onChanged();
+    } catch (error) {
+      if (sessionRef.current !== requestSession) {
+        return;
+      }
+      showToast({
+        message: error instanceof Error ? `删除失败：${error.message}` : '删除失败',
+        tone: 'error',
+      });
+      reload();
+    } finally {
+      if (sessionRef.current === requestSession) {
+        isMutatingRef.current = false;
+        setIsMutating(false);
+      }
+    }
   }
 
   return (
     <>
-      <ScreenScaffold backgroundColor="#f9f9f9" decorativeTitle="Queue" onBack={onBack} scrollable title="待整理">
+      <ScreenScaffold backgroundColor={colors.background.page} decorativeTitle="Queue" onBack={onBack} scrollable title="待整理">
         <PageStateBlock
         loadingComponent={<GallerySkeleton />}
           emptyDescription="还没有分组的素材都已处理完。无标签素材会在进度里单独提醒。"
@@ -356,7 +560,7 @@ export function QuickOrganizeScreen({
               </View>
 
               {images.length > 1 ? (
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.queueStrip} contentContainerStyle={styles.queueStripContent}>
+                <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false} style={styles.queueStrip} contentContainerStyle={styles.queueStripContent}>
                   {images.map((image, index) => {
                     const tileUri = image.coverThumbnailFileUri ?? image.thumbnailFileUri;
                     return (
@@ -381,12 +585,13 @@ export function QuickOrganizeScreen({
 
               <View style={styles.continuityPanel}>
                 <QueueActionButton
-                  disabled={!lastAction}
+                  disabled={!lastAction || isMutating}
                   icon="repeat-outline"
                   label={lastAction ? `沿用 ${lastAction.label}` : '沿用上一项'}
                   onPress={handleRepeatLastAction}
                 />
                 <QueueActionButton
+                  disabled={isMutating}
                   icon="copy-outline"
                   label={bulkTagTargetCount <= 1 ? '同标签给当前这项' : `同标签给当前起${bulkTagTargetCount}项`}
                   onPress={handleApplyTagsToNext20}
@@ -394,34 +599,53 @@ export function QuickOrganizeScreen({
               </View>
 
               <View style={styles.section}>
-                <Text style={styles.sectionTitle}>加分组</Text>
-                {currentGroups.length > 0 ? (
-                  <View style={styles.groupGrid}>
-                    {currentGroups.map((group) => (
+                <Text style={styles.sectionTitle}>加分组（支持多选）</Text>
+                <View style={styles.groupGrid}>
+                  {currentGroups.map((group) => {
+                    const selected = currentGroupIds.includes(group.id);
+                    return (
                       <Pressable
                         key={group.id}
-                        onPress={() => void handleSetGroup(group.id)}
+                        accessibilityLabel={`分组 ${group.name}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected }}
+                        disabled={isMutating}
+                        hitSlop={6}
+                        onPress={() => void handleToggleGroup(group.id)}
                         style={({ pressed }) => [
                           styles.groupChip,
-                          currentGroupId === group.id ? styles.groupChipSelected : null,
+                          selected ? styles.groupChipSelected : null,
                           pressed && styles.pressed,
                         ]}
                       >
                         <Text numberOfLines={1} style={styles.groupName}>{group.name}</Text>
                         <Text style={styles.groupMeta}>{getGroupTypeLabel(group.type)}</Text>
                       </Pressable>
-                    ))}
-                  </View>
-                ) : (
-                  <Text style={styles.emptyHint}>这个 IP 还没有分组，可先加标签、收藏或跳过。</Text>
-                )}
+                    );
+                  })}
+                  <Pressable
+                    accessibilityLabel="新建分组"
+                    accessibilityRole="button"
+                    disabled={isMutating}
+                    hitSlop={6}
+                    onPress={() => setIsCreateGroupVisible(true)}
+                    style={({ pressed }) => [styles.groupChip, pressed && styles.pressed]}
+                  >
+                    <Text numberOfLines={1} style={styles.groupName}>+ 新建分组</Text>
+                    <Text style={styles.groupMeta}>创建并加入</Text>
+                  </Pressable>
+                </View>
+                {currentGroups.length === 0 ? (
+                  <Text style={styles.emptyHint}>这个 IP 还没有分组，可直接点击「+ 新建分组」或先加标签。</Text>
+                ) : null}
               </View>
 
               <View style={styles.section}>
-                <Text style={styles.sectionTitle}>加标签</Text>
-                <TagMultiSelectPanel
-                  availableTags={tags}
+                <Text style={styles.sectionTitle}>加标签（全局智能补全）</Text>
+                <UnifiedTagPicker
+                  editable={!isMutating}
                   inputValue={tagInput}
+                  ipId={current.ipId}
                   onInputChange={setTagInput}
                   onSelectedTagNamesChange={(tagNames) => {
                     if (!current) {
@@ -430,14 +654,15 @@ export function QuickOrganizeScreen({
                     void handleAutoSaveTags(tagNames);
                   }}
                   selectedTagNames={currentSelectedTagNames}
+                  space={space}
                 />
               </View>
 
               <View style={styles.actions}>
                 <QueueActionButton disabled={currentIndex === 0} icon="arrow-back-outline" label="上一项" onPress={handlePreviousImage} />
                 <QueueActionButton disabled={currentIndex >= images.length - 1} icon="arrow-forward-outline" label="下一项" onPress={handleNextImage} />
-                <QueueActionButton icon="star-outline" label="收藏" onPress={handleFavorite} />
-                <QueueActionButton danger icon="trash-outline" label="回收站" onPress={() => setDeleteTarget(current)} />
+                <QueueActionButton disabled={isMutating} icon="star-outline" label="收藏" onPress={handleFavorite} />
+                <QueueActionButton danger disabled={isMutating} icon="trash-outline" label="回收站" onPress={() => setDeleteTarget(current)} />
               </View>
             </View>
           ) : null}
@@ -449,8 +674,21 @@ export function QuickOrganizeScreen({
         onClose={() => setDeleteTarget(null)}
         onPrimary={confirmDelete}
         primaryLabel="删除到回收站"
+        space={space}
         title="确认删除"
         visible={Boolean(deleteTarget)}
+      />
+      <QuickCreateGroupDialog
+        ipId={current?.ipId ?? ipId ?? null}
+        onClose={() => setIsCreateGroupVisible(false)}
+        onCreated={(created) => {
+          setData((prev) => (prev ? { ...prev, groups: [created, ...prev.groups] } : prev));
+          if (current) {
+            void handleToggleGroup(created.id, created);
+          }
+        }}
+        space={space}
+        visible={isCreateGroupVisible}
       />
     </>
   );
@@ -635,37 +873,6 @@ const styles = StyleSheet.create({
   groupMeta: {
     ...typography.textStyles.micro,
     color: colors.text.secondary,
-  },
-  tagInputRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: rhythm.cardContentGap,
-  },
-  tagInput: {
-    ...typography.textStyles.body,
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    color: colors.text.title,
-    flex: 1,
-    minHeight: 42,
-    paddingHorizontal: spacing[3],
-  },
-  tagAddButton: {
-    alignItems: 'center',
-    backgroundColor: colors.primary.default,
-    borderRadius: radius.pill,
-    flexDirection: 'row',
-    gap: rhythm.microGap,
-    height: 42,
-    justifyContent: 'center',
-    paddingHorizontal: spacing[4],
-  },
-  tagAddText: {
-    ...typography.textStyles.bodyStrong,
-    color: colors.text.inverse,
-    fontWeight: '500',
   },
   actions: {
     flexDirection: 'row',

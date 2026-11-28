@@ -1,21 +1,57 @@
 import { Ionicons } from '@expo/vector-icons';
-import type { ReactNode } from 'react';
-import { useEffect, useState } from 'react';
-import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import type { ComponentType, ReactNode } from 'react';
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  FlatList,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+  type FlatListProps,
+  type LayoutChangeEvent,
+} from 'react-native';
+import Animated, {
+  Extrapolation,
+  interpolate,
+  useAnimatedScrollHandler,
+  useAnimatedStyle,
+  useSharedValue,
+} from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppActionSheet } from '../components/AppActionSheet';
 import { AppDialog } from '../components/AppDialog';
+import { FloatingFooterContext } from '../components/AppScreen';
 import { TagSkeleton } from '../components/TagSkeleton';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { SearchBar } from '../components/SearchBar';
+import { SearchStyleTagCard } from '../components/SearchStyleTagCard';
 import { ScreenScaffold } from '../components/ScreenScaffold';
-import { commonEmptyStateCopy } from '../constants/copy';
-import { runWithDatabaseSpace, tagRepository, type PixorySpace, type TagUsageItem } from '../database';
-import { colors, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
+import { SmartCompletionInput, TagMergeDialog, type MergeableTagSummary } from '../components/taxonomy';
+import { TAG_NAME_MAX_LENGTH } from '../constants/limits';
+import { runWithDatabaseSpace, tagRepository, type PixorySpace, type TagSortOrder, type TagUsageItem } from '../database';
+import { colors, metrics, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
+import { useGlobalTagCatalog } from '../hooks/taxonomy/useGlobalTagCatalog';
 import { usePagedScreenLoad } from '../hooks/usePagedScreenLoad';
+import { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
+import {
+  buildTagCompletionCandidates,
+  deleteUnusedTagsAndNotify,
+  emitTaxonomyChanged,
+  renameTagSafely,
+  subscribeTaxonomyChanged,
+} from '../taxonomy';
 import { useToast } from '../components/AppToast';
 import { OrganizeSegmentedControl, protoColors, type OrganizeMode } from '../components/OrganizeShared';
 import { globalScrollState, createScrollHandlers } from '../utils/scrollState';
+
+const AnimatedTagFlatList = Animated.createAnimatedComponent(
+  FlatList as ComponentType<FlatListProps<TagUsageItem>>,
+);
 
 interface TagsOverviewScreenProps {
   space?: PixorySpace;
@@ -25,33 +61,132 @@ interface TagsOverviewScreenProps {
   mode?: OrganizeMode;
   onSelectMode?: (mode: OrganizeMode) => void;
   onOpenTag: (tagId: number) => void;
+  onBack?: () => void;
 }
 
 const TAG_PAGE_SIZE = 60;
+const PERSONAL_TAG_PAGE_SIZE = 30;
 
 interface TagOverviewMeta {
   popularTags: TagUsageItem[];
   recentTags: TagUsageItem[];
+  unusedCount: number;
 }
 
-export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshToken, footer, mode, onSelectMode, onOpenTag }: TagsOverviewScreenProps) {
+const INITIAL_TAG_OVERVIEW_META: TagOverviewMeta = {
+  popularTags: [],
+  recentTags: [],
+  unusedCount: 0,
+};
+
+const TAG_SORT_OPTIONS: Array<{ key: TagSortOrder; label: string }> = [
+  { key: 'countDesc', label: '按热度' },
+  { key: 'recentDesc', label: '最近使用' },
+  { key: 'nameAsc', label: '按名称' },
+];
+
+const MemoTagCardItem = memo(function MemoTagCardItem({
+  tag,
+  variant,
+  selected,
+  isSelectionMode,
+  onPressTag,
+  onLongPressTag,
+}: {
+  tag: TagUsageItem;
+  variant: 'pill' | 'card';
+  selected: boolean;
+  isSelectionMode: boolean;
+  onPressTag: (tag: TagUsageItem) => void;
+  onLongPressTag: (tag: TagUsageItem) => void;
+}) {
+  const handlePress = useCallback(() => onPressTag(tag), [onPressTag, tag]);
+  const handleLongPress = useCallback(() => onLongPressTag(tag), [onLongPressTag, tag]);
+  return (
+    <SearchStyleTagCard
+      count={tag.imageCount}
+      isSelectionMode={isSelectionMode}
+      name={tag.name}
+      onLongPress={handleLongPress}
+      onPress={handlePress}
+      selected={selected}
+      variant={variant}
+    />
+  );
+});
+
+export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshToken, footer, mode, onSelectMode, onOpenTag, onBack }: TagsOverviewScreenProps) {
   const { showToast } = useToast();
+  const insets = useSafeAreaInsets();
+  const floatingFooterHeight = useContext(FloatingFooterContext);
+  const { width: windowWidth } = useWindowDimensions();
+  const flatListRef = useRef<FlatList<TagUsageItem> | null>(null);
+  const listViewportHeightRef = useRef(0);
   const [searchText, setSearchText] = useState('');
   const [debouncedSearchText, setDebouncedSearchText] = useState('');
+  const [sortBy, setSortBy] = useState<TagSortOrder>('countDesc');
+  const [onlyUnused, setOnlyUnused] = useState(false);
   const [actionTag, setActionTag] = useState<TagUsageItem | null>(null);
   const [deleteTag, setDeleteTag] = useState<TagUsageItem | null>(null);
   const [renameTag, setRenameTag] = useState<TagUsageItem | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [renameErrorMessage, setRenameErrorMessage] = useState<string | null>(null);
+  const [isSubmittingRename, setIsSubmittingRename] = useState(false);
   const [createTagValue, setCreateTagValue] = useState('');
+  const [createErrorMessage, setCreateErrorMessage] = useState<string | null>(null);
+  const [isSubmittingCreate, setIsSubmittingCreate] = useState(false);
   const [isCreateDialogVisible, setIsCreateDialogVisible] = useState(false);
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
   const [isBatchDeleteDialogVisible, setIsBatchDeleteDialogVisible] = useState(false);
+  const [isCleanUnusedDialogVisible, setIsCleanUnusedDialogVisible] = useState(false);
+  const [isCleaningUnused, setIsCleaningUnused] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const isDeletingRef = useRef(false);
+  const [mergeState, setMergeState] = useState<{
+    sourceTags: MergeableTagSummary[];
+    initialTargetName?: string;
+  } | null>(null);
+  const [hasActivated, setHasActivated] = useState(isActive);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const tagPageSize = space === 'personal' ? PERSONAL_TAG_PAGE_SIZE : TAG_PAGE_SIZE;
+
+  const { catalog: completionCatalog } = useGlobalTagCatalog(space, {
+    enabled: isCreateDialogVisible || Boolean(renameTag),
+  });
+  const completionCatalogTags = completionCatalog.allTags;
+  const hasExactCreateConflict = useMemo(() => {
+    const normalized = createTagValue.trim().toLowerCase();
+    if (!normalized) {
+      return false;
+    }
+    return completionCatalogTags.some((tag) => tag.name.trim().toLowerCase() === normalized);
+  }, [completionCatalogTags, createTagValue]);
+
+  const createCompletionCandidates = useMemo(
+    () =>
+      buildTagCompletionCandidates(completionCatalogTags, {
+        markAllAsConflict: true,
+        conflictLabel: '已存在',
+      }),
+    [completionCatalogTags],
+  );
+
+  const renameCompletionCandidates = useMemo(
+    () =>
+      buildTagCompletionCandidates(completionCatalogTags, {
+        excludeNames: renameTag ? [renameTag.name] : [],
+        markAllAsConflict: true,
+        conflictLabel: '已存在 · 将引导合并',
+      }),
+    [completionCatalogTags, renameTag],
+  );
 
   const {
     items: tags,
     hasMore,
-    meta: { popularTags, recentTags },
+    meta: { popularTags, recentTags, unusedCount },
     isLoading,
     isLoadingMore,
     errorMessage,
@@ -60,28 +195,46 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
   } = usePagedScreenLoad<TagUsageItem, TagOverviewMeta>(
     (offset) => runWithDatabaseSpace(space, async (db) => {
       const page = await tagRepository.findUsageOverviewPage(db, {
-        limit: TAG_PAGE_SIZE,
+        limit: tagPageSize,
         offset,
+        onlyUnused,
         searchText: debouncedSearchText,
+        sortBy,
       });
-      if (offset > 0 || debouncedSearchText.trim()) {
+      if (offset > 0) {
         return { items: page.items, hasMore: page.hasMore };
       }
-      const [nextPopularTags, nextRecentTags] = await Promise.all([
+      if (debouncedSearchText.trim() || onlyUnused) {
+        const nextUnusedCount = await tagRepository.findUnusedCount(db);
+        return {
+          items: page.items,
+          hasMore: page.hasMore,
+          meta: { popularTags: [], recentTags: [], unusedCount: nextUnusedCount },
+        };
+      }
+      const [nextPopularTags, nextRecentTags, nextUnusedCount] = await Promise.all([
         tagRepository.findPopular(db, 6),
         tagRepository.findRecentlyUsed(db, 6),
+        tagRepository.findUnusedCount(db),
       ]);
       return {
         items: page.items,
         hasMore: page.hasMore,
-        meta: { popularTags: nextPopularTags, recentTags: nextRecentTags },
+        meta: {
+          popularTags: nextPopularTags,
+          recentTags: nextRecentTags,
+          unusedCount: nextUnusedCount,
+        },
       };
     }),
     {
       deferUntilInteractions: true,
-      requestKey: JSON.stringify([space, debouncedSearchText.trim(), refreshToken]),
+      deferDelayMs: space === 'personal' ? 200 : 0,
+      minSkeletonDurationMs: space === 'personal' ? 240 : 0,
+      enabled: hasActivated,
+      requestKey: JSON.stringify(['TagsOverviewScreen:tags', space, debouncedSearchText.trim(), sortBy, onlyUnused, refreshToken]),
       getItemKey: (tag) => tag.id,
-      initialMeta: { popularTags: [], recentTags: [] },
+      initialMeta: INITIAL_TAG_OVERVIEW_META,
       formatError: (error) => {
         const message = error instanceof Error ? error.message : '未知错误';
         return `读取标签总览失败：${message}`;
@@ -92,11 +245,50 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
     }
   );
 
+  useEffect(() => {
+    return subscribeTaxonomyChanged(space, (domain) => {
+      if (domain === 'tags' || domain === 'all') {
+        reload();
+      }
+    });
+  }, [reload, space]);
+
   const visibleTags = tags;
-  const shouldShowPopular = !debouncedSearchText.trim() && popularTags.length > 0;
-  const shouldShowRecent = !debouncedSearchText.trim() && recentTags.length > 0;
-  const allSelected = visibleTags.length > 0 && visibleTags.every((tag) => selectedTagIds.includes(tag.id));
+  const shouldShowPopular = !debouncedSearchText.trim() && !onlyUnused && popularTags.length > 0;
+  const shouldShowRecent = !debouncedSearchText.trim() && !onlyUnused && recentTags.length > 0;
+  const selectedTagIdSet = useMemo(() => new Set(selectedTagIds), [selectedTagIds]);
+  const allSelected = visibleTags.length > 0 && visibleTags.every((tag) => selectedTagIdSet.has(tag.id));
   const selectedCount = selectedTagIds.length;
+  const scrollHandlers = useMemo(() => createScrollHandlers(), []);
+  const scrollY = useSharedValue(0);
+
+  const { compactHeaderStyle, compactAnimatedProps, heroAnimatedProps } = useCompactHeaderAnimation(scrollY, {
+    threshold: [10, 30],
+    translateYRange: [-10, 0],
+  });
+
+  const handleScroll = useAnimatedScrollHandler({
+    onScroll: (event) => {
+      'worklet';
+      scrollY.value = event.contentOffset.y;
+    },
+  });
+
+  const expandedHeaderStyle = useAnimatedStyle(() => {
+    const opacity = interpolate(scrollY.value, [0, 20], [1, 0], Extrapolation.CLAMP);
+    return { opacity };
+  });
+
+  useEffect(() => {
+    scrollY.value = 0;
+    flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
+  }, [debouncedSearchText, scrollY, space]);
+
+  useEffect(() => {
+    if (!isLoading && visibleTags.length === 0) {
+      scrollY.value = 0;
+    }
+  }, [isLoading, scrollY, visibleTags.length]);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearchText(searchText), 250);
@@ -105,7 +297,45 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
 
   useEffect(() => {
     clearSelectionMode();
+    setRenameTag(null);
+    setRenameValue('');
+    setActionTag(null);
+    setDeleteTag(null);
+    setMergeState(null);
+    setIsCleanUnusedDialogVisible(false);
+    setIsBatchDeleteDialogVisible(false);
   }, [debouncedSearchText, refreshToken, space]);
+
+  useEffect(() => {
+    setSearchText('');
+    setDebouncedSearchText('');
+    setOnlyUnused(false);
+    setIsCreateDialogVisible(false);
+    setCreateTagValue('');
+    setCreateErrorMessage(null);
+    setRenameErrorMessage(null);
+    setHasActivated(isActiveRef.current);
+  }, [space]);
+
+  useEffect(() => {
+    if (isActive && !hasActivated) {
+      setHasActivated(true);
+    }
+    if (isActive) {
+      return;
+    }
+    clearSelectionMode();
+    setActionTag(null);
+    setDeleteTag(null);
+    setRenameTag(null);
+    setRenameValue('');
+    setRenameErrorMessage(null);
+    setCreateErrorMessage(null);
+    setIsCreateDialogVisible(false);
+    setIsBatchDeleteDialogVisible(false);
+    setIsCleanUnusedDialogVisible(false);
+    setMergeState(null);
+  }, [hasActivated, isActive]);
 
   function toggleTagSelection(tagId: number) {
     setSelectedTagIds((current) => (current.includes(tagId) ? current.filter((id) => id !== tagId) : [...current, tagId]));
@@ -123,6 +353,8 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
 
   function enterSelectionMode(tagId?: number) {
     setActionTag(null);
+    setRenameTag(null);
+    setRenameValue('');
     setIsSelectionMode(true);
     if (tagId != null) {
       setSelectedTagIds((current) => (current.includes(tagId) ? current : [...current, tagId]));
@@ -155,27 +387,35 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
   }
 
   function confirmDeleteTag() {
-    if (!deleteTag) {
+    if (!deleteTag || isDeletingRef.current) {
       return;
     }
 
     const tag = deleteTag;
     setDeleteTag(null);
+    isDeletingRef.current = true;
+    setIsDeleting(true);
     void (async () => {
       try {
         const deletedCount = await runWithDatabaseSpace(space, (db) => tagRepository.deleteById(db, tag.id));
         if (deletedCount === 0) {
           throw new Error('没有找到这个标签。');
         }
+        emitTaxonomyChanged(space, 'tags');
         showToast('已删除标签');
-        reload();
       } catch (error) {
         showToast(error instanceof Error ? `删除标签失败：${error.message}` : '删除标签失败');
+      } finally {
+        isDeletingRef.current = false;
+        setIsDeleting(false);
       }
     })();
   }
 
   function confirmBatchDeleteTags() {
+    if (isDeletingRef.current) {
+      return;
+    }
     if (selectedTagIds.length === 0) {
       showToast('请先选择标签');
       return;
@@ -183,14 +423,42 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
 
     const tagIds = selectedTagIds;
     setIsBatchDeleteDialogVisible(false);
+    isDeletingRef.current = true;
+    setIsDeleting(true);
     void (async () => {
       try {
         const deletedCount = await runWithDatabaseSpace(space, (db) => tagRepository.deleteMany(db, tagIds));
+        emitTaxonomyChanged(space, 'tags');
         showToast(`已批量删除 ${deletedCount} 个标签`);
         clearSelectionMode();
-        reload();
       } catch (error) {
         showToast(error instanceof Error ? `批量删除失败：${error.message}` : '批量删除失败');
+      } finally {
+        isDeletingRef.current = false;
+        setIsDeleting(false);
+      }
+    })();
+  }
+
+  function confirmCleanUnusedTags() {
+    if (isCleaningUnused) {
+      return;
+    }
+    setIsCleaningUnused(true);
+    void (async () => {
+      try {
+        const deletedCount = await deleteUnusedTagsAndNotify(space);
+        setIsCleanUnusedDialogVisible(false);
+        if (deletedCount === 0) {
+          showToast('当前没有可清理的未使用标签');
+        } else {
+          showToast(`已清理 ${deletedCount} 个未使用标签`);
+        }
+        setOnlyUnused(false);
+      } catch (error) {
+        showToast(error instanceof Error ? `清理未使用标签失败：${error.message}` : '清理未使用标签失败');
+      } finally {
+        setIsCleaningUnused(false);
       }
     })();
   }
@@ -198,273 +466,736 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
   function startRename(tag: TagUsageItem) {
     setRenameTag(tag);
     setRenameValue(tag.name);
+    setRenameErrorMessage(null);
   }
 
   function submitRename() {
-    if (!renameTag) {
+    if (!renameTag || isSubmittingRename) {
       return;
     }
 
+    const targetTag = renameTag;
     const nextName = renameValue.trim();
     if (!nextName) {
-      showToast('请输入标签名称');
+      setRenameErrorMessage('请输入标签名称');
+      return;
+    }
+    if (nextName === targetTag.name) {
+      setRenameTag(null);
+      setRenameValue('');
+      setRenameErrorMessage(null);
       return;
     }
 
+    setIsSubmittingRename(true);
+    setRenameErrorMessage(null);
     void (async () => {
       try {
-        await runWithDatabaseSpace(space, (db) => tagRepository.update(db, renameTag.id, { name: nextName }));
+        const result = await renameTagSafely(space, targetTag.id, nextName);
+        if (result.status === 'conflict') {
+          setRenameTag(null);
+          setRenameValue('');
+          setRenameErrorMessage(null);
+          setMergeState({
+            sourceTags: [{ id: targetTag.id, name: targetTag.name, imageCount: targetTag.imageCount }],
+            initialTargetName: result.existingTag.name,
+          });
+          showToast(`标签「#${result.existingTag.name}」已存在，可一键合并`);
+          return;
+        }
         showToast('已重命名标签');
         setRenameTag(null);
         setRenameValue('');
-        reload();
+        setRenameErrorMessage(null);
       } catch (error) {
-        showToast(error instanceof Error ? `重命名失败：${error.message}` : '重命名失败');
+        const rawMessage = error instanceof Error ? error.message : '未知错误';
+        const friendly = rawMessage.includes('UNIQUE') ? '标签名称已存在' : rawMessage;
+        setRenameErrorMessage(`重命名失败：${friendly}`);
+      } finally {
+        setIsSubmittingRename(false);
       }
     })();
   }
 
   function submitCreateTag() {
+    if (isSubmittingCreate) {
+      return;
+    }
     const name = createTagValue.trim();
     if (!name) {
-      showToast('请输入标签名称');
+      setCreateErrorMessage('请输入标签名称');
+      return;
+    }
+    if (hasExactCreateConflict) {
+      setCreateErrorMessage(`标签「#${name}」已存在，无需重复创建`);
       return;
     }
 
+    setIsSubmittingCreate(true);
+    setCreateErrorMessage(null);
     void (async () => {
       try {
         await runWithDatabaseSpace(space, (db) => tagRepository.create(db, { name }));
+        emitTaxonomyChanged(space, 'tags');
         setCreateTagValue('');
+        setCreateErrorMessage(null);
         setIsCreateDialogVisible(false);
         showToast('已新增标签');
-        reload();
       } catch (error) {
-        showToast(error instanceof Error ? `新增标签失败：${error.message}` : '新增标签失败');
+        const rawMessage = error instanceof Error ? error.message : '未知错误';
+        const friendly = rawMessage.includes('UNIQUE') ? '标签名称已存在' : rawMessage;
+        setCreateErrorMessage(`新增标签失败：${friendly}`);
+      } finally {
+        setIsSubmittingCreate(false);
       }
     })();
   }
 
-  const rightAction = (
-    <View style={styles.headerActions}>
-      <Pressable
-        accessibilityLabel={isSelectionMode ? '退出选择' : '选择标签'}
-        onPress={isSelectionMode ? clearSelectionMode : () => enterSelectionMode()}
-        style={({ pressed }) => [styles.headerAction, isSelectionMode ? styles.headerActionActive : null, pressed && styles.pressed]}
-      >
-        <Ionicons color={isSelectionMode ? protoColors.primary : protoColors.onSurface} name={isSelectionMode ? 'close' : 'checkmark-circle-outline'} size={18} />
-      </Pressable>
-      <Pressable
-        accessibilityLabel="新增标签"
-        onPress={() => setIsCreateDialogVisible(true)}
-        style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
-      >
-        <Ionicons color={protoColors.onPrimary} name="add" size={14} />
-        <Text style={styles.newBtnText}>新建</Text>
-      </Pressable>
-    </View>
+  function openBatchMergeDialog() {
+    const tagById = new Map<number, TagUsageItem>();
+    for (const tag of [...recentTags, ...popularTags, ...visibleTags]) {
+      if (!tagById.has(tag.id)) {
+        tagById.set(tag.id, tag);
+      }
+    }
+    const selectedTags = selectedTagIds
+      .map((id) => tagById.get(id))
+      .filter((tag): tag is TagUsageItem => Boolean(tag));
+    if (selectedTags.length === 0) {
+      showToast('请先选择需要合并的标签');
+      return;
+    }
+    setMergeState({
+      sourceTags: selectedTags.map((tag) => ({
+        id: tag.id,
+        name: tag.name,
+        imageCount: tag.imageCount,
+      })),
+    });
+  }
+
+  const handleTagPressRef = useRef(handleTagPress);
+  handleTagPressRef.current = handleTagPress;
+  const handleTagLongPressRef = useRef(handleTagLongPress);
+  handleTagLongPressRef.current = handleTagLongPress;
+  const handleTagPressStable = useCallback((tag: TagUsageItem) => handleTagPressRef.current(tag), []);
+  const handleTagLongPressStable = useCallback((tag: TagUsageItem) => handleTagLongPressRef.current(tag), []);
+
+  const rightAction = useMemo(
+    () => (
+      <View style={styles.headerActions}>
+        <Pressable
+          accessibilityLabel={isSelectionMode ? '退出选择' : '选择标签'}
+          accessibilityRole="button"
+          accessibilityState={{ selected: isSelectionMode }}
+          hitSlop={8}
+          onPress={isSelectionMode ? clearSelectionMode : () => enterSelectionMode()}
+          style={({ pressed }) => [styles.headerAction, isSelectionMode ? styles.headerActionActive : null, pressed && styles.pressed]}
+        >
+          <Ionicons color={isSelectionMode ? protoColors.primary : protoColors.onSurface} name={isSelectionMode ? 'close' : 'checkmark-circle-outline'} size={18} />
+        </Pressable>
+        <Pressable
+          accessibilityLabel="新增标签"
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={() => setIsCreateDialogVisible(true)}
+          style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+        >
+          <Ionicons color={protoColors.onPrimary} name="add" size={14} />
+          <Text style={styles.newBtnText}>新建</Text>
+        </Pressable>
+      </View>
+    ),
+    [isSelectionMode],
   );
 
-  const listHeader = (
-    <View style={styles.listHeader}>
-      {mode && onSelectMode && (
-        <View style={styles.topSection}>
-          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} rightAction={rightAction} />
-        </View>
-      )}
-      <View style={styles.searchBlock}>
-        <SearchBar onChangeText={setSearchText} placeholder="搜索标签" value={searchText} />
+  const compactRightAction = useMemo(
+    () => (
+      <View style={styles.headerActions}>
+        <Pressable
+          accessibilityLabel={isSelectionMode ? '退出选择' : '选择标签'}
+          accessibilityRole="button"
+          accessibilityState={{ selected: isSelectionMode }}
+          hitSlop={8}
+          onPress={isSelectionMode ? clearSelectionMode : () => enterSelectionMode()}
+          style={({ pressed }) => [styles.headerAction, isSelectionMode ? styles.headerActionActive : null, pressed && styles.pressed]}
+        >
+          <Ionicons color={isSelectionMode ? protoColors.primary : protoColors.onSurface} name={isSelectionMode ? 'close' : 'checkmark-circle-outline'} size={18} />
+        </Pressable>
+        <Pressable
+          accessibilityLabel="新增标签"
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={() => setIsCreateDialogVisible(true)}
+          style={({ pressed }) => [styles.newBtnCompact, pressed && styles.pressed]}
+        >
+          <Ionicons color={protoColors.onPrimary} name="add" size={14} />
+        </Pressable>
       </View>
-      {shouldShowRecent ? (
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>最近使用</Text>
-          <View style={styles.allTags}>
-            {recentTags.map((tag) => (
+    ),
+    [isSelectionMode],
+  );
+
+  const tagColumnWidth = useMemo(
+    () => Math.max(120, Math.floor((windowWidth - spacing[4] * 2 - spacing[2]) / 2)),
+    [windowWidth],
+  );
+
+  const listHeader = useMemo(
+    () => (
+      <View style={styles.listHeader}>
+        {mode && onSelectMode ? (
+          <Animated.View animatedProps={heroAnimatedProps} style={[styles.topSection, expandedHeaderStyle]}>
+            <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} rightAction={rightAction} />
+          </Animated.View>
+        ) : (
+          <Animated.View animatedProps={heroAnimatedProps} style={[styles.topSection, styles.standaloneHeaderRow, expandedHeaderStyle]}>
+            <View style={styles.standaloneHeaderLeft}>
+              {onBack ? (
+                <Pressable
+                  accessibilityLabel="返回"
+                  accessibilityRole="button"
+                  hitSlop={10}
+                  onPress={onBack}
+                  style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}
+                >
+                  <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
+                </Pressable>
+              ) : null}
+              <Text style={styles.standaloneTitle}>标签</Text>
+            </View>
+            {rightAction}
+          </Animated.View>
+        )}
+        <View style={styles.searchBlock}>
+          <SearchBar onChangeText={setSearchText} placeholder="搜索标签" value={searchText} />
+          <ScrollView
+            contentContainerStyle={styles.filterToolbar}
+            horizontal
+            keyboardShouldPersistTaps="handled"
+            showsHorizontalScrollIndicator={false}
+          >
+            {TAG_SORT_OPTIONS.map((option) => {
+              const active = !onlyUnused && sortBy === option.key;
+              return (
+                <Pressable
+                  key={option.key}
+                  accessibilityLabel={`排序：${option.label}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  hitSlop={8}
+                  onPress={() => {
+                    setOnlyUnused(false);
+                    setSortBy(option.key);
+                  }}
+                  style={({ pressed }) => [
+                    styles.filterPill,
+                    active && styles.filterPillActive,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={[styles.filterPillText, active && styles.filterPillTextActive]}>
+                    {option.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            <Pressable
+              accessibilityLabel={`筛选未使用标签，共 ${unusedCount} 个`}
+              accessibilityRole="button"
+              accessibilityState={{ selected: onlyUnused }}
+              hitSlop={8}
+              onPress={() => setOnlyUnused((prev) => !prev)}
+              style={({ pressed }) => [
+                styles.filterPill,
+                onlyUnused && styles.filterPillActive,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={[styles.filterPillText, onlyUnused && styles.filterPillTextActive]}>
+                未使用 ({unusedCount})
+              </Text>
+            </Pressable>
+            {unusedCount > 0 ? (
               <Pressable
-                key={tag.id}
-                onLongPress={() => handleTagLongPress(tag)}
-                onPress={() => handleTagPress(tag)}
-                style={({ pressed }) => [styles.recentTagPill, selectedTagIds.includes(tag.id) ? styles.selectedPill : null, pressed && styles.pressed]}
+                accessibilityLabel="一键清理未使用标签"
+                accessibilityRole="button"
+                disabled={isCleaningUnused}
+                hitSlop={8}
+                onPress={() => setIsCleanUnusedDialogVisible(true)}
+                style={({ pressed }) => [
+                  styles.cleanUnusedPill,
+                  isCleaningUnused && styles.disabled,
+                  pressed && styles.pressed,
+                ]}
               >
-                <Text numberOfLines={1} style={styles.tagName}>#{tag.name}</Text>
-                <Text style={styles.pillCount}>{tag.imageCount}</Text>
-                {isSelectionMode ? <Ionicons color={selectedTagIds.includes(tag.id) ? colors.primary.active : colors.text.tertiary} name={selectedTagIds.includes(tag.id) ? 'checkmark-circle' : 'ellipse-outline'} size={16} /> : null}
+                <Ionicons color={colors.semantic.danger} name="trash-outline" size={12} />
+                <Text style={styles.cleanUnusedPillText}>清理空标签</Text>
               </Pressable>
-            ))}
-          </View>
+            ) : null}
+          </ScrollView>
         </View>
-      ) : null}
-      {shouldShowPopular ? (
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>热门标签</Text>
-          <View style={styles.popularGrid}>
-            {popularTags.map((tag) => (
+        {shouldShowRecent ? (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>最近使用</Text>
+            <View style={styles.allTags}>
+              {recentTags.map((tag) => (
+                <MemoTagCardItem
+                  key={tag.id}
+                  isSelectionMode={isSelectionMode}
+                  onLongPressTag={handleTagLongPressStable}
+                  onPressTag={handleTagPressStable}
+                  selected={selectedTagIdSet.has(tag.id)}
+                  tag={tag}
+                  variant="pill"
+                />
+              ))}
+            </View>
+          </View>
+        ) : null}
+        {shouldShowPopular ? (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>热门标签</Text>
+            <View style={styles.popularGrid}>
+              {popularTags.map((tag) => (
+                <View key={tag.id} style={styles.popularGridCell}>
+                  <MemoTagCardItem
+                    isSelectionMode={isSelectionMode}
+                    onLongPressTag={handleTagLongPressStable}
+                    onPressTag={handleTagPressStable}
+                    selected={selectedTagIdSet.has(tag.id)}
+                    tag={tag}
+                    variant="card"
+                  />
+                </View>
+              ))}
+            </View>
+          </View>
+        ) : null}
+        <Text style={styles.sectionTitle}>
+          {debouncedSearchText.trim()
+            ? '搜索结果'
+            : onlyUnused
+              ? '未使用的标签'
+              : '全部标签'}
+        </Text>
+      </View>
+    ),
+    [
+      debouncedSearchText,
+      expandedHeaderStyle,
+      handleTagLongPressStable,
+      handleTagPressStable,
+      heroAnimatedProps,
+      isCleaningUnused,
+      isSelectionMode,
+      mode,
+      onBack,
+      onSelectMode,
+      onlyUnused,
+      popularTags,
+      recentTags,
+      rightAction,
+      searchText,
+      selectedTagIdSet,
+      shouldShowPopular,
+      shouldShowRecent,
+      sortBy,
+      unusedCount,
+    ],
+  );
+
+  const compactHeader = (
+    <Animated.View style={[styles.headerContainer, compactHeaderStyle]} animatedProps={compactAnimatedProps}>
+      <View pointerEvents="box-none" style={styles.topSectionCollapsed}>
+        {mode && onSelectMode ? (
+          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} collapsed={true} />
+        ) : (
+          <View style={styles.standaloneHeaderLeft}>
+            {onBack ? (
               <Pressable
-                key={tag.id}
-                onLongPress={() => handleTagLongPress(tag)}
-                onPress={() => handleTagPress(tag)}
-                style={({ pressed }) => [styles.popularTag, selectedTagIds.includes(tag.id) ? styles.selectedTag : null, pressed && styles.pressed]}
+                accessibilityLabel="返回"
+                accessibilityRole="button"
+                hitSlop={10}
+                onPress={onBack}
+                style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}
               >
-                <Text numberOfLines={1} style={styles.popularName}>#{tag.name}</Text>
-                <Text style={styles.countBadge}>{tag.imageCount}</Text>
-                {isSelectionMode ? <Ionicons color={selectedTagIds.includes(tag.id) ? colors.primary.active : colors.text.tertiary} name={selectedTagIds.includes(tag.id) ? 'checkmark-circle' : 'ellipse-outline'} size={16} /> : null}
+                <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
               </Pressable>
-            ))}
+            ) : null}
+            <Text style={styles.standaloneTitleCompact}>标签</Text>
           </View>
+        )}
+        {compactRightAction}
+      </View>
+    </Animated.View>
+  );
+
+  const keyExtractor = useCallback((tag: TagUsageItem) => String(tag.id), []);
+  const renderTagItem = useCallback(
+    ({ item: tag }: { item: TagUsageItem }) => (
+      <View style={[styles.tagCell, { width: tagColumnWidth }]}>
+        <MemoTagCardItem
+          isSelectionMode={isSelectionMode}
+          onLongPressTag={handleTagLongPressStable}
+          onPressTag={handleTagPressStable}
+          selected={selectedTagIdSet.has(tag.id)}
+          tag={tag}
+          variant="card"
+        />
+      </View>
+    ),
+    [handleTagLongPressStable, handleTagPressStable, isSelectionMode, selectedTagIdSet, tagColumnWidth],
+  );
+
+  const trimmedQuery = debouncedSearchText.trim();
+  const listEmptyComponent = useMemo(() => {
+    if (isLoading) {
+      return <TagSkeleton active={isActive} />;
+    }
+    if (visibleTags.length > 0) {
+      return null;
+    }
+    if (trimmedQuery) {
+      return (
+        <View style={styles.emptyInline}>
+          <Ionicons name="search-outline" size={32} color={protoColors.outlineVariant} />
+          <Text style={styles.emptyInlineTitle}>没有匹配的标签</Text>
+          <Text style={styles.emptyInlineDesc}>没有找到包含「{trimmedQuery}」的标签，可以尝试其他关键词。</Text>
+          <Pressable
+            accessibilityLabel="清空标签搜索"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => {
+              setSearchText('');
+              setDebouncedSearchText('');
+            }}
+            style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
+          >
+            <Text style={styles.emptyActionBtnText}>清空搜索</Text>
+          </Pressable>
         </View>
-      ) : null}
-      <Text style={styles.sectionTitle}>{debouncedSearchText.trim() ? '搜索结果' : '全部标签'}</Text>
-    </View>
+      );
+    }
+    if (onlyUnused) {
+      return (
+        <View style={styles.emptyInline}>
+          <Ionicons name="checkmark-circle-outline" size={32} color={protoColors.outlineVariant} />
+          <Text style={styles.emptyInlineTitle}>没有未使用的标签</Text>
+          <Text style={styles.emptyInlineDesc}>当前所有标签都已关联到素材（含回收站内素材），无需清理。</Text>
+          <Pressable
+            accessibilityLabel="查看全部标签"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => setOnlyUnused(false)}
+            style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
+          >
+            <Text style={styles.emptyActionBtnText}>查看全部标签</Text>
+          </Pressable>
+        </View>
+      );
+    }
+    return (
+      <View style={styles.emptyInline}>
+        <Ionicons name="pricetags-outline" size={32} color={protoColors.outlineVariant} />
+        <Text style={styles.emptyInlineTitle}>还没有标签</Text>
+        <Text style={styles.emptyInlineDesc}>给图片添加标签后，这里会展示标签名称、使用次数和结果入口。</Text>
+        <Pressable
+          accessibilityLabel="新增标签"
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={() => setIsCreateDialogVisible(true)}
+          style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
+        >
+          <Text style={styles.emptyActionBtnText}>新增标签</Text>
+        </Pressable>
+      </View>
+    );
+  }, [isActive, isLoading, onlyUnused, trimmedQuery, visibleTags.length]);
+
+  const listFooterComponent = useMemo(
+    () => (isLoadingMore ? <ActivityIndicator color={protoColors.primary} style={styles.loadingMore} /> : null),
+    [isLoadingMore],
+  );
+
+  const tagListContentStyle = useMemo(
+    () => [
+      styles.tagList,
+      { paddingBottom: Math.max(floatingFooterHeight, insets.bottom) + spacing[4] },
+    ],
+    [floatingFooterHeight, insets.bottom],
+  );
+
+  const handleListLayout = useCallback((event: LayoutChangeEvent) => {
+    listViewportHeightRef.current = event.nativeEvent.layout.height;
+  }, []);
+
+  const handleListContentSizeChange = useCallback(
+    (_width: number, contentHeight: number) => {
+      if (listViewportHeightRef.current > 0 && contentHeight <= listViewportHeightRef.current) {
+        scrollY.value = 0;
+      }
+    },
+    [scrollY],
+  );
+
+  const actionSheetItems = useMemo(
+    () =>
+      actionTag
+        ? [
+            { key: 'view', label: '查看图片', icon: 'images-outline' as const, onPress: () => onOpenTag(actionTag.id) },
+            { key: 'rename', label: '重命名', icon: 'create-outline' as const, onPress: () => startRename(actionTag) },
+            {
+              key: 'merge',
+              label: '合并到其他标签',
+              icon: 'git-merge-outline' as const,
+              onPress: () =>
+                setMergeState({
+                  sourceTags: [
+                    { id: actionTag.id, name: actionTag.name, imageCount: actionTag.imageCount },
+                  ],
+                }),
+            },
+            { key: 'delete', label: '删除标签', icon: 'trash-outline' as const, danger: true, onPress: () => setDeleteTag(actionTag) },
+          ]
+        : [],
+    [actionTag, onOpenTag],
   );
 
   return (
     <>
-    <ScreenScaffold showHeader={false} backgroundColor={protoColors.surface} contentContainerStyle={{ paddingHorizontal: 16 }} decorativeTitle={undefined} footer={footer} title="">
+    <ScreenScaffold showHeader={false} backgroundColor={protoColors.surface} contentContainerStyle={{ paddingHorizontal: spacing[4], gap: 0 }} decorativeTitle={undefined} footer={footer} title="">
       {isSelectionMode ? (
         <View style={styles.selectionPanel}>
           <View style={styles.selectionCopy}>
             <Text style={styles.selectionTitle}>已选择 {selectedCount} 个标签</Text>
-            <Text style={styles.selectionMeta}>批量删除只移除标签和图片关联，不会删除图片。</Text>
+            <Text style={styles.selectionMeta}>支持合并同名/近义标签或批量删除（不会删除素材）。</Text>
           </View>
           <View style={styles.selectionActions}>
-            <Pressable disabled={visibleTags.length === 0} onPress={toggleSelectAll} style={({ pressed }) => [styles.selectionButton, visibleTags.length === 0 ? styles.disabled : null, pressed && visibleTags.length > 0 ? styles.pressed : null]}>
+            <Pressable
+              accessibilityLabel={allSelected ? '取消全选' : hasMore ? '全选已加载' : '全选'}
+              accessibilityRole="button"
+              disabled={visibleTags.length === 0}
+              hitSlop={8}
+              onPress={toggleSelectAll}
+              style={({ pressed }) => [styles.selectionButton, visibleTags.length === 0 ? styles.disabled : null, pressed && visibleTags.length > 0 ? styles.pressed : null]}
+            >
               <Text style={styles.selectionButtonText}>{allSelected ? '取消全选' : hasMore ? '全选已加载' : '全选'}</Text>
             </Pressable>
-            <Pressable disabled={selectedCount === 0} onPress={() => setIsBatchDeleteDialogVisible(true)} style={({ pressed }) => [styles.selectionButtonDanger, selectedCount === 0 ? styles.disabled : null, pressed && selectedCount > 0 ? styles.pressed : null]}>
+            <Pressable
+              accessibilityLabel="合并选中标签"
+              accessibilityRole="button"
+              disabled={selectedCount === 0}
+              hitSlop={8}
+              onPress={openBatchMergeDialog}
+              style={({ pressed }) => [styles.selectionButton, selectedCount === 0 ? styles.disabled : null, pressed && selectedCount > 0 ? styles.pressed : null]}
+            >
+              <Text style={styles.selectionButtonText}>合并标签</Text>
+            </Pressable>
+            <Pressable
+              accessibilityLabel="批量删除选中标签"
+              accessibilityRole="button"
+              disabled={selectedCount === 0}
+              hitSlop={8}
+              onPress={() => setIsBatchDeleteDialogVisible(true)}
+              style={({ pressed }) => [styles.selectionButtonDanger, selectedCount === 0 ? styles.disabled : null, pressed && selectedCount > 0 ? styles.pressed : null]}
+            >
               <Text style={styles.selectionButtonDangerText}>批量删除</Text>
             </Pressable>
           </View>
         </View>
       ) : null}
-      {renameTag ? (
-        <View style={styles.renamePanel}>
-          <Text style={styles.resultLabel}>重命名</Text>
-          <TextInput
-            autoFocus
-            onChangeText={setRenameValue}
-            onSubmitEditing={submitRename}
-            placeholder="标签名称"
-            placeholderTextColor={colors.text.placeholder}
-            returnKeyType="done"
-            selectionColor={colors.primary.default}
-            style={styles.renameInput}
-            value={renameValue}
-          />
-          <Pressable
-            accessibilityLabel="取消重命名"
-            onPress={() => {
-              setRenameTag(null);
-              setRenameValue('');
-            }}
-            style={({ pressed }) => [styles.resultCancelAction, pressed && styles.pressed]}
-          >
-            <Text style={styles.resultCancelActionText}>取消</Text>
-          </Pressable>
-          <Pressable onPress={submitRename} style={({ pressed }) => [styles.resultAction, pressed && styles.pressed]}>
-            <Text style={styles.resultActionText}>保存</Text>
-          </Pressable>
-        </View>
-      ) : null}
       <PageStateBlock
-        loadingComponent={<TagSkeleton active={isActive} />}
         emptyActionLabel={undefined}
         emptyDescription="给图片添加标签后，这里会展示标签名称、使用次数和结果入口。"
         emptyIconName="pricetags-outline"
         emptyTitle=""
         errorMessage={errorMessage}
         isEmpty={false}
-        loading={isLoading}
+        loading={false}
         loadingDescription="读取标签列表..."
         loadingTitle="正在读取标签"
         onEmptyAction={undefined}
         onRetry={reload}
       >
-        <FlatList
-          {...createScrollHandlers()}
-          contentContainerStyle={styles.tagList}
-          data={visibleTags}
+        {compactHeader}
+        <AnimatedTagFlatList
+          {...scrollHandlers}
+          contentContainerStyle={tagListContentStyle}
+          data={isLoading ? [] : visibleTags}
+          initialNumToRender={space === 'personal' ? 10 : 16}
           keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
-          keyExtractor={(tag) => String(tag.id)}
+          keyExtractor={keyExtractor}
           ListHeaderComponent={listHeader}
-          ListEmptyComponent={
-            !isLoading && visibleTags.length === 0 ? (
-              <View style={styles.emptyInline}>
-                <Ionicons name="pricetags-outline" size={32} color={protoColors.outlineVariant} />
-                <Text style={styles.emptyInlineTitle}>还没有标签</Text>
-                <Text style={styles.emptyInlineDesc}>给图片添加标签后，这里会展示标签名称、使用次数和结果入口。</Text>
-              </View>
-            ) : null
-          }
-            numColumns={2}
-            onEndReached={loadMore}
-            onEndReachedThreshold={0.5}
-            renderItem={({ item: tag }) => (
-              <View style={styles.tagCell}>
-                <Pressable
-                  onLongPress={() => handleTagLongPress(tag)}
-                  onPress={() => handleTagPress(tag)}
-                  style={({ pressed }) => [styles.tagPill, selectedTagIds.includes(tag.id) ? styles.selectedPill : null, pressed && styles.pressed]}
-                >
-                  <Text numberOfLines={1} style={styles.tagName}>#{tag.name}</Text>
-                  <Text style={styles.pillCount}>{tag.imageCount}</Text>
-                  {isSelectionMode ? <Ionicons color={selectedTagIds.includes(tag.id) ? colors.primary.active : colors.text.tertiary} name={selectedTagIds.includes(tag.id) ? 'checkmark-circle' : 'ellipse-outline'} size={16} /> : null}
-                </Pressable>
-              </View>
-            )}
-            showsVerticalScrollIndicator={false}
-            style={styles.tagListViewport}
-          />
+          ListEmptyComponent={listEmptyComponent}
+          ListFooterComponent={listFooterComponent}
+          columnWrapperStyle={styles.tagRow}
+          maxToRenderPerBatch={space === 'personal' ? 8 : 12}
+          numColumns={2}
+          onContentSizeChange={handleListContentSizeChange}
+          onEndReached={loadMore}
+          onEndReachedThreshold={0.5}
+          onLayout={handleListLayout}
+          onScroll={handleScroll}
+          ref={flatListRef}
+          removeClippedSubviews={Platform.OS === 'android'}
+          renderItem={renderTagItem}
+          scrollEventThrottle={16}
+          showsVerticalScrollIndicator={false}
+          style={styles.tagListViewport}
+          windowSize={space === 'personal' ? 5 : 7}
+        />
       </PageStateBlock>
     </ScreenScaffold>
     <AppActionSheet
-      items={actionTag ? [
-        { key: 'view', label: '查看图片', icon: 'images-outline', onPress: () => onOpenTag(actionTag.id) },
-        { key: 'rename', label: '重命名', icon: 'create-outline', onPress: () => startRename(actionTag) },
-        { key: 'delete', label: '删除标签', icon: 'trash-outline', danger: true, onPress: () => setDeleteTag(actionTag) },
-      ] : []}
+      items={actionSheetItems}
       onClose={() => setActionTag(null)}
+      space={space}
       title={actionTag ? `#${actionTag.name}` : '标签操作'}
       visible={Boolean(actionTag)}
     />
     <AppDialog
+      dismissible={!isSubmittingCreate}
       onClose={() => {
+        if (isSubmittingCreate) return;
         setIsCreateDialogVisible(false);
         setCreateTagValue('');
+        setCreateErrorMessage(null);
       }}
       onPrimary={submitCreateTag}
-      primaryDisabled={!createTagValue.trim()}
-      primaryLabel="新增标签"
+      primaryDisabled={!createTagValue.trim() || isSubmittingCreate || hasExactCreateConflict}
+      primaryLabel={isSubmittingCreate ? '保存中' : '新增标签'}
+      scrollable
+      space={space}
       title="新增标签"
       visible={isCreateDialogVisible}
     >
-      <TextInput
-        autoCapitalize="none"
-        autoCorrect={false}
-        onChangeText={setCreateTagValue}
-        onSubmitEditing={submitCreateTag}
-        placeholder="输入标签名称"
-        placeholderTextColor={colors.text.placeholder}
-        selectionColor={colors.primary.default}
-        style={styles.dialogInput}
+      <SmartCompletionInput
+        allowCreate
+        autoFocus
+        candidates={createCompletionCandidates}
+        conflictMessage={(item) => `标签「#${item.candidate.label}」已存在，无需重复创建`}
+        createActionLabel={(normalized) => `创建新标签「#${normalized}」`}
+        editable={!isSubmittingCreate}
+        labelPrefix="#"
+        maxLength={TAG_NAME_MAX_LENGTH}
+        onChangeText={(next) => {
+          setCreateTagValue(next);
+          if (createErrorMessage) {
+            setCreateErrorMessage(null);
+          }
+        }}
+        onSelectCandidate={(item) => {
+          setCreateTagValue(item.candidate.label);
+          setCreateErrorMessage(`标签「#${item.candidate.label}」已存在，无需重复创建`);
+        }}
+        onSubmitNew={() => submitCreateTag()}
+        placeholder="输入新标签名称（自动提示已有/相似标签）"
         value={createTagValue}
       />
+      {createErrorMessage ? <Text accessibilityRole="alert" style={styles.dialogErrorText}>{createErrorMessage}</Text> : null}
     </AppDialog>
     <AppDialog
+      dismissible={!isSubmittingRename}
+      onClose={() => {
+        if (isSubmittingRename) return;
+        setRenameTag(null);
+        setRenameValue('');
+        setRenameErrorMessage(null);
+      }}
+      onPrimary={submitRename}
+      primaryDisabled={!renameValue.trim() || isSubmittingRename}
+      primaryLabel={isSubmittingRename ? '保存中…' : '保存重命名'}
+      scrollable
+      space={space}
+      title={renameTag ? `重命名 #${renameTag.name}` : '重命名标签'}
+      visible={Boolean(renameTag)}
+    >
+      <SmartCompletionInput
+        allowCreate
+        autoFocus
+        candidates={renameCompletionCandidates}
+        conflictMessage={(item) => `标签「#${item.candidate.label}」已存在，保存将自动引导合并`}
+        createActionLabel={(normalized) => `重命名为「#${normalized}」`}
+        editable={!isSubmittingRename}
+        labelPrefix="#"
+        maxLength={TAG_NAME_MAX_LENGTH}
+        onChangeText={(next) => {
+          setRenameValue(next);
+          if (renameErrorMessage) {
+            setRenameErrorMessage(null);
+          }
+        }}
+        onSelectCandidate={(item) => {
+          setRenameValue(item.candidate.label);
+          if (renameErrorMessage) {
+            setRenameErrorMessage(null);
+          }
+        }}
+        onSubmitNew={() => submitRename()}
+        placeholder="输入新的标签名称（同名将自动引导合并）"
+        value={renameValue}
+      />
+      {renameErrorMessage ? <Text accessibilityRole="alert" style={styles.dialogErrorText}>{renameErrorMessage}</Text> : null}
+    </AppDialog>
+    <TagMergeDialog
+      initialTargetName={mergeState?.initialTargetName}
+      onClose={() => setMergeState(null)}
+      onError={(msg) => showToast(`合并失败：${msg}`)}
+      onMerged={({ targetTagName, mergedSourceCount }) => {
+        showToast(`已将 ${mergedSourceCount} 个标签合并到 #${targetTagName}`);
+        clearSelectionMode();
+      }}
+      sourceTags={mergeState?.sourceTags ?? []}
+      space={space}
+      visible={Boolean(mergeState)}
+    />
+    <AppDialog
       danger
+      dismissible={!isCleaningUnused}
+      message={`将永久清理当前空间全部 ${unusedCount} 个未关联任何素材的空标签，不会影响任何素材。`}
+      onClose={() => {
+        if (!isCleaningUnused) {
+          setIsCleanUnusedDialogVisible(false);
+        }
+      }}
+      onPrimary={confirmCleanUnusedTags}
+      primaryDisabled={isCleaningUnused || unusedCount === 0}
+      primaryLabel={isCleaningUnused ? '清理中…' : '确认清理'}
+      space={space}
+      title="清理未使用标签"
+      visible={isCleanUnusedDialogVisible}
+    />
+    <AppDialog
+      danger
+      dismissible={!isDeleting}
       message={deleteTag ? `删除 #${deleteTag.name} 只会移除标签和图片关联，不会删除图片。` : ''}
-      onClose={() => setDeleteTag(null)}
+      onClose={() => {
+        if (!isDeleting) {
+          setDeleteTag(null);
+        }
+      }}
       onPrimary={confirmDeleteTag}
-      primaryLabel="确认删除"
+      primaryDisabled={isDeleting}
+      primaryLabel={isDeleting ? '删除中…' : '确认删除'}
+      space={space}
       title="删除标签"
       visible={Boolean(deleteTag)}
     />
     <AppDialog
       danger
+      dismissible={!isDeleting}
       message={`将删除已选 ${selectedCount} 个标签，并移除它们与图片的关联。图片原文件、缩略图和图片记录都会保留。`}
-      onClose={() => setIsBatchDeleteDialogVisible(false)}
+      onClose={() => {
+        if (!isDeleting) {
+          setIsBatchDeleteDialogVisible(false);
+        }
+      }}
       onPrimary={confirmBatchDeleteTags}
-      primaryDisabled={selectedCount === 0}
-      primaryLabel="确认批量删除"
+      primaryDisabled={selectedCount === 0 || isDeleting}
+      primaryLabel={isDeleting ? '删除中…' : '确认批量删除'}
+      space={space}
       title="批量删除标签"
       visible={isBatchDeleteDialogVisible}
     />
@@ -473,29 +1204,71 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
 }
 
 const styles = StyleSheet.create({
+  headerContainer: {
+    position: 'absolute',
+    top: 0,
+    left: -spacing[4],
+    right: -spacing[4],
+    zIndex: 10,
+    backgroundColor: protoColors.surface,
+    borderBottomColor: colors.border.divider,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing[4],
+  },
   topSection: {
-    paddingTop: spacing[1],
-    paddingBottom: spacing[3],
+    paddingTop: 2, // Intentional tight header offset matching GlobalGroupsScreen
+    paddingBottom: spacing[1],
+  },
+  standaloneHeaderRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  standaloneHeaderLeft: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+  },
+  standaloneTitle: {
+    ...typography.textStyles.navTitle,
+    color: protoColors.onSurface,
+  },
+  standaloneTitleCompact: {
+    ...typography.textStyles.bodyStrong,
+    color: protoColors.onSurface,
+  },
+  topSectionCollapsed: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 2,
+    paddingBottom: spacing[1],
+    gap: spacing[2],
   },
   headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 6, // Compact header pill gutter
   },
   newBtn: {
+    ...shadows.sm,
     height: 28,
     paddingHorizontal: 10,
-    borderRadius: 8,
+    borderRadius: radius.sm,
     backgroundColor: protoColors.primary,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 2,
-    elevation: 2,
+    gap: spacing[1],
+  },
+  newBtnCompact: {
+    height: 28,
+    paddingHorizontal: 10,
+    borderRadius: radius.sm,
+    backgroundColor: protoColors.primary,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   newBtnText: {
     fontFamily: typography.family.base,
@@ -509,7 +1282,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.background.elevated,
     borderColor: colors.border.subtle,
-    borderRadius: radius.md,
+    borderRadius: radius.sm,
     borderWidth: StyleSheet.hairlineWidth,
     height: 28,
     justifyContent: 'center',
@@ -521,7 +1294,51 @@ const styles = StyleSheet.create({
     borderColor: protoColors.outlineVariant,
   },
   searchBlock: {
-    marginBottom: spacing[4],
+    gap: spacing[2],
+    marginBottom: spacing[3],
+  },
+  filterToolbar: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[1.5],
+    paddingVertical: 2,
+  },
+  filterPill: {
+    alignItems: 'center',
+    backgroundColor: protoColors.surfaceContainerLow,
+    borderColor: 'rgba(196,199,199,0.28)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    justifyContent: 'center',
+    minHeight: 28,
+    paddingHorizontal: spacing[3],
+  },
+  filterPillActive: {
+    backgroundColor: protoColors.primary,
+    borderColor: protoColors.primary,
+  },
+  filterPillText: {
+    ...typography.textStyles.micro,
+    color: protoColors.secondary,
+    fontWeight: '600',
+  },
+  filterPillTextActive: {
+    color: protoColors.onPrimary,
+  },
+  cleanUnusedPill: {
+    alignItems: 'center',
+    backgroundColor: colors.semantic.dangerBackground,
+    borderRadius: radius.pill,
+    flexDirection: 'row',
+    gap: 4,
+    justifyContent: 'center',
+    minHeight: 28,
+    paddingHorizontal: spacing[3],
+  },
+  cleanUnusedPillText: {
+    ...typography.textStyles.micro,
+    color: colors.semantic.danger,
+    fontWeight: '600',
   },
   selectionPanel: {
     backgroundColor: colors.background.surface,
@@ -529,6 +1346,8 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
     gap: spacing[3],
+    marginBottom: spacing[2],
+    marginTop: spacing[2],
     padding: spacing[3],
   },
   selectionCopy: {
@@ -544,6 +1363,7 @@ const styles = StyleSheet.create({
   },
   selectionActions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: spacing[2],
   },
   selectionButton: {
@@ -593,6 +1413,20 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     paddingHorizontal: 24,
   },
+  emptyActionBtn: {
+    alignItems: 'center',
+    backgroundColor: protoColors.primary,
+    borderRadius: radius.pill,
+    marginTop: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  emptyActionBtnText: {
+    fontFamily: typography.family.base,
+    fontSize: 12,
+    fontWeight: '600',
+    color: protoColors.onPrimary,
+  },
   section: {
     gap: rhythm.listCardGap,
   },
@@ -603,86 +1437,20 @@ const styles = StyleSheet.create({
   sectionTitle: {
     ...typography.textStyles.sectionTitle,
   },
-  renamePanel: {
-    alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: spacing[2],
-    padding: spacing[2],
-    marginBottom: spacing[4],
-  },
-  resultLabel: {
-    ...typography.textStyles.micro,
-    color: colors.text.secondary,
-    width: 48,
-  },
-  renameInput: {
-    ...typography.textStyles.body,
-    color: colors.text.title,
-    flex: 1,
-    minHeight: 36,
-    minWidth: 0,
-  },
-  resultAction: {
-    borderRadius: radius.pill,
-    backgroundColor: protoColors.surfaceContainerHigh,
-    paddingHorizontal: spacing[3],
-    paddingVertical: spacing[1],
-  },
-  resultCancelAction: {
-    borderRadius: radius.pill,
-    paddingHorizontal: spacing[2],
-    paddingVertical: spacing[1],
-  },
-  resultCancelActionText: {
+  dialogErrorText: {
     ...typography.textStyles.caption,
-    color: colors.text.secondary,
-  },
-  resultActionText: {
-    ...typography.textStyles.caption,
-    color: colors.primary.active,
-    fontWeight: '600',
-  },
-  dialogInput: {
-    ...typography.textStyles.body,
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    color: colors.text.title,
-    minHeight: 44,
-    paddingHorizontal: spacing[3],
+    color: colors.semantic.danger,
+    marginTop: spacing[2],
   },
   popularGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    columnGap: rhythm.compactGridGap,
-    rowGap: rhythm.compactGridGap,
+    marginHorizontal: -spacing[1],
   },
-  popularTag: {
-    alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: spacing[1.5],
-    justifyContent: 'space-between',
-    minHeight: 36,
-    paddingHorizontal: spacing[3],
-    width: '48.4%',
-  },
-  selectedTag: {
-    backgroundColor: protoColors.surfaceContainerHigh,
-    borderColor: protoColors.outlineVariant,
-  },
-  popularName: {
-    ...typography.textStyles.bodyStrong,
-    flex: 1,
-    minWidth: 0,
+  popularGridCell: {
+    paddingHorizontal: spacing[1],
+    paddingBottom: spacing[2],
+    width: '50%',
   },
   allTags: {
     flexDirection: 'row',
@@ -698,53 +1466,13 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   tagRow: {
-    columnGap: rhythm.compactGridGap,
-    marginBottom: rhythm.compactGridGap,
+    columnGap: spacing[2],
   },
   tagCell: {
-    flex: 1,
+    minWidth: 0,
   },
   loadingMore: {
     marginVertical: spacing[4],
-  },
-  tagPill: {
-    alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: spacing[1.5],
-    minHeight: 30,
-    paddingHorizontal: spacing[2],
-  },
-  recentTagPill: {
-    alignItems: 'center',
-    backgroundColor: protoColors.surfaceContainerHigh,
-    borderColor: protoColors.outlineVariant,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: spacing[1.5],
-    minHeight: 32,
-    paddingHorizontal: spacing[2],
-  },
-  selectedPill: {
-    backgroundColor: protoColors.surfaceContainerHigh,
-    borderColor: protoColors.outlineVariant,
-  },
-  tagName: {
-    ...typography.textStyles.caption,
-    color: colors.text.body,
-    maxWidth: 136,
-  },
-  countBadge: {
-    ...typography.textStyles.caption,
-    color: colors.text.secondary,
-  },
-  pillCount: {
-    ...typography.textStyles.micro,
-    color: colors.text.secondary,
   },
   pressed: {
     opacity: 0.8,

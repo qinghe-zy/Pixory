@@ -1,75 +1,250 @@
-import React, { useEffect, useRef } from 'react';
-import { Animated, StyleSheet, View } from 'react-native';
-import { colors, radius, rhythm, spacing } from '../design/tokens';
+import { useEffect, useRef } from 'react';
+import { Animated, Platform, StatusBar, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { useReducedMotion } from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-export function GallerySkeleton() {
-  const opacity = useRef(new Animated.Value(0.3)).current;
+import { colors, layout, radius, rhythm, spacing } from '../design/tokens';
+import type { AssetListViewMode } from '../utils/galleryDensityPolicy';
+
+export interface GallerySkeletonProps {
+  viewMode?: AssetListViewMode;
+  columns?: number;
+  withTopInset?: boolean;
+}
+
+const MASONRY_RATIOS_BY_COL: Record<number, number[][]> = {
+  2: [
+    [0.72, 1.18, 0.85, 1.0],
+    [1.15, 0.75, 1.05, 0.78],
+  ],
+  3: [
+    [0.78, 1.1, 0.9],
+    [1.15, 0.72, 1.0],
+    [0.85, 1.0, 0.76],
+  ],
+  4: [
+    [0.8, 1.1],
+    [1.1, 0.8],
+    [0.85, 1.05],
+    [1.0, 0.82],
+  ],
+};
+
+function ShimmerBlock({
+  aspectRatio,
+  blockRadius,
+  opacity,
+  height,
+}: {
+  aspectRatio?: number;
+  blockRadius: number;
+  opacity: Animated.Value;
+  height?: number;
+}) {
+  return (
+    <Animated.View
+      style={[
+        styles.skeletonCard,
+        {
+          opacity,
+          borderRadius: blockRadius,
+          ...(height ? { height } : { aspectRatio: aspectRatio ?? 1 }),
+        },
+      ]}
+    />
+  );
+}
+
+/**
+ * Layout-aware skeleton placeholder that mirrors the active gallery viewMode
+ * (staggered masonry columns, justified filmstrip rows, square grids, or detail list rows)
+ * so initial load never flashes mismatched squares before hydrating.
+ */
+export function GallerySkeleton({ viewMode = 'masonry', columns = 2, withTopInset = false }: GallerySkeletonProps) {
+  const reducedMotion = useReducedMotion();
+  const pulse = useRef(new Animated.Value(reducedMotion ? 0.65 : 0.45)).current;
+  const { width: windowWidth } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const statusBarTop = Platform.OS === 'android'
+    ? Math.max(StatusBar.currentHeight ?? 0, insets.top)
+    : insets.top;
+  const topOffset = withTopInset ? statusBarTop + spacing[3] : 0;
 
   useEffect(() => {
-    Animated.loop(
+    if (reducedMotion) {
+      pulse.setValue(0.65);
+      return undefined;
+    }
+    const animation = Animated.loop(
       Animated.sequence([
-        Animated.timing(opacity, {
-          toValue: 0.7,
-          duration: 800,
-          useNativeDriver: true,
-        }),
-        Animated.timing(opacity, {
-          toValue: 0.3,
-          duration: 800,
-          useNativeDriver: true,
-        }),
-      ])
-    ).start();
-  }, [opacity]);
+        Animated.timing(pulse, { toValue: 0.9, duration: 760, useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: 0.45, duration: 760, useNativeDriver: true }),
+      ]),
+    );
+    animation.start();
+    return () => animation.stop();
+  }, [pulse, reducedMotion]);
 
-  return (
-    <View style={styles.container}>
-      <View style={styles.header}>
-        <Animated.View style={[styles.titleSkeleton, { opacity }]} />
-        <Animated.View style={[styles.actionSkeleton, { opacity }]} />
-      </View>
-      <View style={styles.grid}>
-        {Array.from({ length: 15 }).map((_, i) => (
-          <Animated.View key={i} style={[styles.cell, { opacity }]} />
+  if (viewMode === 'detail') {
+    return (
+      <View style={[styles.detailContainer, topOffset > 0 ? { paddingTop: topOffset } : null]}>
+        {Array.from({ length: 6 }).map((_, idx) => (
+          <Animated.View key={`detail-skel-${idx}`} style={[styles.detailRow, { opacity: pulse }]}>
+            <View style={styles.detailThumb} />
+            <View style={styles.detailLines}>
+              <View style={styles.detailLineWide} />
+              <View style={styles.detailLineNarrow} />
+            </View>
+          </Animated.View>
         ))}
       </View>
+    );
+  }
+
+  if (viewMode === 'justified') {
+    const justifiedRows = [
+      [1.3, 0.9],
+      [0.75, 1.15, 0.95],
+      [1.55, 0.8],
+      [0.9, 0.95, 1.1],
+    ];
+    return (
+      <View style={[styles.justifiedContainer, topOffset > 0 ? { paddingTop: topOffset } : null]}>
+        {justifiedRows.map((weights, rowIdx) => (
+          <View key={`j-row-${rowIdx}`} style={styles.justifiedRow}>
+            {weights.map((weight, cellIdx) => (
+              <Animated.View
+                key={`j-cell-${rowIdx}-${cellIdx}`}
+                style={[styles.justifiedCell, { flex: weight, opacity: pulse }]}
+              />
+            ))}
+          </View>
+        ))}
+      </View>
+    );
+  }
+
+  if (viewMode === 'grid') {
+    const safeCols = Math.max(2, Math.min(5, columns));
+    const total = safeCols * 4;
+    const cellWidth = Math.max(40, Math.floor(windowWidth / safeCols));
+    return (
+      <View style={[styles.gridContainer, topOffset > 0 ? { paddingTop: topOffset } : null]}>
+        {Array.from({ length: total }).map((_, idx) => (
+          <Animated.View
+            key={`grid-skel-${idx}`}
+            style={[
+              styles.skeletonCard,
+              {
+                opacity: pulse,
+                width: idx % safeCols === safeCols - 1
+                  ? Math.max(40, windowWidth - cellWidth * (safeCols - 1))
+                  : cellWidth,
+                height: cellWidth,
+                borderRadius: 0,
+              },
+            ]}
+          />
+        ))}
+      </View>
+    );
+  }
+
+  const masonryCols = columns >= 4 ? 4 : columns === 3 ? 3 : 2;
+  const colRatios = MASONRY_RATIOS_BY_COL[masonryCols] ?? MASONRY_RATIOS_BY_COL[2];
+
+  return (
+    <View style={[styles.masonryContainer, topOffset > 0 ? { paddingTop: topOffset } : null]}>
+      {colRatios.map((ratios, colIdx) => (
+        <View key={`m-col-${colIdx}`} style={styles.masonryColumn}>
+          {ratios.map((ratio, itemIdx) => (
+            <ShimmerBlock
+              key={`m-tile-${colIdx}-${itemIdx}`}
+              aspectRatio={ratio}
+              blockRadius={0}
+              opacity={pulse}
+            />
+          ))}
+        </View>
+      ))}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-  },
-  header: {
+  masonryContainer: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: rhythm.microGap,
+    gap: 0,
+    paddingHorizontal: 0,
+    paddingTop: 0,
   },
-  titleSkeleton: {
-    width: 120,
-    height: 24,
-    backgroundColor: colors.background.input,
-    borderRadius: radius.sm,
+  masonryColumn: {
+    flex: 1,
+    gap: 0,
   },
-  actionSkeleton: {
-    width: 60,
-    height: 24,
-    backgroundColor: colors.background.input,
-    borderRadius: radius.sm,
+  skeletonCard: {
+    backgroundColor: colors.background.soft,
+    borderColor: 'rgba(255, 255, 255, 0.5)',
+    borderWidth: StyleSheet.hairlineWidth,
+    width: '100%',
   },
-  grid: {
+  justifiedContainer: {
+    gap: 0,
+    paddingHorizontal: 0,
+    paddingTop: 0,
+  },
+  justifiedRow: {
+    flexDirection: 'row',
+    gap: 0,
+    height: 146,
+  },
+  justifiedCell: {
+    backgroundColor: colors.background.soft,
+    borderColor: 'rgba(255, 255, 255, 0.5)',
+    borderRadius: 0,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: '100%',
+  },
+  gridContainer: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: rhythm.listCardGap,
-    justifyContent: 'space-between',
+    gap: 0,
+    paddingHorizontal: 0,
+    paddingTop: 0,
   },
-  cell: {
-    width: '31.8%',
-    aspectRatio: 1,
-    backgroundColor: colors.background.input,
-    borderRadius: radius.sm,
-    marginBottom: rhythm.listCardGap,
+  detailContainer: {
+    gap: rhythm.listCardGap,
+    paddingHorizontal: layout.pagePaddingHorizontal,
+    paddingTop: 0,
+  },
+  detailRow: {
+    alignItems: 'center',
+    backgroundColor: colors.background.surface,
+    borderRadius: radius.md,
+    flexDirection: 'row',
+    gap: spacing[3],
+    padding: spacing[3],
+  },
+  detailThumb: {
+    backgroundColor: colors.background.soft,
+    borderRadius: radius.xs,
+    height: 56,
+    width: 56,
+  },
+  detailLines: {
+    flex: 1,
+    gap: spacing[2],
+  },
+  detailLineWide: {
+    backgroundColor: colors.background.soft,
+    borderRadius: radius.xs,
+    height: 12,
+    width: '68%',
+  },
+  detailLineNarrow: {
+    backgroundColor: colors.background.soft,
+    borderRadius: radius.xs,
+    height: 10,
+    width: '42%',
   },
 });

@@ -233,3 +233,73 @@ test('user messages and editors use white surfaces, readable cursors and filled 
   assert.equal(enabledSend.props.disabled, false);
   enabledSend.props.onPress();
 });
+
+test('select_ip failed/expired/planning card states, shouldRenderSystemTaskCard, and startChat reentrancy guard', async () => {
+  const f = fixture();
+  const { SystemAssistantTaskCard, shouldRenderSystemTaskCard } = f.load('src/components/ai/SystemAssistantTaskCard.tsx');
+
+  assert.equal(shouldRenderSystemTaskCard(null), false);
+  assert.equal(shouldRenderSystemTaskCard({ status: 'planning', action: null }), false);
+  assert.equal(shouldRenderSystemTaskCard({ status: 'planning', action: { type: 'select_ip' } }), true);
+  assert.equal(shouldRenderSystemTaskCard({ status: 'failed', action: { type: 'select_ip' } }), true);
+
+  let retried = 0;
+  let cancelled = 0;
+  const failedSelectIpProps = {
+    task: { status: 'failed', action: { type: 'select_ip' }, steps: [] },
+    ips: [{ id: 7, name: 'IP' }],
+    disabled: false,
+    onRetry: () => { retried++; },
+    onCancel: () => { cancelled++; },
+  };
+  let nodes = flatten(f.render(SystemAssistantTaskCard, failedSelectIpProps));
+  assert.equal(nodes.some(node => node.type === 'IpRail'), false);
+  assert.ok(nodes.some(node => node.type === 'Text' && node.props.children === '重试'));
+  nodes.filter(node => node.type === 'Pressable')[1].props.onPress();
+  assert.equal(retried, 1);
+
+  failedSelectIpProps.task = { status: 'expired', action: { type: 'select_ip' }, steps: [] };
+  nodes = flatten(f.render(SystemAssistantTaskCard, failedSelectIpProps));
+  assert.equal(nodes.some(node => node.type === 'IpRail'), false);
+  assert.ok(nodes.some(node => node.type === 'Text' && node.props.children === '重试'));
+
+  failedSelectIpProps.task = { status: 'planning', action: { type: 'select_ip' }, selectedIp: { ipId: 7, ipNameSnapshot: 'IP' }, steps: [] };
+  nodes = flatten(f.render(SystemAssistantTaskCard, failedSelectIpProps));
+  assert.equal(nodes.some(node => node.type === 'IpRail'), false);
+  assert.ok(nodes.some(node => node.type === 'Text' && node.props.children === '停止'));
+  nodes.find(node => node.type === 'Pressable').props.onPress();
+  assert.equal(cancelled, 1);
+
+  const waitingProps = {
+    task: { status: 'waiting_for_ip', action: { type: 'select_ip' }, steps: [] },
+    ips: [{ id: 7, name: 'IP' }],
+    disabled: false,
+  };
+  nodes = flatten(f.render(SystemAssistantTaskCard, waitingProps));
+  const railNode = nodes.find(node => node.type === 'IpRail');
+  assert.ok(railNode);
+  assert.equal(railNode.props.sortable, false);
+
+  const chatFixture = fixture();
+  const chatCard = chatFixture.load('src/components/ai/SystemAssistantTaskCard.tsx').SystemAssistantTaskCard;
+  let startedCount = 0;
+  let resolveChat;
+  const chatProps = {
+    task: { status: 'completed', action: { type: 'role-draft' }, createdRoleCard: { id: 'role', name: '小星', expiresAt: '2099-01-01T00:00:00Z' }, steps: [] },
+    ips: [],
+    disabled: false,
+    onStartChat: () => {
+      startedCount++;
+      return new Promise(resolve => { resolveChat = resolve; });
+    },
+  };
+  let chatNodes = flatten(chatFixture.render(chatCard, chatProps));
+  const startBtn = chatNodes.find(node => node.type === 'Pressable');
+  startBtn.props.onPress();
+  chatNodes = flatten(chatFixture.render(chatCard, chatProps));
+  chatNodes.find(node => node.type === 'Pressable').props.onPress();
+  assert.equal(startedCount, 1);
+  assert.equal(chatNodes.some(node => node.type === 'Text' && node.props.children === '开启中...'), true);
+  resolveChat();
+  await Promise.resolve();
+});

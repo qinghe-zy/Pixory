@@ -1,12 +1,13 @@
 import { useEffect } from 'react';
 import { Ionicons } from '@expo/vector-icons';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import Animated, { cancelAnimation, Easing, useAnimatedStyle, useSharedValue, withRepeat, withSequence, withTiming, FadeInUp } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 
 import { radius, shadows, spacing, typography } from '../../design/tokens';
+import { InWindowModal as Modal } from '../InWindowModal';
 import { aiLightColors } from './aiLightTheme';
 
 const SHEET_HEIGHT = 456;
@@ -153,7 +154,7 @@ export function AiReplyAssistModal({
             {/* Left Column: Label */}
             <View style={styles.headerLeft}>
               <View style={[styles.glassButton, styles.labelGlass]}>
-                <Ionicons color={aiLightColors.primary} name="sparkles-outline" size={13} />
+                <Ionicons color={aiLightColors.primary} name="bulb-outline" size={13} />
                 <Text style={styles.headerLabelText}>AI 帮答</Text>
               </View>
             </View>

@@ -31,7 +31,8 @@ test('Hot update silent notice policy: automatic background checks do not call s
 test('Database schema v76: ips table includes sortOrder column and index', () => {
   const schemaTs = fs.readFileSync(path.join(__dirname, '..', 'src', 'database', 'schema.ts'), 'utf-8');
 
-  assert.match(schemaTs, /DATABASE_VERSION\s*=\s*76/, 'DATABASE_VERSION must be 76');
+  const versionMatch = schemaTs.match(/DATABASE_VERSION\s*=\s*(\d+)/);
+  assert.ok(versionMatch && Number(versionMatch[1]) >= 76, 'DATABASE_VERSION must be >= 76');
   assert.match(schemaTs, /MIGRATION_STATEMENTS_V76/, 'MIGRATION_STATEMENTS_V76 must be defined');
   assert.match(schemaTs, /ALTER TABLE ips ADD COLUMN sortOrder INTEGER NOT NULL DEFAULT 0;/, 'V76 must add sortOrder to ips');
   assert.match(schemaTs, /CREATE INDEX IF NOT EXISTS idx_ips_sort_order ON ips\(sortOrder\);/, 'V76 must create index on ips(sortOrder)');

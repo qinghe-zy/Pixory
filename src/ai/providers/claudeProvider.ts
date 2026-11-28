@@ -11,6 +11,7 @@ import {
   type AiStreamEvent,
   type AiStreamEventHandler,
 } from './base';
+import { streamClaudeAgentTurn } from '../../services/agent/transport/claudeAgentAdapter';
 
 interface ClaudeModelsResponse {
   data?: Array<{ id?: string }>;
@@ -209,6 +210,10 @@ export const claudeProvider: AiProviderAdapter = {
       }
       await onEvent({ type: 'error', message: error instanceof Error ? error.message : 'Claude chat request failed' });
     }
+  },
+
+  async streamAgentTurn(input, onEvent) {
+    await streamClaudeAgentTurn(input, onEvent);
   },
 
   async embedText() {

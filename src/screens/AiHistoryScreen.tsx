@@ -14,16 +14,19 @@ import type { PixorySpace } from '../database';
 import { formatAiHistoryMinute } from '../utils/aiTimeFormatters';
 import { formatMessagePreview } from '../utils/formatMessagePreview';
 import Reanimated, { useSharedValue, useAnimatedStyle, interpolate, Extrapolation } from 'react-native-reanimated';
-import { GalleryNormalHeader, GalleryCompactHeader, useCompactHeaderAnimation } from '../components/GalleryHeaders';
+import { GalleryNormalHeader, GalleryCompactHeader, GalleryStatusBarShield, useCompactHeaderAnimation } from '../components/GalleryHeaders';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { prefetchThreadMessages } from '../ai/aiThreadMessagePrefetch';
 import { globalScrollState, createScrollHandlers } from '../utils/scrollState';
 import { PersonalCredentialPrompt } from '../components/PersonalCredentialPrompt';
+import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
 
 interface AiHistoryScreenProps {
   space: PixorySpace;
   onBack: () => void;
   onOpenThread: (thread: AiThreadHistoryItem) => void;
+  onChanged?: () => void;
+  refreshToken?: number;
   forcedFilter?: AiThreadHistoryFilter;
   titleSlot?: React.ReactNode;
 }
@@ -68,6 +71,8 @@ export function AiHistoryScreen({
   space,
   onBack,
   onOpenThread,
+  onChanged,
+  refreshToken,
   forcedFilter,
   titleSlot,
 }: AiHistoryScreenProps) {
@@ -81,6 +86,7 @@ export function AiHistoryScreen({
   const [status, setStatus] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [pendingAction, setPendingAction] = useState<'delete' | 'move' | null>(null);
+  const [isEmptyingTrash, setIsEmptyingTrash] = useState(false);
   const [renameThread, setRenameThread] = useState<AiThreadHistoryItem | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [actionMenuState, setActionMenuState] = useState<{ thread: AiThreadHistoryItem; anchorX: number; anchorY: number } | null>(null);
@@ -213,24 +219,29 @@ export function AiHistoryScreen({
     scrollOffsetRef.current = y;
   }, [scrollY]);
 
-  async function handleEmptyTrash() {
-    if (!isTrashMode) return;
-    setPendingAction('delete');
+  function handleEmptyTrash() {
+    if (!isTrashMode || busy) return;
+    setIsEmptyingTrash(true);
     setDeleteThread(null);
-    setSelectedIds(items.map(t => t.id));
+    setPendingAction('delete');
   }
 
   async function toggleArchive(thread: AiThreadHistoryItem) {
     animateSwipe(thread.id, 0);
     setSwipedThreadId(null);
-    if (thread.archivedAt) {
-      await unarchiveAiThread(space, thread.id);
-      setStatus('会话已移出回收站。');
-    } else {
-      await archiveAiThread(space, thread.id);
-      setStatus('会话已移入回收站。');
+    try {
+      if (thread.archivedAt) {
+        await unarchiveAiThread(space, thread.id);
+        setStatus('会话已移出回收站。');
+      } else {
+        await archiveAiThread(space, thread.id);
+        setStatus('会话已移入回收站。');
+      }
+      await reload();
+      onChanged?.();
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : '更新回收站状态失败');
     }
-    await reload();
   }
 
   function getSwipeAnimatedValue(threadId: string): Animated.Value {
@@ -301,16 +312,34 @@ export function AiHistoryScreen({
     onOpenThread(thread);
   }
 
+  const prevRefreshTokenRef = useRef(refreshToken);
+  useEffect(() => {
+    if (prevRefreshTokenRef.current !== refreshToken) {
+      prevRefreshTokenRef.current = refreshToken;
+      void reload();
+    }
+  }, [refreshToken, reload]);
+
   async function confirmDeleteSelected() {
     const threadIds = deleteThread ? [deleteThread.id] : selectedIds;
     setBusy(true);
     try {
-      const count = await (filter === 'archived' ? permanentlyDeleteAiThreads(space, threadIds) : deleteAiThreads(space, threadIds));
-      setStatus(filter === 'archived' ? `已永久删除 ${count} 条。` : `已移入回收站 ${count} 条。`);
+      const count = isTrashMode && isEmptyingTrash
+        ? await emptyAiTrash(space)
+        : await (filter === 'archived' ? permanentlyDeleteAiThreads(space, threadIds) : deleteAiThreads(space, threadIds));
+      setStatus(
+        isTrashMode && isEmptyingTrash
+          ? `已清空回收站（永久删除 ${count} 条）。`
+          : filter === 'archived'
+            ? `已永久删除 ${count} 条。`
+            : `已移入回收站 ${count} 条。`,
+      );
+      setIsEmptyingTrash(false);
       setSelectedIds([]);
       setDeleteThread(null);
       setPendingAction(null);
       await reload();
+      onChanged?.();
     } catch (error) {
       setStatus(error instanceof Error ? error.message : (filter === 'archived' ? '永久删除失败' : '移入回收站失败'));
     } finally {
@@ -328,6 +357,7 @@ export function AiHistoryScreen({
       setActionMenuState(null);
       setPendingAction(null);
       await reload();
+      onChanged?.();
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '移出回收站失败');
     } finally {
@@ -352,6 +382,7 @@ export function AiHistoryScreen({
       setPendingAction(null);
       setPersonalPassword('');
       await reload();
+      onChanged?.();
     } catch (error) {
       setPatternError(true);
       setTimeout(() => setPatternError(false), 800);
@@ -376,6 +407,7 @@ export function AiHistoryScreen({
       setRenameThread(null);
       setRenameValue('');
       await reload();
+      onChanged?.();
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '重命名失败');
     } finally {
@@ -386,8 +418,14 @@ export function AiHistoryScreen({
   const trashRightAction = (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
       {items.length > 0 && (
-        <Pressable onPress={handleEmptyTrash} style={({ pressed }) => [{ paddingHorizontal: 12, height: 32, justifyContent: 'center', borderRadius: 999, backgroundColor: '#FEF2F2' }, pressed && { opacity: 0.7 }]}>
-          <Text style={{ fontSize: 13, fontWeight: '600', color: '#DC2626' }}>清空</Text>
+        <Pressable
+          accessibilityLabel="清空聊天回收站"
+          accessibilityRole="button"
+          hitSlop={6}
+          onPress={handleEmptyTrash}
+          style={({ pressed }) => [{ paddingHorizontal: 12, height: 32, justifyContent: 'center', borderRadius: 999, backgroundColor: '#FEF2F2' }, pressed && { opacity: 0.7 }]}
+        >
+          <Text style={{ fontSize: 13, fontWeight: '600', color: '#B91C1C' }}>清空</Text>
         </Pressable>
       )}
     </View>
@@ -417,6 +455,7 @@ export function AiHistoryScreen({
         scrollEventThrottle={16}
         ListHeaderComponent={isTrashMode ? (
           <GalleryNormalHeader
+            onBack={onBack}
             title={titleSlot ? '' : '回收站'}
             topLeftActions={titleSlot}
             count={items.length}
@@ -555,11 +594,13 @@ export function AiHistoryScreen({
 
   if (isTrashMode) {
     return (
-      <>
+      <View style={{ flex: 1 }}>
         <ScreenScaffold
           contentContainerStyle={{ paddingHorizontal: 0, paddingTop: 0, gap: 0, flex: 1 }} backgroundColor="#FFFFFF" decorativeTitle={titleSlot ? undefined : "Trash"} footer={selectionFooter} showHeader={false} fullScreen={true}
         >
+          <GalleryStatusBarShield />
           <GalleryCompactHeader
+            onBack={onBack}
             title={titleSlot ? '' : '回收站'}
             centerSlot={titleSlot}
             count={items.length}
@@ -573,19 +614,24 @@ export function AiHistoryScreen({
         <AppDialog
           accent="ai"
           danger
-          message={"永久删除 ${deleteThread ? 1 : selectedIds.length} 条聊天记录，并删除这些会话专属的会话资料和应用内资料副本。原始 IP 素材与系统原文件不会被删除。此操作不能撤销。"}
+          message={isEmptyingTrash
+            ? '永久删除回收站中的全部聊天记录，并删除这些会话专属的会话资料和应用内资料副本。原始 IP 素材与系统原文件不会被删除。此操作不能撤销。'
+            : `永久删除 ${deleteThread ? 1 : selectedIds.length} 条聊天记录，并删除这些会话专属的会话资料和应用内资料副本。原始 IP 素材与系统原文件不会被删除。此操作不能撤销。`}
           onClose={() => {
             if (!busy) {
+              setIsEmptyingTrash(false);
               setPendingAction(null);
               setDeleteThread(null);
             }
           }}
           onPrimary={() => void confirmDeleteSelected()}
           primaryLabel={busy ? '正在永久删除' : '永久删除'}
-          title="永久删除聊天记录"
+          space={space}
+          title={isEmptyingTrash ? '清空聊天回收站' : '永久删除聊天记录'}
           visible={pendingAction === 'delete'}
         />
-      </>
+        <PersonalStealthCurtain space={space} />
+      </View>
     );
   }
 
@@ -616,6 +662,7 @@ export function AiHistoryScreen({
         }}
         onPrimary={() => void confirmDeleteSelected()}
         primaryLabel={busy ? (filter === 'archived' ? '正在永久删除' : '正在移入') : (filter === 'archived' ? '永久删除' : '移入回收站')}
+        space={space}
         title={filter === 'archived' ? '永久删除聊天记录' : '移入回收站'}
         visible={pendingAction === 'delete'}
       />
@@ -645,6 +692,7 @@ export function AiHistoryScreen({
             ? '移入隐私空间'
             : '移出隐私空间'
         }
+        space={space}
         title={space === 'normal' ? '移入隐私空间' : '移出隐私空间'}
         visible={pendingAction === 'move'}
       >
@@ -728,6 +776,7 @@ export function AiHistoryScreen({
         onPrimary={() => void confirmRenameThread()}
         primaryDisabled={busy || !renameValue.trim()}
         primaryLabel={busy ? '正在保存' : '保存'}
+        space={space}
         title="重命名聊天"
         visible={Boolean(renameThread)}
       >

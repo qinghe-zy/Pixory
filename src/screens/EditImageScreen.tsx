@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useMemo, useState } from 'react';
-import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { FormInputRow } from '../components/FormInputRow';
 import { FormScreenScaffold } from '../components/FormScreenScaffold';
@@ -10,14 +10,16 @@ import { OptionSelectRow } from '../components/OptionSelectRow';
 import { ReadonlyInfoRow } from '../components/ReadonlyInfoRow';
 import { SecureImage } from '../components/SecureImage';
 import { SwitchSettingRow } from '../components/SwitchSettingRow';
-import { TagChip } from '../components/TagChip';
+import { QuickCreateGroupDialog, UnifiedTagPicker } from '../components/taxonomy';
 import { getGroupTypeLabel } from '../constants/groups';
-import { NOTE_MAX_LENGTH, TAG_NAME_MAX_LENGTH } from '../constants/limits';
+import { NOTE_MAX_LENGTH } from '../constants/limits';
 import { groupRepository, imageRepository, runWithDatabaseSpace, tagRepository, type GroupRecord, type ImageDetailRecord, type PixorySpace, type TagRecord } from '../database';
-import { colors, componentTokens, radius, rhythm, spacing, typography } from '../design/tokens';
+import { colors, radius, rhythm, spacing, typography } from '../design/tokens';
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { useSubmitState } from '../hooks/useSubmitState';
-import { mergeDraftTagNames, normalizeDraftTagNames } from '../utils/tagDrafts';
+import { emitAssetPatched } from '../services/assetMutationEvents';
+import { emitTaxonomyChanged } from '../taxonomy';
+import { mergeDelimitedDraftTagNames, normalizeDraftTagNames } from '../utils/tagDrafts';
 
 interface EditImageScreenProps {
   imageId: number;
@@ -28,7 +30,7 @@ interface EditImageScreenProps {
 }
 
 export function EditImageScreen({ imageId, space = 'normal', refreshToken, onBack, onSaved }: EditImageScreenProps) {
-  const { data, errorMessage: loadErrorMessage } = useScreenLoad<{
+  const { data, isLoading, errorMessage: loadErrorMessage, reload, mutateData } = useScreenLoad<{
     image: (ImageDetailRecord & { loadedGroupIds?: number[] }) | null;
     groups: GroupRecord[];
     tags: TagRecord[];
@@ -63,14 +65,25 @@ export function EditImageScreen({ imageId, space = 'normal', refreshToken, onBac
   const [tags, setTags] = useState<string[]>([]);
   const [note, setNote] = useState('');
   const [isFavorite, setIsFavorite] = useState(false);
+  const [isCreateGroupVisible, setIsCreateGroupVisible] = useState(false);
+  const hydratedKeyRef = useRef<string | null>(null);
   const image = data?.image ?? null;
   const mediaLabel = image?.mediaType === 'video' ? '视频' : '图片';
   const groups = data?.groups ?? [];
 
   useEffect(() => {
+    hydratedKeyRef.current = null;
+  }, [imageId, space]);
+
+  useEffect(() => {
     if (!image) {
       return;
     }
+    const nextHydrationKey = `${space}:${image.id}`;
+    if (hydratedKeyRef.current === nextHydrationKey) {
+      return;
+    }
+    hydratedKeyRef.current = nextHydrationKey;
 
     setOriginalFilename(image.originalFilename);
     setSelectedGroupIds(image.loadedGroupIds ?? (image.groupId != null ? [image.groupId] : []));
@@ -78,28 +91,12 @@ export function EditImageScreen({ imageId, space = 'normal', refreshToken, onBac
     setTagInput('');
     setNote(image.note ?? '');
     setIsFavorite(image.isFavorite);
-  }, [data?.tags, image]);
+  }, [data?.tags, image, space]);
 
   const canSave = useMemo(
     () => Boolean(image) && !isSubmitting,
     [image, isSubmitting]
   );
-
-  function addTag(rawValue?: string) {
-    const nextTags = mergeDraftTagNames(tags, rawValue ?? tagInput);
-    if (nextTags.length === tags.length) {
-      if ((rawValue ?? tagInput).trim()) {
-        setTagInput('');
-      }
-      return;
-    }
-
-    setTags(nextTags);
-    setTagInput('');
-    if (submitError) {
-      clearSubmitError();
-    }
-  }
 
   function handleSave() {
     if (!image) {
@@ -108,7 +105,7 @@ export function EditImageScreen({ imageId, space = 'normal', refreshToken, onBac
 
     void runSubmit(
       async () => {
-        const preparedTags = mergeDraftTagNames(tags, tagInput);
+        const preparedTags = mergeDelimitedDraftTagNames(tags, tagInput);
         if (preparedTags.length !== tags.length) {
           setTags(preparedTags);
           setTagInput('');
@@ -126,6 +123,11 @@ export function EditImageScreen({ imageId, space = 'normal', refreshToken, onBac
         }
 
         await runWithDatabaseSpace(space, (db) => tagRepository.setImageTags(db, image.id, preparedTags));
+        emitTaxonomyChanged(space, 'all');
+        emitAssetPatched(space, image.id, {
+          isFavorite: updatedImage.isFavorite,
+          note: updatedImage.note,
+        });
         onSaved();
       },
       {
@@ -145,8 +147,9 @@ export function EditImageScreen({ imageId, space = 'normal', refreshToken, onBac
   }
 
   return (
+    <>
     <FormScreenScaffold
-      backgroundColor="#f9f9f9"
+      backgroundColor={colors.background.page}
       errorMessage={submitError ?? loadErrorMessage}
       onBack={onBack}
       primaryAction={{ disabled: !canSave, label: '保存修改', loading: isSubmitting, onPress: handleSave }}
@@ -154,6 +157,17 @@ export function EditImageScreen({ imageId, space = 'normal', refreshToken, onBac
       title="编辑图片"
     >
       <View style={styles.formWrap}>
+        {isLoading && !image ? (
+          <View style={styles.stateBox}>
+            <ActivityIndicator color={colors.primary.default} size="small" />
+            <Text style={styles.stateHint}>正在读取素材信息…</Text>
+          </View>
+        ) : null}
+        {loadErrorMessage && !image ? (
+          <Pressable accessibilityLabel="重新加载" accessibilityRole="button" hitSlop={8} onPress={reload} style={({ pressed }) => [styles.stateBox, pressed && styles.pressed]}>
+            <Text style={styles.retryLink}>重新加载</Text>
+          </Pressable>
+        ) : null}
         <View style={styles.previewPanel}>
           <View style={styles.previewFrame}>
             {image?.thumbnailFileUri ?? image?.originalFileUri ? (
@@ -224,58 +238,46 @@ export function EditImageScreen({ imageId, space = 'normal', refreshToken, onBac
                 selected={selectedGroupIds.includes(group.id)}
               />
             ))}
+            {image ? (
+              <Pressable
+                accessibilityLabel="新建分组并自动勾选"
+                accessibilityRole="button"
+                disabled={isSubmitting}
+                hitSlop={6}
+                onPress={() => setIsCreateGroupVisible(true)}
+                style={({ pressed }) => [styles.createGroupRow, pressed && styles.pressed]}
+              >
+                <Ionicons color={colors.primary.default} name="add-circle-outline" size={18} />
+                <Text style={styles.createGroupText}>新建分组并自动勾选</Text>
+              </Pressable>
+            ) : null}
           </View>
 
           <View style={styles.tagRow}>
             <View style={styles.inlineCopy}>
               <Text style={styles.inlineLabel}>标签</Text>
-              <Text numberOfLines={2} style={styles.inlineHint}>保存后同步到图片标签。</Text>
+              <Text numberOfLines={2} style={styles.inlineHint}>支持全局标签智能补全与拼音匹配，避免重复造词。</Text>
             </View>
-            <View style={styles.tagInputRow}>
-              <TextInput
-                autoCapitalize="none"
-                autoCorrect={false}
-                editable={!isSubmitting}
-                maxLength={TAG_NAME_MAX_LENGTH}
-                onChangeText={(value) => {
-                  setTagInput(value);
-                  if (submitError) {
-                    clearSubmitError();
-                  }
-                }}
-                placeholder="例如：海报、立绘、封面"
-                placeholderTextColor={colors.text.placeholder}
-                returnKeyType="done"
-                onSubmitEditing={() => addTag()}
-                selectionColor={colors.primary.default}
-                style={styles.tagInput}
-                value={tagInput}
-              />
-              <Pressable
-                accessibilityLabel="添加标签"
-                hitSlop={8}
-                onPress={() => addTag()}
-                style={({ pressed }) => [styles.addTagButton, pressed && styles.pressed]}
-              >
-                <Ionicons color={colors.primary.default} name="add" size={18} />
-                <Text style={styles.addTagLabel}>添加</Text>
-              </Pressable>
-            </View>
-
-            {tags.length > 0 ? (
-              <View style={styles.tagsWrap}>
-                {tags.map((tag) => (
-                  <TagChip
-                    key={tag}
-                    label={tag}
-                    onRemove={() => setTags((current) => current.filter((item) => item.toLowerCase() !== tag.toLowerCase()))}
-                    removable
-                  />
-                ))}
-              </View>
-            ) : (
-              <Text style={styles.helperText}>暂时还没有标签。</Text>
-            )}
+            <UnifiedTagPicker
+              editable={!isSubmitting}
+              inputValue={tagInput}
+              ipId={image?.ipId ?? null}
+              onInputChange={(value) => {
+                setTagInput(value);
+                if (submitError) {
+                  clearSubmitError();
+                }
+              }}
+              onSelectedTagNamesChange={(nextTags) => {
+                setTags(nextTags);
+                if (submitError) {
+                  clearSubmitError();
+                }
+              }}
+              refreshToken={refreshToken}
+              selectedTagNames={tags}
+              space={space}
+            />
           </View>
 
           <FormTextareaRow
@@ -303,12 +305,42 @@ export function EditImageScreen({ imageId, space = 'normal', refreshToken, onBac
         </LightFormSection>
       </View>
     </FormScreenScaffold>
+    <QuickCreateGroupDialog
+      ipId={image?.ipId ?? null}
+      onClose={() => setIsCreateGroupVisible(false)}
+      onCreated={(created) => {
+        mutateData((prev) =>
+          prev
+            ? { ...prev, groups: [created, ...prev.groups] }
+            : { image: null, groups: [created], tags: [] }
+        );
+        setSelectedGroupIds((current) => (current.includes(created.id) ? current : [...current, created.id]));
+      }}
+      space={space}
+      visible={isCreateGroupVisible}
+    />
+    </>
   );
 }
 
 const styles = StyleSheet.create({
   formWrap: {
     gap: rhythm.listCardGap,
+  },
+  stateBox: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+    paddingVertical: spacing[2],
+  },
+  stateHint: {
+    ...typography.textStyles.caption,
+    color: colors.text.secondary,
+  },
+  retryLink: {
+    ...typography.textStyles.caption,
+    color: colors.primary.default,
+    fontWeight: '600',
   },
   previewPanel: {
     gap: rhythm.listCardGap,
@@ -349,6 +381,22 @@ const styles = StyleSheet.create({
     gap: rhythm.microGap,
     paddingVertical: spacing[3],
   },
+  createGroupRow: {
+    alignItems: 'center',
+    backgroundColor: colors.background.soft,
+    borderColor: colors.border.default,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: spacing[2],
+    minHeight: 44,
+    paddingHorizontal: spacing[3],
+  },
+  createGroupText: {
+    ...typography.textStyles.caption,
+    color: colors.primary.default,
+    fontWeight: '600',
+  },
   inlineCopy: {
     gap: rhythm.microGap,
   },
@@ -363,49 +411,6 @@ const styles = StyleSheet.create({
   tagRow: {
     gap: rhythm.cardContentGap,
     paddingVertical: spacing[3],
-  },
-  tagInputRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: spacing[2],
-  },
-  tagInput: {
-    ...typography.textStyles.body,
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    color: colors.text.title,
-    flex: 1,
-    minHeight: 40,
-    paddingHorizontal: spacing[3],
-    paddingVertical: spacing[2],
-  },
-  addTagButton: {
-    alignItems: 'center',
-    backgroundColor: colors.background.tag,
-    borderColor: colors.primary.hover,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: spacing[1],
-    height: 40,
-    justifyContent: 'center',
-    paddingHorizontal: spacing[3],
-  },
-  addTagLabel: {
-    ...typography.textStyles.caption,
-    color: colors.primary.default,
-    fontWeight: '500',
-  },
-  tagsWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: rhythm.compactGridGap,
-  },
-  helperText: {
-    ...typography.textStyles.caption,
-    color: colors.text.secondary,
   },
   pressed: {
     opacity: 0.82,

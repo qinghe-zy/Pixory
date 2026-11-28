@@ -1,13 +1,13 @@
 import React from 'react';
 import {
   Alert,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { InWindowModal as Modal } from '../../../components/InWindowModal';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import type { ImThreadListItem } from '../../types';

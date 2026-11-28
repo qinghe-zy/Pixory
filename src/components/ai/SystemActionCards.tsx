@@ -76,16 +76,29 @@ interface SystemIpSelectCardProps {
   controlled?: boolean;
   stepLabel?: string;
   onViewSteps?: () => void;
+  disabled?: boolean;
+  onTouchInteractionChange?: (active: boolean) => void;
 }
 
-export function SystemIpSelectCard({ ips, onConfirm, onCancel, controlled = false, stepLabel, onViewSteps }: SystemIpSelectCardProps) {
+export function SystemIpSelectCard({
+  ips,
+  onConfirm,
+  onCancel,
+  controlled = false,
+  stepLabel,
+  onViewSteps,
+  disabled = false,
+  onTouchInteractionChange,
+}: SystemIpSelectCardProps) {
   const [selectedIpId, setSelectedIpId] = useState<number | null>(null);
   const [isConfirmed, setIsConfirmed] = useState(false);
+  const activeSelectedIpId = selectedIpId !== null && ips.some(ip => ip.id === selectedIpId) ? selectedIpId : null;
 
   const handleConfirm = () => {
-    if (selectedIpId) {
+    if (disabled) return;
+    if (activeSelectedIpId) {
       if (!controlled) setIsConfirmed(true);
-      onConfirm(selectedIpId);
+      onConfirm(activeSelectedIpId);
     }
   };
 
@@ -99,12 +112,14 @@ export function SystemIpSelectCard({ ips, onConfirm, onCancel, controlled = fals
       </View>
       <Text style={styles.body}>请选择要操作的IP</Text>
       
-      <View pointerEvents={isConfirmed ? 'none' : 'auto'}>
+      <View pointerEvents={isConfirmed || disabled ? 'none' : 'auto'}>
         <IpRail
           ips={ips}
-          selectedIpId={selectedIpId}
+          selectedIpId={activeSelectedIpId}
           onSelectIp={setSelectedIpId}
           showAllOption={false}
+          sortable={false}
+          onTouchInteractionChange={onTouchInteractionChange}
           style={{ marginBottom: 8, marginHorizontal: -12 }}
           contentContainerStyle={{ paddingHorizontal: 12 }}
           railId="systemActionCards"
@@ -115,21 +130,22 @@ export function SystemIpSelectCard({ ips, onConfirm, onCancel, controlled = fals
         {stepLabel ? <Pressable onPress={onViewSteps} hitSlop={rhythm.inlineGap} style={styles.stepButton} accessibilityLabel="回看操作步骤"><Text style={styles.stepText}>{stepLabel}</Text></Pressable> : null}
         {onCancel && !isConfirmed && (
           <Pressable 
-            onPress={onCancel} 
-            style={({ pressed }) => [styles.actionBtn, styles.cancelBtn, pressed && styles.actionBtnPressed]}
+            onPress={disabled ? undefined : onCancel}
+            disabled={disabled}
+            style={({ pressed }) => [styles.actionBtn, styles.cancelBtn, pressed && !disabled && styles.actionBtnPressed]}
           >
             <Text style={styles.cancelBtnText}>取消</Text>
           </Pressable>
         )}
-        <Pressable 
-          onPress={isConfirmed ? undefined : handleConfirm} 
+        <Pressable
+          onPress={isConfirmed || disabled ? undefined : handleConfirm}
           style={({ pressed }) => [
-            styles.actionBtn, 
-            !selectedIpId && !isConfirmed ? styles.buttonDisabled : null,
-            pressed && selectedIpId !== null && !isConfirmed ? styles.actionBtnPressed : null,
+            styles.actionBtn,
+            (!activeSelectedIpId && !isConfirmed) || disabled ? styles.buttonDisabled : null,
+            pressed && activeSelectedIpId !== null && !isConfirmed && !disabled ? styles.actionBtnPressed : null,
             isConfirmed && styles.confirmedBtn
           ]}
-          disabled={!selectedIpId || isConfirmed}
+          disabled={!activeSelectedIpId || isConfirmed || disabled}
         >
           <Text style={[styles.actionBtnText, isConfirmed && styles.confirmedBtnText]}>
             {isConfirmed ? '已确认' : '确认'}

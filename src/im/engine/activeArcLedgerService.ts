@@ -20,6 +20,7 @@ export interface ActiveArcEntry {
   status: ActiveArcStatus;
   createdAt: number;
   updatedAt: number;
+  lastNotifiedAt?: number;
 }
 
 export interface ActiveArcStorageOptions {
@@ -74,6 +75,7 @@ export function parseArcSlotPayload(rawContent: string | null | undefined): Acti
           status: item.status === 'done' ? 'done' : 'pending',
           createdAt: typeof item.createdAt === 'number' ? item.createdAt : item.dueAt,
           updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : item.dueAt,
+          lastNotifiedAt: typeof item.lastNotifiedAt === 'number' ? item.lastNotifiedAt : undefined,
         });
       }
     }
@@ -100,7 +102,8 @@ export function upsertCommitmentIntoArcs(
 ): ActiveArcEntry[] {
   const fresh = existing.filter((entry) => {
     if (entry.status === 'done' && nowMs - entry.updatedAt > 12 * 3600 * 1000) return false;
-    return nowMs - entry.dueAt <= 48 * 3600 * 1000;
+    // 72h 物理沉降规则：到期超过 72 小时的约定从账本淘汰
+    return nowMs - entry.dueAt <= 72 * 3600 * 1000;
   });
 
   const normalizedTitle = commitment.title.trim().toLowerCase();
@@ -168,6 +171,15 @@ export function buildActiveArcLedgerNotice(
     }))
     .filter(({ entry, windowStatus }) => {
       if (windowStatus === 'expired') return false;
+      // 72h 物理沉降规则：对于距离创建/到期已超过 72 小时的约定，彻底沉降
+      if (nowMs - entry.dueAt > 72 * 3600 * 1000) return false;
+
+      // 24h 冷却规则：如果该约定在过去 24 小时内刚提醒过且非紧急待关怀状态 (imminent / post_check)，跳过避免车轱辘话
+      const isUrgent = windowStatus === 'imminent' || windowStatus === 'post_check';
+      if (!isUrgent && entry.lastNotifiedAt && nowMs - entry.lastNotifiedAt < 24 * 3600 * 1000) {
+        return false;
+      }
+
       // 展示处于待关怀窗口的事项，或未来 5 天内即将发生的进行时约定
       const futureDelta = entry.dueAt - nowMs;
       return (
@@ -277,4 +289,39 @@ export async function ingestUserTurnCommitment(
   }
 
   return nextEntries[nextEntries.length - 1] || null;
+}
+
+/**
+ * 标记当前进入提醒窗口的进行时约定为已提醒（写入 lastNotifiedAt），开启 24 小时冷却静音
+ */
+export async function touchActiveArcNotification(
+  roleCardId: string,
+  space: 'normal' | 'personal',
+  nowMs: number = Date.now(),
+  options: { storage?: ActiveArcStoragePort } = {}
+): Promise<void> {
+  const storage = options.storage ?? createDefaultActiveArcStorage();
+  const l1Slots = await storage.listMemories(roleCardId, space, 'L1_SLOT');
+  const existingSlot = l1Slots.find((s) => s.category === ACTIVE_ARC_SLOT_CATEGORY);
+  if (!existingSlot) return;
+
+  const entries = parseArcSlotPayload(existingSlot.content);
+  let changed = false;
+  for (const entry of entries) {
+    if (entry.status !== 'done') {
+      const windowStatus = checkCommitmentFollowupStatus(entry.dueAt, nowMs);
+      if (windowStatus === 'imminent' || windowStatus === 'post_check') {
+        entry.lastNotifiedAt = nowMs;
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    const serialized = formatArcSlotPayload(entries);
+    await storage.updateMemoryContent(existingSlot.id, serialized, space, {
+      alreadySieved: true,
+      skipPrefetchInvalidation: true,
+    });
+  }
 }

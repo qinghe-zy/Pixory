@@ -4,10 +4,12 @@ import { StyleSheet, Text, View } from 'react-native';
 import type { AiMessageStatus } from '../../ai/types';
 import type { AiStreamingMessageIdentity } from '../../ai/aiStreamingMessageStore';
 import { useStreamingMessageReasoningSnapshot, useStreamingMessageTextSnapshot } from '../../ai/aiStreamingMessageStore';
+import { buildStreamingWatermarkKey } from '../../hooks/streamingWatermarkStore';
 import { useSmoothStreamingText } from '../../hooks/useSmoothStreamingText';
 import { useContinuousStreamPacingB } from '../../hooks/useContinuousStreamPacingB';
 import { useThinkingSmoothText } from '../../hooks/useThinkingSmoothText';
 import { getCachedAiStreamingPacingMode } from '../../services/aiChatPreferences';
+import type { AgentStep } from '../../agent-core/kernel/types';
 import { aiLightColors } from './aiLightTheme';
 import { AiMessageContent, prewarmMarkdownContent } from './AiMessageContent';
 import { AiStreamingHeightAbsorberB } from './AiStreamingHeightAbsorberB';
@@ -19,6 +21,8 @@ interface AiStreamingMessageTextProps {
   initialContent: string;
   isSandboxModalOpen?: boolean;
   messageId?: string;
+  readFrozen?: boolean;
+  suppressTypingIndicator?: boolean;
   onOpenSandbox?: (params: {
     code: string;
     language?: string;
@@ -38,7 +42,11 @@ interface AiStreamingReasoningTextProps {
   initialContent?: string;
   onExpandedChange?: (expanded: boolean) => void;
   onHeaderAnchorShift?: (offsetDelta: number) => void;
+  readFrozen?: boolean;
+  searchSteps?: AgentStep[];
+  onInspectSearchStep?: (step: AgentStep) => void;
   status: AiMessageStatus;
+  surfaceColor?: string;
   thinkingActive?: boolean;
 }
 
@@ -54,39 +62,52 @@ function AiStreamingMessageTextComponent({
   initialContent,
   isSandboxModalOpen,
   messageId,
+  readFrozen = false,
+  suppressTypingIndicator = false,
   onOpenSandbox,
 }: AiStreamingMessageTextProps) {
   const snapshot = useStreamingMessageTextSnapshot(identity);
-  const rawContent = snapshot.hasSnapshot ? snapshot.content : initialContent;
-  const isStreaming = snapshot.hasSnapshot ? snapshot.status === 'generating' : false;
+  const liveContent = snapshot.hasSnapshot ? snapshot.content : initialContent;
+  const rawContent = readFrozen ? initialContent : liveContent;
+  const isStreaming =
+    !readFrozen && (snapshot.hasSnapshot ? snapshot.status === 'generating' : false);
+  const watermarkKey = buildStreamingWatermarkKey(identity, 'content');
 
   const isContinuous = getCachedAiStreamingPacingMode() === 'continuous';
   // Option A: 100% original typewriter hook, idle when in continuous mode
-  const typewriterContent = useSmoothStreamingText(rawContent, !isContinuous && isStreaming);
+  const typewriterContent = useSmoothStreamingText(
+    rawContent,
+    !isContinuous && isStreaming,
+    watermarkKey,
+  );
   // Option B: Dedicated continuous kinetic smoother, idle when in typewriter mode
-  const continuousContent = useContinuousStreamPacingB(rawContent, isContinuous && isStreaming);
+  const continuousContent = useContinuousStreamPacingB(
+    rawContent,
+    isContinuous && isStreaming,
+    watermarkKey,
+  );
 
   const content = isContinuous ? continuousContent : typewriterContent;
 
   useEffect(() => {
-    if (rawContent && rawContent.length > 20) {
-      const timer = setTimeout(() => {
-        prewarmMarkdownContent(rawContent);
-      }, 200);
-      return () => clearTimeout(timer);
+    if (!isStreaming && rawContent && rawContent.length > 20) {
+      prewarmMarkdownContent(rawContent);
     }
   }, [rawContent, isStreaming]);
 
   if (!content.trim()) {
-    return <AiTypingIndicator />;
+    return suppressTypingIndicator ? null : <AiTypingIndicator />;
   }
 
   return (
     <AiStreamingHeightAbsorberB enabled={isContinuous} isStreaming={isStreaming}>
-      <AiMessageContent content={content} streaming
+      <AiMessageContent
+        content={content}
+        isLatestMessage
         isSandboxModalOpen={isSandboxModalOpen}
         messageId={messageId}
         onOpenSandbox={onOpenSandbox}
+        streaming
         trailingInline={<InlineStreamingCursor />}
       />
     </AiStreamingHeightAbsorberB>
@@ -105,30 +126,52 @@ function AiStreamingReasoningTextComponent({
   initialContent = '',
   onExpandedChange,
   onHeaderAnchorShift,
+  readFrozen = false,
+  searchSteps,
+  onInspectSearchStep,
   status,
+  surfaceColor,
   thinkingActive,
 }: AiStreamingReasoningTextProps) {
   const snapshot = useStreamingMessageReasoningSnapshot(identity);
-  const rawReasoningText = snapshot.hasSnapshot ? snapshot.reasoningText : initialReasoningText;
-  const streamingStatus = snapshot.hasSnapshot ? snapshot.status : status;
-  const hasAnswer = Boolean(snapshot.hasSnapshot ? snapshot.content : initialContent);
+  const liveReasoningText = snapshot.hasSnapshot ? snapshot.reasoningText : initialReasoningText;
+  const rawReasoningText = readFrozen ? initialReasoningText : liveReasoningText;
+  const streamingStatus = readFrozen
+    ? status
+    : (snapshot.hasSnapshot ? snapshot.status : status);
+  const hasAnswer = Boolean(
+    readFrozen ? initialContent : (snapshot.hasSnapshot ? snapshot.content : initialContent),
+  );
+  const effectiveThinkingEndedAt = readFrozen
+    ? thinkingEndedAt
+    : (snapshot.thinkingEndedAt ?? thinkingEndedAt);
   const isReasoningStreaming =
+    !readFrozen &&
     streamingStatus === 'generating' &&
     !hasAnswer &&
-    !snapshot.thinkingEndedAt &&
-    !thinkingEndedAt &&
+    !effectiveThinkingEndedAt &&
     (thinkingActive ?? true);
-  const reasoningText = useThinkingSmoothText(rawReasoningText ?? '', isReasoningStreaming);
+  const watermarkKey = buildStreamingWatermarkKey(identity, 'reasoning');
+  const reasoningText = useThinkingSmoothText(
+    rawReasoningText ?? '',
+    isReasoningStreaming,
+    watermarkKey,
+  );
   return (
     <AiThinkingBlock
-      thinkingEndedAt={snapshot.thinkingEndedAt ?? thinkingEndedAt}
+      messageId={identity.messageId}
+      thinkingEndedAt={effectiveThinkingEndedAt}
       completedAt={completedAt}
       createdAt={createdAt}
       defaultExpanded={defaultExpanded}
       onExpandedChange={onExpandedChange}
       onHeaderAnchorShift={onHeaderAnchorShift}
+      onInspectSearchStep={onInspectSearchStep}
+      readFrozen={readFrozen}
       reasoningText={reasoningText}
+      searchSteps={searchSteps}
       status={streamingStatus}
+      surfaceColor={surfaceColor}
       thinkingActive={hasAnswer ? false : thinkingActive}
     />
   );

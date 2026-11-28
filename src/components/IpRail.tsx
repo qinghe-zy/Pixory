@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import React, { memo, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { StyleSheet, Text, View, Pressable, type StyleProp, type ViewStyle } from 'react-native';
 import Animated, {
   useSharedValue,
@@ -19,7 +19,7 @@ import { MaterialIcons } from '@expo/vector-icons';
 
 import { typography } from '../design/tokens';
 import { protoColors } from './OrganizeShared';
-import { loadIpRailOrders, saveIpRailOrder, sortIpsByOrder } from '../utils/ipRailOrderStore';
+import { getIpRailOrdersSync, loadIpRailOrders, saveIpRailOrder, sortIpsByOrder } from '../utils/ipRailOrderStore';
 
 export interface IpRailItem {
   id: number;
@@ -38,11 +38,42 @@ interface IpRailProps {
   style?: StyleProp<ViewStyle>;
   contentContainerStyle?: StyleProp<ViewStyle>;
   railId?: string;
+  sortable?: boolean;
+  onTouchInteractionChange?: (active: boolean) => void;
 }
 
 const DODGE_SPRING = { damping: 24, stiffness: 260, mass: 0.8 };
 const DROP_SPRING = { damping: 30, stiffness: 300, mass: 1 };
 const GAP = 6;
+
+function IpPillPressable({
+  ip,
+  isSelected,
+  onSelectIp,
+}: {
+  ip: IpRailItem;
+  isSelected: boolean;
+  onSelectIp: (id: number | null) => void;
+}) {
+  return (
+    <Pressable
+      accessibilityLabel={ip.groupCount !== undefined ? `${ip.name}，${ip.groupCount} 个分组` : ip.name}
+      accessibilityRole="button"
+      accessibilityState={{ selected: isSelected }}
+      hitSlop={6}
+      onPress={() => onSelectIp(ip.id)}
+      style={[styles.ipPill, isSelected ? styles.ipPillActive : styles.ipPillInactive]}
+    >
+      {!isSelected && <View style={styles.ipPillDot} />}
+      <Text style={[styles.ipPillText, isSelected ? styles.ipPillTextActive : styles.ipPillTextInactive]}>{ip.name}</Text>
+      {ip.groupCount !== undefined && (
+        <View style={isSelected ? styles.ipPillBadgeActive : styles.ipPillBadgeInactive}>
+          <Text style={[styles.ipPillBadgeText, isSelected ? styles.ipPillBadgeTextActive : styles.ipPillBadgeTextInactive]}>{ip.groupCount}</Text>
+        </View>
+      )}
+    </Pressable>
+  );
+}
 
 function SortableIpPill({
   ip,
@@ -295,22 +326,14 @@ function SortableIpPill({
         }}
       >
         <Animated.View style={styles.pressableContainer}>
-          <Pressable onPress={() => onSelectIp(ip.id)} style={[styles.ipPill, isSelected ? styles.ipPillActive : styles.ipPillInactive]}>
-            {!isSelected && <View style={styles.ipPillDot} />}
-            <Text style={[styles.ipPillText, isSelected ? styles.ipPillTextActive : styles.ipPillTextInactive]}>{ip.name}</Text>
-            {ip.groupCount !== undefined && (
-              <View style={isSelected ? styles.ipPillBadgeActive : styles.ipPillBadgeInactive}>
-                <Text style={[styles.ipPillBadgeText, isSelected ? styles.ipPillBadgeTextActive : styles.ipPillBadgeTextInactive]}>{ip.groupCount}</Text>
-              </View>
-            )}
-          </Pressable>
+          <IpPillPressable ip={ip} isSelected={isSelected} onSelectIp={onSelectIp} />
         </Animated.View>
       </Animated.View>
     </GestureDetector>
   );
 }
 
-export function IpRail({
+export const IpRail = memo(function IpRail({
   ips: rawIps,
   selectedIpId,
   onSelectIp,
@@ -321,29 +344,35 @@ export function IpRail({
   style,
   contentContainerStyle,
   railId,
+  sortable = true,
+  onTouchInteractionChange,
 }: IpRailProps) {
-  const latestOrderRef = useRef<number[]>([]);
-  const [isLoaded, setIsLoaded] = useState(false);
+  const initialOrders = railId ? getIpRailOrdersSync() : {};
+  const latestOrderRef = useRef<number[]>(railId && initialOrders[railId] ? initialOrders[railId] : []);
+  const hasSyncReadyOrders = !sortable || !railId || Boolean(initialOrders[railId]);
+  const [isLoaded, setIsLoaded] = useState(hasSyncReadyOrders);
 
   useEffect(() => {
     let active = true;
-    if (railId) {
-      loadIpRailOrders().then((orders) => {
-        if (active) {
-          if (orders[railId]) {
-            latestOrderRef.current = orders[railId];
-          }
-          setIsLoaded(true);
-        }
-      });
-    } else {
+    if (!sortable || !railId) {
       setIsLoaded(true);
+      return () => { active = false; };
     }
+    loadIpRailOrders().then((orders) => {
+      if (active) {
+        if (orders[railId]) {
+          latestOrderRef.current = orders[railId];
+        }
+        setIsLoaded(true);
+      }
+    });
     return () => { active = false; };
-  }, [railId]);
+  }, [railId, sortable]);
 
-  const [domOrderIds, setDomOrderIds] = useState<number[]>([]);
-  const domOrderIdsRef = useRef<number[]>([]);
+  const [domOrderIds, setDomOrderIds] = useState<number[]>(() =>
+    hasSyncReadyOrders ? sortIpsByOrder(rawIps, latestOrderRef.current).map(ip => ip.id) : []
+  );
+  const domOrderIdsRef = useRef<number[]>(domOrderIds);
   
   const svDomOrder = useSharedValue<number[]>([]);
   const currentOrder = useSharedValue<number[]>([]);
@@ -397,7 +426,9 @@ export function IpRail({
   }, [railId]);
 
   const renderedIps = useMemo(() => {
-    if (domOrderIds.length === 0) return [];
+    if (domOrderIds.length === 0) {
+      return isLoaded ? sortIpsByOrder(rawIps, latestOrderRef.current) : [];
+    }
     
     const map = new Map(rawIps.map(ip => [ip.id, ip]));
     const result: IpRailItem[] = [];
@@ -410,7 +441,7 @@ export function IpRail({
       if (!domOrderIds.includes(ip.id)) result.push(ip);
     }
     return result;
-  }, [rawIps, domOrderIds]);
+  }, [isLoaded, rawIps, domOrderIds]);
 
   if (!isLoaded || renderedIps.length === 0) {
     return null;
@@ -422,7 +453,13 @@ export function IpRail({
       onScroll={scrollHandler}
       scrollEventThrottle={16}
       horizontal 
+      keyboardShouldPersistTaps="handled"
       showsHorizontalScrollIndicator={false} 
+      onTouchStart={onTouchInteractionChange ? () => onTouchInteractionChange(true) : undefined}
+      onTouchEnd={onTouchInteractionChange ? () => onTouchInteractionChange(false) : undefined}
+      onTouchCancel={onTouchInteractionChange ? () => onTouchInteractionChange(false) : undefined}
+      onScrollEndDrag={onTouchInteractionChange ? () => onTouchInteractionChange(false) : undefined}
+      onMomentumScrollEnd={onTouchInteractionChange ? () => onTouchInteractionChange(false) : undefined}
       style={style}
       contentContainerStyle={[styles.ipRail, contentContainerStyle]}
     >
@@ -440,7 +477,7 @@ export function IpRail({
         </Pressable>
       )}
 
-      {renderedIps.map((ip) => (
+      {renderedIps.map((ip) => sortable ? (
         <SortableIpPill
           key={ip.id}
           ip={ip}
@@ -456,6 +493,13 @@ export function IpRail({
           railWidth={railWidth}
           contentWidth={contentWidth}
         />
+      ) : (
+        <IpPillPressable
+          key={ip.id}
+          ip={ip}
+          isSelected={selectedIpId === ip.id}
+          onSelectIp={onSelectIp}
+        />
       ))}
 
       {onCreateIp && (
@@ -466,7 +510,7 @@ export function IpRail({
       )}
     </Animated.ScrollView>
   );
-}
+});
 
 const styles = StyleSheet.create({
   ipRail: {

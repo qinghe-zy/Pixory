@@ -11,16 +11,41 @@ import { SecureImage } from '../SecureImage';
 import type { AiMessageWithCitations } from '../../ai/aiChatService';
 import type { AiCitationRecord } from '../../ai/types';
 import type { PixorySpace } from '../../database';
-import { metrics, radius, rhythm, spacing, typography } from '../../design/tokens';
+import { colors, metrics, radius, rhythm, spacing, typography } from '../../design/tokens';
 import { AiCitationList } from './AiCitationList';
 import { aiLightColors } from './aiLightTheme';
 import { AiInlineFeedback } from './AiInlineFeedback';
 import { AiMessageContent } from './AiMessageContent';
+import { AiSandboxArtifactViewfinder } from './AiSandboxArtifactViewfinder';
 import { AiStreamingMessageText, AiStreamingReasoningText } from './AiStreamingMessageText';
 import { AiThinkingBlock } from './AiThinkingBlock';
 import { readThinkingEndedAt, readThinkingStartedAt } from '../../ai/aiGenerationMetrics';
 import { SystemAssistantProgress } from './SystemAssistantProgress';
 import type { SystemTaskSnapshot } from '../../ai/systemAssistant/systemAssistantTypes';
+import {
+  AgentApprovalBottomSheet,
+  AgentApprovalCard,
+  AgentCitationBar,
+  AgentDeliverableCard,
+  AgentIcon,
+  AgentQuestionCard,
+  AgentStepTimeline,
+  AgentSystemChangeCard,
+  extractInlineThinkingSteps,
+  isInlineThinkingStep,
+  isLightSearchOnlyRun,
+  useAgentRunSnapshot,
+} from '../agent';
+import type {
+  AgentApprovalDecision,
+  AgentApprovalRequest,
+  AgentArtifactRef,
+  AgentCitation,
+  AgentQuestionAnswer,
+  AgentRunSnapshot,
+  AgentStep,
+} from '../../agent-core/kernel/types';
+import { getAgentRuntimeContainer } from '../../ai/agentChatBridge';
 import { AiTypingIndicator } from './AiTypingIndicator';
 import { AiVersionStepper } from './AiVersionStepper';
 import {
@@ -92,10 +117,12 @@ interface AiMessageBubbleProps {
   };
   space: PixorySpace;
   streaming?: boolean;
+  streamingReadFrozen?: boolean;
   streamingIdentity?: AiStreamingMessageIdentity | null;
   generating?: boolean;
   thinkingExpected?: boolean;
   thinkingDefaultExpanded?: boolean;
+  surfaceColor?: string;
   disableShadow?: boolean;
   displayName?: string;
   editingMessageId?: string | null;
@@ -123,7 +150,6 @@ interface AiMessageBubbleProps {
   onToggleFavorite?: (message: AiMessageWithCitations) => void;
   onLongPress?: (message: AiMessageWithCitations, pageX: number, pageY: number) => void;
   onThinkingExpandedChange?: (messageId: string, expanded: boolean) => void;
-  onThinkingHeaderAnchorShift?: (offsetDelta: number) => void;
   onAnchorShift?: (offsetDelta: number) => void;
   onOpenCitation: (citation: AiCitationRecord) => void;
   onAttachmentPress?: (attachment: AiMessageAttachmentRecord) => void;
@@ -141,6 +167,18 @@ interface AiMessageBubbleProps {
   isPlayingVoice?: boolean;
   isLoadingVoice?: boolean;
   onToggleVoiceSpeak?: (message: AiMessageWithCitations) => void;
+  agentRun?: AgentRunSnapshot | null;
+  onResolveAgentApproval?: (approvalId: string, decision: AgentApprovalDecision) => void | Promise<void>;
+  onRequestOpenApproval?: (request: AgentApprovalRequest) => void;
+  onUndoAgentStep?: (undoToken: Record<string, unknown>) => Promise<{ ok: boolean; message?: string }>;
+  onOpenAgentCitation?: (citation: AgentCitation) => void;
+  onOpenAgentSources?: (citations: AgentCitation[], focusedCitation?: AgentCitation) => void;
+  onInspectAgentStep?: (step: AgentStep, message?: AiMessageWithCitations) => void;
+  onRetryAgentRun?: (message: AiMessageWithCitations) => void;
+  onPreviewAgentArtifact?: (artifact: AgentArtifactRef, message: AiMessageWithCitations) => void;
+  onExportAgentArtifact?: (artifact: AgentArtifactRef, message: AiMessageWithCitations) => void;
+  onSubmitAgentQuestion?: (questionId: string, answers: AgentQuestionAnswer[]) => void | Promise<void>;
+  onSkipAgentQuestion?: (questionId: string) => void | Promise<void>;
 }
 
 function InlineStreamingCursor() {
@@ -393,6 +431,7 @@ function AiMessageBubbleComponent({
   showUserAvatar = false,
   space,
   streaming = false,
+  streamingReadFrozen = false,
   streamingIdentity = null,
   userProfile,
   disableShadow = false,
@@ -411,6 +450,7 @@ function AiMessageBubbleComponent({
   pendingActionMessageId = null,
   thinkingExpected = false,
   thinkingDefaultExpanded = false,
+  surfaceColor = aiLightColors.canvas,
   onCopy,
   onCancelEdit,
   onChangeEditDraft,
@@ -426,7 +466,6 @@ function AiMessageBubbleComponent({
   onToggleFavorite,
   onLongPress,
   onThinkingExpandedChange,
-  onThinkingHeaderAnchorShift,
   onAnchorShift,
   onSubmitEdit,
   onAttachmentPress,
@@ -444,10 +483,183 @@ function AiMessageBubbleComponent({
   isPlayingVoice,
   isLoadingVoice = false,
   onToggleVoiceSpeak,
+  agentRun,
+  onResolveAgentApproval,
+  onRequestOpenApproval,
+  onUndoAgentStep,
+  onOpenAgentCitation,
+  onOpenAgentSources,
+  onInspectAgentStep,
+  onRetryAgentRun,
+  onPreviewAgentArtifact,
+  onExportAgentArtifact,
+  onSubmitAgentQuestion,
+  onSkipAgentQuestion,
 }: AiMessageBubbleProps) {
   const chatAppearance = useChatAppearancePreferences(space);
   const chatTypography = useChatTypographyPreferences(space);
   const isUser = message.role === 'user';
+  const liveAgentRun = useAgentRunSnapshot(
+    space,
+    !isUser ? message.id : null,
+    message.versionIndex ?? message.branchVersionIndex,
+  );
+  const effectiveAgentRun = agentRun !== undefined ? agentRun : liveAgentRun;
+  const latestMessageRef = useRef(message);
+  latestMessageRef.current = message;
+  const handleInspectStep = useMemo(
+    () =>
+      onInspectAgentStep
+        ? (step: AgentStep) => onInspectAgentStep(step, latestMessageRef.current)
+        : undefined,
+    [onInspectAgentStep],
+  );
+  const isLightSearchRun = useMemo(
+    () => (!isUser ? isLightSearchOnlyRun(effectiveAgentRun) : false),
+    [effectiveAgentRun, isUser],
+  );
+  const inlineThinkingSteps = useMemo(
+    () => (!isUser ? extractInlineThinkingSteps(effectiveAgentRun) : []),
+    [effectiveAgentRun, isUser],
+  );
+  const renderedAgentArtifacts = useMemo(() => {
+    type RenderedArtifactSlot = {
+      slotKey: string;
+      viewfinderId: string;
+      kind: AgentArtifactRef['kind'];
+      title: string;
+      code: string;
+      language: 'html' | 'svg';
+      lineCount?: number;
+      cspPolicy?: string;
+      streaming: boolean;
+      rawArtifact?: AgentArtifactRef;
+      isSandbox: boolean;
+    };
+    if (isUser) return [] as RenderedArtifactSlot[];
+
+    const list = Array.isArray(effectiveAgentRun?.artifacts) ? effectiveAgentRun.artifacts : [];
+    const isRunActivelyStreaming =
+      effectiveAgentRun?.status === 'running' || effectiveAgentRun?.status === 'waiting_approval';
+    const draft =
+      isRunActivelyStreaming &&
+      effectiveAgentRun?.streamingArtifactDraft &&
+      (generating || message.status === 'generating')
+        ? effectiveAgentRun.streamingArtifactDraft
+        : null;
+
+    const items: RenderedArtifactSlot[] = list.map((art, idx) => {
+      const isSandbox = art.kind === 'sandbox_html' || art.kind === 'sandbox_svg';
+      const code = typeof art.metadata?.code === 'string' ? art.metadata.code : '';
+      return {
+        slotKey: `art-slot-${idx}`,
+        viewfinderId: `${message.id}-agent-slot-${idx}`,
+        kind: art.kind,
+        title: art.title,
+        code,
+        language: (art.kind === 'sandbox_svg' ? 'svg' : 'html') as 'html' | 'svg',
+        lineCount: art.charCount ? Math.ceil(art.charCount / 40) : undefined,
+        cspPolicy: typeof art.metadata?.cspPolicy === 'string' ? art.metadata.cspPolicy : undefined,
+        streaming: false,
+        rawArtifact: art,
+        isSandbox,
+      };
+    });
+
+    if (draft) {
+      if (draft.toolName === 'artifact_patch') {
+        // 增量修补已有工件：优先按 artifactId 精准匹配，保留原有标题与可运行源码，绝不将 diffText 当作 HTML 覆盖或新增双卡
+        let patchTargetIdx = draft.artifactId
+          ? items.findIndex((x) => x.isSandbox && x.rawArtifact?.id === draft.artifactId)
+          : -1;
+        if (patchTargetIdx < 0) {
+          for (let i = items.length - 1; i >= 0; i -= 1) {
+            if (items[i].isSandbox) {
+              patchTargetIdx = i;
+              break;
+            }
+          }
+        }
+        if (patchTargetIdx >= 0) {
+          items[patchTargetIdx] = {
+            ...items[patchTargetIdx],
+            lineCount: Math.max(items[patchTargetIdx].lineCount ?? 0, draft.lineCount),
+            streaming: true,
+          };
+        } else {
+          const nextIdx = items.length;
+          items.push({
+            slotKey: `art-slot-${nextIdx}`,
+            viewfinderId: `${message.id}-agent-slot-${nextIdx}`,
+            kind: draft.kind,
+            title: draft.title,
+            code: '',
+            language: draft.kind === 'sandbox_svg' ? 'svg' : 'html',
+            lineCount: draft.lineCount,
+            cspPolicy: undefined,
+            streaming: true,
+            rawArtifact: undefined,
+            isSandbox: true,
+          });
+        }
+      } else {
+        // artifact_create 流式构建：若已有同名或同 ID 槽位则原地更新，否则追加新槽位
+        let createTargetIdx = -1;
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          if (
+            items[i].isSandbox &&
+            ((draft.artifactId && items[i].rawArtifact?.id === draft.artifactId) ||
+              items[i].title === draft.title)
+          ) {
+            createTargetIdx = i;
+            break;
+          }
+        }
+        if (createTargetIdx >= 0) {
+          items[createTargetIdx] = {
+            ...items[createTargetIdx],
+            code: draft.code,
+            language: draft.kind === 'sandbox_svg' ? 'svg' : 'html',
+            lineCount: draft.lineCount,
+            streaming: true,
+          };
+        } else {
+          const nextIdx = items.length;
+          items.push({
+            slotKey: `art-slot-${nextIdx}`,
+            viewfinderId: `${message.id}-agent-slot-${nextIdx}`,
+            kind: draft.kind,
+            title: draft.title,
+            code: draft.code,
+            language: draft.kind === 'sandbox_svg' ? 'svg' : 'html',
+            lineCount: draft.lineCount,
+            cspPolicy: undefined,
+            streaming: true,
+            rawArtifact: undefined,
+            isSandbox: true,
+          });
+        }
+      }
+    }
+
+    return items;
+  }, [effectiveAgentRun?.artifacts, effectiveAgentRun?.status, effectiveAgentRun?.streamingArtifactDraft, generating, isUser, message.id, message.status]);
+  const externalTimelineRun = useMemo(() => {
+    if (!effectiveAgentRun) return null;
+    const rawSteps = Array.isArray(effectiveAgentRun.steps) ? effectiveAgentRun.steps : [];
+    const filteredSteps = rawSteps.filter((s) => !isInlineThinkingStep(s));
+    return {
+      ...effectiveAgentRun,
+      steps: filteredSteps,
+    };
+  }, [effectiveAgentRun]);
+  const hasLightSearchSteps = inlineThinkingSteps.length > 0;
+  const [localApprovalVisible, setLocalApprovalVisible] = useState(false);
+  const hasAgentFailed = Boolean(
+    effectiveAgentRun &&
+      (effectiveAgentRun.status === 'failed' ||
+        effectiveAgentRun.steps?.some((s) => s.status === 'failed')),
+  );
   const isFailed = message.status === 'failed';
   const content = message.content || (streaming ? '正在生成...' : isFailed ? message.errorMessage ?? '生成失败' : message.status === 'stopped' ? '已停止' : '');
   const showAssistantAvatar = !isUser && showAvatar && (isSystemAssistant || assistantAvatar?.avatarEnabled);
@@ -466,15 +678,20 @@ function AiMessageBubbleComponent({
     message.status === 'failed' ||
     message.status === 'stopped';
   const hasReasoningText = Boolean(message.reasoningText?.trim());
+  const hasActiveToolStep = inlineThinkingSteps.some(
+    (s) => s.status === 'running' || s.status === 'waiting_approval',
+  );
+  const hasStreamingArtifact = renderedAgentArtifacts.some((slot) => slot.streaming);
   const thinkingActive = Boolean(
     thinkingExpected && (message.status === 'generating' || message.status === 'queued'),
   );
   const waitingForFirstToken =
-    generating && !message.content.trim() && !thinkingActive;
+    generating && !message.content.trim() && !thinkingActive && !hasLightSearchSteps && !hasActiveToolStep && !hasStreamingArtifact;
   const shouldRenderThinking =
     !isUser &&
     !isSystemAssistant &&
-    (thinkingActive ||
+    (hasLightSearchSteps ||
+      thinkingActive ||
       (hasReasoningText &&
         (thinkingExpected ||
           (message.status !== 'generating' && message.status !== 'queued'))));
@@ -567,6 +784,7 @@ function AiMessageBubbleComponent({
     return (
       <AiMessageContent
         content={content}
+        isLatestMessage={isLatestMessage}
         isSandboxModalOpen={isSandboxModalOpen}
         messageId={message.id}
         onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
@@ -620,9 +838,16 @@ function AiMessageBubbleComponent({
                 {isSystemAssistant ? (
                   <ExpoImage source={AI_SYSTEM_AVATAR} style={styles.avatarImage} />
                 ) : assistantAvatar?.avatarUri ? (
-                  <SecureImage contentFit="cover" space={space} style={styles.avatarImage} uri={assistantAvatar.avatarUri} />
+                  <SecureImage
+                    contentFit="cover"
+                    recyclingKey={`${space}:assistant-avatar:${assistantAvatar.avatarUri}`}
+                    space={space}
+                    style={styles.avatarImage}
+                    transition={0}
+                    uri={assistantAvatar.avatarUri}
+                  />
                 ) : (
-                  <Ionicons color={aiLightColors.primary} name="sparkles-outline" size={metrics.iconSizeSm} />
+                  <Ionicons color={aiLightColors.primary} name="chatbubble-ellipses-outline" size={metrics.iconSizeSm} />
                 )}
               </View>
             ) : null}
@@ -641,7 +866,14 @@ function AiMessageBubbleComponent({
             {showUserAvatarHeader ? (
               <View style={[styles.avatar, { borderRadius: chatAppearance.avatarRadius }]}>
                 {userProfile?.avatarUri ? (
-                  <SecureImage contentFit="cover" space={space} style={styles.avatarImage} uri={userProfile.avatarUri} />
+                  <SecureImage
+                    contentFit="cover"
+                    recyclingKey={`${space}:user-avatar:${userProfile.avatarUri}`}
+                    space={space}
+                    style={styles.avatarImage}
+                    transition={0}
+                    uri={userProfile.avatarUri}
+                  />
                 ) : (
                   <Ionicons color={aiLightColors.muted} name="person-outline" size={metrics.iconSizeSm} />
                 )}
@@ -691,8 +923,10 @@ function AiMessageBubbleComponent({
                 return (
                   <View key={attachment.id} style={{ marginVertical: 4 }}>
                     <DocumentBubbleCard
-                      title={attachment.name}
+                      localUri={attachment.localUri}
+                      mimeType={attachment.mimeType}
                       sizeBytes={attachment.fileSize ?? undefined}
+                      title={attachment.name}
                       onLongPress={
                         !editing && onLongPress
                           ? (event) =>
@@ -810,17 +1044,51 @@ function AiMessageBubbleComponent({
             })()}
           </View>
         ) : null}
-        {isSystemAssistant && !isUser ? (
+        {isSystemAssistant && !isUser && !effectiveAgentRun ? (
           <View style={[styles.thinkingWrap, styles.systemProgressWrap]}>
             <SystemAssistantProgress task={systemTask} messageStatus={message.status} hasAnswer={Boolean(message.content.trim())}
               defaultExpanded={thinkingDefaultExpanded}
               onExpandedChange={expanded => onThinkingExpandedChange?.(message.id, expanded)} />
           </View>
         ) : null}
+        {!isUser &&
+        effectiveAgentRun &&
+        ((isSystemAssistant && !isLightSearchRun && externalTimelineRun && externalTimelineRun.steps.length > 0) ||
+          (effectiveAgentRun.status === 'failed' && inlineThinkingSteps.length === 0)) ? (
+          <View style={styles.thinkingWrap}>
+            <AgentStepTimeline
+              onInspectStep={handleInspectStep}
+              onRetryRun={
+                !generating
+                  ? () => {
+                      if (onRetryAgentRun) {
+                        onRetryAgentRun(message);
+                      } else {
+                        onRegenerate(message.id);
+                      }
+                    }
+                  : undefined
+              }
+              snapshot={externalTimelineRun ?? effectiveAgentRun}
+            />
+          </View>
+        ) : null}
         {shouldRenderThinking ? (
           <View style={styles.thinkingWrap}>
             {(() => {
               const thinkingStartedAt = readThinkingStartedAt(message.promptSnapshotJson) ?? message.createdAt;
+              const searchActive = Boolean(
+                hasActiveToolStep ||
+                  hasStreamingArtifact ||
+                  (effectiveAgentRun?.status === 'running' && !message.content.trim()),
+              );
+              const isLiveBottomStreaming = Boolean(
+                streaming &&
+                  !streamingReadFrozen &&
+                  isLatestMessage &&
+                  (generating || message.status === 'generating'),
+              );
+              const resolvedThinkingAnchorShift = isLiveBottomStreaming ? undefined : onAnchorShift;
               return streaming && streamingIdentity ? (
                 <AiStreamingReasoningText
                   thinkingEndedAt={message.thinkingEndedAt ?? readThinkingEndedAt(message.promptSnapshotJson)}
@@ -831,24 +1099,113 @@ function AiMessageBubbleComponent({
                   initialReasoningText={message.reasoningText}
                   initialContent={message.content}
                   onExpandedChange={(expanded) => onThinkingExpandedChange?.(message.id, expanded)}
-                  onHeaderAnchorShift={onThinkingHeaderAnchorShift}
+                  onHeaderAnchorShift={resolvedThinkingAnchorShift}
+                  onInspectSearchStep={handleInspectStep}
+                  readFrozen={streamingReadFrozen}
+                  searchSteps={inlineThinkingSteps}
                   status={message.status}
-                  thinkingActive={thinkingActive}
+                  surfaceColor={surfaceColor}
+                  thinkingActive={thinkingActive || searchActive}
                 />
               ) : (
                 <AiThinkingBlock
+                  messageId={message.id}
                   thinkingEndedAt={message.thinkingEndedAt ?? readThinkingEndedAt(message.promptSnapshotJson)}
                   completedAt={message.completedAt}
                   createdAt={thinkingStartedAt}
                   defaultExpanded={thinkingDefaultExpanded}
                   onExpandedChange={(expanded) => onThinkingExpandedChange?.(message.id, expanded)}
-                  onHeaderAnchorShift={onThinkingHeaderAnchorShift}
+                  onHeaderAnchorShift={resolvedThinkingAnchorShift}
+                  onInspectSearchStep={handleInspectStep}
                   reasoningText={message.reasoningText}
+                  searchSteps={inlineThinkingSteps}
                   status={message.status}
-                  thinkingActive={thinkingActive && !message.content}
+                  surfaceColor={surfaceColor}
+                  thinkingActive={(thinkingActive || searchActive) && !message.content}
                 />
               );
             })()}
+          </View>
+        ) : null}
+        {!isUser &&
+        effectiveAgentRun &&
+        (Boolean(effectiveAgentRun.pendingApproval && effectiveAgentRun.pendingApproval.status === 'waiting_approval' && onResolveAgentApproval) ||
+          Boolean(effectiveAgentRun.pendingQuestion && effectiveAgentRun.pendingQuestion.status === 'pending') ||
+          Boolean(onUndoAgentStep && effectiveAgentRun.steps.some((step) => step.status === 'completed' && Boolean(step.undoToken)))) ? (
+          <View style={styles.thinkingWrap}>
+            {effectiveAgentRun.pendingApproval &&
+            effectiveAgentRun.pendingApproval.status === 'waiting_approval' &&
+            onResolveAgentApproval ? (
+              <Pressable
+                accessibilityLabel="点击查看并处理操作确认"
+                accessibilityRole="button"
+                onPress={() => {
+                  if (onRequestOpenApproval) {
+                    onRequestOpenApproval(effectiveAgentRun.pendingApproval!);
+                  } else {
+                    setLocalApprovalVisible(true);
+                  }
+                }}
+                style={({ pressed }) => [styles.approvalPill, pressed && styles.pressed]}
+              >
+                <AgentIcon color={colors.semantic.warning} name="shield" size={14} strokeWidth={1.3} />
+                <Text style={styles.approvalPillText}>需要确认操作 · 点击处理</Text>
+                <Ionicons color={colors.semantic.warning} name="chevron-forward" size={14} />
+              </Pressable>
+            ) : null}
+            {!onRequestOpenApproval &&
+            effectiveAgentRun.pendingApproval &&
+            effectiveAgentRun.pendingApproval.status === 'waiting_approval' &&
+            onResolveAgentApproval ? (
+              <AgentApprovalBottomSheet
+                onClose={() => setLocalApprovalVisible(false)}
+                onResolve={onResolveAgentApproval}
+                request={effectiveAgentRun.pendingApproval}
+                visible={localApprovalVisible}
+              />
+            ) : null}
+            {effectiveAgentRun.pendingQuestion &&
+            effectiveAgentRun.pendingQuestion.status === 'pending' ? (
+              <AgentQuestionCard
+                onSkip={
+                  onSkipAgentQuestion
+                    ? () => onSkipAgentQuestion(effectiveAgentRun.pendingQuestion!.id)
+                    : () => {
+                        const container = getAgentRuntimeContainer();
+                        container.getQuestionCoordinator(space).skipQuestion({
+                          questionId: effectiveAgentRun.pendingQuestion!.id,
+                          space,
+                        });
+                      }
+                }
+                onSubmit={
+                  onSubmitAgentQuestion
+                    ? (answers) => onSubmitAgentQuestion(effectiveAgentRun.pendingQuestion!.id, answers)
+                    : (answers) => {
+                        const container = getAgentRuntimeContainer();
+                        container.getQuestionCoordinator(space).submitAnswers({
+                          questionId: effectiveAgentRun.pendingQuestion!.id,
+                          space,
+                          answers,
+                        });
+                      }
+                }
+                request={effectiveAgentRun.pendingQuestion}
+              />
+            ) : null}
+            {onUndoAgentStep && Array.isArray(effectiveAgentRun.steps)
+              ? effectiveAgentRun.steps
+                  .filter((step) => step.status === 'completed' && Boolean(step.undoToken))
+                  .map((step) => (
+                    <AgentSystemChangeCard
+                      diffSummary={step.resultSummary || step.detail || ''}
+                      key={`undo_${step.id}`}
+                      onUndo={onUndoAgentStep}
+                      title={step.title}
+                      undoToken={step.undoToken!}
+                    />
+                  ))
+              : null}
           </View>
         ) : null}
         {copyFeedbackVisible ? <AiInlineFeedback message="已复制" tone="success" /> : null}
@@ -951,14 +1308,24 @@ function AiMessageBubbleComponent({
                     isSandboxModalOpen={isSandboxModalOpen}
                     messageId={message.id}
                     onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
+                    readFrozen={streamingReadFrozen}
+                    suppressTypingIndicator={Boolean(
+                      thinkingActive ||
+                        hasLightSearchSteps ||
+                        hasActiveToolStep ||
+                        hasStreamingArtifact,
+                    )}
                   />
                 ) : waitingForFirstToken ? (
                   <AiTypingIndicator />
                 ) : (
                   renderAssistantContentWithCursor(effectiveAssistantContent, streaming)
                 )}
-                {isFailed && message.content.trim() && message.errorMessage ? <Text style={styles.errorText}>{message.errorMessage}</Text> : null}
-                {isFailed && canRegenerate && !isSystemAssistant ? (
+                {effectiveAgentRun?.interrupted && message.status === 'stopped' && message.content.trim().length > 0 ? (
+                  <Text style={styles.interruptedNote}>已停止生成</Text>
+                ) : null}
+                {isFailed && !hasAgentFailed && message.content.trim() && message.errorMessage ? <Text style={styles.errorText}>{message.errorMessage}</Text> : null}
+                {isFailed && !hasAgentFailed && canRegenerate && !isSystemAssistant ? (
                   <Pressable accessibilityRole="button" onPress={() => onRegenerate(message.id)} style={({ pressed }) => [styles.inlineRetryButton, pressed && styles.pressed]}>
                     <Ionicons color={aiLightColors.primaryActive} name="refresh-outline" size={15} />
                     <Text style={styles.inlineRetryText}>重试</Text>
@@ -968,6 +1335,13 @@ function AiMessageBubbleComponent({
             )}
             {!isUser && !hideCitations ? (
               <AiCitationList citations={message.citations} onOpenCitation={onOpenCitation} />
+            ) : null}
+            {!isUser && !hideCitations && effectiveAgentRun?.citations?.length ? (
+              <AgentCitationBar
+                citations={effectiveAgentRun.citations}
+                onOpenCitation={onOpenAgentCitation}
+                onOpenSources={onOpenAgentSources}
+              />
             ) : null}
           </Pressable>
         ) : null}
@@ -1028,6 +1402,39 @@ function AiMessageBubbleComponent({
               charCount={streamingDoc.charCount}
               status="streaming"
             />
+          </View>
+        ) : null}
+        {renderedAgentArtifacts.length > 0 ? (
+          <View style={styles.artifactsWrap}>
+            {renderedAgentArtifacts.map((slot) => {
+              if ((slot.kind === 'sandbox_html' || slot.kind === 'sandbox_svg') && (slot.code || slot.streaming)) {
+                return (
+                  <AiSandboxArtifactViewfinder
+                    key={slot.slotKey}
+                    code={slot.code}
+                    cspPolicy={slot.cspPolicy}
+                    defaultExpanded={isLatestMessage}
+                    id={slot.viewfinderId}
+                    isSandboxModalOpen={isSandboxModalOpen}
+                    language={slot.language}
+                    lineCount={slot.lineCount}
+                    messageId={message.id}
+                    onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
+                    streaming={slot.streaming}
+                    title={slot.title}
+                  />
+                );
+              }
+              if (!slot.rawArtifact) return null;
+              return (
+                <AgentDeliverableCard
+                  key={slot.rawArtifact.id}
+                  artifact={slot.rawArtifact}
+                  onExport={onExportAgentArtifact ? (artifact) => onExportAgentArtifact(artifact, message) : undefined}
+                  onPreview={onPreviewAgentArtifact ? (artifact) => onPreviewAgentArtifact(artifact, message) : undefined}
+                />
+              );
+            })}
           </View>
         ) : null}
         {footerActionsVisible ? (
@@ -1092,6 +1499,11 @@ function areAiMessageBubblePropsEqual(previous: AiMessageBubbleProps, next: AiMe
   if (isHistorical) {
     return (
       previous.message === next.message &&
+      previous.agentRun === next.agentRun &&
+      previous.surfaceColor === next.surfaceColor &&
+      previous.thinkingDefaultExpanded === next.thinkingDefaultExpanded &&
+      previous.onAnchorShift === next.onAnchorShift &&
+      previous.onInspectAgentStep === next.onInspectAgentStep &&
       previous.isSystemAssistant === next.isSystemAssistant &&
       previous.systemTask === next.systemTask &&
       previous.replyActionMode === next.replyActionMode &&
@@ -1135,18 +1547,21 @@ function areAiMessageBubblePropsEqual(previous: AiMessageBubbleProps, next: AiMe
 
   return (
     previous.message === next.message &&
+    previous.agentRun === next.agentRun &&
+    previous.surfaceColor === next.surfaceColor &&
+    previous.onInspectAgentStep === next.onInspectAgentStep &&
     previous.isSystemAssistant === next.isSystemAssistant &&
     previous.systemTask === next.systemTask &&
     previous.replyActionMode === next.replyActionMode &&
     previous.assistantBubbleEdge === next.assistantBubbleEdge &&
     previous.space === next.space &&
     previous.streaming === next.streaming &&
+    previous.streamingReadFrozen === next.streamingReadFrozen &&
     previous.streamingIdentity?.generationId === next.streamingIdentity?.generationId &&
     previous.streamingIdentity?.messageId === next.streamingIdentity?.messageId &&
     (!generatingMatters || previous.generating === next.generating) &&
     previous.thinkingExpected === next.thinkingExpected &&
     previous.thinkingDefaultExpanded === next.thinkingDefaultExpanded &&
-    previous.onThinkingHeaderAnchorShift === next.onThinkingHeaderAnchorShift &&
     previous.onAnchorShift === next.onAnchorShift &&
     previous.favorited === next.favorited &&
     previous.isSandboxModalOpen === next.isSandboxModalOpen &&
@@ -1303,6 +1718,11 @@ const styles = StyleSheet.create({
     ...typography.textStyles.caption,
     color: aiLightColors.primaryActive,
   },
+  interruptedNote: {
+    ...typography.textStyles.caption,
+    color: aiLightColors.muted,
+    marginTop: spacing[1],
+  },
   inlineRetryButton: {
     alignItems: 'center',
     alignSelf: 'flex-start',
@@ -1322,6 +1742,11 @@ const styles = StyleSheet.create({
   thinkingWrap: {
     alignSelf: 'stretch',
     maxWidth: '100%',
+  },
+  artifactsWrap: {
+    marginTop: spacing[2],
+    alignSelf: 'flex-start',
+    width: '100%',
   },
   systemProgressWrap: { alignSelf: 'stretch', minWidth: 0 },
   actionRow: {
@@ -1517,6 +1942,26 @@ const styles = StyleSheet.create({
   pinPillTextActive: {
     color: aiLightColors.onPrimary,
     fontWeight: '600',
+  },
+  approvalPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing[1.5],
+    alignSelf: 'flex-start',
+    backgroundColor: colors.semantic.warningBackground,
+    borderWidth: 1,
+    borderColor: 'rgba(234, 179, 8, 0.25)',
+    paddingHorizontal: spacing[3],
+    paddingVertical: spacing[1.5],
+    borderRadius: radius.pill,
+    marginTop: spacing[2],
+    marginBottom: spacing[1],
+  },
+  approvalPillText: {
+    ...typography.textStyles.caption,
+    fontSize: 13,
+    fontWeight: '500',
+    color: colors.semantic.warning,
   },
 });
 

@@ -231,6 +231,9 @@ function mapMessageRow(row: RawMessageRow): ImMessage {
       imageUri = parsed.imageUri ?? null;
       boundIpName = parsed.boundIpName ?? null;
       content = parsed.text ?? '[图片]';
+      if (parsed.imageDesc) {
+        metadata = { ...(metadata || {}), imageDesc: parsed.imageDesc };
+      }
     } catch {
       // 容错保持普通文本
     }
@@ -1829,6 +1832,33 @@ export async function markImMessageVoicePlayed(
   messageId: string
 ): Promise<void> {
   return updateImMessageVoice(space, messageId, { isPlayed: true });
+}
+
+/**
+ * 回填更新图片消息语义描述（Write-Once 语义化固化）
+ */
+export async function updateImMessageImageDesc(
+  space: PixorySpace,
+  messageId: string,
+  imageDesc: string
+): Promise<void> {
+  const db = await initDatabase(space);
+  const row = await db.getFirstAsync<{ content: string }>(
+    `SELECT content FROM ai_messages WHERE id = ?;`,
+    [messageId]
+  );
+  if (!row?.content) return;
+  let parsed: any = {};
+  try {
+    parsed = JSON.parse(row.content);
+  } catch {
+    return;
+  }
+  // Write-Once: 如果已经有 imageDesc，不重复篡改以保护前缀缓存
+  if (parsed.imageDesc) return;
+  parsed.imageDesc = imageDesc.trim();
+  const rawContent = JSON.stringify(parsed);
+  await db.runAsync(`UPDATE ai_messages SET content = ? WHERE id = ?;`, [rawContent, messageId]);
 }
 
 /**

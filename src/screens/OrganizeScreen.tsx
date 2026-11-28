@@ -1,10 +1,10 @@
-import { Ionicons, MaterialIcons } from '@expo/vector-icons';
 import type { ReactNode } from 'react';
-import { useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useState } from 'react';
 
-import type { PixorySpace } from '../database';
-import { colors, radius, spacing, typography } from '../design/tokens';
+import type { ImageListItem, PixorySpace } from '../database';
+import type { HeroSourceRect } from '../components/SharedAssetHeroOverlay';
+import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { GlobalAssetWorkspaceScreen } from './GlobalAssetWorkspaceScreen';
 import { GlobalGroupsScreen } from './GlobalGroupsScreen';
 import { TagsOverviewScreen } from './TagsOverviewScreen';
 
@@ -15,14 +15,24 @@ interface OrganizeScreenProps {
   isActive?: boolean;
   refreshToken: number;
   footer?: ReactNode;
+  onChanged?: () => void;
   onCreateFirstIp?: () => void;
-  onCreateGroup?: (ipId: number) => void;
+  onCreateGroup?: (ipId?: number) => void;
   onOpenCoverPicker: (ipId: number, groupId: number) => void;
   onEditGroup: (ipId: number, groupId: number) => void;
   onOpenGroup: (ipId: number, groupId: number) => void;
   onImportImagesToGroup?: (ipId: number, groupId: number) => void;
   onImportVideosToGroup?: (ipId: number, groupId: number) => void;
   onOpenTag: (tagId: number) => void;
+  onOpenImage?: (
+    imageId: number,
+    context: ImageViewerContext,
+    heroOriginRect?: HeroSourceRect | null,
+    heroScopeKey?: string,
+  ) => void;
+  onOpenImageDetail?: (imageId: number) => void;
+  onSelectionModeChange?: (active: boolean) => void;
+  onSendToAi?: (images: ImageListItem[]) => void;
 }
 
 export function OrganizeScreen({
@@ -30,6 +40,7 @@ export function OrganizeScreen({
   isActive = true,
   refreshToken,
   footer,
+  onChanged,
   onCreateFirstIp,
   onCreateGroup,
   onOpenCoverPicker,
@@ -38,10 +49,40 @@ export function OrganizeScreen({
   onImportImagesToGroup,
   onImportVideosToGroup,
   onOpenTag,
+  onOpenImage,
+  onOpenImageDetail,
+  onSelectionModeChange,
+  onSendToAi,
 }: OrganizeScreenProps) {
   const [mode, setMode] = useState<OrganizeMode>('groups');
+  const canShowAssets = Boolean(onOpenImage && onOpenImageDetail);
+  const effectiveMode: OrganizeMode = mode === 'assets' && !canShowAssets ? 'groups' : mode;
 
-  if (mode === 'tags') {
+  useEffect(() => {
+    if (effectiveMode !== 'assets') {
+      onSelectionModeChange?.(false);
+    }
+  }, [effectiveMode, onSelectionModeChange]);
+
+  if (effectiveMode === 'assets' && onOpenImage && onOpenImageDetail) {
+    return (
+      <GlobalAssetWorkspaceScreen
+        footer={footer}
+        isActive={isActive}
+        mode={effectiveMode}
+        onChanged={onChanged}
+        onOpenImage={onOpenImage}
+        onOpenImageDetail={onOpenImageDetail}
+        onSelectMode={setMode}
+        onSelectionModeChange={onSelectionModeChange}
+        onSendToAi={onSendToAi}
+        refreshToken={refreshToken}
+        space={space}
+      />
+    );
+  }
+
+  if (effectiveMode === 'tags') {
     return (
       <TagsOverviewScreen
         footer={footer}
@@ -49,7 +90,7 @@ export function OrganizeScreen({
         onOpenTag={onOpenTag}
         refreshToken={refreshToken}
         space={space}
-        mode={mode}
+        mode={effectiveMode}
         onSelectMode={setMode}
       />
     );
@@ -68,7 +109,7 @@ export function OrganizeScreen({
       onOpenGroup={onOpenGroup}
       refreshToken={refreshToken}
       space={space}
-      mode={mode}
+      mode={effectiveMode}
       onSelectMode={setMode}
     />
   );

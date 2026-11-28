@@ -7,6 +7,8 @@ import { deleteDatabaseAsync } from 'expo-sqlite';
 import { Platform } from 'react-native';
 
 import { PERSONAL_DATABASE_NAME, resetDatabaseSpaceCache } from '../database';
+import { clearPersonalImagePaletteCache } from './imagePaletteService';
+import { invalidateVisualFeatureIndex } from './visualFeatureIndexService';
 import {
   enrollNativeBiometricKey,
   hasNativeBiometricKeySupport,
@@ -566,6 +568,8 @@ export async function resetPersonalSystemData(): Promise<void> {
     SecureStore.deleteItemAsync(PERSONAL_BACKGROUND_LOCK_TIMEOUT_KEY),
   ]);
   await resetDatabaseSpaceCache('personal');
+  clearPersonalImagePaletteCache();
+  invalidateVisualFeatureIndex('personal');
 
   const cleanupPaths: string[] = [];
   try {

@@ -4,7 +4,6 @@ import {
   Alert,
   Dimensions,
   Linking,
-  Modal,
   PanResponder,
   Platform,
   Pressable,
@@ -21,6 +20,7 @@ import * as ScreenOrientation from 'expo-screen-orientation';
 import { WebView } from 'react-native-webview';
 
 import { radius, rhythm, spacing, typography } from '../../design/tokens';
+import { InWindowModal as Modal } from '../InWindowModal';
 import { RegenerateIcon } from '../ai/AiMessageActionIcons';
 import { buildSandboxAssembly, extractArtifactTitle } from '../../services/sandbox/sandboxAssembler';
 import { decideInitialMode } from '../../services/sandbox/sandboxDetector';
@@ -34,6 +34,8 @@ export interface AiSandboxViewerModalProps {
   title?: string;
   artifactId?: string;
   messageId?: string;
+  cspPolicy?: string;
+  initialTab?: 'preview' | 'code' | 'source';
   generating?: boolean;
   onRequestAiFix?: (errorReport: string) => void;
   onRegenerate?: (messageId: string) => void;
@@ -47,6 +49,8 @@ export function AiSandboxViewerModal({
   title,
   artifactId,
   messageId,
+  cspPolicy,
+  initialTab = 'preview',
   generating,
   onRequestAiFix,
   onRegenerate,
@@ -54,7 +58,14 @@ export function AiSandboxViewerModal({
 }: AiSandboxViewerModalProps) {
   const insets = useSafeAreaInsets();
   const displayTitle = useMemo(() => title || extractArtifactTitle(code, language), [title, code, language]);
-  const [activeTab, setActiveTab] = useState<'preview' | 'source'>('preview');
+  const normalizedInitialTab = initialTab === 'code' || initialTab === 'source' ? 'source' : 'preview';
+  const [activeTab, setActiveTab] = useState<'preview' | 'source'>(normalizedInitialTab);
+
+  useEffect(() => {
+    if (visible) {
+      setActiveTab(initialTab === 'code' || initialTab === 'source' ? 'source' : 'preview');
+    }
+  }, [visible, initialTab]);
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [isLandscape, setIsLandscape] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -71,9 +82,9 @@ export function AiSandboxViewerModal({
       setIsFullScreen(initialMode === 'fullscreen');
       setConsoleEvents([]);
       setIsConsoleOpen(false);
-      setActiveTab('preview');
+      setActiveTab(normalizedInitialTab);
     }
-  }, [visible, code]);
+  }, [visible, code, normalizedInitialTab]);
 
   // 卸载与关闭时的横竖屏复位守卫
   const safeResetPortrait = useCallback(async () => {
@@ -114,8 +125,9 @@ export function AiSandboxViewerModal({
       language,
       artifactId: effectiveArtifactId,
       title: displayTitle,
+      cspPolicy,
     });
-  }, [code, language, effectiveArtifactId, displayTitle]);
+  }, [code, language, effectiveArtifactId, displayTitle, cspPolicy]);
 
   // 顶部拖拽 Handle PanResponder（仅 Handle 响应下滑关闭，WebView 视口完全隔离）
   const panResponder = useMemo(

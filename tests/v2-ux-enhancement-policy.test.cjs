@@ -112,7 +112,9 @@ test('app startup routes share, external video, archive, and unsupported package
 });
 
 test('swipe grid selection supports image and video tiles across media and batch management lists', () => {
-  const hookSource = readProjectFile('src/hooks/useSwipeGridSelection.ts');
+  const legacyHookSource = readProjectFile('src/hooks/useSwipeGridSelection.ts');
+  const horizontalHookSource = readProjectFile('src/hooks/useHorizontalSwipeSelect.ts');
+  const collectionSource = readProjectFile('src/components/VirtualizedAssetCollection.tsx');
   const batchSource = readProjectFile('src/screens/BatchManageImagesScreen.tsx');
   const allImagesSource = readProjectFile('src/screens/AllImagesScreen.tsx');
   const favoritesSource = readProjectFile('src/screens/FavoritesScreen.tsx');
@@ -120,25 +122,25 @@ test('swipe grid selection supports image and video tiles across media and batch
   const groupSource = readProjectFile('src/screens/GroupImagesScreen.tsx');
   const tagSource = readProjectFile('src/screens/TagResultScreen.tsx');
 
-  assert.match(hookSource, /selectableMediaTypes/);
-  assert.match(hookSource, /AUTO_SCROLL_EDGE_SIZE/);
-  assert.match(hookSource, /scrollTo/);
-  assert.match(hookSource, /onMoveShouldSetPanResponder/);
+  assert.match(legacyHookSource, /selectableMediaTypes/);
+  assert.match(legacyHookSource, /AUTO_SCROLL_EDGE_SIZE/);
+  assert.match(horizontalHookSource, /useHorizontalSwipeSelect/);
+  assert.match(horizontalHookSource, /HORIZONTAL_SWIPE_DOMINANCE_RATIO/);
+  assert.match(collectionSource, /useHorizontalSwipeSelect/);
   for (const source of [allImagesSource, favoritesSource, recentSource, groupSource, tagSource]) {
-    assert.match(source, /selectableMediaTypes:\s*\['image', 'video'\]/);
+    assert.match(source, /selectableMediaTypes=\{\['image', 'video'\]\}/);
     assert.match(source, /selectedAssets/);
     assert.match(source, /if \(multiSelect\.isSelectionMode(?:[\s\S]{0,30})\) \{[\s\S]{0,120}multiSelect\.toggleSelection\(imageId\);[\s\S]{0,120}return;[\s\S]{0,160}if \(asset\?\.mediaType === 'video'\)/);
     const longPressBlock = source.slice(
       source.indexOf('function handleImageLongPress'),
-      source.indexOf('const footer = multiSelect.isSelectionMode', source.indexOf('function handleImageLongPress'))
+      source.indexOf('function handleImageLongPress') + 260
     );
     assert.doesNotMatch(longPressBlock, /mediaType === 'video'/);
-    assert.match(longPressBlock, /beginSwipeSelection/);
+    assert.match(longPressBlock, /setPeekImage/);
   }
-  assert.match(batchSource, /useSwipeGridSelection/);
-  assert.match(batchSource, /selectableMediaTypes:\s*\['image', 'video'\]/);
-  assert.match(batchSource, /swipeSelection\.panHandlers/);
-  assert.match(batchSource, /onItemMeasured=\{swipeSelection\.registerMeasuredItemLayout\}/);
+  assert.match(batchSource, /selectableMediaTypes=\{\['image', 'video'\]\}/);
+  assert.match(batchSource, /isSelectionMode=\{true\}/);
+  assert.match(batchSource, /onChangeSelectedIds=/);
 });
 
 test('undo snackbar is a global four second feedback path distinct from short toast', () => {
@@ -178,7 +180,7 @@ test('trash cleanup keeps a 30 day DB driven policy with persisted failure recor
   const appSource = readProjectFile('App.tsx');
   const trashScreenSource = readProjectFile('src/screens/TrashScreen.tsx');
 
-  assert.match(schemaSource, /DATABASE_VERSION\s*=\s*(?:5[1-9]|6[0-9]|7[0-9])/);
+  assert.match(schemaSource, /DATABASE_VERSION\s*=\s*(?:5[1-9]|6[0-9]|[78][0-9])/);
   assert.match(schemaSource, /CREATE TABLE IF NOT EXISTS trash_cleanup_failures/);
   assert.match(trashSource, /TRASH_RETENTION_DAYS\s*=\s*30/);
   assert.match(trashSource, /findExpiredTrashItems/);

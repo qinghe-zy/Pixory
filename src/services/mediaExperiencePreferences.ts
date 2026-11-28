@@ -17,6 +17,9 @@ export interface ImageViewerPreferences {
   readerMode: ImageReaderMode;
   fitMode: ImageFitMode;
   showFilmstrip: boolean;
+  tapEdgeToPage?: boolean;
+  tapEdgeToPageV2?: boolean;
+  immersiveHintSeenCount?: number;
 }
 
 const PREFERENCE_DIR = `${FileSystem.documentDirectory ?? ''}pixory/preferences/`;
@@ -35,6 +38,9 @@ export const DEFAULT_IMAGE_VIEWER_PREFERENCES: ImageViewerPreferences = {
   readerMode: 'horizontal-ltr',
   fitMode: 'contain',
   showFilmstrip: false,
+  tapEdgeToPage: true,
+  tapEdgeToPageV2: true,
+  immersiveHintSeenCount: 0,
 };
 
 async function ensurePreferenceDir() {
@@ -44,6 +50,20 @@ async function ensurePreferenceDir() {
   await FileSystem.makeDirectoryAsync(PREFERENCE_DIR, { intermediates: true }).catch(() => undefined);
 }
 
+const writeQueueByUri = new Map<string, Promise<void>>();
+
+function enqueuePreferenceWrite(uri: string, task: () => Promise<void>): Promise<void> {
+  const prev = writeQueueByUri.get(uri) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  const tracked = next.finally(() => {
+    if (writeQueueByUri.get(uri) === tracked) {
+      writeQueueByUri.delete(uri);
+    }
+  });
+  writeQueueByUri.set(uri, tracked);
+  return tracked;
+}
+
 async function readPreferenceFile<T>(uri: string, defaults: T): Promise<T> {
   try {
     const info = await FileSystem.getInfoAsync(uri);
@@ -51,7 +71,11 @@ async function readPreferenceFile<T>(uri: string, defaults: T): Promise<T> {
       return defaults;
     }
     const content = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.UTF8 });
-    return { ...defaults, ...JSON.parse(content) } as T;
+    const parsed: unknown = JSON.parse(content);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return defaults;
+    }
+    return { ...defaults, ...(parsed as Partial<T>) } as T;
   } catch {
     return defaults;
   }
@@ -70,15 +94,30 @@ export async function loadVideoPlayerPreferences(): Promise<VideoPlayerPreferenc
 }
 
 export async function saveVideoPlayerPreferences(input: Partial<VideoPlayerPreferences>): Promise<void> {
-  const current = await loadVideoPlayerPreferences();
-  await writePreferenceFile(VIDEO_PLAYER_PREFERENCES_URI, { ...current, ...input });
+  return enqueuePreferenceWrite(VIDEO_PLAYER_PREFERENCES_URI, async () => {
+    const current = await loadVideoPlayerPreferences();
+    await writePreferenceFile(VIDEO_PLAYER_PREFERENCES_URI, { ...current, ...input });
+  });
 }
 
 export async function loadImageViewerPreferences(): Promise<ImageViewerPreferences> {
-  return readPreferenceFile(IMAGE_VIEWER_PREFERENCES_URI, DEFAULT_IMAGE_VIEWER_PREFERENCES);
+  const raw = await readPreferenceFile(IMAGE_VIEWER_PREFERENCES_URI, DEFAULT_IMAGE_VIEWER_PREFERENCES);
+  // Migrate devices that persisted legacy `tapEdgeToPage: false` back to default-on edge paging.
+  const resolvedTapEdgeToPage = typeof raw.tapEdgeToPageV2 === 'boolean' ? raw.tapEdgeToPageV2 : true;
+  return {
+    ...raw,
+    tapEdgeToPage: resolvedTapEdgeToPage,
+    tapEdgeToPageV2: resolvedTapEdgeToPage,
+  };
 }
 
 export async function saveImageViewerPreferences(input: Partial<ImageViewerPreferences>): Promise<void> {
-  const current = await loadImageViewerPreferences();
-  await writePreferenceFile(IMAGE_VIEWER_PREFERENCES_URI, { ...current, ...input });
+  return enqueuePreferenceWrite(IMAGE_VIEWER_PREFERENCES_URI, async () => {
+    const current = await loadImageViewerPreferences();
+    const nextPatch: Partial<ImageViewerPreferences> =
+      typeof input.tapEdgeToPage === 'boolean'
+        ? { ...input, tapEdgeToPageV2: input.tapEdgeToPage }
+        : input;
+    await writePreferenceFile(IMAGE_VIEWER_PREFERENCES_URI, { ...current, ...nextPatch });
+  });
 }

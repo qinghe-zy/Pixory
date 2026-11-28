@@ -1,13 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import {
   FlatList,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { InWindowModal as Modal } from '../../../components/InWindowModal';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { PixorySpace } from '../../../database';
 import { runWithDatabaseSpace } from '../../../database/db';

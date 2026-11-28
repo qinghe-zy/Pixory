@@ -87,7 +87,7 @@ test('streaming message store exposes a generation-scoped external subscription 
   assert.match(component, /useStreamingMessageReasoningSnapshot/);
   assert.match(component, /snapshot\.hasSnapshot \? snapshot\.content : initialContent/);
   assert.doesNotMatch(component, /snapshot\.content \|\| initialContent/);
-  assert.match(component, /<AiMessageContent content=\{content\} streaming/);
+  assert.match(component, /<AiMessageContent[\s\S]*?content=\{content\}[\s\S]*?streaming/);
   assert.doesNotMatch(component, /<Text selectable style/);
   assert.match(component, /InlineStreamingCursor/);
   assert.match(component, /export const AiStreamingReasoningText/);

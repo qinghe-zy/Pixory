@@ -110,3 +110,27 @@ export function updateStreamingDevicePressure(input: {
     devicePressureThrottled: input.consecutivePressureWindows >= STREAMING_PRESSURE_WINDOWS_REQUIRED,
   };
 }
+
+export interface AgentSpaceLifecycleHandlers {
+  suspendSpace?: (space: PixorySpace) => Promise<void>;
+  reconcileSpace?: (space: PixorySpace) => Promise<void>;
+}
+
+const agentSpaceLifecycleHandlers: AgentSpaceLifecycleHandlers = {};
+
+export function registerAgentSpaceLifecycleHandlers(handlers: AgentSpaceLifecycleHandlers): void {
+  if (handlers.suspendSpace) {
+    agentSpaceLifecycleHandlers.suspendSpace = handlers.suspendSpace;
+  }
+  if (handlers.reconcileSpace) {
+    agentSpaceLifecycleHandlers.reconcileSpace = handlers.reconcileSpace;
+  }
+}
+
+export async function invokeAgentSpaceSuspend(space: PixorySpace): Promise<void> {
+  await agentSpaceLifecycleHandlers.suspendSpace?.(space);
+}
+
+export async function invokeAgentSpaceReconcile(space: PixorySpace): Promise<void> {
+  await agentSpaceLifecycleHandlers.reconcileSpace?.(space);
+}

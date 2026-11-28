@@ -385,6 +385,8 @@ export async function recoverInterruptedUserReply(
       const effectiveProviderId = thread.providerId || providerConfig.providerId;
       const shadowCompactor = createImEpochShadowCompactor({
         space,
+        threadId,
+        currentEpochVersion: preparedTurn.epochState?.epoch_version ?? 1,
         roleCardId: thread.roleCardId,
         rolePrompt,
         slots: l1Slots,
@@ -415,7 +417,11 @@ export async function recoverInterruptedUserReply(
         historyMessages,
         shadowCompactor,
         coreFacts,
-        latestCatalogText
+        latestCatalogText,
+        {
+          modelId: effectiveModelId,
+          tier: 'cold_chat',
+        }
       );
 
       epochSlotJson = lockstep.activeSlotJson;
@@ -471,6 +477,8 @@ export async function recoverInterruptedUserReply(
   const timeoutId = setTimeout(() => abortCtrl.abort(), RECOVERY_TIMEOUT_MS);
 
   let fullRawResponse = '';
+  let backgroundUsage: any = undefined;
+  const streamStartTime = Date.now();
   try {
     const stream = streamClient.streamText(payload, {
       providerId: providerConfig.providerId,
@@ -482,6 +490,9 @@ export async function recoverInterruptedUserReply(
       companionFastThinking: true,
       thinkingBudgetTokens: isNativeReasoningModel ? 1536 : undefined,
       abortSignal: abortCtrl.signal,
+      onUsage: (u) => {
+        backgroundUsage = u;
+      },
     });
     for await (const chunk of stream) {
       fullRawResponse += chunk;
@@ -568,6 +579,8 @@ export async function recoverInterruptedUserReply(
   if (thread.roleCardId) {
     try {
       const { settlePostReplyMemorySignals } = await import('../engine/memoryTurnCoordinator');
+      const lastUserMsg = [...historyMessages].reverse().find((m) => m.role === 'user');
+      const streamLatencyMs = Math.max(0, Date.now() - streamStartTime);
       await settlePostReplyMemorySignals({
         space,
         threadId,
@@ -575,6 +588,19 @@ export async function recoverInterruptedUserReply(
         recalled: recalledMemories,
         fullRawResponse,
         alreadyExecutedRecallRound: true,
+        lastUserMessage: lastUserMsg,
+        telemetry: backgroundUsage
+          ? {
+              turnId: lastUserMsg?.id || String(Date.now()),
+              modelId: recoveryModelId,
+              inputTokens: backgroundUsage.promptTokens ?? 0,
+              outputTokens: backgroundUsage.completionTokens ?? 0,
+              cacheReadTokens: backgroundUsage.cachedPromptTokens ?? 0,
+              cacheWriteTokens: 0,
+              totalTokens: (backgroundUsage.promptTokens ?? 0) + (backgroundUsage.completionTokens ?? 0),
+              latencyMs: streamLatencyMs,
+            }
+          : undefined,
       });
     } catch {}
 

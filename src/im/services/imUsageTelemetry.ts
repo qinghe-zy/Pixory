@@ -1,6 +1,7 @@
 import type { PixorySpace } from '../../database';
 import type { LlmTokenUsage } from '../../core/llm-transport/types';
 import { imEpochRepository } from '../repository/imEpochRepository';
+import { imTelemetryRepository, type ImTurnTelemetryRecord } from '../repository/imTelemetryRepository';
 
 export interface ImUsageTelemetryRecord {
   space: PixorySpace;
@@ -127,5 +128,16 @@ export const imUsageTelemetry = {
         telemetrySubscribers.delete(key);
       }
     };
+  },
+
+  /**
+   * 获取最近的持久化遥测记录 (SQLite ai_im_turn_telemetry)
+   */
+  async getRecentTurnRecords(
+    space: PixorySpace,
+    threadId: string,
+    limit: number = 50
+  ): Promise<ImTurnTelemetryRecord[]> {
+    return imTelemetryRepository.getRecentTelemetry(space, threadId, limit);
   },
 };

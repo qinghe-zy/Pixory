@@ -7,6 +7,109 @@ export interface WeChatFileTypeStyle {
   letterSpacing?: number;
 }
 
+export interface WeChatFileTypeResolveOptions {
+  originalFilename?: string | null;
+  mimeType?: string | null;
+  sourceType?: string | null;
+  localUri?: string | null;
+}
+
+function extractExtension(target?: string | null): string {
+  if (!target) return '';
+  let clean = target.split(/[?#]/)[0].trim().toLowerCase();
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {
+    // 容错保持原文本
+  }
+  const match = clean.match(/\.([a-z0-9]+)$/);
+  return match ? match[1] : '';
+}
+
+/**
+ * 智能反推文件扩展名
+ * 优先顺序: 主文件名 -> 原始文件名 -> 本地路径 -> sourceType -> mimeType
+ */
+export function inferFileExtension(
+  filename?: string | null,
+  options?: WeChatFileTypeResolveOptions
+): string {
+  const extFromName = extractExtension(filename);
+  if (extFromName) {
+    return extFromName;
+  }
+
+  const extFromOriginal = extractExtension(options?.originalFilename);
+  if (extFromOriginal) {
+    return extFromOriginal;
+  }
+
+  const extFromUri = extractExtension(options?.localUri);
+  if (extFromUri) {
+    return extFromUri;
+  }
+
+  if (options?.sourceType) {
+    const st = options.sourceType.trim().toLowerCase();
+    if (st === 'docx' || st === 'doc') return 'docx';
+    if (st === 'pdf') return 'pdf';
+    if (st === 'pptx' || st === 'ppt') return 'pptx';
+    if (st === 'xlsx' || st === 'xls' || st === 'csv') return 'xlsx';
+    if (st === 'markdown' || st === 'md') return 'md';
+    if (st === 'txt' || st === 'text' || st === 'manual_text') return 'txt';
+    if (st === 'ip_generated') return 'md';
+  }
+
+  if (options?.mimeType) {
+    const mt = options.mimeType.trim().toLowerCase();
+    if (mt.includes('wordprocessingml') || mt.includes('msword')) return 'docx';
+    if (mt.includes('pdf')) return 'pdf';
+    if (mt.includes('presentationml') || mt.includes('powerpoint')) return 'pptx';
+    if (mt.includes('spreadsheetml') || mt.includes('excel') || mt.includes('csv')) return 'xlsx';
+    if (mt.includes('markdown')) return 'md';
+    if (mt.includes('text/plain')) return 'txt';
+    if (mt.includes('html')) return 'html';
+    if (mt.includes('json')) return 'json';
+    if (mt.includes('zip') || mt.includes('compressed') || mt.includes('tar') || mt.includes('7z')) return 'zip';
+    if (mt.startsWith('image/')) return 'png';
+    if (mt.startsWith('audio/')) return 'mp3';
+    if (mt.startsWith('video/')) return 'mp4';
+  }
+
+  return '';
+}
+
+/**
+ * 格式化文档展示标题，确保标题能体现正确的扩展名后缀
+ */
+export function formatDocumentDisplayTitle(
+  title: string,
+  options?: WeChatFileTypeResolveOptions
+): string {
+  const cleanTitle = (title || '').replace(/[\r\n\t]+/g, ' ').trim() || '未命名文档';
+  const existingExt = extractExtension(cleanTitle);
+  if (existingExt) {
+    return cleanTitle;
+  }
+
+  if (options?.originalFilename) {
+    const origExt = extractExtension(options.originalFilename);
+    if (origExt) {
+      if (options.originalFilename.toLowerCase().startsWith(cleanTitle.toLowerCase())) {
+        return options.originalFilename;
+      }
+      return `${cleanTitle}.${origExt}`;
+    }
+  }
+
+  const inferred = inferFileExtension(cleanTitle, options);
+  if (inferred) {
+    return `${cleanTitle}.${inferred}`;
+  }
+
+  return cleanTitle;
+}
+
 /**
  * 智能文件名格式推断与自适应兜底
  *
@@ -24,15 +127,22 @@ export interface WeChatFileTypeStyle {
  * - 代码文件 (.json, .py, .ts, .js 等): #CAD3E2 灰蓝底, 10~11px 对应大写缩写
  * - 兜底未知格式: #CAD3E2 灰蓝底, 1~4 位大写扩展名或通用 "FILE"
  */
-export function resolveWeChatFileTypeStyle(filename: string): WeChatFileTypeStyle {
+export function resolveWeChatFileTypeStyle(
+  filename: string,
+  options?: WeChatFileTypeResolveOptions
+): WeChatFileTypeStyle {
   let cleanName = (filename || '').split(/[?#]/)[0].trim().toLowerCase();
   try {
     cleanName = decodeURIComponent(cleanName);
   } catch {
     // 容错保持原文本
   }
-  const extMatch = cleanName.match(/\.([a-z0-9]+)$/);
-  const ext = extMatch ? extMatch[1] : '';
+  let extMatch = cleanName.match(/\.([a-z0-9]+)$/);
+  let ext = extMatch ? extMatch[1] : '';
+
+  if (!ext && options) {
+    ext = inferFileExtension(filename, options);
+  }
 
   // 1. Word 文档 (.docx, .doc)
   if (ext === 'docx' || ext === 'doc') {

@@ -1,9 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useState, useEffect } from 'react';
-import { Modal, Pressable, StyleSheet, Text, TextInput, View, Platform, ToastAndroid } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View, Platform, ToastAndroid } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 
 import { colors, radius, spacing, typography } from '../design/tokens';
+import { InWindowModal as Modal } from './InWindowModal';
 import { generateAndSetRecoveryKey } from '../services/personalSystemService';
 
 interface Props {

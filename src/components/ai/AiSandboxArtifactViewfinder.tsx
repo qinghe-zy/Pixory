@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
+  Animated,
+  Easing,
   LayoutAnimation,
   Platform,
   Pressable,
@@ -10,7 +13,7 @@ import {
 } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
-import { radius, spacing } from '../../design/tokens';
+import { colors, radius, rhythm, spacing, typography } from '../../design/tokens';
 import { ParallaxLightSweep } from '../ParallaxLightSweep';
 import { activeSandboxArtifactManager } from './activeSandboxArtifactManager';
 
@@ -56,6 +59,7 @@ export interface AiSandboxArtifactViewfinderProps {
   code: string;
   language: 'html' | 'svg';
   title: string;
+  cspPolicy?: string;
   lineCount?: number;
   messageId?: string;
   isSandboxModalOpen?: boolean;
@@ -73,8 +77,11 @@ export interface AiSandboxArtifactViewfinderProps {
   onDegradeToCodeBlock?: () => void;
 }
 
-function buildViewfinderHtmlDocument(code: string, language: 'html' | 'svg'): string {
+function buildViewfinderHtmlDocument(code: string, language: 'html' | 'svg', cspPolicy?: string): string {
   const isSvg = language === 'svg';
+  const cspMeta = cspPolicy
+    ? `<meta http-equiv="Content-Security-Policy" content="${cspPolicy.replace(/"/g, '&quot;')}">`
+    : '';
 
   const silentShim = `try {
     var SilentAudioContext = function() {
@@ -98,6 +105,7 @@ function buildViewfinderHtmlDocument(code: string, language: 'html' | 'svg'): st
 <html>
 <head>
   <meta charset="utf-8">
+  ${cspMeta}
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <style>
     * { box-sizing: border-box; }
@@ -119,17 +127,29 @@ function buildViewfinderHtmlDocument(code: string, language: 'html' | 'svg'): st
       } catch(err) {}
     });
     window.addEventListener('load', function() {
-      setTimeout(function() {
+      var startTime = Date.now();
+      var maxWaitMs = 1800;
+      var pollInterval = 100;
+      function checkSvg() {
         try {
           var target = document.querySelector('svg');
-          if (!target) {
-            window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'WHITE_SCREEN' }));
-          } else {
+          if (target) {
             window.__pixory_viewfinder_ready = true;
             window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'READY' }));
+            return;
           }
-        } catch(err) {}
-      }, 200);
+        } catch(err) {
+          window.__pixory_viewfinder_ready = true;
+          window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'READY' }));
+          return;
+        }
+        if (Date.now() - startTime >= maxWaitMs) {
+          window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'WHITE_SCREEN' }));
+        } else {
+          setTimeout(checkSvg, pollInterval);
+        }
+      }
+      checkSvg();
     });
   </script>
 </head>
@@ -201,26 +221,36 @@ function buildViewfinderHtmlDocument(code: string, language: 'html' | 'svg'): st
         var doc = frame.contentWindow.document;
         doc.open();
         var injectedCode = ${JSON.stringify(code).replace(/</g, '\\u003c')};
-        doc.write('<script>' + ${JSON.stringify(silentShim).replace(/</g, '\\u003c')} + '<\\/script>' + injectedCode);
+        var cspMetaTag = ${JSON.stringify(cspMeta).replace(/</g, '\\u003c')};
+        doc.write(cspMetaTag + '<script>' + ${JSON.stringify(silentShim).replace(/</g, '\\u003c')} + '<\\/script>' + injectedCode);
         doc.close();
 
         frame.onload = function() {
-          setTimeout(function() {
+          var startTime = Date.now();
+          var maxWaitMs = 1800;
+          var pollInterval = 100;
+          function checkContent() {
             try {
-              var innerDoc = frame.contentWindow.document;
+              var innerDoc = frame.contentWindow && frame.contentWindow.document;
               var hasContent = innerDoc && innerDoc.body && (
                 innerDoc.body.children.length > 0 ||
                 (innerDoc.body.innerText && innerDoc.body.innerText.trim().length > 0)
               );
               if (hasContent) {
                 notifyReady();
-              } else {
-                notifyWhiteScreen();
+                return;
               }
             } catch(e) {
               notifyReady();
+              return;
             }
-          }, 300);
+            if (Date.now() - startTime >= maxWaitMs) {
+              notifyWhiteScreen();
+            } else {
+              setTimeout(checkContent, pollInterval);
+            }
+          }
+          checkContent();
         };
       } catch(err) {
         notifyReady();
@@ -241,6 +271,7 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
   code,
   language,
   title,
+  cspPolicy,
   lineCount,
   messageId,
   isSandboxModalOpen = false,
@@ -272,8 +303,58 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
   const [isMorphing, setIsMorphing] = useState(false);
   const morphTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Run GPU-composited fade + vertical settle on first live streaming mount without touching scroll layout
+  const initialStreamingRef = useRef(streaming);
+  const entranceProgress = useRef(
+    new Animated.Value(initialStreamingRef.current ? 0 : 1),
+  ).current;
+  const entranceAnimatedStyle = useMemo(
+    () =>
+      initialStreamingRef.current
+        ? {
+            opacity: entranceProgress,
+            transform: [
+              {
+                translateY: entranceProgress.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [8, 0],
+                }),
+              },
+            ],
+          }
+        : undefined,
+    [entranceProgress],
+  );
+
+  useEffect(() => {
+    if (!initialStreamingRef.current) return undefined;
+    let active = true;
+    const anim = Animated.timing(entranceProgress, {
+      toValue: 1,
+      duration: 240,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    anim.start();
+    void AccessibilityInfo.isReduceMotionEnabled()
+      .then((reduced) => {
+        if (active && reduced) {
+          anim.stop();
+          entranceProgress.setValue(1);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      anim.stop();
+    };
+  }, [entranceProgress]);
+
   const [isLoaded, setIsLoaded] = useState(false);
   const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeTokenRef = useRef<number | null>(null);
+  const [viewfinderStatus, setViewfinderStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [reloadKey, setReloadKey] = useState(0);
 
   // 仅在展开或流式构建时按需估算行数，卡片收拢态零计算开销
   const calculatedLineCount = (expanded || streaming)
@@ -291,8 +372,9 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
       if (transitionTimerRef.current) {
         clearTimeout(transitionTimerRef.current);
       }
-      if (activeSandboxArtifactManager.getActiveId() === instanceId) {
-        activeSandboxArtifactManager.setActiveId(null);
+      if (activeTokenRef.current != null) {
+        activeSandboxArtifactManager.releaseActive(instanceId, activeTokenRef.current);
+        activeTokenRef.current = null;
       }
     };
   }, [instanceId]);
@@ -313,8 +395,9 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
     setIsLoaded(false);
     setIsMorphing(false);
     if (!isControlled) {
-      if (activeSandboxArtifactManager.getActiveId() === instanceId) {
-        activeSandboxArtifactManager.setActiveId(null);
+      if (activeTokenRef.current != null) {
+        activeSandboxArtifactManager.releaseActive(instanceId, activeTokenRef.current);
+        activeTokenRef.current = null;
       }
       setInternalExpanded(false);
     }
@@ -327,13 +410,17 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
     if (isControlled) return;
 
     if (streaming) {
-      activeSandboxArtifactManager.setActiveId(instanceId);
-    } else if (defaultExpanded && activeSandboxArtifactManager.getActiveId() === null) {
-      activeSandboxArtifactManager.setActiveId(instanceId);
+      activeTokenRef.current = activeSandboxArtifactManager.claimActive(instanceId);
+    } else if (
+      defaultExpanded &&
+      (activeSandboxArtifactManager.getActiveId() === null ||
+        activeSandboxArtifactManager.getActiveId() === instanceId)
+    ) {
+      activeTokenRef.current = activeSandboxArtifactManager.claimActive(instanceId);
     }
 
     const unsubscribe = activeSandboxArtifactManager.subscribe((activeId) => {
-      if (activeId !== instanceId && expandedRef.current) {
+      if (activeId !== null && activeId !== instanceId && expandedRef.current) {
         // 当其他取景框主动展开时，发起方已调度全局 LayoutAnimation。
         // 被动收拢方绝不应在同帧再次 configureNext，防止覆盖全局动画配置造成 Android 插值竞争撕裂
         performCollapse(activeId === null);
@@ -364,6 +451,7 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
       // 展开变速：320ms 高阻尼轻弹
       LayoutAnimation.configureNext(EXPAND_ANIMATION_CONFIG);
       setIsLoaded(false); // 重置加载态，防止白屏脏读闪烁
+      setViewfinderStatus('loading');
       setIsMorphing(true);
       if (morphTimerRef.current) clearTimeout(morphTimerRef.current);
       morphTimerRef.current = setTimeout(() => {
@@ -371,7 +459,7 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
       }, 340);
 
       if (!isControlled) {
-        activeSandboxArtifactManager.setActiveId(instanceId);
+        activeTokenRef.current = activeSandboxArtifactManager.claimActive(instanceId);
         setInternalExpanded(true);
       }
 
@@ -410,8 +498,18 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
   // 仅在展开或流式构建时装配微缩舞台 HTML，收拢态短路返回空字符串，消除历史卡片常驻内存
   const previewHtmlDocument = useMemo(() => {
     if (!expanded && !streaming) return '';
-    return buildViewfinderHtmlDocument(code, language);
-  }, [code, language, expanded, streaming]);
+    return buildViewfinderHtmlDocument(code, language, cspPolicy);
+  }, [code, language, cspPolicy, expanded, streaming]);
+
+  const handleReload = useCallback(() => {
+    if (fallbackTimerRef.current) {
+      clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+    setIsLoaded(false);
+    setViewfinderStatus('loading');
+    setReloadKey((k) => k + 1);
+  }, []);
 
   const handleMessage = useCallback((event: { nativeEvent: { data: string } }) => {
     try {
@@ -422,58 +520,62 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
           fallbackTimerRef.current = null;
         }
         setIsLoaded(true);
-      } else if (data.type === 'RUNTIME_ERROR' || data.type === 'WHITE_SCREEN') {
-        // 首帧致命报错或白屏，触发自动退化机制回退为普通代码块
-        onDegradeToCodeBlock?.();
+        setViewfinderStatus('ready');
+      } else if (data.type === 'WHITE_SCREEN') {
+        // 首帧超时白屏，切换为卡片内嵌兜底态（保留卡片外壳，提供重载/全屏/源码，不破坏性降级）
+        setViewfinderStatus('error');
+      } else if (data.type === 'RUNTIME_ERROR') {
+        // 捕获普通 JS 脚本告警，仅记录日志，绝不破坏性退化卡片
+        console.warn('[Viewfinder] JS runtime warning in sandbox:', data.message);
       }
     } catch {
       // 忽略无法解析的消息
     }
-  }, [onDegradeToCodeBlock]);
+  }, []);
 
   if (!expanded) {
+    const collapsedLineCount = lineCount ?? (code ? code.split('\n').length : 0);
+    const subtitleText = collapsedLineCount > 0
+      ? `${isHtml ? 'HTML 交互视图' : 'SVG 矢量图形'} · ${collapsedLineCount.toLocaleString()} 行`
+      : isHtml
+        ? 'HTML 交互视图 · 点击预览'
+        : 'SVG 矢量图形 · 点击预览';
+
     return (
       <View key="sandbox-collapsed-card" style={styles.cardContainer}>
-        {/* 左侧 36×36dp 圆角图标徽标 */}
-        <View style={styles.cardIconWrap}>
-          <Ionicons
-            color="#475569"
-            name={isHtml ? 'code-slash' : 'color-palette-outline'}
-            size={16}
-          />
-        </View>
+        <Pressable
+          accessibilityLabel={`预览 ${displayTitle}`}
+          accessibilityRole="button"
+          onPress={handleOpenPreview}
+          style={({ pressed }) => [styles.cardMainPress, pressed && styles.actionPressed]}
+        >
+          <View style={styles.cardIconWrap}>
+            <Ionicons
+              color={colors.text.heading}
+              name={isHtml ? 'code-slash-outline' : 'shapes-outline'}
+              size={17}
+            />
+          </View>
 
-        {/* 中间杂志风内容排版 */}
-        <View style={styles.cardContent}>
-          <Text numberOfLines={1} style={styles.cardTitle}>
-            {displayTitle}
-          </Text>
-          <Text numberOfLines={1} style={styles.cardSubtitle}>
-            {isHtml ? 'HTML5 交互应用 · 矢量动画' : 'SVG 矢量绘图 · 独立组件'}
-          </Text>
-        </View>
+          <View style={styles.cardContent}>
+            <Text numberOfLines={1} style={styles.cardTitle}>
+              {displayTitle}
+            </Text>
+            <Text numberOfLines={1} style={styles.cardSubtitle}>
+              {subtitleText}
+            </Text>
+          </View>
+        </Pressable>
 
-        {/* 右侧轻盈大气操作按钮群 (方案 A：浅灰高质感) */}
         <View style={styles.cardActions}>
           <Pressable
-            accessibilityLabel="展开取景器"
+            accessibilityLabel="展开内联取景框"
             accessibilityRole="button"
-            hitSlop={spacing[1]}
+            hitSlop={spacing[2]}
             onPress={handleToggleExpand}
             style={({ pressed }) => [styles.cardSquareButton, pressed && styles.actionPressed]}
           >
-            <Ionicons color="#475569" name="scan-outline" size={15} />
-          </Pressable>
-
-          <Pressable
-            accessibilityLabel="运行制品"
-            accessibilityRole="button"
-            hitSlop={spacing[1]}
-            onPress={handleOpenPreview}
-            style={({ pressed }) => [styles.cardPillButton, pressed && styles.actionPressed]}
-          >
-            <Ionicons color="#475569" name="play" size={11} />
-            <Text style={styles.cardPillButtonText}>运行</Text>
+            <Ionicons color={colors.text.secondary} name="scan-outline" size={16} />
           </Pressable>
         </View>
       </View>
@@ -481,7 +583,10 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
   }
 
   return (
-    <View key="sandbox-expanded-viewfinder" style={styles.viewfinderCard}>
+    <Animated.View
+      key="sandbox-expanded-viewfinder"
+      style={[styles.viewfinderCard, entranceAnimatedStyle]}
+    >
       {/* 极简顶栏 */}
       <View style={styles.header}>
         <View style={styles.titleArea}>
@@ -528,9 +633,53 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
 
       {/* 取景器视口 (160dp)：展开态或流式期间展开 */}
       <View style={styles.viewport}>
-        {/* 全屏沙箱打开、流式构建期或形变动画过渡期不挂载真实 WebView，实现严格 0 WebView 物理安全防御 */}
-        {!isSandboxModalOpen && !streaming && !isMorphing ? (
+        {viewfinderStatus === 'error' ? (
+          <View style={styles.fallbackContainer}>
+            <View style={styles.fallbackContent}>
+              <Ionicons color="#94A3B8" name="alert-circle-outline" size={24} />
+              <Text numberOfLines={1} style={styles.fallbackTitle}>
+                微缩视口加载受限
+              </Text>
+              <Text numberOfLines={1} style={styles.fallbackSubtitle}>
+                组件可能包含复杂外部资源或环境限制
+              </Text>
+            </View>
+            <View style={styles.fallbackActions}>
+              <Pressable
+                accessibilityLabel="重新加载"
+                accessibilityRole="button"
+                hitSlop={spacing[1]}
+                onPress={handleReload}
+                style={({ pressed }) => [styles.fallbackButton, pressed && styles.actionPressed]}
+              >
+                <Ionicons color="#475569" name="refresh-outline" size={13} />
+                <Text style={styles.fallbackButtonText}>重新加载</Text>
+              </Pressable>
+              <Pressable
+                accessibilityLabel="全屏运行"
+                accessibilityRole="button"
+                hitSlop={spacing[1]}
+                onPress={handleOpenPreview}
+                style={({ pressed }) => [styles.fallbackPrimaryButton, pressed && styles.actionPressed]}
+              >
+                <Ionicons color="#0F172A" name="play" size={11} />
+                <Text style={styles.fallbackPrimaryButtonText}>全屏运行</Text>
+              </Pressable>
+              <Pressable
+                accessibilityLabel="查看源码"
+                accessibilityRole="button"
+                hitSlop={spacing[1]}
+                onPress={handleOpenCode}
+                style={({ pressed }) => [styles.fallbackButton, pressed && styles.actionPressed]}
+              >
+                <Ionicons color="#475569" name="code-slash-outline" size={12} />
+                <Text style={styles.fallbackButtonText}>查看源码</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : !isSandboxModalOpen && !streaming && !isMorphing ? (
           <WebView
+            key={`viewfinder-wv-${reloadKey}`}
             allowFileAccess={false}
             allowFileAccessFromFileURLs={false}
             bounces={false}
@@ -538,16 +687,27 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
             javaScriptCanOpenWindowsAutomatically={false}
             javaScriptEnabled
             mixedContentMode="never"
-            onError={() => onDegradeToCodeBlock?.()}
-            onHttpError={() => onDegradeToCodeBlock?.()}
+            onError={() => {
+              setViewfinderStatus('error');
+            }}
+            onHttpError={(syntheticEvent) => {
+              const { nativeEvent } = syntheticEvent;
+              if (nativeEvent.statusCode >= 400 && nativeEvent.url === previewHtmlDocument) {
+                setViewfinderStatus('error');
+              } else {
+                console.warn('[Viewfinder] Subresource HTTP warning:', nativeEvent.statusCode, nativeEvent.url);
+              }
+            }}
             onLoadEnd={() => {
               if (!fallbackTimerRef.current) {
                 fallbackTimerRef.current = setTimeout(() => {
                   setIsLoaded(true);
+                  setViewfinderStatus('ready');
                 }, 1200);
               }
             }}
             onMessage={handleMessage}
+            onRenderProcessGone={() => setViewfinderStatus('error')}
             onShouldStartLoadWithRequest={(request) => request.url === 'about:blank'}
             originWhitelist={['about:blank']}
             scrollEnabled={false}
@@ -560,7 +720,7 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
         ) : null}
 
         {/* 占位态：高阶拟真线框舞台骨架屏 + 视差极光扫弦 (ParallaxLightSweep) */}
-        {!isLoaded || isSandboxModalOpen || streaming || isMorphing ? (
+        {viewfinderStatus !== 'error' && (!isLoaded || isSandboxModalOpen || streaming || isMorphing) ? (
           <View style={styles.skeletonContainer}>
             {/* 1. 微型应用舞台坐标线网格 */}
             <View style={styles.wireframeGrid}>
@@ -605,8 +765,8 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
           </View>
         ) : null}
 
-        {/* 覆盖层点击交互：拦截触控并触发全屏沙箱，流式生成期禁用 */}
-        {!streaming ? (
+        {/* 覆盖层点击交互：拦截触控并触发全屏沙箱，流式生成期与错误兜底期禁用 */}
+        {!streaming && viewfinderStatus !== 'error' ? (
           <Pressable
             accessibilityLabel="轻触进入全屏沙箱交互"
             accessibilityRole="button"
@@ -619,79 +779,84 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
       {/* 极简底栏 */}
       <View style={styles.bottomBar}>
         <View style={styles.bottomStatus}>
-          <View style={[styles.statusDot, streaming && styles.buildingDot]} />
+          <View style={[styles.statusDot, streaming && styles.buildingDot, viewfinderStatus === 'error' && styles.errorDot]} />
           <Text style={styles.statusText}>
-            {streaming
+            {viewfinderStatus === 'error'
+              ? `视口加载受限 · ${calculatedLineCount} 行代码`
+              : streaming
               ? `正在实时构建... · ${calculatedLineCount} 行代码`
               : `已就绪 · ${calculatedLineCount} 行代码`}
           </Text>
         </View>
       </View>
-    </View>
+    </Animated.View>
   );
 });
 
 const styles = StyleSheet.create({
-  // Claude 风格黄金比例卡片容器 (收拢态 · 方案 A 一比一复刻)
+  // Claude Artifact 风格紧凑历史卡片（12dp 微圆角，极简双态）
   cardContainer: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: radius.lg,
+    backgroundColor: colors.background.surface,
+    borderRadius: radius.sm,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
-    marginVertical: 8,
-    paddingVertical: 12,
-    paddingHorizontal: 14,
+    borderColor: colors.border.default,
+    marginVertical: rhythm.inlineGap,
+    paddingVertical: 10,
+    paddingLeft: spacing[3],
+    paddingRight: spacing[2],
     flexDirection: 'row',
     alignItems: 'center',
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.02,
-    shadowRadius: 3,
-    elevation: 0,
     alignSelf: 'stretch',
     width: '100%',
+    gap: spacing[2],
+  },
+  cardMainPress: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    minWidth: 0,
+    gap: spacing[3],
   },
   cardIconWrap: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: '#F8FAFC',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderRadius: radius.xs,
+    backgroundColor: colors.background.soft,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border.default,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 11,
   },
   cardContent: {
     flex: 1,
     justifyContent: 'center',
-    marginRight: 10,
+    minWidth: 0,
+    gap: 2,
   },
   cardTitle: {
+    ...typography.textStyles.bodyStrong,
     fontSize: 14,
-    fontWeight: '600',
-    color: '#1E293B',
-    letterSpacing: -0.2,
-    marginBottom: 2,
+    lineHeight: 19,
+    color: colors.text.heading,
   },
   cardSubtitle: {
-    fontSize: 11.5,
-    fontWeight: '500',
-    color: '#64748B',
-    letterSpacing: -0.1,
+    ...typography.textStyles.caption,
+    fontSize: 12,
+    lineHeight: 16,
+    color: colors.text.secondary,
   },
   cardActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: rhythm.microGap,
   },
   cardSquareButton: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
-    backgroundColor: '#FFFFFF',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
+    width: 36,
+    height: 36,
+    borderRadius: radius.xs,
+    backgroundColor: colors.background.page,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border.default,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -966,8 +1131,73 @@ const styles = StyleSheet.create({
     borderRadius: 2.5,
     backgroundColor: '#64748B',
   },
+  errorDot: {
+    backgroundColor: '#94A3B8',
+  },
   statusText: {
     fontSize: 11,
     color: '#64748B',
+  },
+  fallbackContainer: {
+    flex: 1,
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#F8FAFC',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  fallbackContent: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 10,
+  },
+  fallbackTitle: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#334155',
+    marginTop: 6,
+    marginBottom: 2,
+  },
+  fallbackSubtitle: {
+    fontSize: 11,
+    color: '#64748B',
+  },
+  fallbackActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  fallbackButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingHorizontal: 12,
+    height: 32,
+    borderRadius: radius.pill,
+    gap: 4,
+  },
+  fallbackButtonText: {
+    fontSize: 11.5,
+    fontWeight: '500',
+    color: '#475569',
+  },
+  fallbackPrimaryButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    paddingHorizontal: 12,
+    height: 32,
+    borderRadius: radius.pill,
+    gap: 4,
+  },
+  fallbackPrimaryButtonText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: '#0F172A',
   },
 });

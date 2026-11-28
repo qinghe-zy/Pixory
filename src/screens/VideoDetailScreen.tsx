@@ -12,6 +12,7 @@ import { assetRepository, imageRepository, runWithDatabaseSpace, tagRepository, 
 import { colors, radius, rhythm, spacing, typography } from '../design/tokens';
 import { useToast } from '../components/AppToast';
 import { getFileInfo } from '../services/fileStorageService';
+import { setLastViewedAssetId } from '../services/globalViewState';
 import { saveVideoToSystemAlbum } from '../services/videoImportService';
 import { formatDateTime, formatDuration, formatFileSize, formatImageDimensions } from '../utils/formatters';
 
@@ -87,6 +88,7 @@ export function VideoDetailScreen({
         setTags(tagItems);
         setGroups(groupItems);
         setQueueVideos(queueItems);
+        setLastViewedAssetId(space, activeVideoId);
         void runWithDatabaseSpace(space, (db) => imageRepository.touchLastViewedAt(db, activeVideoId));
       } catch (error) {
         if (isMounted) {

@@ -1,6 +1,14 @@
 import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import * as LocalAuthentication from 'expo-local-authentication';
 
+import { parsePaletteJsonSwatches } from '../utils/oklabColor';
+import {
+  extractDominantColorJs,
+  extractVisualFeaturesJs,
+  type JsVisualFeaturesOutcome,
+  type VisualFeaturesExtractionResult,
+} from '../services/jsDominantColorFallback';
+
 export interface NativeCopyProgressEvent {
   taskId: string;
   copiedBytes: number;
@@ -136,6 +144,21 @@ interface PixoryMediaNativeModule {
   deleteMediaStoreAssetsWithConfirmation(assetIds: string[]): Promise<boolean>;
   computeFileSha256(sourceUri: string): Promise<string>;
   computeImageDHash(sourceUri: string): Promise<string>;
+  computeImageDominantColor?(sourceUri: string): Promise<{ hex: string; hue: number }>;
+  computeImageVisualFeatures?(sourceUri: string, includeStructural: boolean): Promise<{
+    dominantHex: string;
+    dominantHue: number;
+    dominantL: number;
+    dominantS: number;
+    dominantOkHue: number;
+    paletteVec: string;
+    paletteJson: string;
+    pHash: string;
+    pHashFlip: string;
+    cldL: string;
+    cldAb: string;
+    miniEhd: string;
+  }>;
   recognizeSpeech(): Promise<{ text: string }>;
   getSpeechRecognitionCapabilities(): Promise<NativeSpeechCapability>;
   startSpeechRecognition(): Promise<{ onDevice: boolean }>;
@@ -387,6 +410,81 @@ export function computeFileSha256(sourceUri: string): Promise<string> {
 
 export function computeImageDHash(sourceUri: string): Promise<string> {
   return requireNativeModule().computeImageDHash(sourceUri);
+}
+
+export function hasNativeDominantColorSupport(): boolean {
+  return Boolean(nativeModule && typeof nativeModule.computeImageDominantColor === 'function');
+}
+
+export function hasNativeVisualFeaturesSupport(): boolean {
+  return Boolean(nativeModule && typeof nativeModule.computeImageVisualFeatures === 'function');
+}
+
+/**
+ * Dominant color extraction is always supported via dual-engine pipeline:
+ * native Kotlin fast path when compiled into APK, or pure-JS PNG fallback on OTA clients.
+ */
+export function hasDominantColorSupport(): boolean {
+  return true;
+}
+
+export async function computeImageDominantColor(
+  sourceUri: string,
+): Promise<{ hex: string; hue: number } | null> {
+  try {
+    if (nativeModule && typeof nativeModule.computeImageDominantColor === 'function') {
+      const nativeResult = await nativeModule.computeImageDominantColor(sourceUri);
+      if (nativeResult) {
+        return nativeResult;
+      }
+    }
+  } catch {
+    // Fall through to pure-JS fallback below.
+  }
+
+  return extractDominantColorJs(sourceUri);
+}
+
+export type { VisualFeaturesExtractionResult, JsVisualFeaturesOutcome };
+
+/**
+ * Dual-engine V82 visual feature extractor (OKLab palette + OKHSL dominantS + 63-bit pHash + CLD + Mini-EHD).
+ * Uses native Kotlin when compiled in APK and falls back identically to pure-JS on OTA clients.
+ */
+export async function computeImageVisualFeatures(
+  sourceUri: string,
+  options?: { includeStructural?: boolean },
+): Promise<JsVisualFeaturesOutcome> {
+  const includeStructural = options?.includeStructural ?? true;
+  try {
+    if (nativeModule && typeof nativeModule.computeImageVisualFeatures === 'function') {
+      const nativeResult = await nativeModule.computeImageVisualFeatures(sourceUri, includeStructural);
+      if (nativeResult && nativeResult.dominantHex) {
+        return {
+          status: 'ok',
+          features: {
+            dominantHex: nativeResult.dominantHex,
+            dominantHue: nativeResult.dominantHue,
+            dominantL: nativeResult.dominantL,
+            dominantS: nativeResult.dominantS,
+            dominantOkHue: nativeResult.dominantOkHue,
+            paletteVec: nativeResult.paletteVec,
+            palette: parsePaletteJsonSwatches(nativeResult.paletteJson),
+            paletteJson: nativeResult.paletteJson || '[]',
+            pHash: nativeResult.pHash || null,
+            pHashFlip: nativeResult.pHashFlip || null,
+            cldL: nativeResult.cldL || null,
+            cldAb: nativeResult.cldAb || null,
+            miniEhd: nativeResult.miniEhd || null,
+          },
+        };
+      }
+    }
+  } catch {
+    // Fall through to pure-JS extraction (which distinguishes permanent decode failure vs transient I/O).
+  }
+
+  return extractVisualFeaturesJs(sourceUri, includeStructural);
 }
 
 export function recognizeSpeech(): Promise<{ text: string }> {

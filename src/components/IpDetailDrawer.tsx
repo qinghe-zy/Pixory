@@ -1,22 +1,26 @@
 import { Ionicons } from '@expo/vector-icons';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Animated, { FadeIn, FadeOut, SlideInRight, SlideOutRight } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import type { PixorySpace } from '../database';
 import { colors, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
 import type { ReactNode } from 'react';
+import { InWindowModal as Modal } from './InWindowModal';
+import { PersonalStealthCurtain } from './PersonalStealthCurtain';
 
 export interface IpDetailDrawerProps {
   onClose: () => void;
   visible: boolean;
   children: ReactNode;
   title?: string;
+  space?: PixorySpace;
 }
 
-export function IpDetailDrawer({ onClose, visible, children, title = 'IP 选项' }: IpDetailDrawerProps) {
+export function IpDetailDrawer({ onClose, visible, children, title = 'IP 选项', space = 'normal' }: IpDetailDrawerProps) {
   const insets = useSafeAreaInsets();
 
   return (
-    <Modal animationType="none" onRequestClose={onClose} transparent visible={visible}>
+    <Modal animationType="none" onRequestClose={onClose} statusBarTranslucent transparent visible={visible}>
       <View style={styles.overlay}>
         <Animated.View entering={FadeIn.duration(200)} exiting={FadeOut.duration(200)} style={StyleSheet.absoluteFill}>
           <Pressable onPress={onClose} style={styles.backdrop} />
@@ -24,7 +28,7 @@ export function IpDetailDrawer({ onClose, visible, children, title = 'IP 选项'
         <Animated.View entering={SlideInRight.duration(300)} exiting={SlideOutRight.duration(250)} style={styles.drawer}>
           <View style={[styles.header, { paddingTop: insets.top + spacing[8] }]}>
             <Text style={styles.title}>{title}</Text>
-            <Pressable onPress={onClose} style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}>
+            <Pressable hitSlop={8} onPress={onClose} style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}>
               <Ionicons color={colors.text.body} name="close" size={24} />
             </Pressable>
           </View>
@@ -40,6 +44,7 @@ export function IpDetailDrawer({ onClose, visible, children, title = 'IP 选项'
             </Pressable>
           </View>
         </Animated.View>
+        <PersonalStealthCurtain space={space} />
       </View>
     </Modal>
   );

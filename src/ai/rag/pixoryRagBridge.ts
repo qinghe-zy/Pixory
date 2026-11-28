@@ -329,7 +329,9 @@ export async function retrieveForThreadWithRag(
       label: typeof s.metadata?.sourceLabel === 'string' ? s.metadata.sourceLabel : s.documentTitle,
       text: s.text,
       locator: (s.locator ?? { chunkId: s.chunkId }) as Record<string, unknown>,
-      score: s.score,
+      score: s.score ?? 0,
+      rawCosineSimilarity: s.matchType === 'vector' || s.matchType === 'hybrid' ? s.score : undefined,
+      bm25Score: s.matchType === 'keyword' ? s.score : undefined,
       documentVersion: (s.metadata?.version as string) ?? null,
     }));
 

@@ -31,6 +31,8 @@ export interface CompanionMemoryRecord {
   supersededBy?: string | null;
   deletedAt?: number | null;
   confidence?: number;
+  availableFromEpoch?: number | null;
+  sourceThreadId?: string | null;
 }
 
 export type CompanionMemoryItem = CompanionMemoryRecord;

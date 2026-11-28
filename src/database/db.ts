@@ -3,6 +3,7 @@ import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 import { markInterruptedGenerationJobs } from '../ai/generation/aiGenerationRepository';
 import { registerDatabaseSpace } from './databaseSpaceRegistry';
 import { serializeSqliteDatabase } from './sqliteSerialization';
+import { withTolerantMigrationExec } from './tolerantMigrationExec';
 
 import {
   DATABASE_NAME,
@@ -86,6 +87,12 @@ import {
   MIGRATION_STATEMENTS_V74,
   MIGRATION_STATEMENTS_V75,
   MIGRATION_STATEMENTS_V76,
+  MIGRATION_STATEMENTS_V77,
+  MIGRATION_STATEMENTS_V78,
+  MIGRATION_STATEMENTS_V79,
+  MIGRATION_STATEMENTS_V80,
+  MIGRATION_STATEMENTS_V81,
+  MIGRATION_STATEMENTS_V82,
   PERSONAL_DATABASE_NAME,
 } from './schema';
 export { rebuildAiMemoryFtsIndex } from './aiMemoryFts';
@@ -168,6 +175,9 @@ async function ensureAiBranchSchema(db: SQLiteDatabase): Promise<void> {
     if (!(await hasColumn(db, 'ai_threads', 'currentBranchVersionIndex'))) {
       await db.execAsync('ALTER TABLE ai_threads ADD COLUMN currentBranchVersionIndex INTEGER;');
     }
+    if (!(await hasColumn(db, 'ai_threads', 'webSearchEnabled'))) {
+      await db.execAsync('ALTER TABLE ai_threads ADD COLUMN webSearchEnabled INTEGER NOT NULL DEFAULT 1;');
+    }
   }
 
   if (!(await hasTable(db, 'ai_branch_route_metadata'))) {
@@ -212,6 +222,20 @@ async function ensureAiContinuityImportConsentSchema(db: SQLiteDatabase): Promis
   if (!(await hasTable(db, 'ai_continuity_import_sessions'))) {
     return;
   }
+  // 新装用户走 V1 基线建表且跳过 `>=25 && <44` 的 V44 增量，必须在此兜底补齐，否则摘要段落写入会报 no such column。
+  if (
+    (await hasTable(db, 'ai_thread_summary_segments')) &&
+    !(await hasColumn(db, 'ai_thread_summary_segments', 'continuityImportSessionId'))
+  ) {
+    await db.execAsync(
+      'ALTER TABLE ai_thread_summary_segments ADD COLUMN continuityImportSessionId TEXT REFERENCES ai_continuity_import_sessions(id) ON DELETE SET NULL;'
+    );
+  }
+  if (await hasColumn(db, 'ai_thread_summary_segments', 'continuityImportSessionId')) {
+    await db.execAsync(
+      'CREATE INDEX IF NOT EXISTS idx_ai_summary_segments_continuity_import_session ON ai_thread_summary_segments(continuityImportSessionId, createdAt);'
+    );
+  }
   if (!(await hasColumn(db, 'ai_continuity_import_sessions', 'remoteModelConsent'))) {
     await db.execAsync(
       'ALTER TABLE ai_continuity_import_sessions ADD COLUMN remoteModelConsent INTEGER NOT NULL DEFAULT 0;'
@@ -240,6 +264,48 @@ async function ensureAiPerformanceIndexes(db: SQLiteDatabase): Promise<void> {
 
 async function ensureMediaPerformanceIndexes(db: SQLiteDatabase): Promise<void> {
   await db.execAsync(MEDIA_PERFORMANCE_INDEX_STATEMENTS);
+}
+
+async function ensureMediaColorSchema(db: SQLiteDatabase): Promise<void> {
+  if (!(await hasTable(db, 'image_assets'))) {
+    return;
+  }
+  const colorColumns: Array<[string, string]> = [
+    ['dominantHex', 'TEXT'],
+    ['dominantHue', 'REAL'],
+    ['dominantL', 'REAL'],
+    ['dominantS', 'REAL'],
+    ['dominantOkHue', 'REAL'],
+    ['paletteVec', 'TEXT'],
+    ['paletteJson', 'TEXT'],
+    ['visualPHash', 'TEXT'],
+    ['visualPHashFlip', 'TEXT'],
+    ['visualCldL', 'TEXT'],
+    ['visualCldAb', 'TEXT'],
+    ['visualMiniEhd', 'TEXT'],
+    ['visualFeaturesVersion', 'INTEGER'],
+  ];
+  for (const [colName, colType] of colorColumns) {
+    if (!(await hasColumn(db, 'image_assets', colName))) {
+      await db.execAsync(`ALTER TABLE image_assets ADD COLUMN ${colName} ${colType};`);
+    }
+  }
+  await db.execAsync(`
+    CREATE INDEX IF NOT EXISTS idx_image_assets_dominant_hue ON image_assets(dominantHue);
+    CREATE INDEX IF NOT EXISTS idx_image_assets_visual_features_version ON image_assets(visualFeaturesVersion);
+    CREATE TABLE IF NOT EXISTS image_palettes (
+      imageAssetId INTEGER NOT NULL,
+      slot INTEGER NOT NULL,
+      hueBucket TEXT NOT NULL,
+      l REAL NOT NULL,
+      s REAL NOT NULL,
+      weight REAL NOT NULL,
+      PRIMARY KEY (imageAssetId, slot),
+      FOREIGN KEY (imageAssetId) REFERENCES image_assets(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_image_palettes_bucket_weight
+      ON image_palettes(hueBucket, weight DESC, imageAssetId);
+  `);
 }
 
 /**
@@ -387,6 +453,8 @@ export async function ensureAiCompanionMemorySchema(db: SQLiteDatabase): Promise
     { name: 'deleted_at', type: 'INTEGER DEFAULT NULL' },
     { name: 'confidence', type: 'REAL NOT NULL DEFAULT 0.85' },
     { name: 'source_mode', type: "TEXT DEFAULT 'im'" },
+    { name: 'available_from_epoch', type: 'INTEGER DEFAULT 0' },
+    { name: 'source_thread_id', type: 'TEXT DEFAULT NULL' },
   ];
   for (const col of memoryCols) {
     if (existingMemoryCols.has(col.name)) {
@@ -407,6 +475,11 @@ export async function ensureAiCompanionMemorySchema(db: SQLiteDatabase): Promise
     db,
     'CREATE INDEX IF NOT EXISTS idx_ai_companion_memories_deleted ON ai_companion_memories(deleted_at);',
     'ensureAiCompanionMemorySchema.indexDeleted',
+  );
+  await execSchemaMigrationStatement(
+    db,
+    'CREATE INDEX IF NOT EXISTS idx_memories_role_thread_epoch ON ai_companion_memories(role_card_id, space, source_thread_id, available_from_epoch);',
+    'ensureAiCompanionMemorySchema.indexRoleThreadEpoch',
   );
 
   // Step C: 检查 CHECK 约束，若旧约束未包含 L2_FACT 则执行无损重建迁移
@@ -481,6 +554,42 @@ export async function ensureAgentVfsSchema(db: SQLiteDatabase): Promise<void> {
 
 export async function ensureVoiceSchema(db: SQLiteDatabase): Promise<void> {
   await db.execAsync(MIGRATION_STATEMENTS_V73);
+}
+
+export async function ensureAgentRuntimeSchema(db: SQLiteDatabase): Promise<void> {
+  // Step 1: 存量旧表增量安全补全（若 ai_agent_runs 已存在但缺少 versionIndex，必须在执行任何依赖索引前先补全列）
+  if (await hasTable(db, 'ai_agent_runs')) {
+    const existingCols = await getTableColumnSet(db, 'ai_agent_runs');
+    if (!existingCols.has('versionIndex')) {
+      await execSchemaMigrationStatement(
+        db,
+        'ALTER TABLE ai_agent_runs ADD COLUMN versionIndex INTEGER NOT NULL DEFAULT 1;',
+        'ensureAgentRuntimeSchema.versionIndex.pre',
+      );
+    }
+  }
+
+  // Step 2: 保底建表（MIGRATION_STATEMENTS_V77 不含尚未确保字段的复合索引）
+  await db.execAsync(MIGRATION_STATEMENTS_V77);
+
+  // Step 3: 再次保底确认 versionIndex 存在
+  if (await hasTable(db, 'ai_agent_runs')) {
+    const existingCols = await getTableColumnSet(db, 'ai_agent_runs');
+    if (!existingCols.has('versionIndex')) {
+      await execSchemaMigrationStatement(
+        db,
+        'ALTER TABLE ai_agent_runs ADD COLUMN versionIndex INTEGER NOT NULL DEFAULT 1;',
+        'ensureAgentRuntimeSchema.versionIndex.post',
+      );
+    }
+  }
+
+  // Step 4: 确保字段存在后再安全创建索引
+  await execSchemaMigrationStatement(
+    db,
+    'CREATE INDEX IF NOT EXISTS idx_ai_agent_runs_msg_ver ON ai_agent_runs(messageId, versionIndex);',
+    'ensureAgentRuntimeSchema.indexMsgVer',
+  );
 }
 
 export async function ensureAiDocumentSchema(db: SQLiteDatabase): Promise<void> {
@@ -592,7 +701,8 @@ async function cleanupInterruptedAiGenerations(db: SQLiteDatabase, space: Pixory
 }
 
 export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'normal'): Promise<void> {
-  const database = db ?? (await openPixoryDatabase(space));
+  // 迁移期间所有脚本逐条容错执行：对象已存在类漂移不再让启动初始化整体失败，真实错误仍会抛出。
+  const database = withTolerantMigrationExec(db ?? (await openPixoryDatabase(space)));
 
   await database.withTransactionAsync(async () => {
     const versionRow = await database.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
@@ -914,6 +1024,45 @@ export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'n
       }
     }
 
+    if (currentVersion < 77) {
+      await database.execAsync(MIGRATION_STATEMENTS_V77);
+    }
+
+    if (currentVersion < 78) {
+      await database.execAsync(MIGRATION_STATEMENTS_V78);
+    }
+
+    if (currentVersion < 79) {
+      await database.execAsync(MIGRATION_STATEMENTS_V79);
+    }
+
+    if (currentVersion < 80) {
+      try {
+        await database.execAsync(MIGRATION_STATEMENTS_V80);
+      } catch (e: unknown) {
+        const msg = String((e as { message?: unknown })?.message || '').toLowerCase();
+        if (!msg.includes('duplicate column')) throw e;
+      }
+    }
+
+    if (currentVersion < 81) {
+      try {
+        await database.execAsync(MIGRATION_STATEMENTS_V81);
+      } catch (e: unknown) {
+        const msg = String((e as { message?: unknown })?.message || '').toLowerCase();
+        if (!msg.includes('duplicate column')) throw e;
+      }
+    }
+
+    if (currentVersion < 82) {
+      try {
+        await database.execAsync(MIGRATION_STATEMENTS_V82);
+      } catch (e: unknown) {
+        const msg = String((e as { message?: unknown })?.message || '').toLowerCase();
+        if (!msg.includes('duplicate column')) throw e;
+      }
+    }
+
     await ensureIpsSchema(database);
     await ensureImportTemplatesSchema(database);
     await ensureAiBranchSchema(database);
@@ -921,12 +1070,14 @@ export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'n
     await ensureAiContinuityImportConsentSchema(database);
     await ensureAiPerformanceIndexes(database);
     await ensureMediaPerformanceIndexes(database);
+    await ensureMediaColorSchema(database);
     await ensureMemoryAggregateSchema(database);
     await ensureMemoryScopeGovernance(database);
     await ensureAiCompanionMemorySchema(database);
     await ensureImThreadSettingsSchema(database);
     await ensureAgentVfsSchema(database);
     await ensureVoiceSchema(database);
+    await ensureAgentRuntimeSchema(database);
 
 
     if (currentVersion !== DATABASE_VERSION) {
@@ -986,6 +1137,10 @@ export async function getDatabase(space: PixorySpace): Promise<SQLiteDatabase> {
     await closingSpacePromises[space];
   }
   return initDatabase(space);
+}
+
+export function isDatabaseSpaceActive(space: PixorySpace): boolean {
+  return Boolean(databasePromises[space] && !closingSpacePromises[space]);
 }
 
 export function runWithDatabaseSpace<T>(

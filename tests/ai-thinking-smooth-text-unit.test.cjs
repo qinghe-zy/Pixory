@@ -11,6 +11,15 @@ require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileMo
 }).outputText, filename);
 
 const { calculateTargetVelocity, fastSafeSlice } = require(path.join(root, 'src/hooks/useThinkingSmoothText.ts'));
+const {
+  advanceStreamingWatermark,
+  buildStreamingWatermarkKey,
+  clearStreamingIdentityWatermarks,
+  clearStreamingWatermark,
+  resolveInitialStreamingLength,
+  setStreamingWatermark,
+  shouldPreserveStreamProgress,
+} = require(path.join(root, 'src/hooks/streamingWatermarkStore.ts'));
 if (oldLoader) require.extensions['.ts'] = oldLoader; else delete require.extensions['.ts'];
 
 test('calculateTargetVelocity provides smooth continuous velocity across all tiers', () => {
@@ -76,4 +85,74 @@ test('fastSafeSlice prevents cutting surrogate pairs in half', () => {
   // Cut at count = 5: includes next Chinese char
   const safeSliceAt5 = fastSafeSlice(emojiText, 5);
   assert.equal(safeSliceAt5, 'AI💡深');
+});
+
+test('streamingWatermarkStore preserves displayed progress across detached read pause and remounts', () => {
+  const keyA = 'normal:t1:m1:gen_1:reasoning';
+  const keyB = 'normal:t1:m1:gen_2:reasoning';
+  clearStreamingWatermark(keyA);
+  clearStreamingWatermark(keyB);
+
+  // Fresh stream starts at 0
+  assert.equal(resolveInitialStreamingLength('hello world', true, keyA), 0);
+
+  // Mid-stream progress recorded up to 550 chars
+  advanceStreamingWatermark(keyA, 550);
+  const fullReasoning = 'A'.repeat(1200);
+  // Remounting during active streaming resumes from 550 instead of wiping back to 0
+  assert.equal(resolveInitialStreamingLength(fullReasoning, true, keyA), 550);
+
+  // Separate generationId starts isolated from 0
+  assert.equal(resolveInitialStreamingLength(fullReasoning, true, keyB), 0);
+
+  // Pause/unfreeze check: appended text preserves cursor; replaced/truncated text resets
+  assert.equal(
+    shouldPreserveStreamProgress({
+      nextRawText: 'ABCDEFGH',
+      previousRawText: 'ABCD',
+      previousVisibleLength: 4,
+      watermarkKeyChanged: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPreserveStreamProgress({
+      nextRawText: 'XYZ123',
+      previousRawText: 'ABCDEF',
+      previousVisibleLength: 4,
+      watermarkKeyChanged: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPreserveStreamProgress({
+      nextRawText: 'ABCD',
+      previousRawText: 'ABCD',
+      previousVisibleLength: 4,
+      watermarkKeyChanged: true,
+    }),
+    false,
+  );
+
+  setStreamingWatermark(keyA, 200);
+  assert.equal(resolveInitialStreamingLength(fullReasoning, true, keyA), 200);
+  clearStreamingWatermark(keyA);
+  clearStreamingWatermark(keyB);
+
+  const identity = {
+    space: 'normal',
+    threadId: 'thread_1',
+    messageId: 'msg_1',
+    generationId: 'gen_1',
+  };
+  const contentKey = buildStreamingWatermarkKey(identity, 'content');
+  const reasoningKey = buildStreamingWatermarkKey(identity, 'reasoning');
+  advanceStreamingWatermark(contentKey, 120);
+  advanceStreamingWatermark(reasoningKey, 340);
+  assert.equal(resolveInitialStreamingLength(fullReasoning, true, contentKey), 120);
+  assert.equal(resolveInitialStreamingLength(fullReasoning, true, reasoningKey), 340);
+
+  clearStreamingIdentityWatermarks(identity);
+  assert.equal(resolveInitialStreamingLength(fullReasoning, true, contentKey), 0);
+  assert.equal(resolveInitialStreamingLength(fullReasoning, true, reasoningKey), 0);
 });

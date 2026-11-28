@@ -32,15 +32,20 @@ import {
 } from './fileStorageService';
 import {
   addNativeCopyProgressListener,
+  computeFileSha256,
+  computeImageDominantColor,
+  computeImageVisualFeatures,
   copyUriToFileWithProgress,
   createNativeVideoThumbnail,
   getNativeVideoMetadata,
+  hasNativeDominantColorSupport,
+  hasNativeVisualFeaturesSupport,
   saveNativeVideoToMediaStore,
-  computeFileSha256,
   type NativeCopyProgressEvent,
   type NativeSmartMediaDeletionItem,
 } from '../native/pixoryMediaModule';
 import { deleteMediaStoreAssetsWithConfirmation } from './mediaSourceDeletionService';
+import { resetColorBackfillExhausted, toVisualFeatureDbFields } from './colorExtractionService';
 import { sortPickedAssetsByCreationTime } from './mediaImportOrderService';
 import type { MediaPickerSource, VideoImportNamingMode } from '../database/repositories/settingsRepository';
 import type { DuplicateImportDecision } from './imageImportService';
@@ -440,6 +445,30 @@ async function importSingleVideo({
     });
     createdVideoId = createdVideo.id;
     assertPersonalTaskActive(taskToken);
+    if (coverThumbnailFileUri) {
+      const visualOutcome = hasNativeVisualFeaturesSupport()
+        ? await computeImageVisualFeatures(coverThumbnailFileUri, { includeStructural: false }).catch(() => null)
+        : null;
+      if (visualOutcome?.status === 'ok') {
+        await imageRepository.updateVisualFeaturesBatch(db, [
+          {
+            id: createdVideo.id,
+            ...toVisualFeatureDbFields(visualOutcome.features),
+          },
+        ]);
+      } else {
+        const extractedColor = hasNativeDominantColorSupport()
+          ? await computeImageDominantColor(coverThumbnailFileUri).catch(() => null)
+          : null;
+        if (extractedColor) {
+          await imageRepository.updateDominantColor(db, createdVideo.id, {
+            dominantHex: extractedColor.hex,
+            dominantHue: extractedColor.hue,
+          });
+        }
+        resetColorBackfillExhausted(space);
+      }
+    }
     await tagRepository.replaceImageTags(db, createdVideo.id, tags.map((tag) => tag.id));
     assertPersonalTaskActive(taskToken);
     commitBudget.committedBytes = nextCommittedBytes;

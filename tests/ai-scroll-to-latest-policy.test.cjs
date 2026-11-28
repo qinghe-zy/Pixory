@@ -33,42 +33,56 @@ function loadPolicy() {
 test('latest-message policy uses the approved thresholds', () => {
   const policy = loadPolicy();
   assert.equal(policy.SCROLL_TO_LATEST_GESTURE_DISTANCE, 8);
-  assert.equal(policy.SCROLL_TO_LATEST_REATTACH_OFFSET, 160);
+  assert.equal(policy.SCROLL_TO_LATEST_REATTACH_OFFSET, 48);
   assert.equal(policy.SCROLL_TO_LATEST_SHOW_OFFSET, 200);
 });
 
-test('gesture direction latches only after eight points of physical movement', () => {
+test('gesture direction latches in inverted physical coordinates after eight points of movement', () => {
   const { resolveScrollToLatestGestureDirection } = loadPolicy();
   assert.equal(
     resolveScrollToLatestGestureDirection('undetermined', 7.9),
     'undetermined',
   );
+  // Dragging finger DOWN (+pageY delta) scrolls UP toward older history => away_from_latest
   assert.equal(
     resolveScrollToLatestGestureDirection('undetermined', 8),
+    'away_from_latest',
+  );
+  // Dragging finger UP (-pageY delta) pulls newer bottom content into view => toward_latest
+  assert.equal(
+    resolveScrollToLatestGestureDirection('undetermined', -8),
     'toward_latest',
   );
   assert.equal(
-    resolveScrollToLatestGestureDirection('undetermined', -8),
+    resolveScrollToLatestGestureDirection('away_from_latest', -40),
     'away_from_latest',
   );
   assert.equal(
-    resolveScrollToLatestGestureDirection('away_from_latest', 40),
-    'away_from_latest',
-  );
-  assert.equal(
-    resolveScrollToLatestGestureDirection('toward_latest', -40),
+    resolveScrollToLatestGestureDirection('toward_latest', 40),
     'toward_latest',
   );
 });
 
-test('only an explicit downward gesture can reattach within 160 points', () => {
+test('reattach requires toward_latest gesture within 48pt deadzone without active drag or reading lock', () => {
   const { shouldReattachToLatest } = loadPolicy();
   assert.equal(
-    shouldReattachToLatest({ direction: 'toward_latest', offsetY: 160 }),
+    shouldReattachToLatest({ direction: 'toward_latest', offsetY: 48 }),
     true,
   );
   assert.equal(
-    shouldReattachToLatest({ direction: 'toward_latest', offsetY: 161 }),
+    shouldReattachToLatest({ direction: 'toward_latest', offsetY: 49 }),
+    false,
+  );
+  assert.equal(
+    shouldReattachToLatest({ direction: 'toward_latest', offsetY: 20, isDragging: true }),
+    false,
+  );
+  assert.equal(
+    shouldReattachToLatest({ direction: 'toward_latest', offsetY: 20, isThinkingReadingPaused: true }),
+    false,
+  );
+  assert.equal(
+    shouldReattachToLatest({ direction: 'toward_latest', offsetY: 20, offsetDelta: 12 }),
     false,
   );
   assert.equal(

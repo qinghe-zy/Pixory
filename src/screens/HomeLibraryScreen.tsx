@@ -2,7 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
 import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, InteractionManager, LayoutAnimation, Pressable, StyleSheet, Text, TextInput, View, type LayoutChangeEvent, type ListRenderItemInfo } from 'react-native';
+import { ActivityIndicator, InteractionManager, LayoutAnimation, Platform, Pressable, StyleSheet, Text, TextInput, View, type LayoutChangeEvent, type ListRenderItemInfo } from 'react-native';
 import { FlatList } from 'react-native-gesture-handler';
 import { Animated } from 'react-native';
 import { BlurView } from 'expo-blur';
@@ -37,7 +37,7 @@ const FILTER_OPTIONS: Array<{ key: IpLibraryFilter; label: string }> = [
   { key: 'recent', label: '最近更新' },
 ];
 
-const PERSONAL_IP_LIBRARY_PAGE_SIZE = 8;
+const PERSONAL_IP_LIBRARY_PAGE_SIZE = 6;
 const NORMAL_IP_LIBRARY_PAGE_SIZE = 12;
 
 const AnimatedFlatList = Animated.createAnimatedComponent(FlatList);
@@ -50,6 +50,7 @@ interface HomeLibraryScreenProps {
   footer?: ReactNode;
   onCreateIp: () => void;
   onOpenGlobalSearch: () => void;
+  onOpenGlobalAssets?: () => void;
   onOpenIp: (ipId: number) => void;
   onOpenNeedsOrganizing: () => void;
   onImportIp?: (ipId: number) => void;
@@ -70,6 +71,7 @@ export function HomeLibraryScreen({
   footer,
   onCreateIp,
   onOpenGlobalSearch,
+  onOpenGlobalAssets,
   onOpenIp,
   onOpenNeedsOrganizing,
   onImportIp,
@@ -119,8 +121,12 @@ export function HomeLibraryScreen({
   const [authMethod, setAuthMethod] = useState<'password' | 'pattern'>('pattern');
   const [patternError, setPatternError] = useState(false);
   const [isMovingSpace, setIsMovingSpace] = useState(false);
-  const [showSweep, setShowSweep] = useState(true);
+  const [showSweep, setShowSweep] = useState(space === 'normal');
   const [listWidth, setListWidth] = useState(0);
+  const [hasActivated, setHasActivated] = useState(isActive);
+  const [hasCompletedInitialLoad, setHasCompletedInitialLoad] = useState(false);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
 
   const NEEDS_PANEL_DISMISS_FILE = `${FileSystem.documentDirectory ?? ''}pixory/preferences/needsPanelDismiss.json`;
   const [dismissedThreshold, setDismissedThreshold] = useState<number>(-1);
@@ -156,34 +162,19 @@ export function HomeLibraryScreen({
   useEffect(() => {
     setNeedsOrganizingCount(0);
     setTotalIpCount(0);
+    setActionMenuState(null);
+    setHasActivated(isActiveRef.current);
+    setHasCompletedInitialLoad(false);
   }, [space]);
 
   useEffect(() => {
-    let isMounted = true;
-    let delayTimer: ReturnType<typeof setTimeout> | null = null;
-    const interaction = InteractionManager.runAfterInteractions(() => {
-      delayTimer = setTimeout(() => {
-        void runWithDatabaseSpace(space, async (db) => {
-          try {
-            const [count, totalIps] = await Promise.all([
-              imageRepository.countNeedsOrganizing(db),
-              ipRepository.count(db),
-            ]);
-            if (isMounted) {
-              setNeedsOrganizingCount(count);
-              setTotalIpCount(totalIps);
-            }
-          } catch {
-          }
-        }).catch(() => undefined);
-      }, 120);
-    });
-    return () => {
-      isMounted = false;
-      interaction.cancel();
-      if (delayTimer !== null) clearTimeout(delayTimer);
-    };
-  }, [space, refreshKey]);
+    if (isActive && !hasActivated) {
+      setHasActivated(true);
+    }
+    if (!isActive) {
+      setActionMenuState(null);
+    }
+  }, [hasActivated, isActive]);
 
   const isNeedsPanelVisible = dismissedThreshold >= 0 && needsOrganizingCount > 0 && needsOrganizingCount > dismissedThreshold;
 
@@ -200,11 +191,15 @@ export function HomeLibraryScreen({
   });
 
   useEffect(() => {
+    if (space === 'personal') {
+      setShowSweep(false);
+      return;
+    }
     const timer = setTimeout(() => {
       setShowSweep(false);
     }, 750);
     return () => clearTimeout(timer);
-  }, []);
+  }, [space]);
 
   const pageSize = space === 'personal' ? PERSONAL_IP_LIBRARY_PAGE_SIZE : NORMAL_IP_LIBRARY_PAGE_SIZE;
 
@@ -234,8 +229,48 @@ export function HomeLibraryScreen({
       formatError: (error) => `读取 IP 资产失败：${error instanceof Error ? error.message : '未知错误'}`,
       onLoadMoreError: (error) => showToast(error instanceof Error ? `加载更多 IP 失败：${error.message}` : '加载更多 IP 失败'),
       deferUntilInteractions: true,
+      deferDelayMs: space === 'personal' ? 220 : 0,
+      minSkeletonDurationMs: space === 'personal' ? 260 : 0,
+      enabled: hasActivated,
     }
   );
+
+  useEffect(() => {
+    if (hasActivated && !isLoading && !hasCompletedInitialLoad) {
+      setHasCompletedInitialLoad(true);
+    }
+  }, [hasActivated, hasCompletedInitialLoad, isLoading]);
+
+  useEffect(() => {
+    if (!hasCompletedInitialLoad) {
+      return;
+    }
+    let isMounted = true;
+    let delayTimer: ReturnType<typeof setTimeout> | null = null;
+    const statsDelayMs = space === 'personal' ? 500 : 120;
+    const interaction = InteractionManager.runAfterInteractions(() => {
+      delayTimer = setTimeout(() => {
+        void runWithDatabaseSpace(space, async (db) => {
+          try {
+            const [count, totalIps] = await Promise.all([
+              imageRepository.countNeedsOrganizing(db),
+              ipRepository.count(db),
+            ]);
+            if (isMounted) {
+              setNeedsOrganizingCount(count);
+              setTotalIpCount(totalIps);
+            }
+          } catch {
+          }
+        }).catch(() => undefined);
+      }, statsDelayMs);
+    });
+    return () => {
+      isMounted = false;
+      interaction.cancel();
+      if (delayTimer !== null) clearTimeout(delayTimer);
+    };
+  }, [hasCompletedInitialLoad, space, refreshKey]);
 
   useEffect(() => {
     setActiveFilter(initialFilter);
@@ -458,7 +493,7 @@ export function HomeLibraryScreen({
     () => (
       <View style={styles.topArea}>
         <View style={[styles.headerTitleRow, { paddingHorizontal: 10 }]}>
-          <HomeBrandHeader space={space} refreshKey={refreshKey} />
+          <HomeBrandHeader readyToFetch={hasCompletedInitialLoad} space={space} refreshKey={refreshKey} />
           {rightSlot}
         </View>
         <View style={{ paddingHorizontal: 10 }}>
@@ -471,7 +506,7 @@ export function HomeLibraryScreen({
           <View style={{ paddingHorizontal: 10 }}>
             <Pressable onPress={onOpenNeedsOrganizing} style={styles.needsPanel}>
               <View style={styles.needsIcon}>
-                <Ionicons color={colors.primary.active} name="sparkles-outline" size={17} />
+                <Ionicons color={colors.primary.active} name="albums-outline" size={17} />
               </View>
               <Text numberOfLines={1} style={styles.needsText}>待整理 {needsOrganizingCount} 项</Text>
               <Ionicons color={colors.text.secondary} name="chevron-forward" size={15} />
@@ -493,6 +528,7 @@ export function HomeLibraryScreen({
           <FlatList
             horizontal
             showsHorizontalScrollIndicator={false}
+            style={styles.filterPillsList}
             contentContainerStyle={styles.filterPillsRow}
             data={FILTER_OPTIONS}
             keyExtractor={item => item.key}
@@ -515,7 +551,21 @@ export function HomeLibraryScreen({
               </Pressable>
             )}
           />
-          <View style={styles.filterSpacer} />
+          {onOpenGlobalAssets ? (
+            <Pressable
+              accessibilityLabel="查看跨 IP 全部素材"
+              accessibilityRole="button"
+              hitSlop={6}
+              onPress={onOpenGlobalAssets}
+              style={({ pressed }) => [
+                styles.globalAssetsButton,
+                pressed && styles.globalAssetsButtonPressed,
+              ]}
+            >
+              <Ionicons color={colors.text.title} name="images-outline" size={13} />
+              <Text numberOfLines={1} style={styles.globalAssetsButtonText}>全部素材</Text>
+            </Pressable>
+          ) : null}
           <IpSortMenuButton orderBy={activeSortOrder} onChange={setActiveSortOrder} />
         </View>
       </View>
@@ -523,8 +573,10 @@ export function HomeLibraryScreen({
     [
       activeFilter,
       activeSortOrder,
+      hasCompletedInitialLoad,
       isNeedsPanelVisible,
       needsOrganizingCount,
+      onOpenGlobalAssets,
       onOpenGlobalSearch,
       onOpenNeedsOrganizing,
       refreshKey,
@@ -598,6 +650,7 @@ export function HomeLibraryScreen({
         maxToRenderPerBatch={2}
         onEndReached={loadMore}
         onEndReachedThreshold={0.5}
+        removeClippedSubviews={Platform.OS === 'android'}
         renderItem={renderIpCard as any}
         showsVerticalScrollIndicator={false}
         style={styles.list}
@@ -653,7 +706,9 @@ export function HomeLibraryScreen({
       message={trashIp ? `将「${trashIp.name}」移入回收站，并软删除该 IP 下全部图片。原图和缩略图仍保留在 Pixory 本地私有存储。` : ''}
       onClose={() => setTrashIp(null)}
       onPrimary={confirmMoveIpToTrash}
+      presentation={space === 'personal' ? 'portal' : 'modal'}
       primaryLabel="移入回收站"
+      space={space}
       title="移入回收站"
       visible={Boolean(trashIp)}
     />
@@ -662,7 +717,9 @@ export function HomeLibraryScreen({
       message={permanentDeleteIp ? `将永久删除「${permanentDeleteIp.name}」及其图片记录、分组、导入批次，并删除 Pixory 私有存储中的原图和缩略图。此操作不可恢复。` : ''}
       onClose={() => setPermanentDeleteIp(null)}
       onPrimary={confirmPermanentDeleteIp}
+      presentation={space === 'personal' ? 'portal' : 'modal'}
       primaryLabel="永久删除"
+      space={space}
       title="永久删除 IP"
       visible={Boolean(permanentDeleteIp)}
     />
@@ -676,6 +733,7 @@ export function HomeLibraryScreen({
         }
       }}
       onPrimary={() => void confirmMoveSpace()}
+      presentation={space === 'personal' ? 'portal' : 'modal'}
       primaryDisabled={
         isMovingSpace ||
         (space === 'normal' &&
@@ -690,6 +748,7 @@ export function HomeLibraryScreen({
           ? '移入隐私空间'
           : '移出隐私空间'
       }
+      space={space}
       title={space === 'normal' ? '移入隐私空间' : '移出隐私空间'}
       visible={Boolean(spaceMoveIp)}
     >
@@ -713,10 +772,38 @@ export function HomeLibraryScreen({
       )}
     </AppDialog>
     <AnchoredContextMenu
+      layout="grid"
+      presentation="portal"
+      space={space}
       actions={actionMenuState ? [
+        {
+          key: 'edit',
+          label: '编辑',
+          icon: 'create-outline',
+          onPress: () => onEditIp?.(actionMenuState.ip.id),
+        },
+        {
+          key: 'pin',
+          label: actionMenuState.ip.isPinned ? '取消置顶' : '置顶',
+          icon: actionMenuState.ip.isPinned ? 'pin' : 'pin-outline',
+          selected: actionMenuState.ip.isPinned,
+          onPress: () => void handleTogglePin(actionMenuState.ip),
+        },
+        {
+          key: 'space',
+          label: space === 'normal' ? '隐私空间' : '移出隐私',
+          icon: space === 'normal' ? 'lock-closed-outline' : 'lock-open-outline',
+          onPress: () => startMoveSpace(actionMenuState.ip),
+        },
+        {
+          key: 'trash',
+          label: '回收站',
+          icon: 'archive-outline',
+          onPress: () => setTrashIp(actionMenuState.ip),
+        },
         ...(onStartChatWithIp ? [{
           key: 'chat',
-          label: '开始聊天',
+          label: '聊天',
           icon: 'chatbubble-ellipses-outline' as const,
           onPress: () => {
             onStartChatWithIp(actionMenuState.ip.id, actionMenuState.ip.name);
@@ -739,30 +826,6 @@ export function HomeLibraryScreen({
             onPress: () => handleMoveDown(actionMenuState.ip),
           },
         ] : []),
-        {
-          key: 'pin',
-          label: actionMenuState.ip.isPinned ? '取消置顶' : 'IP 置顶',
-          icon: actionMenuState.ip.isPinned ? 'pin' : 'pin-outline',
-          onPress: () => void handleTogglePin(actionMenuState.ip),
-        },
-        {
-          key: 'edit',
-          label: '编辑 IP',
-          icon: 'create-outline',
-          onPress: () => onEditIp?.(actionMenuState.ip.id),
-        },
-        {
-          key: 'space',
-          label: space === 'normal' ? '移入隐私空间' : '移出隐私空间',
-          icon: space === 'normal' ? 'lock-closed-outline' : 'lock-open-outline',
-          onPress: () => startMoveSpace(actionMenuState.ip),
-        },
-        {
-          key: 'trash',
-          label: '移入回收站',
-          icon: 'archive-outline',
-          onPress: () => setTrashIp(actionMenuState.ip),
-        },
         {
           key: 'permanent',
           label: '永久删除',
@@ -804,7 +867,7 @@ function formatGB(bytes: number): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
 
-function HomeBrandHeader({ space, refreshKey }: { space: PixorySpace; refreshKey?: number }) {
+function HomeBrandHeader({ space, refreshKey, readyToFetch = true }: { space: PixorySpace; refreshKey?: number; readyToFetch?: boolean }) {
   const [appUsedText, setAppUsedText] = useState(() => getCachedFastMediaText(space));
   const [totalDiskText, setTotalDiskText] = useState(() =>
     cachedTotalDiskCapacity !== null ? formatGB(cachedTotalDiskCapacity) : '... GB'
@@ -812,7 +875,11 @@ function HomeBrandHeader({ space, refreshKey }: { space: PixorySpace; refreshKey
 
   useEffect(() => {
     setAppUsedText(getCachedFastMediaText(space));
+    if (!readyToFetch) {
+      return;
+    }
     let mounted = true;
+    let delayTimer: ReturnType<typeof setTimeout> | null = null;
     async function fetchStorage() {
       try {
         // Home header exclusively reports library media SQL sum + total disk capacity.
@@ -834,14 +901,26 @@ function HomeBrandHeader({ space, refreshKey }: { space: PixorySpace; refreshKey
         console.warn('Failed to fetch disk storage:', error);
       }
     }
+    const fetchDelayMs = space === 'personal' ? 700 : 0;
     const interaction = InteractionManager.runAfterInteractions(() => {
-      void fetchStorage();
+      if (fetchDelayMs > 0) {
+        delayTimer = setTimeout(() => {
+          if (mounted) {
+            void fetchStorage();
+          }
+        }, fetchDelayMs);
+      } else {
+        void fetchStorage();
+      }
     });
     return () => {
       mounted = false;
       interaction.cancel();
+      if (delayTimer !== null) {
+        clearTimeout(delayTimer);
+      }
     };
-  }, [space, refreshKey]);
+  }, [readyToFetch, space, refreshKey]);
 
   return (
     <View style={styles.brandHeaderContainer}>
@@ -921,6 +1000,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingTop: 4,
   },
+  filterPillsList: {
+    flex: 1,
+    marginRight: spacing[1.5],
+  },
   filterPillsRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -969,6 +1052,28 @@ const styles = StyleSheet.create({
   },
   filterSpacer: {
     flex: 1,
+  },
+  globalAssetsButton: {
+    alignItems: 'center',
+    backgroundColor: colors.background.surface,
+    borderColor: colors.border.subtle,
+    borderRadius: radius.xs,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    flexShrink: 0,
+    gap: spacing[1],
+    height: 28,
+    justifyContent: 'center',
+    marginRight: spacing[1.5],
+    paddingHorizontal: spacing[2],
+  },
+  globalAssetsButtonPressed: {
+    opacity: 0.72,
+  },
+  globalAssetsButtonText: {
+    ...typography.textStyles.micro,
+    color: colors.text.title,
+    fontWeight: '600',
   },
   needsPanel: {
     alignItems: 'center',

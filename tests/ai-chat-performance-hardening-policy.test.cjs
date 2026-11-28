@@ -198,7 +198,7 @@ test('streaming assistant content uses lightweight rendering until the reply is 
   assert.match(bubble, /<AiMessageContent[\s\S]*?content=\{content\}[\s\S]*?streaming=\{streaming\}[\s\S]*?trailingInline=\{<InlineStreamingCursor \/>\}/);
   assert.match(content, /streaming\?: boolean;/);
   assert.match(content, /if \(streaming\) \{/);
-  assert.match(content, /function splitStreamingParagraphs/);
+  assert.match(content, /splitStreamingParagraphs/);
   assert.match(content, /<View style=\{styles\.streamingWrap\}>/);
   assert.match(content, /streamingBlockGap/);
   assert.doesNotMatch(content, /const parsedMarkdown = useMemo\(.*\[content, streaming\]\)/);

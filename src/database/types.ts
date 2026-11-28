@@ -117,6 +117,8 @@ export interface IpListItem extends IpRecord {
   coverSource: 'custom' | 'default';
 }
 
+export type DeletedIpTrashItem = IpListItem;
+
 export interface IpListItemRow extends IpRow {
   imageCount: number;
   videoCount: number;
@@ -259,11 +261,32 @@ export interface ImageAssetRecord {
   previewStatus: AssetPreviewStatus;
   contentHash: string | null;
   visualHash: string | null;
+  dominantHex?: string | null;
+  dominantHue?: number | null;
+  dominantL?: number | null;
+  dominantS?: number | null;
+  dominantOkHue?: number | null;
+  paletteVec?: string | null;
+  paletteJson?: string | null;
+  visualPHash?: string | null;
+  visualPHashFlip?: string | null;
+  visualCldL?: string | null;
+  visualCldAb?: string | null;
+  visualMiniEhd?: string | null;
+  visualFeaturesVersion?: number | null;
 }
 
 export type AssetMediaType = 'image' | 'video';
 export type AssetPreviewStatus = 'ready' | 'pending' | 'failed';
 export type AssetMediaTypeFilter = AssetMediaType | 'all';
+
+export interface PaletteSlotInput {
+  slot: number;
+  hueBucket: import('../utils/colorSpectrum').ImageColorHueBucket;
+  l: number;
+  s: number;
+  weight: number;
+}
 
 export interface CreateImageAssetInput {
   ipId: number;
@@ -290,6 +313,20 @@ export interface CreateImageAssetInput {
   previewStatus?: AssetPreviewStatus;
   contentHash?: string | null;
   visualHash?: string | null;
+  dominantHex?: string | null;
+  dominantHue?: number | null;
+  dominantL?: number | null;
+  dominantS?: number | null;
+  dominantOkHue?: number | null;
+  paletteVec?: string | null;
+  paletteJson?: string | null;
+  visualPHash?: string | null;
+  visualPHashFlip?: string | null;
+  visualCldL?: string | null;
+  visualCldAb?: string | null;
+  visualMiniEhd?: string | null;
+  visualFeaturesVersion?: number | null;
+  paletteSlots?: PaletteSlotInput[];
 }
 
 export interface UpdateImageAssetInput {
@@ -317,6 +354,20 @@ export interface UpdateImageAssetInput {
   previewStatus?: AssetPreviewStatus;
   contentHash?: string | null;
   visualHash?: string | null;
+  dominantHex?: string | null;
+  dominantHue?: number | null;
+  dominantL?: number | null;
+  dominantS?: number | null;
+  dominantOkHue?: number | null;
+  paletteVec?: string | null;
+  paletteJson?: string | null;
+  visualPHash?: string | null;
+  visualPHashFlip?: string | null;
+  visualCldL?: string | null;
+  visualCldAb?: string | null;
+  visualMiniEhd?: string | null;
+  visualFeaturesVersion?: number | null;
+  paletteSlots?: PaletteSlotInput[];
 }
 
 export interface TagRecord {
@@ -337,6 +388,7 @@ export interface UpdateTagInput {
 export interface ImageAssetQueryOptions {
   deletedOnly?: boolean;
   includeDeleted?: boolean;
+  excludeDeletedIpAssets?: boolean;
   mediaType?: AssetMediaTypeFilter;
 }
 
@@ -368,11 +420,33 @@ export type ImageSortOrder =
   | 'sourceOrderAsc'
   | 'sourceOrderDesc'
   | 'deletedAtDesc'
+  | 'chromaAsc'
   | 'filenameAsc'
   | 'filenameDesc'
   | 'fileSizeDesc'
   | 'fileSizeAsc';
 export type ImageAspectRatioFilter = 'landscape' | 'portrait' | 'square' | 'panorama';
+
+export type TagSortOrder = 'nameAsc' | 'countDesc' | 'recentDesc';
+export type TagMatchMode = 'any' | 'all';
+
+export interface GroupCategorySummary {
+  value: string;
+  label: string;
+  isBuiltIn: boolean;
+  groupCount: number;
+}
+
+export interface GroupWithIpNameRecord extends GroupRecord {
+  ipName: string;
+}
+
+export interface GroupNameUsageItem {
+  name: string;
+  groupCount: number;
+  ipCount: number;
+  sampleType: string;
+}
 
 export interface ImageListQueryOptions extends ImageAssetQueryOptions {
   favoritesOnly?: boolean;
@@ -384,14 +458,27 @@ export interface ImageListQueryOptions extends ImageAssetQueryOptions {
   importBatchId?: number;
   groupId?: number;
   groupIds?: number[];
+  groupTypes?: string[];
   tagId?: number;
   tagIds?: number[];
+  tagMatchMode?: TagMatchMode;
   mimeType?: string;
   aspectRatio?: ImageAspectRatioFilter;
+  hueBucket?: import('../utils/colorSpectrum').ImageColorHueBucket;
+  toneFilter?: import('../utils/colorSpectrum').ChromaticToneFilter;
+  includeSecondaryPalette?: boolean;
+  preserveImageIdsOrder?: boolean;
   minFileSize?: number;
   maxFileSize?: number;
   searchText?: string;
   orderBy?: ImageSortOrder;
+}
+
+export interface VisualSimilarityMatch {
+  id: number;
+  score: number;
+  reason: import('../utils/visualSimilarity').SimilarMatchReason;
+  flipped: boolean;
 }
 
 export interface DuplicateImageGroup {

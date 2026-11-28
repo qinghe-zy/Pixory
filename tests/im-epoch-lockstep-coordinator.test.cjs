@@ -156,14 +156,19 @@ test('EpochLockstepCoordinator: full lifecycle with prefetch staging, atomic com
 
   const transpiledCoordinator = transpileFile('../src/im/engine/epochLockstepCoordinator.ts');
   const transpiledNormalizer = transpileFile('../src/im/context/turnNormalizer.ts');
+  const transpiledModelCaps = transpileFile('../src/core/llm-transport/modelCapabilities.ts');
 
   const normalizerModule = { exports: {} };
   new Function('module', 'exports', 'require', transpiledNormalizer)(normalizerModule, normalizerModule.exports, () => ({}));
+
+  const modelCapsModule = { exports: {} };
+  new Function('module', 'exports', 'require', transpiledModelCaps)(modelCapsModule, modelCapsModule.exports, () => ({}));
 
   const coordinatorModule = { exports: {} };
   new Function('module', 'exports', 'require', transpiledCoordinator)(coordinatorModule, coordinatorModule.exports, (id) => {
     if (id.includes('turnNormalizer')) return normalizerModule.exports;
     if (id.includes('imEpochRepository')) return { imEpochRepository: mockEpochRepo };
+    if (id.includes('modelCapabilities')) return modelCapsModule.exports;
     return {};
   });
 

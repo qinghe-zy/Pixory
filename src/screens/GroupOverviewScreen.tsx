@@ -1,22 +1,25 @@
 import { Ionicons, MaterialIcons } from '@expo/vector-icons';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, LayoutAnimation, Pressable, SectionList, StyleSheet, Text, View } from 'react-native';
 
 import { AppActionSheet } from '../components/AppActionSheet';
 import { AppDialog } from '../components/AppDialog';
 import { ContentCard } from '../components/ContentCard';
 import { GroupRenameDialog } from '../components/GroupRenameDialog';
+import { GroupCategoryManagerSheet } from '../components/taxonomy';
 import { PageStateBlock } from '../components/PageStateBlock';
+import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { SectionHeader } from '../components/SectionHeader';
 import { MediaCountMeta } from '../components/MediaCountMeta';
 import { SecureImage } from '../components/SecureImage';
 import { commonButtonCopy, commonEmptyStateCopy } from '../constants/copy';
-import { getGroupTypeLabel, GROUP_TYPE_OPTIONS } from '../constants/groups';
+import { getGroupTypeLabel } from '../constants/groups';
 import { resolvePersonalCoverBlurRadius } from '../constants/privacy';
 import { groupRepository, ipRepository, runWithDatabaseSpace, type GroupListItem, type IpRecord, type PixorySpace } from '../database';
 import { colors, componentTokens, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
 import { usePagedScreenLoad } from '../hooks/usePagedScreenLoad';
+import { buildGroupCategorySections, emitTaxonomyChanged, subscribeTaxonomyChanged } from '../taxonomy';
 import { useToast } from '../components/AppToast';
 import { BlurView } from 'expo-blur';
 import { LiquidGlassBezel } from '../components/LiquidGlassBezel';
@@ -50,6 +53,7 @@ export function GroupOverviewScreen({
   const [actionGroup, setActionGroup] = useState<GroupListItem | null>(null);
   const [deleteGroup, setDeleteGroup] = useState<GroupListItem | null>(null);
   const [renameGroup, setRenameGroup] = useState<GroupListItem | null>(null);
+  const [isCategoryManagerOpen, setIsCategoryManagerOpen] = useState(false);
   const {
     items: groups,
     meta: ip,
@@ -68,7 +72,7 @@ export function GroupOverviewScreen({
       return { items: page.items, hasMore: page.hasMore, meta: nextIp };
     }),
     {
-      requestKey: JSON.stringify([space, ipId, refreshToken]),
+      requestKey: JSON.stringify(['GroupOverviewScreen:groups', space, ipId, refreshToken]),
       getItemKey: (group) => group.id,
       initialMeta: null,
       formatError: (error) => {
@@ -81,25 +85,58 @@ export function GroupOverviewScreen({
     }
   );
 
+  useEffect(() => {
+    return subscribeTaxonomyChanged(space, (domain) => {
+      if (domain === 'groups' || domain === 'all') {
+        reload();
+      }
+    });
+  }, [reload, space]);
+
   const rightSlot = useMemo(
     () => (
-      <View style={styles.headerActionWrapper}>
-        <Pressable onPress={onCreateGroup} style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}>
-          <BlurView intensity={50} style={styles.headerActionBlur} tint="light">
-            <LiquidGlassBezel radius={componentTokens.iconButton.radius} />
-            <Ionicons color={colors.primary.default} name="add" size={20} />
-          </BlurView>
-        </Pressable>
+      <View style={styles.headerActionGroup}>
+        <View style={styles.headerActionWrapper}>
+          <Pressable
+            accessibilityLabel="管理分组分类"
+            accessibilityRole="button"
+            onPress={() => setIsCategoryManagerOpen(true)}
+            style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}
+          >
+            <BlurView intensity={50} style={styles.headerActionBlur} tint="light">
+              <LiquidGlassBezel radius={componentTokens.iconButton.radius} />
+              <Ionicons color={colors.text.title} name="options-outline" size={18} />
+            </BlurView>
+          </Pressable>
+        </View>
+        <View style={styles.headerActionWrapper}>
+          <Pressable
+            accessibilityLabel="新建分组"
+            accessibilityRole="button"
+            onPress={onCreateGroup}
+            style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}
+          >
+            <BlurView intensity={50} style={styles.headerActionBlur} tint="light">
+              <LiquidGlassBezel radius={componentTokens.iconButton.radius} />
+              <Ionicons color={colors.primary.default} name="add" size={20} />
+            </BlurView>
+          </Pressable>
+        </View>
       </View>
     ),
     [onCreateGroup]
   );
 
   const groupCoverBlurRadius = space === 'personal' && (ip?.coverBlurEnabled ?? true) ? resolvePersonalCoverBlurRadius(ip?.coverBlurRadius) : undefined;
-  const groupedSections = GROUP_TYPE_OPTIONS.map((option) => ({
-    ...option,
-    data: groups.filter((group) => group.type === option.value),
-  })).filter((section) => section.data.length > 0);
+  const groupedSections = useMemo(
+    () =>
+      buildGroupCategorySections(groups).map((section) => ({
+        value: section.key,
+        label: section.label,
+        data: section.items,
+      })),
+    [groups]
+  );
 
   function confirmDeleteGroup() {
     if (!deleteGroup) {
@@ -114,8 +151,8 @@ export function GroupOverviewScreen({
         if (deletedCount === 0) {
           throw new Error('没有找到这个分组。');
         }
+        emitTaxonomyChanged(space, 'groups');
         showToast('已删除分组');
-        reload();
       } catch (error) {
         showToast(error instanceof Error ? `删除分组失败：${error.message}` : '删除分组失败');
       }
@@ -159,7 +196,7 @@ export function GroupOverviewScreen({
 
   return (
     <>
-    <ScreenScaffold backgroundColor="#f9f9f9" onBack={onBack} rightAction={rightSlot} title="分组">
+    <ScreenScaffold backgroundColor={colors.background.page} onBack={onBack} rightAction={rightSlot} title="分组">
       {ip ? <Text style={styles.subhead}>{ip.name}</Text> : null}
 
       <PageStateBlock
@@ -245,10 +282,15 @@ export function GroupOverviewScreen({
           label: actionGroup.isPinned ? '取消置顶' : '置顶分组',
           icon: 'pin-outline',
           onPress: () => {
+            const target = actionGroup;
             void (async () => {
-              await runWithDatabaseSpace(space, (db) => groupRepository.updatePinned(db, actionGroup.id, !actionGroup.isPinned));
-              showToast(actionGroup.isPinned ? '已取消置顶' : '已置顶');
-              reload();
+              try {
+                await runWithDatabaseSpace(space, (db) => groupRepository.updatePinned(db, target.id, !target.isPinned));
+                emitTaxonomyChanged(space, 'groups');
+                showToast(target.isPinned ? '已取消置顶' : '已置顶');
+              } catch (error) {
+                showToast(error instanceof Error ? `置顶操作失败：${error.message}` : '置顶操作失败');
+              }
             })();
           },
         },
@@ -256,13 +298,14 @@ export function GroupOverviewScreen({
       ] : []}
       message="删除分组不会删除素材，素材会保留在当前 IP 中。"
       onClose={() => setActionGroup(null)}
+      space={space}
       title={actionGroup?.name ?? '分组操作'}
       visible={Boolean(actionGroup)}
     />
     <GroupRenameDialog
       group={renameGroup}
       onClose={() => setRenameGroup(null)}
-      onRenamed={reload}
+      onRenamed={() => {}}
       space={space}
       visible={Boolean(renameGroup)}
     />
@@ -272,14 +315,29 @@ export function GroupOverviewScreen({
       onClose={() => setDeleteGroup(null)}
       onPrimary={confirmDeleteGroup}
       primaryLabel="确认删除"
+      space={space}
       title="删除分组"
       visible={Boolean(deleteGroup)}
     />
+    <GroupCategoryManagerSheet
+      onChanged={(msg) => {
+        showToast(msg);
+      }}
+      onClose={() => setIsCategoryManagerOpen(false)}
+      space={space}
+      visible={isCategoryManagerOpen}
+    />
+    <PersonalStealthCurtain space={space} />
     </>
   );
 }
 
 const styles = StyleSheet.create({
+  headerActionGroup: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+  },
   headerActionWrapper: {
     ...shadows.sm,
     shadowColor: '#3A2E1D',

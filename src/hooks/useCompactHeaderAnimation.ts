@@ -44,9 +44,17 @@ export function useCompactHeaderAnimation(
     return { opacity };
   });
 
+  const heroAnimatedProps = useAnimatedProps(() => {
+    'worklet';
+    return {
+      pointerEvents: scrollY.value >= end ? ('none' as const) : ('auto' as const),
+    };
+  });
+
   return {
     compactHeaderStyle,
     compactAnimatedProps,
     heroStyle,
+    heroAnimatedProps,
   };
 }

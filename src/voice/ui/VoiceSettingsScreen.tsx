@@ -2,7 +2,6 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -13,6 +12,7 @@ import {
   View,
 } from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
+import { InWindowModal as Modal } from '../../components/InWindowModal';
 import { AppDialog } from '../../components/AppDialog';
 import { ScreenScaffold } from '../../components/ScreenScaffold';
 import { colors, radius, spacing, typography } from '../../design/tokens';

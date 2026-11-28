@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
+import type { PixorySpace } from '../database';
 import { colors, radius, spacing, typography } from '../design/tokens';
 import { getSystemAlbums, saveImagesToSystemAlbum, type SystemAlbumOption } from '../services/mediaLibraryService';
 import { AppDialog } from './AppDialog';
@@ -10,6 +11,7 @@ type AlbumTargetMode = 'library' | 'existing' | 'new';
 
 interface AlbumSaveDialogProps {
   visible: boolean;
+  space?: PixorySpace;
   imageUris: string[];
   isSavingToAlbum: boolean;
   onSavingChange: (isSaving: boolean) => void;
@@ -20,6 +22,7 @@ interface AlbumSaveDialogProps {
 
 export function AlbumSaveDialog({
   visible,
+  space = 'normal',
   imageUris,
   isSavingToAlbum,
   onSavingChange,
@@ -36,6 +39,8 @@ export function AlbumSaveDialog({
     () => albums.find((album) => album.id === selectedAlbumId) ?? null,
     [albums, selectedAlbumId]
   );
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   useEffect(() => {
     if (!visible) {
@@ -52,7 +57,7 @@ export function AlbumSaveDialog({
         }
       } catch (error) {
         if (isMounted) {
-          onError(error instanceof Error ? error.message : '读取系统相册失败');
+          onErrorRef.current(error instanceof Error ? error.message : '读取系统相册失败');
         }
       }
     })();
@@ -60,7 +65,7 @@ export function AlbumSaveDialog({
     return () => {
       isMounted = false;
     };
-  }, [onError, visible]);
+  }, [visible]);
 
   const canSave =
     imageUris.length > 0 &&
@@ -107,6 +112,7 @@ export function AlbumSaveDialog({
       onPrimary={() => void handleSave()}
       primaryDisabled={!canSave}
       primaryLabel={isSavingToAlbum && progress ? `保存中 ${progress.completed}/${progress.total}` : '开始保存'}
+      space={space}
       title="保存到相册"
       visible={visible}
     >

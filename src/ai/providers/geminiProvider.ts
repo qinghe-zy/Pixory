@@ -11,6 +11,7 @@ import {
   type AiStreamEvent,
   type AiStreamEventHandler,
 } from './base';
+import { streamGeminiAgentTurn } from '../../services/agent/transport/geminiAgentAdapter';
 
 interface GeminiModelsResponse {
   models?: Array<{ name?: string }>;
@@ -230,6 +231,10 @@ export const geminiProvider: AiProviderAdapter = {
       }
       await onEvent({ type: 'error', message: error instanceof Error ? error.message : 'Gemini chat request failed' });
     }
+  },
+
+  async streamAgentTurn(input, onEvent) {
+    await streamGeminiAgentTurn(input, onEvent);
   },
 
   async embedText(input) {

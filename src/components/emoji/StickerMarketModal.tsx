@@ -9,7 +9,6 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  Modal,
   View,
   Text,
   Pressable,
@@ -21,6 +20,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import type { PixorySpace } from '../../database';
+import { InWindowModal as Modal } from '../InWindowModal';
 import {
   PRESET_STICKER_PACKS,
   StickerPackDownloadService,

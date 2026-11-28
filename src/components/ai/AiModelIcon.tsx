@@ -14,7 +14,7 @@ interface AiModelIconProps {
 /**
  * Renders the official brand SVG icon for a recognized AI model provider.
  * Uses @lobehub/icons-rn for pixel-perfect official brand logos.
- * Falls back to a generic sparkles Ionicon for unrecognized models.
+ * Falls back to a generic hardware-chip Ionicon for unrecognized models.
  */
 export const AiModelIcon = memo(function AiModelIcon({ brand, size = 22 }: AiModelIconProps) {
   switch (brand) {
@@ -33,7 +33,7 @@ export const AiModelIcon = memo(function AiModelIcon({ brand, size = 22 }: AiMod
     default:
       return (
         <View style={[styles.fallbackWrap, { width: size, height: size }]}>
-          <Ionicons color={aiLightColors.muted} name="sparkles-outline" size={size * 0.8} />
+          <Ionicons color={aiLightColors.muted} name="hardware-chip-outline" size={size * 0.8} />
         </View>
       );
   }

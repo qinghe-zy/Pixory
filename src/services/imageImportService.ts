@@ -16,10 +16,18 @@ import {
 import { generateThumbnail } from './thumbnailService';
 import { devLog } from '../utils/dev';
 import { assertPersonalTaskActive, type PersonalTaskToken } from './personalTaskToken';
-import { computeFileSha256, computeImageDHash } from '../native/pixoryMediaModule';
+import {
+  computeFileSha256,
+  computeImageDHash,
+  computeImageDominantColor,
+  computeImageVisualFeatures,
+  hasNativeDominantColorSupport,
+  hasNativeVisualFeaturesSupport,
+} from '../native/pixoryMediaModule';
 import type { ImageImportSourceMode, MediaPickerSource } from '../database/repositories/settingsRepository';
 import type { NativeSmartMediaDeletionItem } from '../native/pixoryMediaModule';
 import { deleteMediaStoreAssetsWithConfirmation } from './mediaSourceDeletionService';
+import { resetColorBackfillExhausted, toVisualFeatureDbFields } from './colorExtractionService';
 import { sortPickedAssetsByCreationTime } from './mediaImportOrderService';
 import {
   resolvePickedAssetImportMode,
@@ -440,6 +448,14 @@ async function performSingleImageImport(
     );
     assertPersonalTaskActive(pendingImageAsset.taskToken);
 
+    const visualOutcome = hasNativeVisualFeaturesSupport()
+      ? await computeImageVisualFeatures(thumbnailFileUri, { includeStructural: true }).catch(() => null)
+      : null;
+    const v82Fields = visualOutcome?.status === 'ok' ? toVisualFeatureDbFields(visualOutcome.features) : null;
+    const dominantColor = !v82Fields && hasNativeDominantColorSupport()
+      ? await computeImageDominantColor(thumbnailFileUri).catch(() => null)
+      : null;
+
     const actualFileSize = originalFileInfo.size ?? pendingImageAsset.fileSize;
     const shouldRecheckCommitBudget = actualFileSize !== pendingImageAsset.fileSize
       || pendingImageAsset.commitBudget.committedCount % MEDIA_IMPORT_COMMIT_RECHECK_INTERVAL === 0;
@@ -470,10 +486,19 @@ async function performSingleImageImport(
       fileSize: originalFileInfo.size ?? pendingImageAsset.fileSize,
       contentHash,
       visualHash,
+      ...(v82Fields
+        ? v82Fields
+        : {
+            dominantHex: dominantColor?.hex ?? null,
+            dominantHue: dominantColor?.hue ?? null,
+          }),
       isFavorite: pendingImageAsset.isFavorite,
       note: pendingImageAsset.note,
     });
     createdImageId = createdImage.id;
+    if (!v82Fields) {
+      resetColorBackfillExhausted(pendingImageAsset.space);
+    }
     assertPersonalTaskActive(pendingImageAsset.taskToken);
 
     await tagRepository.replaceImageTags(db,

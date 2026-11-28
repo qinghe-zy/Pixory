@@ -243,7 +243,9 @@ test('Memory Taxonomy: L2_FACT overwrites profile attribute, L2_EPISODE appends 
       expires_at INTEGER,
       superseded_by TEXT,
       deleted_at INTEGER,
-      confidence REAL
+      confidence REAL,
+      available_from_epoch INTEGER DEFAULT 0,
+      source_thread_id TEXT DEFAULT NULL
     );
     CREATE TABLE ai_companion_memories_fts (
       memory_id TEXT PRIMARY KEY,

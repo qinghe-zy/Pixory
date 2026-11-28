@@ -105,12 +105,19 @@ export function moveFlatItem<T extends FlatReorderItem>(
   }
 }
 
+import { normalizeGroupCategoryValue } from '../constants/groups';
+
+function normalizeReorderGroupBucket(type: string | null | undefined): string {
+  return normalizeGroupCategoryValue(type).toLowerCase();
+}
+
 export function getGroupedItemMoveBoundaries<T extends GroupReorderItem>(
   groups: T[],
   targetGroup: T | null | undefined
 ): { canMoveUp: boolean; canMoveDown: boolean } {
   if (!targetGroup) return { canMoveUp: false, canMoveDown: false };
-  const sameType = groups.filter((g) => g.type === targetGroup.type);
+  const targetBucket = normalizeReorderGroupBucket(targetGroup.type);
+  const sameType = groups.filter((g) => normalizeReorderGroupBucket(g.type) === targetBucket);
   const index = sameType.findIndex((g) => g.id === targetGroup.id);
   if (index < 0) return { canMoveUp: false, canMoveDown: false };
 
@@ -138,7 +145,8 @@ export function moveGroupedItem<T extends GroupReorderItem>(
   const targetGroup = groups.find((g) => g.id === targetId);
   if (!targetGroup) return null;
 
-  const sameType = groups.filter((g) => g.type === targetGroup.type);
+  const targetBucket = normalizeReorderGroupBucket(targetGroup.type);
+  const sameType = groups.filter((g) => normalizeReorderGroupBucket(g.type) === targetBucket);
   const typeIndex = sameType.findIndex((g) => g.id === targetId);
   if (typeIndex < 0) return null;
 
@@ -161,7 +169,7 @@ export function moveGroupedItem<T extends GroupReorderItem>(
   newGroups[partnerGIdx] = finalTargetGroup;
 
   const updates: Array<{ id: number; sortOrder: number; isPinned?: boolean }> = [];
-  const reorderedSameType = newGroups.filter((g) => g.type === targetGroup.type);
+  const reorderedSameType = newGroups.filter((g) => normalizeReorderGroupBucket(g.type) === targetBucket);
   const orderMap = new Map<number, { sortOrder: number; isPinned?: boolean }>();
 
   reorderedSameType.forEach((g, i) => {

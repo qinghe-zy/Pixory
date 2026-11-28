@@ -13,6 +13,8 @@ export interface DocumentExportTarget {
   uri?: string;
   title?: string;
   content?: string | Uint8Array;
+  extension?: string;
+  mimeType?: string;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -32,6 +34,10 @@ const SHARE_TEMP_ROOT_DIR = `${FileSystem.cacheDirectory ?? ''}pixory_share/`;
 const SHARE_TEMP_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 function resolveSafeExportExtension(doc: DocumentExportTarget): string {
+  const explicitExt = doc.extension?.replace(/^\./, '').split(/[?#]/)[0]?.trim().toLowerCase() ?? '';
+  if (/^[a-z0-9]{1,16}$/.test(explicitExt)) {
+    return explicitExt;
+  }
   const rawTitleExt = doc.title?.includes('.') ? doc.title.split('.').pop() : undefined;
   const cleanTitleExt = rawTitleExt?.split(/[?#]/)[0]?.trim().toLowerCase() ?? '';
   if (/^[a-z0-9]{1,16}$/.test(cleanTitleExt)) {
@@ -153,15 +159,29 @@ export async function exportDocumentToShare(doc: DocumentExportTarget): Promise<
 
     // 1. 优先调用 safeShareFileAsync 分享真实文件实体（携带 Android Intent.EXTRA_STREAM）
     // 内置安全探针保护，严禁直接裸调原生分享模块，彻底阻断旧底包/OTA 环境下的闪退
-    let mimeType = 'text/plain';
-    if (ext === 'docx') mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-    else if (ext === 'pdf') mimeType = 'application/pdf';
-    else if (ext === 'md') mimeType = 'text/markdown';
+    let mimeType = doc.mimeType || 'text/plain';
+    if (!doc.mimeType) {
+      if (ext === 'docx') mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      else if (ext === 'pdf') mimeType = 'application/pdf';
+      else if (ext === 'md') mimeType = 'text/markdown';
+      else if (ext === 'html' || ext === 'htm') mimeType = 'text/html';
+      else if (ext === 'svg') mimeType = 'image/svg+xml';
+      else if (ext === 'json') mimeType = 'application/json';
+      else if (ext === 'csv') mimeType = 'text/csv';
+    }
 
     const shared = await safeShareFileAsync(tempPath, {
       mimeType,
       dialogTitle: title,
-      UTI: ext === 'docx' ? 'org.openxmlformats.wordprocessingml.document' : ext === 'pdf' ? 'com.adobe.pdf' : 'public.plain-text',
+      UTI: ext === 'docx'
+        ? 'org.openxmlformats.wordprocessingml.document'
+        : ext === 'pdf'
+          ? 'com.adobe.pdf'
+          : ext === 'html' || ext === 'htm'
+            ? 'public.html'
+            : ext === 'svg'
+              ? 'public.svg-image'
+              : 'public.plain-text',
     });
     if (shared) {
       return;

@@ -1,18 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
+import {
+  advanceStreamingWatermark,
+  fastSafeSlice,
+  resolveInitialStreamingLength,
+  setStreamingWatermark,
+  shouldPreserveStreamProgress,
+} from './streamingWatermarkStore';
 
-/**
- * O(1) safe string slicing that guarantees not splitting UTF-16 surrogate pairs (e.g. emoji).
- * Eliminates O(N) iteration loops across long thinking text on every animation frame.
- */
-export function fastSafeSlice(text: string, count: number): string {
-  if (count <= 0) return '';
-  if (count >= text.length) return text;
-  const lastCode = text.charCodeAt(count - 1);
-  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-    return text.slice(0, count - 1);
-  }
-  return text.slice(0, count);
-}
+export { fastSafeSlice };
 
 /**
  * 3-stage continuous dynamic velocity function:
@@ -41,36 +36,75 @@ export function calculateTargetVelocity(backlog: number): number {
  * - Instant settlement on completion/stop/phase change (0ms delay).
  * - O(1) safe surrogate slicing for zero-stutter long content.
  */
-export function useThinkingSmoothText(rawText: string, isStreaming: boolean): string {
-  const [displayedText, setDisplayedText] = useState(() => (isStreaming ? '' : rawText));
-  const visibleLengthRef = useRef(isStreaming ? 0 : rawText.length);
-  const floatLengthRef = useRef(isStreaming ? 0 : rawText.length);
+export function useThinkingSmoothText(
+  rawText: string,
+  isStreaming: boolean,
+  watermarkKey?: string,
+): string {
+  const [mountInitialLen] = useState(() =>
+    resolveInitialStreamingLength(rawText, isStreaming, watermarkKey),
+  );
+  const [displayedText, setDisplayedText] = useState(() => {
+    if (!isStreaming) return rawText;
+    return mountInitialLen > 0 ? fastSafeSlice(rawText, mountInitialLen) : '';
+  });
+  const visibleLengthRef = useRef(mountInitialLen);
+  const floatLengthRef = useRef(mountInitialLen);
   const velocityRef = useRef(0);
   const idleFramesRef = useRef(0);
   const idleElapsedMsRef = useRef(0);
   const lastTickTimeRef = useRef(0);
+  const lastCommitTimeRef = useRef(0);
   const rafIdRef = useRef<number | null>(null);
 
   const rawTextRef = useRef(rawText);
+  const prevRawTextRef = useRef(rawText);
   rawTextRef.current = rawText;
   const isStreamingRef = useRef(isStreaming);
   isStreamingRef.current = isStreaming;
   const wasStreamingRef = useRef(isStreaming);
+  const prevWatermarkKeyRef = useRef<string | undefined>(watermarkKey);
+  const watermarkKeyRef = useRef<string | undefined>(watermarkKey);
+  watermarkKeyRef.current = watermarkKey;
 
   useEffect(() => {
-    // If a new stream starts afresh on the same component, cleanly reset state to 0
-    if (!wasStreamingRef.current && isStreaming) {
+    const watermarkKeyChanged = prevWatermarkKeyRef.current !== watermarkKey;
+    prevWatermarkKeyRef.current = watermarkKey;
+    const prevRawText = prevRawTextRef.current;
+    prevRawTextRef.current = rawText;
+
+    const shouldPreserve = shouldPreserveStreamProgress({
+      nextRawText: rawText,
+      previousRawText: prevRawText,
+      previousVisibleLength: visibleLengthRef.current,
+      watermarkKeyChanged,
+    });
+
+    if (watermarkKeyChanged) {
+      const seededLen = resolveInitialStreamingLength(rawText, isStreaming, watermarkKey);
+      visibleLengthRef.current = seededLen;
+      floatLengthRef.current = seededLen;
+      velocityRef.current = 0;
+      idleFramesRef.current = 0;
+      idleElapsedMsRef.current = 0;
+      lastTickTimeRef.current = 0;
+      lastCommitTimeRef.current = 0;
+      setDisplayedText(isStreaming ? fastSafeSlice(rawText, seededLen) : rawText);
+    } else if (!wasStreamingRef.current && isStreaming && !shouldPreserve) {
+      // Truly new unkeyed/replaced stream starting afresh: reset cursor to 0
       visibleLengthRef.current = 0;
       floatLengthRef.current = 0;
       velocityRef.current = 0;
       idleFramesRef.current = 0;
       idleElapsedMsRef.current = 0;
       lastTickTimeRef.current = 0;
+      lastCommitTimeRef.current = 0;
+      setStreamingWatermark(watermarkKey, 0);
       setDisplayedText('');
     }
     wasStreamingRef.current = isStreaming;
 
-    // If thinking stopped, failed, completed, or transitioned to answer: instantly catch up
+    // If thinking stopped, failed, completed, or paused in frozen read mode: instantly settle to rawText
     if (!isStreaming) {
       if (rafIdRef.current != null) {
         cancelAnimationFrame(rafIdRef.current);
@@ -82,6 +116,8 @@ export function useThinkingSmoothText(rawText: string, isStreaming: boolean): st
       idleFramesRef.current = 0;
       idleElapsedMsRef.current = 0;
       lastTickTimeRef.current = 0;
+      lastCommitTimeRef.current = 0;
+      advanceStreamingWatermark(watermarkKey, rawText.length);
       setDisplayedText(rawText);
       return;
     }
@@ -94,6 +130,8 @@ export function useThinkingSmoothText(rawText: string, isStreaming: boolean): st
       idleFramesRef.current = 0;
       idleElapsedMsRef.current = 0;
       lastTickTimeRef.current = 0;
+      lastCommitTimeRef.current = 0;
+      setStreamingWatermark(watermarkKey, rawText.length);
       setDisplayedText(rawText);
     }
 
@@ -107,6 +145,7 @@ export function useThinkingSmoothText(rawText: string, isStreaming: boolean): st
       const tick = () => {
         const target = rawTextRef.current;
         const streaming = isStreamingRef.current;
+        const activeWatermarkKey = watermarkKeyRef.current;
 
         if (!streaming) {
           visibleLengthRef.current = target.length;
@@ -115,6 +154,7 @@ export function useThinkingSmoothText(rawText: string, isStreaming: boolean): st
           idleFramesRef.current = 0;
           idleElapsedMsRef.current = 0;
           lastTickTimeRef.current = 0;
+          advanceStreamingWatermark(activeWatermarkKey, target.length);
           setDisplayedText(target);
           rafIdRef.current = null;
           return;
@@ -156,8 +196,16 @@ export function useThinkingSmoothText(rawText: string, isStreaming: boolean): st
         floatLengthRef.current = Math.min(targetLen, floatLengthRef.current + velocityRef.current * dt);
         const nextLen = Math.min(targetLen, Math.floor(floatLengthRef.current));
 
-        if (nextLen !== visibleLengthRef.current) {
+        const commitMinIntervalMs =
+          targetLen > 3000 ? 33 : targetLen > 1000 ? 16 : 0;
+        const shouldCommitFrame =
+          nextLen === targetLen ||
+          commitMinIntervalMs === 0 ||
+          nowTick - lastCommitTimeRef.current >= commitMinIntervalMs;
+        if (nextLen !== visibleLengthRef.current && shouldCommitFrame) {
           visibleLengthRef.current = nextLen;
+          lastCommitTimeRef.current = nowTick;
+          advanceStreamingWatermark(activeWatermarkKey, nextLen);
           setDisplayedText(fastSafeSlice(target, nextLen));
         }
 
@@ -171,7 +219,7 @@ export function useThinkingSmoothText(rawText: string, isStreaming: boolean): st
 
       rafIdRef.current = requestAnimationFrame(tick);
     }
-  }, [rawText, isStreaming]);
+  }, [rawText, isStreaming, watermarkKey]);
 
   // Clean up animation frame on unmount
   useEffect(() => {

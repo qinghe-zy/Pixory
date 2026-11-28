@@ -10,7 +10,6 @@
 
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
-  Modal,
   Platform,
   StatusBar,
   StyleSheet,
@@ -29,6 +28,7 @@ import type {
   UniversalDocumentSource,
 } from '../../ai/readers/readerTypes';
 import type { PixorySpace } from '../../database';
+import { InWindowModal as Modal } from '../InWindowModal';
 import { aiLightColors } from '../ai/aiLightTheme';
 import { ReaderExportSheet } from '../reader/ReaderExportSheet';
 import { ReaderHeader } from '../reader/ReaderHeader';

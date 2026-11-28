@@ -30,7 +30,7 @@ import {
 } from "../components/AppActionSheet";
 import { AppDialog } from "../components/AppDialog";
 import { SecureImage } from "../components/SecureImage";
-import { globalViewState } from "../services/globalViewState";
+import { setLastViewedAssetId } from "../services/globalViewState";
 import {
   assetRepository,
   imageRepository,
@@ -558,6 +558,7 @@ export function VideoPlayerScreen({
           };
           setQueue(queueItems);
         }
+        setLastViewedAssetId(space, detail.id);
         void runWithDatabaseSpace(space, (db) =>
           imageRepository.touchLastViewedAt(db, detail.id),
         );

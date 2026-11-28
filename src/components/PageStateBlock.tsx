@@ -48,6 +48,16 @@ export function PageStateBlock({
   emptyContainerStyle,
   loadingComponent,
 }: PageStateBlockProps) {
+  if (errorMessage) {
+    return (
+      <ContentCard style={styles.feedbackCard}>
+        <Text style={styles.feedbackTitle}>{errorTitle}</Text>
+        <Text style={styles.feedbackText}>{errorMessage}</Text>
+        {onRetry ? <PrimaryButton label={retryLabel} onPress={onRetry} variant="outline" tone="dark" /> : null}
+      </ContentCard>
+    );
+  }
+
   if (loading) {
     if (loadingComponent) {
       return <>{loadingComponent}</>;
@@ -56,16 +66,6 @@ export function PageStateBlock({
       <View style={styles.loadingWrap}>
         <LoadingTransition description={loadingDescription} title={loadingTitle} />
       </View>
-    );
-  }
-
-  if (errorMessage) {
-    return (
-      <ContentCard style={styles.feedbackCard}>
-        <Text style={styles.feedbackTitle}>{errorTitle}</Text>
-        <Text style={styles.feedbackText}>{errorMessage}</Text>
-        {onRetry ? <PrimaryButton label={retryLabel} onPress={onRetry} variant="outline" tone="dark" /> : null}
-      </ContentCard>
     );
   }
 

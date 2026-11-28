@@ -65,6 +65,14 @@ import {
   fitBuiltPromptToContextBudget,
   splitCompanionMemoryPrefix,
 } from './promptBuilder';
+import {
+  cancelPendingPersistForMessage,
+  ensureAgentSpaceBooted,
+  runAgentChatTurn,
+  shouldUseAgentRuntime,
+} from './agentChatBridge';
+import { removeAgentRunSnapshot } from '../components/agent/agentRunStore';
+import type { AgentRunSnapshot } from '../agent-core/kernel/types';
 import { loadCurrentIpCitationSnippet, retrieveForThread, type RetrievalMode, type RetrievedSnippet } from './aiRetrievalService';
 import { resolvePixoryEmbedder } from './rag/pixoryRagEmbedder';
 import {
@@ -128,6 +136,8 @@ import {
   isOfficialDeepSeekProvider,
   migrateDeprecatedDeepSeekModel,
 } from './deepseekModelPolicy';
+import { queryIntentEngine, intentTelemetry, extractRecentConversationIntentContext } from './intent';
+import { computeEpochContext, advanceEpochAnchor } from './context/epochContextManager';
 import { assertDeepSeekVisionAttachment, assertDeepSeekVisionRequest, supportsDeepSeekVision } from './deepseekVisionPolicy';
 import { flushDiagnostics, recordDiagnosticEvent } from '../diagnostics/diagnosticLogger';
 import {
@@ -216,6 +226,17 @@ import { migrateSystemAssistantHistory } from './systemAssistant/systemAssistant
 import { enqueueAiPostReplyTask } from './aiPostReplyTaskQueue';
 import { emitAiThreadPresentationUpdated } from './aiThreadPresentationEvents';
 
+function extractRoleAliasesFromSnapshot(snapshotJson: string | null | undefined): string[] {
+  if (!snapshotJson) return [];
+  try {
+    const parsed = JSON.parse(snapshotJson);
+    const names = [parsed.name, parsed.displayName, parsed.characterName].filter(Boolean);
+    return names.map((n: string) => n.trim()).filter((n: string) => n.length > 0);
+  } catch {
+    return [];
+  }
+}
+
 export interface AiThreadAvatarConfig {
   avatarEnabled: boolean;
   avatarUri: string | null;
@@ -243,6 +264,7 @@ export interface CreateThreadFromContextInput {
   roleInstructionWeight?: AiRoleInstructionWeight;
   replyPreference?: AiReplyPreference;
   thinkingDisabled?: boolean;
+  webSearchEnabled?: boolean;
   boundaryMode?: AiBoundaryMode;
 }
 
@@ -255,6 +277,8 @@ export interface SendUserMessageInput {
   branchRootMessageId?: string | null;
   branchVersionIndex?: number | null;
   resetContext?: boolean;
+  resumeFromRun?: AgentRunSnapshot;
+  webSearchEnabled?: boolean;
   sendPressedAt?: string;
   signal?: AbortSignal;
   getStreamingVisibility?: () => StreamingVisibilityState;
@@ -283,6 +307,8 @@ export interface RetryAssistantMessageInput {
   space: PixorySpace;
   threadId: string;
   assistantMessageId: string;
+  resumeFromRun?: AgentRunSnapshot;
+  webSearchEnabled?: boolean;
   sendPressedAt?: string;
   signal?: AbortSignal;
   getStreamingVisibility?: () => StreamingVisibilityState;
@@ -296,6 +322,7 @@ export interface ContinueAssistantMessageInput {
   space: PixorySpace;
   threadId: string;
   assistantMessageId: string;
+  webSearchEnabled?: boolean;
   sendPressedAt?: string;
   signal?: AbortSignal;
   getStreamingVisibility?: () => StreamingVisibilityState;
@@ -309,6 +336,7 @@ export interface ContinueAssistantReplyInput {
   space: PixorySpace;
   threadId: string;
   assistantMessageId: string;
+  webSearchEnabled?: boolean;
   sendPressedAt?: string;
   signal?: AbortSignal;
   getStreamingVisibility?: () => StreamingVisibilityState;
@@ -332,6 +360,7 @@ export interface ReplyToAssistantMessageInput {
   assistantMessageId: string;
   content: string;
   attachments?: AiOutgoingAttachment[];
+  webSearchEnabled?: boolean;
   sendPressedAt?: string;
   signal?: AbortSignal;
   getStreamingVisibility?: () => StreamingVisibilityState;
@@ -351,6 +380,7 @@ export interface RewriteUserMessageInput {
   threadId: string;
   userMessageId: string;
   content: string;
+  webSearchEnabled?: boolean;
   sendPressedAt?: string;
   signal?: AbortSignal;
   getStreamingVisibility?: () => StreamingVisibilityState;
@@ -449,6 +479,7 @@ type ThreadModelConfig = Pick<AiThreadRecord, 'id' | 'space' | 'providerId' | 'm
 type BuildPromptForThreadOptions = {
   systemAssistantRoleContext?: string;
   attachmentPromptContext?: string | null;
+  attachments?: AiOutgoingAttachment[];
   generationMetrics?: AiGenerationMetricsDraft | null;
   excludedMemoryClaimIds?: string[];
   historyAnchorMessageId: string;
@@ -456,6 +487,7 @@ type BuildPromptForThreadOptions = {
   companionDynamicSegments?: AiDynamicContextSegment[];
   assistantMessageId: string;
   allowCompanionArtifact?: boolean;
+  agentDocumentToolsActive?: boolean;
 };
 
 type ThreadRetrievalResult = {
@@ -2369,24 +2401,33 @@ async function buildPromptForThread(
     options.allowCompanionArtifact !== false
     && Boolean(thread.roleCardId)
     && !isSystemAssistantThread(thread.id);
+
+  if (generationMetrics) {
+    markGenerationMetric(generationMetrics, 'historyLoadStartAt');
+  }
+  const coverage = await runWithDatabaseSpace(thread.space, async (db) => {
+    return compileConversationCoverage(db, {
+      anchorMessageId: options?.historyAnchorMessageId,
+      branchScopes,
+      historyRoundLimit: options.historyRoundLimit,
+      thread,
+    });
+  });
+  if (generationMetrics) {
+    markGenerationMetric(generationMetrics, 'historyLoadEndAt');
+  }
+
+  const recentIntentContext = extractRecentConversationIntentContext(
+    coverage.recentMessages,
+    thread.contextType
+  );
+
   const memoryPromise = (async () => {
     if (generationMetrics) {
       markGenerationMetric(generationMetrics, 'memoryResolveStartAt');
     }
     try {
       const memoryBundle = await runWithDatabaseSpace(thread.space, async (db) => {
-        if (generationMetrics) {
-          markGenerationMetric(generationMetrics, 'historyLoadStartAt');
-        }
-        const coverage = await compileConversationCoverage(db, {
-          anchorMessageId: options?.historyAnchorMessageId,
-          branchScopes,
-          historyRoundLimit: options.historyRoundLimit,
-          thread,
-        });
-        if (generationMetrics) {
-          markGenerationMetric(generationMetrics, 'historyLoadEndAt');
-        }
         const intent = useMemoryPipeline ? detectMemoryIntent(userMessage) : null;
         const excludedClaimIds =
           useMemoryPipeline && intent && intent.intent !== 'none'
@@ -2426,7 +2467,6 @@ async function buildPromptForThread(
           : '';
         return {
           companionMemoryPrefix,
-          coverage,
           artifactSelection,
           dynamicMemoryContext: compiledMemory.context,
           memoryContextPlan: compiledMemory.plan,
@@ -2446,13 +2486,55 @@ async function buildPromptForThread(
       markGenerationMetric(generationMetrics, 'retrievalStartAt');
     }
     try {
+      const skippedRetrievalResult: ThreadRetrievalResult = { mode: 'skipped', partial: false, snippets: [], timedOut: false };
+
+      // 1. 严格单轮作用域判断：当前本轮消息是否新挂载了文档附件（PDF/DOCX/TXT/MD）
+      const hasDocumentAttachments = (options?.attachments ?? []).some((att) =>
+        /\.(pdf|docx?|txt|md|csv|xlsx?)$/i.test(att.name || '')
+      );
+      const primaryRoleAliases = extractRoleAliasesFromSnapshot(thread.roleSnapshotJson);
+      const worldEntityKeywords = thread.pinnedLoreSnapshot
+        ? thread.pinnedLoreSnapshot.split(/[\n,，、\s]+/).map((w) => w.trim()).filter((w) => w.length >= 2 && w.length <= 12)
+        : undefined;
+
+      // 2. 极速意图识别判定（< 1ms，带追问实质主题保持与多轮上下文穿透）
+      const intentDecision = await queryIntentEngine.resolve(userMessage, {
+        threadId: thread.id,
+        space: thread.space,
+        contextType: thread.contextType,
+        hasBoundOwner: Boolean(thread.boundIpId || thread.boundKnowledgeBaseId),
+        hasDocuments: thread.contextType !== 'normal',
+        hasDocumentAttachments,
+        activeAttachmentsCount: options?.attachments?.length ?? 0,
+        recentMessagesCount: coverage.recentMessages.length,
+        recentTurns: recentIntentContext.recentTurns,
+        lastIntent: recentIntentContext.lastIntent,
+        lastSubstantiveQuery: recentIntentContext.lastSubstantiveQuery,
+        primaryRoleAliases,
+        worldEntityKeywords,
+      });
+
+      // 3. 自适应 RAG 门禁：若判定无需检索，直接以 0ms 跳过，节省 100% 向量 Embedding 算力与费用，杜绝人设污染！
+      if (!intentDecision.needsRag) {
+        if (generationMetrics) {
+          generationMetrics.context.retrievalSkippedReason = intentDecision.reason || 'intent_engine_skipped_rag';
+        }
+        return {
+          boundOwnerSnippets: [],
+          threadMaterialRetrieval: skippedRetrievalResult,
+          threadMaterialSnippets: [],
+        };
+      }
+
+      const effectiveRetrievalQuery = intentDecision.effectiveQuery?.trim() || userMessage;
+
       let sharedQueryVector: number[] | undefined;
       const isDualRetrieval = thread.contextType !== 'normal' && Boolean(thread.boundIpId || thread.boundKnowledgeBaseId);
       if (isDualRetrieval && fastPath.retrievalTier !== 'keyword' && fastPath.retrievalTier !== 'none') {
         try {
           const embedder = await resolvePixoryEmbedder(thread.space);
           if (embedder) {
-            const vector = await embedder.embedQuery(userMessage);
+            const vector = await embedder.embedQuery(effectiveRetrievalQuery);
             if (vector.length > 0) {
               sharedQueryVector = vector;
             }
@@ -2462,23 +2544,41 @@ async function buildPromptForThread(
         }
       }
 
-      const skippedRetrievalResult: ThreadRetrievalResult = { mode: 'skipped', partial: false, snippets: [], timedOut: false };
+      // 4. 第二道防线：检索后逐条置信度过滤 (Post-Retrieval Score Gating)
+      // 废除 RRF 0.015 假门限，真实卡原始余弦相似度 >= 0.52，BM25 >= 0.45，缺失分数一律按不可信 (?? 0) 处理
+      const filterConfidentSnippets = (snippets: RetrievedSnippet[]) => {
+        return snippets.filter((s) => {
+          const score = s.score ?? 0;
+          if (s.rawCosineSimilarity !== undefined) {
+            return s.rawCosineSimilarity >= 0.52;
+          }
+          if (s.bm25Score !== undefined) {
+            return s.bm25Score >= 0.45;
+          }
+          return score >= 0.45;
+        });
+      };
+
       const threadMaterialRetrievalPromise: Promise<ThreadRetrievalResult> = fastPath.retrievalTier === 'none'
         ? Promise.resolve(skippedRetrievalResult)
         : retrieveForThread({
             space: thread.space,
             ownerType: 'thread',
             ownerId: thread.id,
-            query: userMessage,
+            query: effectiveRetrievalQuery,
             queryVector: sharedQueryVector,
             tier: fastPath.retrievalTier === 'keyword' ? 'keyword' : 'full',
           });
       if (thread.contextType === 'normal') {
         const threadMaterialRetrieval = await threadMaterialRetrievalPromise;
+        const filteredThreadSnippets = filterConfidentSnippets(threadMaterialRetrieval.snippets);
+        if (threadMaterialRetrieval.snippets.length > 0 && filteredThreadSnippets.length === 0) {
+          intentTelemetry.recordLowScoreDrop();
+        }
         return {
           boundOwnerSnippets: [],
           threadMaterialRetrieval,
-          threadMaterialSnippets: threadMaterialRetrieval.snippets,
+          threadMaterialSnippets: filteredThreadSnippets,
         };
       }
       const ownerType = thread.contextType === 'ip' ? 'ip' : 'knowledge_base';
@@ -2489,7 +2589,7 @@ async function buildPromptForThread(
             space: thread.space,
             ownerType,
             ownerId,
-            query: userMessage,
+            query: effectiveRetrievalQuery,
             queryVector: sharedQueryVector,
             tier: 'full',
           })
@@ -2498,10 +2598,19 @@ async function buildPromptForThread(
         threadMaterialRetrievalPromise,
         boundOwnerRetrievalPromise,
       ]);
+
+      const filteredBoundSnippets = filterConfidentSnippets(boundOwnerRetrieval.snippets);
+      const filteredThreadSnippets = filterConfidentSnippets(threadMaterialRetrieval.snippets);
+      const rawCandidateCount = boundOwnerRetrieval.snippets.length + threadMaterialRetrieval.snippets.length;
+      const filteredCandidateCount = filteredBoundSnippets.length + filteredThreadSnippets.length;
+      if (rawCandidateCount > 0 && filteredCandidateCount === 0) {
+        intentTelemetry.recordLowScoreDrop();
+      }
+
       return {
-        boundOwnerSnippets: boundOwnerRetrieval.snippets,
+        boundOwnerSnippets: filteredBoundSnippets,
         threadMaterialRetrieval,
-        threadMaterialSnippets: threadMaterialRetrieval.snippets,
+        threadMaterialSnippets: filteredThreadSnippets,
       };
     } finally {
       if (generationMetrics) {
@@ -2510,7 +2619,7 @@ async function buildPromptForThread(
     }
   })();
   const [
-    { artifactSelection, companionMemoryPrefix, coverage, dynamicMemoryContext, memoryContextPlan, stableMemoryPrefix },
+    { artifactSelection, companionMemoryPrefix, dynamicMemoryContext, memoryContextPlan, stableMemoryPrefix },
     { boundOwnerSnippets, threadMaterialRetrieval, threadMaterialSnippets },
   ] = await Promise.all([memoryPromise, retrievalPromise]);
   const finalFastPath = classifyAiChatFastPath({
@@ -2634,6 +2743,7 @@ async function buildPromptForThread(
         materialSnippets: citationRegistry.map((snippet) => ({ label: snippet.label, refId: snippet.refId, text: snippet.text })),
         pinnedLoreSnapshot: thread.pinnedLoreSnapshot,
         attachmentPromptContext: options?.attachmentPromptContext ?? null,
+        ...(options?.agentDocumentToolsActive ? { agentDocumentToolsActive: true } : {}),
         userMessage,
       }),
       snippets: citationRegistry,
@@ -2668,6 +2778,7 @@ async function buildPromptForThread(
       contextSummary: thread.title,
       snippets: snippets.map((snippet) => ({ label: snippet.label, refId: snippet.refId, text: snippet.text })),
       attachmentPromptContext: options?.attachmentPromptContext ?? null,
+      ...(options?.agentDocumentToolsActive ? { agentDocumentToolsActive: true } : {}),
       userMessage,
     }),
     snippets,
@@ -2699,6 +2810,7 @@ export async function createThreadFromContext(input: CreateThreadFromContextInpu
       roleInstructionWeight: input.roleInstructionWeight ?? 'default',
       replyPreference: input.replyPreference ?? 'auto',
       thinkingDisabled: input.thinkingDisabled ?? thinkingDisabledOverride ?? false,
+      webSearchEnabled: input.webSearchEnabled ?? true,
       systemPrompt: input.systemPrompt ?? getDefaultThreadSystemPrompt(input.contextType),
       materialRulesSnapshot: input.contextType === 'normal' ? null : materialRulesForMode(input.boundaryMode ?? 'free'),
       boundaryMode: input.boundaryMode ?? 'free',
@@ -2735,6 +2847,7 @@ export async function createNormalThreadFromRoleCard(input: {
         roleInstructionWeight: 'default',
         replyPreference: 'auto',
         thinkingDisabled: false,
+        webSearchEnabled: true,
         systemPrompt: roleCard.prompt,
         materialRulesSnapshot: null,
         boundaryMode: roleCard.boundaryMode,
@@ -4441,6 +4554,7 @@ type RecoverableThreadSnapshot = Pick<AiThreadRecord,
   | 'sessionBaseUrl'
   | 'systemPrompt'
   | 'thinkingDisabled'
+  | 'webSearchEnabled'
 >;
 
 interface PersistedGenerationRequestSnapshot {
@@ -4451,6 +4565,7 @@ interface PersistedGenerationRequestSnapshot {
   continuationInstruction: string | null;
   historyAnchorMessageId: string | null;
   requestContentOverride: string | null;
+  webSearchEnabled?: boolean;
 }
 
 function buildGenerationRequestSnapshot(input: Parameters<typeof streamAssistantReply>[0]): PersistedGenerationRequestSnapshot {
@@ -4476,12 +4591,14 @@ function buildGenerationRequestSnapshot(input: Parameters<typeof streamAssistant
       sessionBaseUrl: thread.sessionBaseUrl,
       systemPrompt: thread.systemPrompt,
       thinkingDisabled: thread.thinkingDisabled,
+      webSearchEnabled: thread.webSearchEnabled,
     },
     attachments: input.attachments ?? [],
     continuationContext: input.continuationContext ?? null,
     continuationInstruction: input.continuationInstruction ?? null,
     historyAnchorMessageId: input.historyAnchorMessageId ?? null,
     requestContentOverride: input.requestContentOverride ?? null,
+    webSearchEnabled: input.webSearchEnabled,
   };
 }
 
@@ -4519,17 +4636,102 @@ async function transitionGenerationToRequesting(input: {
   });
 }
 
+interface RescuedHistoryTurn {
+  userContent: string;
+  assistantContent: string;
+}
+
+async function detectAndRescueLastFailedTurn(
+  db: SQLiteDatabase,
+  threadId: string,
+  currentUserMessageId: string,
+  branchScopes?: AiBranchScope[]
+): Promise<RescuedHistoryTurn | null> {
+  const prevAssistant = await aiThreadRepository.findPreviousMessageByRole(
+    db,
+    threadId,
+    currentUserMessageId,
+    'assistant',
+    branchScopes
+  );
+  if (!prevAssistant) return null;
+  if (prevAssistant.status !== 'failed' && !prevAssistant.errorMessage) {
+    return null;
+  }
+  const prevUser = await aiThreadRepository.findPreviousMessageByRole(
+    db,
+    threadId,
+    prevAssistant.id,
+    'user',
+    branchScopes
+  );
+  if (!prevUser || !prevUser.content.trim()) return null;
+
+  let normalizedAssistantText = prevAssistant.content ? prevAssistant.content.trim() : '';
+  if (normalizedAssistantText) {
+    normalizedAssistantText += '\n[生成因执行异常中断]';
+  } else {
+    normalizedAssistantText = '[上一轮工具执行异常中断，未能完成回复]';
+  }
+
+  return {
+    userContent: prevUser.content,
+    assistantContent: normalizedAssistantText,
+  };
+}
+
+export function sanitizeChatMessagesForProvider<T extends { role: string; content?: string }>(
+  messages: T[]
+): T[] {
+  const sanitized: T[] = [];
+  for (const msg of messages) {
+    const content = (msg.content ?? '').trim();
+    if (!content) {
+      continue;
+    }
+    if (sanitized.length > 0 && sanitized[sanitized.length - 1].role === msg.role) {
+      sanitized[sanitized.length - 1] = {
+        ...sanitized[sanitized.length - 1],
+        content: `${sanitized[sanitized.length - 1].content}\n\n${content}`,
+      };
+      continue;
+    }
+    sanitized.push({
+      ...msg,
+      content,
+    });
+  }
+  return sanitized;
+}
+
 async function finalizeThreadTitleAfterReply(input: {
   space: PixorySpace;
   thread: AiThreadRecord;
   userMessage: Pick<AiMessageRecord, 'content'>;
   assistantReply: string;
 }): Promise<void> {
+  let firstUserMessageContent = input.userMessage.content;
+  try {
+    const firstUserMsg = await runWithDatabaseSpace(input.space, async (db) => {
+      return db.getFirstAsync<Pick<AiMessageRecord, 'content'>>(
+        `SELECT content FROM ai_messages
+         WHERE threadId = ? AND role = 'user' AND trim(content) != ''
+         ORDER BY createdAt ASC, rowid ASC LIMIT 1`,
+        input.thread.id,
+      );
+    });
+    if (firstUserMsg?.content?.trim()) {
+      firstUserMessageContent = firstUserMsg.content.trim();
+    }
+  } catch {
+    // 保持使用传入的 userMessage
+  }
+
   const nextTitle = generateAiThreadTitle({
     assistantReply: input.assistantReply,
     contextTitle: input.thread.title,
     contextType: input.thread.contextType,
-    firstUserMessage: input.userMessage.content,
+    firstUserMessage: firstUserMessageContent,
   });
   await runWithDatabaseSpace(input.space, async (db) => {
     const current = await aiThreadRepository.findThreadById(db, input.thread.id);
@@ -4680,10 +4882,13 @@ async function streamAssistantReply(input: {
   signal?: AbortSignal;
   getStreamingVisibility?: () => StreamingVisibilityState;
   resetContext?: boolean;
+  resumeFromRun?: AgentRunSnapshot;
+  webSearchEnabled?: boolean;
   onCreated?: (ids: AiGenerationCreatedInfo) => void;
   onMessagePatch?: (patch: AiStreamingMessagePatch) => void;
   onTimeout?: () => void;
   onUpdated?: () => void;
+  versionIndex?: number;
 }): Promise<void> {
   if (input.thread.id !== 'pixory-system-assistant') {
     await stageExplicitMemoryIntentObservation({
@@ -4698,6 +4903,26 @@ async function streamAssistantReply(input: {
       threadId: input.thread.id,
     }).catch(() => 0);
   }
+  if (typeof isFileTransferThread === 'function' && !isFileTransferThread(input.thread.id)) {
+    if (typeof ensureAgentSpaceBooted === 'function') {
+      await ensureAgentSpaceBooted(input.space).catch(() => undefined);
+    }
+  }
+  let effectiveVersionIndex = input.versionIndex ?? 1;
+  if (!input.versionIndex) {
+    try {
+      effectiveVersionIndex = await runWithDatabaseSpace(input.space, async (db) => {
+        const totals = await aiThreadRepository.listMessageVersionTotalsForMessages(db, [input.assistantMessageId]);
+        return totals[input.assistantMessageId] ?? 1;
+      });
+    } catch {
+      // 保持 1
+    }
+  }
+  const useAgentRuntime = typeof shouldUseAgentRuntime === 'function' ? shouldUseAgentRuntime(input.space, input.thread) : false;
+  if (isSystemAssistantThread(input.thread.id) && useAgentRuntime) {
+    throw new Error('[aiChatService] 架构冲突：系统管家会话严禁挂载 Agent 运行时');
+  }
   const mode = input.mode ?? 'replace';
   const messageDisplayKind: AiMessageDisplayKind | null =
     mode === 'followup' ? 'standalone_assistant' : null;
@@ -4705,10 +4930,10 @@ async function streamAssistantReply(input: {
   const initialReasoningText = mode === 'continue' ? input.initialReasoningText ?? null : null;
   const requestContent = input.requestContentOverride ?? input.userMessage.content;
   const ignoreReasoningDeltas = Boolean(input.ignoreReasoningDeltas) || isSystemAssistantThread(input.thread.id);
-  const systemProtocol = isSystemAssistantThread(input.thread.id) ? new SystemAssistantProtocol() : null;
+  const systemProtocol = isSystemAssistantThread(input.thread.id) && !useAgentRuntime ? new SystemAssistantProtocol() : null;
   let answerText = initialAnswerText;
   let reasoningText = initialReasoningText ?? '';
-  const citationMarkerParser = new CitationMarkerStreamParser(initialAnswerText);
+  let citationMarkerParser = new CitationMarkerStreamParser(initialAnswerText);
   let parsedCitationMarkers: ParsedCitationMarker[] = [];
   let citationRegistry: CitationRegistryEntry[] = [];
   let retainedCitations: AiCitationRecord[] = [];
@@ -4893,6 +5118,7 @@ async function streamAssistantReply(input: {
   if (!generationMetrics.timestamps.assistantPlaceholderPersistStartAt) {
     markGenerationMetric(generationMetrics, 'assistantPlaceholderPersistStartAt');
   }
+  let resetAccepted = false;
   await runWithDatabaseSpace(input.space, async (db) => {
     if (mode === 'continue') {
       retainedCitations = await revalidateRetainedCitations(
@@ -4939,8 +5165,9 @@ async function streamAssistantReply(input: {
       return;
     }
     if (mode !== 'continue') await aiThreadRepository.replaceCitations(db, input.assistantMessageId, []);
+    resetAccepted = await isAssistantMessageCurrentGeneration(db, input.assistantMessageId, generationId);
   });
-  if (!(await runWithDatabaseSpace(input.space, (db) => isAssistantMessageCurrentGeneration(db, input.assistantMessageId, generationId)))) {
+  if (!resetAccepted) {
     return;
   }
   if (!generationMetrics.timestamps.assistantPlaceholderPersistEndAt) {
@@ -5004,6 +5231,7 @@ async function streamAssistantReply(input: {
     const resolvedModelPromise = !systemProtocol
       ? resolveThreadChatModel(input.space, input.thread).catch((error) => error as Error)
       : null;
+    const promptCacheSettingsPromise = resolvePromptCacheSettings(input.space);
     markGenerationMetric(generationMetrics, 'branchResolveStartAt');
     branchScopes = await runWithDatabaseSpace(input.space, (db) =>
       resolveStreamingBranchScopes(db, {
@@ -5291,9 +5519,11 @@ async function streamAssistantReply(input: {
     }).historyRoundLimit;
     markGenerationMetric(generationMetrics, 'promptBuildStartAt');
     ({ coverage, prompt, snippets, memoryContextPlan } = await buildPromptForThread(input.thread, requestContent, branchScopes, {
+      agentDocumentToolsActive: useAgentRuntime,
       allowCompanionArtifact: !companionContextPlan?.selectedRepairId && !companionContextPlan?.selectedOpenLoopId && !companionContextPlan?.selectedTemporalAnchorId,
       assistantMessageId: input.assistantMessageId,
       attachmentPromptContext,
+      attachments: input.attachments,
       companionDynamicSegments: companionContextPlan?.dynamicSegments,
       generationMetrics,
       historyAnchorMessageId: input.historyAnchorMessageId ?? input.userMessage.id,
@@ -5338,7 +5568,35 @@ async function streamAssistantReply(input: {
     if (!coverage.plan.coverageComplete) {
       /* degraded coverage handled by context planner */
     }
-    const historyMessages = coverage.recentMessages;
+    // 长对话 Epoch 分块滚动与锚点自愈（保证在同一个 Epoch 内历史前缀严格单调递增，KV Cache 命中率 >= 85%）
+    const epochResult = computeEpochContext(
+      coverage.recentMessages,
+      input.thread.cacheAnchorMessageId,
+      { baseWindow: 16, epochStride: 8, maxEpochTokens: 12000 }
+    );
+    const historyMessages = epochResult.historyMessages;
+
+    // 若发生了锚点自愈或锚点初始化，异步回写持久化锚点，不阻塞当前请求
+    if (epochResult.activeAnchorMessageId && epochResult.activeAnchorMessageId !== input.thread.cacheAnchorMessageId) {
+      void runWithDatabaseSpace(input.space, (db) =>
+        aiThreadRepository.updateThread(db, input.thread.id, {
+          cacheAnchorMessageId: epochResult.activeAnchorMessageId,
+        })
+      ).catch(() => undefined);
+    }
+
+    // 若触发了 Epoch 翻页水位，推进锚点并在后台触发同频原子快照
+    if (epochResult.shouldAdvanceEpoch) {
+      const nextAnchor = advanceEpochAnchor(coverage.recentMessages, epochResult.activeAnchorMessageId, { epochStride: 8 });
+      if (nextAnchor.nextAnchorMessageId) {
+        void runWithDatabaseSpace(input.space, (db) =>
+          aiThreadRepository.updateThread(db, input.thread.id, {
+            cacheAnchorMessageId: nextAnchor.nextAnchorMessageId,
+          })
+        ).catch(() => undefined);
+      }
+    }
+
     const protectedPrompt = [
       prompt.system,
       prompt.user,
@@ -5411,6 +5669,22 @@ async function streamAssistantReply(input: {
     history = finalizedContext.history;
     historyMessageIds = finalizedContext.historyMessageIds;
     userPrompt = finalizedContext.userPrompt;
+    const rescuedTurn = await runWithDatabaseSpace(input.space, (db) =>
+      detectAndRescueLastFailedTurn(db, input.thread.id, input.userMessage.id, branchScopes)
+    );
+    if (rescuedTurn) {
+      const alreadyHasRescued = history.some(
+        (h) => h.role === 'user' && h.content.trim() === rescuedTurn.userContent.trim()
+      );
+      if (!alreadyHasRescued) {
+        history = [
+          ...history,
+          { role: 'user', content: rescuedTurn.userContent },
+          { role: 'assistant', content: rescuedTurn.assistantContent },
+        ];
+      }
+    }
+    history = sanitizeChatMessagesForProvider(history);
     contextTrimmedByBudget = contextPlan.degradationReason !== null;
     generationMetrics.context.coverageComplete = contextPlan.coverage.coverageComplete;
     generationMetrics.context.coverageProvisionalMessageCount = contextPlan.coverage.provisionalSourceMessageIds.length;
@@ -5419,7 +5693,7 @@ async function streamAssistantReply(input: {
     contextTrimmed = contextTrimmedByCount || contextTrimmedByBudget || Boolean(prompt.contextBudgetTrimmed);
     previousRequestAt = historyMessages.at(-1)?.completedAt ?? null;
     const turnIntervalMs = previousRequestAt ? Date.parse(requestedAt) - Date.parse(previousRequestAt) : null;
-    const promptCacheSettings = await resolvePromptCacheSettings(input.space);
+    const promptCacheSettings = await promptCacheSettingsPromise;
     providerCachePolicy = buildProviderCachePolicy({
       branchRouteHash: buildBranchRouteHash(branchScopes),
       generationParamsHash: buildGenerationParamsHash({
@@ -5777,151 +6051,259 @@ async function streamAssistantReply(input: {
 
   try {
     markGenerationMetric(generationMetrics, 'providerRequestSentAt');
-    scheduleProviderTimeout(FIRST_PROVIDER_BYTE_TIMEOUT_MS);
-    await adapter.streamChat(
-      {
+    if (useAgentRuntime) {
+      let deltaChain: Promise<void> = Promise.resolve();
+      const mappedProtocol: 'openai' | 'claude' | 'gemini' =
+        provider.protocol === 'anthropic'
+          ? 'claude'
+          : provider.protocol === 'gemini'
+            ? 'gemini'
+            : 'openai';
+      const effectiveWebSearch = input.webSearchEnabled ?? input.thread.webSearchEnabled ?? true;
+      scheduleProviderTimeout(FIRST_PROVIDER_BYTE_TIMEOUT_MS);
+      const agentOutcome = await runAgentChatTurn({
+        space: input.space,
+        thread: input.thread,
+        assistantMessageId: input.assistantMessageId,
+        versionIndex: effectiveVersionIndex,
+        generationId,
         apiKey,
         baseUrl: provider.baseUrl ?? '',
         modelId,
+        modelContextWindowTokens,
+        providerProtocol: mappedProtocol,
         systemPrompt: prompt.system,
         userPrompt,
-        attachments: outgoingAttachments,
+        oriQuestion: requestContent,
         history,
+        historyMessageIds,
+        branchRouteHash: buildBranchRouteHash(branchScopes),
+        attachments: outgoingAttachments,
         providerCachePolicy,
-        thinkingDisabled: input.thread.thinkingDisabled || legacyThinkingDisabled || ignoreReasoningDeltas,
-        signal: input.signal,
-      },
-      async (event: AiStreamEvent) => {
-        const eventStartedAt = Date.now();
-        if (streamFailed || input.signal?.aborted || hasStoppedGeneration(input.assistantMessageId, generationId)) {
-          return;
-        }
-        scheduleProviderTimeout(PROVIDER_IDLE_TIMEOUT_MS);
-        if (event.type === 'provider_usage') {
-          providerUsageRaw = mergeProviderUsage(providerUsageRaw, event.rawUsage);
-          const normalizedUsage = normalizeProviderUsage(
-            provider.protocol,
-            providerUsageRaw,
-            provider.providerType,
-            provider.baseUrl,
-          );
-          generationMetrics.context.totalPromptTokens = normalizedUsage?.totalPromptTokens ?? null;
-          generationMetrics.context.cachedInputTokens = normalizedUsage?.cachedInputTokens ?? null;
-          generationMetrics.context.cachedTokenRatio = normalizedUsage?.cachedTokenRatio ?? null;
-          recordDiagnosticEvent({
-            eventType: 'provider_usage',
-            generationId,
-            payload: {
-              cacheFieldsObserved: normalizedUsage?.cacheFieldsObserved ?? false,
-              cachedInputTokens: normalizedUsage?.cachedInputTokens ?? null,
-              completionTokens: normalizedUsage?.completionTokens ?? null,
-              promptTokens: normalizedUsage?.promptTokens ?? null,
-              totalPromptTokens: normalizedUsage?.totalPromptTokens ?? null,
-            },
-            space: input.space,
-            threadIdHash: hashPromptCacheText(`${input.space}:thread:${input.thread.id}`),
-            traceId,
-          });
-          return;
-        }
-        if (event.type === 'answer_delta') {
-          // Timestamp ingress before database work or display throttling can delay the phase transition.
-          const answerStarted = Boolean(event.text) && !generationMetrics.timestamps.firstAnswerDeltaAt;
-          if (answerStarted) {
-            markGenerationMetric(generationMetrics, 'firstAnswerDeltaAt');
-            if (!generationMetrics.timestamps.thinkingEndedAt) {
-              markGenerationMetric(generationMetrics, 'thinkingEndedAt', generationMetrics.timestamps.firstAnswerDeltaAt);
+        nativeTools: effectiveWebSearch
+          ? { webSearch: true, urlFetch: true, mode: 'auto' }
+          : undefined,
+        userWebSearchAuthorized: effectiveWebSearch,
+        resumeFromRun: input.resumeFromRun,
+        signal: input.signal ?? new AbortController().signal,
+        onToolCallActivity: () => {
+          clearProviderTimeout();
+        },
+        onAnswerResetForTools: () => {
+          clearProviderTimeout();
+          deltaChain = deltaChain.then(async () => {
+            delete generationMetrics.timestamps.firstAnswerDeltaAt;
+            delete generationMetrics.timestamps.thinkingEndedAt;
+            answerText = mode === 'continue' ? initialAnswerText : '';
+            pendingAnswerChunks.length = 0;
+            pendingAnswerChars = 0;
+            citationMarkerParser = new CitationMarkerStreamParser(answerText);
+            citationParserFinalized = false;
+            // 避免强刷 content: '' 引发气泡白屏闪烁，待后续步骤或最终答案平滑承接
+            if (reasoningText) {
+              emitMessagePatch({
+                id: input.assistantMessageId,
+                status: 'generating',
+                reasoningText,
+              });
             }
-            emitMessagePatch({ id: input.assistantMessageId, status: 'generating' });
+          });
+        },
+        onAnswerDelta: (text) => {
+          deltaChain = deltaChain.then(() => handleProviderStreamEvent({ type: 'answer_delta', text }));
+        },
+        onThinkingDelta: (text) => {
+          deltaChain = deltaChain.then(() => handleProviderStreamEvent({ type: 'reasoning_delta', text }));
+        },
+      });
+      await deltaChain;
+      flushStreamingTextChunks();
+      if (agentOutcome.snapshot.status === 'completed' || agentOutcome.snapshot.status === 'aborted') {
+        answerText = agentOutcome.finalAnswerText;
+        if (agentOutcome.finalThinkingText && agentOutcome.finalThinkingText.length > reasoningText.length) {
+          reasoningText = agentOutcome.finalThinkingText;
+        }
+      }
+      if (agentOutcome.snapshot.usage.totalTokens > 0) {
+        await handleProviderStreamEvent({
+          type: 'provider_usage',
+          rawUsage: {
+            prompt_tokens: agentOutcome.snapshot.usage.promptTokens,
+            completion_tokens: agentOutcome.snapshot.usage.completionTokens,
+            total_tokens: agentOutcome.snapshot.usage.totalTokens,
+            cache_read_input_tokens: agentOutcome.snapshot.usage.cachedTokens,
+            prompt_tokens_details:
+              agentOutcome.snapshot.usage.cachedTokens !== undefined
+                ? { cached_tokens: agentOutcome.snapshot.usage.cachedTokens }
+                : undefined,
+          },
+        });
+      }
+      if (agentOutcome.snapshot.status === 'failed') {
+        await handleProviderStreamEvent({
+          type: 'error',
+          message: agentOutcome.snapshot.errorMessage || '智能体执行失败',
+        });
+      }
+    } else {
+      scheduleProviderTimeout(FIRST_PROVIDER_BYTE_TIMEOUT_MS);
+      await adapter.streamChat(
+        {
+          apiKey,
+          baseUrl: provider.baseUrl ?? '',
+          modelId,
+          systemPrompt: prompt.system,
+          userPrompt,
+          attachments: outgoingAttachments,
+          history,
+          providerCachePolicy,
+          thinkingDisabled: input.thread.thinkingDisabled || legacyThinkingDisabled || ignoreReasoningDeltas,
+          signal: input.signal,
+        },
+        async (event: AiStreamEvent) => {
+          await handleProviderStreamEvent(event);
+        },
+      );
+    }
+
+    async function handleProviderStreamEvent(event: AiStreamEvent): Promise<void> {
+      const eventStartedAt = Date.now();
+      if (streamFailed || input.signal?.aborted || hasStoppedGeneration(input.assistantMessageId, generationId)) {
+        return;
+      }
+      if (useAgentRuntime) {
+        if (event.type === 'answer_delta' || event.type === 'reasoning_delta') {
+          scheduleProviderTimeout(PROVIDER_IDLE_TIMEOUT_MS);
+        } else {
+          clearProviderTimeout();
+        }
+      } else {
+        scheduleProviderTimeout(PROVIDER_IDLE_TIMEOUT_MS);
+      }
+      if (event.type === 'provider_usage') {
+        providerUsageRaw = mergeProviderUsage(providerUsageRaw, event.rawUsage);
+        const normalizedUsage = normalizeProviderUsage(
+          provider.protocol,
+          providerUsageRaw,
+          provider.providerType,
+          provider.baseUrl,
+        );
+        generationMetrics.context.totalPromptTokens = normalizedUsage?.totalPromptTokens ?? null;
+        generationMetrics.context.cachedInputTokens = normalizedUsage?.cachedInputTokens ?? null;
+        generationMetrics.context.cachedTokenRatio = normalizedUsage?.cachedTokenRatio ?? null;
+        recordDiagnosticEvent({
+          eventType: 'provider_usage',
+          generationId,
+          payload: {
+            cacheFieldsObserved: normalizedUsage?.cacheFieldsObserved ?? false,
+            cachedInputTokens: normalizedUsage?.cachedInputTokens ?? null,
+            completionTokens: normalizedUsage?.completionTokens ?? null,
+            promptTokens: normalizedUsage?.promptTokens ?? null,
+            totalPromptTokens: normalizedUsage?.totalPromptTokens ?? null,
+          },
+          space: input.space,
+          threadIdHash: hashPromptCacheText(`${input.space}:thread:${input.thread.id}`),
+          traceId,
+        });
+        return;
+      }
+      if (event.type === 'answer_delta') {
+        // Timestamp ingress before database work or display throttling can delay the phase transition.
+        const answerStarted = Boolean(event.text) && !generationMetrics.timestamps.firstAnswerDeltaAt;
+        if (answerStarted) {
+          markGenerationMetric(generationMetrics, 'firstAnswerDeltaAt');
+          if (!generationMetrics.timestamps.thinkingEndedAt) {
+            markGenerationMetric(generationMetrics, 'thinkingEndedAt', generationMetrics.timestamps.firstAnswerDeltaAt);
           }
-          await ensureGenerationStreaming();
-          recordStreamingProviderDelta(event);
-          generationMetrics.counters.providerDeltaCount += 1;
-          generationMetrics.counters.answerDeltaCount += 1;
-          if (!generationMetrics.timestamps.firstProviderDeltaAt) {
-            markGenerationMetric(generationMetrics, 'firstProviderDeltaAt');
-          }
-          if (!firstAnswerDeltaRecorded) {
-            firstAnswerDeltaRecorded = true;
-            recordDiagnosticEvent({
+          emitMessagePatch({ id: input.assistantMessageId, status: 'generating' });
+        }
+        await ensureGenerationStreaming();
+        recordStreamingProviderDelta(event);
+        generationMetrics.counters.providerDeltaCount += 1;
+        generationMetrics.counters.answerDeltaCount += 1;
+        if (!generationMetrics.timestamps.firstProviderDeltaAt) {
+          markGenerationMetric(generationMetrics, 'firstProviderDeltaAt');
+        }
+        if (!firstAnswerDeltaRecorded) {
+          firstAnswerDeltaRecorded = true;
+          recordDiagnosticEvent({
             eventType: 'first_answer_delta',
             generationId,
             payload: { chars: [...event.text].length },
             space: input.space,
             threadIdHash: hashPromptCacheText(`${input.space}:thread:${input.thread.id}`),
             traceId,
-            });
-          }
-          markGenerationMetric(generationMetrics, 'lastProviderDeltaAt');
-          const visibleDelta = citationMarkerParser.push(systemProtocol ? systemProtocol.push(event.text) : event.text);
-          if (mode === 'continue') {
-            answerText = appendContinuationAnswerDelta(answerText, visibleDelta, initialAnswerText);
-          } else {
-            if (visibleDelta) pendingAnswerChunks.push(visibleDelta);
-            pendingAnswerChars += visibleDelta.length;
-          }
-          if (answerStarted) emitStreamingPatch(true);
+          });
         }
-        if (event.type === 'reasoning_delta' && !input.thread.thinkingDisabled && !ignoreReasoningDeltas) {
-          if (!legacyThinkingDisabled) {
-            if (event.text && !generationMetrics.timestamps.firstReasoningDeltaAt) {
-              markGenerationMetric(generationMetrics, 'firstReasoningDeltaAt');
-            }
-            await ensureGenerationStreaming();
-            recordStreamingProviderDelta(event);
-            generationMetrics.counters.providerDeltaCount += 1;
-            generationMetrics.counters.reasoningDeltaCount += 1;
-            if (!generationMetrics.timestamps.firstProviderDeltaAt) {
-              markGenerationMetric(generationMetrics, 'firstProviderDeltaAt');
-            }
-            if (!firstReasoningDeltaRecorded) {
-              firstReasoningDeltaRecorded = true;
-              recordDiagnosticEvent({
+        markGenerationMetric(generationMetrics, 'lastProviderDeltaAt');
+        const visibleDelta = citationMarkerParser.push(systemProtocol ? systemProtocol.push(event.text) : event.text);
+        if (mode === 'continue') {
+          answerText = appendContinuationAnswerDelta(answerText, visibleDelta, initialAnswerText);
+        } else {
+          if (visibleDelta) pendingAnswerChunks.push(visibleDelta);
+          pendingAnswerChars += visibleDelta.length;
+        }
+        if (answerStarted) emitStreamingPatch(true);
+      }
+      if (event.type === 'reasoning_delta' && !input.thread.thinkingDisabled && !ignoreReasoningDeltas) {
+        if (!legacyThinkingDisabled) {
+          if (event.text && !generationMetrics.timestamps.firstReasoningDeltaAt) {
+            markGenerationMetric(generationMetrics, 'firstReasoningDeltaAt');
+          }
+          await ensureGenerationStreaming();
+          recordStreamingProviderDelta(event);
+          generationMetrics.counters.providerDeltaCount += 1;
+          generationMetrics.counters.reasoningDeltaCount += 1;
+          if (!generationMetrics.timestamps.firstProviderDeltaAt) {
+            markGenerationMetric(generationMetrics, 'firstProviderDeltaAt');
+          }
+          if (!firstReasoningDeltaRecorded) {
+            firstReasoningDeltaRecorded = true;
+            recordDiagnosticEvent({
               eventType: 'first_reasoning_delta',
               generationId,
               payload: { chars: [...event.text].length },
               space: input.space,
               threadIdHash: hashPromptCacheText(`${input.space}:thread:${input.thread.id}`),
               traceId,
-              });
-            }
-            markGenerationMetric(generationMetrics, 'lastProviderDeltaAt');
-            pendingReasoningChunks.push(event.text);
-            pendingReasoningChars += event.text.length;
+            });
           }
-        }
-        generationMetrics.counters.maxBufferedChars = Math.max(
-          generationMetrics.counters.maxBufferedChars,
-          generationMetrics.counters.providerAnswerChars + generationMetrics.counters.providerReasoningChars
-        );
-        if (event.type === 'answer_delta' || (event.type === 'reasoning_delta' && !input.thread.thinkingDisabled && !ignoreReasoningDeltas)) {
-          if (event.type !== 'reasoning_delta' || !legacyThinkingDisabled) {
-            emitStreamingPatch();
-            scheduleStreamingPatch();
-            generationMetrics.counters.streamMergedDeltaCount = Math.max(
-              0,
-              generationMetrics.counters.providerDeltaCount - generationMetrics.counters.streamUiPatchCount
-            );
-            schedulePersistStreamingSnapshot();
-          }
-        }
-        generationMetrics.counters.providerEventHandlerTotalMs += Date.now() - eventStartedAt;
-        if (event.type === 'error') {
-          finalizeCitationParser();
-          streamFailed = true;
-          if (pendingUiPatchTimer) {
-            clearTimeout(pendingUiPatchTimer);
-            pendingUiPatchTimer = null;
-          }
-          const readableError = normalizeAiErrorMessage(event.message);
-          const failureCode = setGenerationFailureReason(generationMetrics, event.message);
-          const completedAt = await markAssistantFailed(input.space, input.assistantMessageId, generationId, readableError, answerText, reasoningText || null, createPromptSnapshotJson({ failureReason: failureCode }));
-          const citations = await persistParsedCitations(completedAt);
-          emitMessagePatch({ id: input.assistantMessageId, status: 'failed', content: answerText, reasoningText: reasoningText || null, errorMessage: readableError, completedAt, citations });
-          input.onUpdated?.();
+          markGenerationMetric(generationMetrics, 'lastProviderDeltaAt');
+          pendingReasoningChunks.push(event.text);
+          pendingReasoningChars += event.text.length;
         }
       }
-    );
+      generationMetrics.counters.maxBufferedChars = Math.max(
+        generationMetrics.counters.maxBufferedChars,
+        generationMetrics.counters.providerAnswerChars + generationMetrics.counters.providerReasoningChars
+      );
+      if (event.type === 'answer_delta' || (event.type === 'reasoning_delta' && !input.thread.thinkingDisabled && !ignoreReasoningDeltas)) {
+        if (event.type !== 'reasoning_delta' || !legacyThinkingDisabled) {
+          emitStreamingPatch();
+          scheduleStreamingPatch();
+          generationMetrics.counters.streamMergedDeltaCount = Math.max(
+            0,
+            generationMetrics.counters.providerDeltaCount - generationMetrics.counters.streamUiPatchCount
+          );
+          schedulePersistStreamingSnapshot();
+        }
+      }
+      generationMetrics.counters.providerEventHandlerTotalMs += Date.now() - eventStartedAt;
+      if (event.type === 'error') {
+        finalizeCitationParser();
+        streamFailed = true;
+        if (pendingUiPatchTimer) {
+          clearTimeout(pendingUiPatchTimer);
+          pendingUiPatchTimer = null;
+        }
+        const readableError = normalizeAiErrorMessage(event.message);
+        const failureCode = setGenerationFailureReason(generationMetrics, event.message);
+        const completedAt = await markAssistantFailed(input.space, input.assistantMessageId, generationId, readableError, answerText, reasoningText || null, createPromptSnapshotJson({ failureReason: failureCode }));
+        const citations = await persistParsedCitations(completedAt);
+        emitMessagePatch({ id: input.assistantMessageId, status: 'failed', content: answerText, reasoningText: reasoningText || null, errorMessage: readableError, completedAt, citations });
+        input.onUpdated?.();
+      }
+    }
   } catch (error) {
     if (await stopForAbort({ buildPromptSnapshotJson: () => createPromptSnapshotJson({ stopReason: currentStopReason() }) })) {
       return;
@@ -5966,6 +6348,7 @@ async function streamAssistantReply(input: {
     || answerText
   ));
   if (canAttemptSystemAction && systemProtocol) {
+    flushStreamingTextChunks();
     const operationReply = await ingestSystemAssistantAction({
       space: input.space,
       assistantMessageId: input.assistantMessageId,
@@ -6201,7 +6584,6 @@ async function streamAssistantReply(input: {
   markGenerationMetric(generationMetrics, 'finalPersistEndAt');
   markGenerationMetric(generationMetrics, 'generationSettledAt');
   const finalPromptSnapshotJson = createPromptSnapshotJson({ failureReason: finalFailureReason });
-  await updateAssistantPromptSnapshot(input.space, input.assistantMessageId, generationId, finalPromptSnapshotJson);
   emitMessagePatch({
     id: input.assistantMessageId,
     status: answerText ? 'completed' : 'failed',
@@ -6216,20 +6598,6 @@ async function streamAssistantReply(input: {
     citations: finalCitations,
   });
   if (answerText) {
-    await recordSuccessfulProviderModel(input.space, provider.id, modelId);
-    const activeImportSessionId = await runWithDatabaseSpace(input.space, (db) =>
-      aiThreadRepository.findActiveContinuityImportSessionIdForBranch(
-        db,
-        input.thread.id,
-        input.assistantMessageId
-      )
-    );
-    if (activeImportSessionId) {
-      await onContinuityImportConversationRoundCompleted({
-        importSessionId: activeImportSessionId,
-        space: input.space,
-      });
-    }
     await finalizeThreadTitleAfterReply({
       assistantReply: answerText,
       space: input.space,
@@ -6237,12 +6605,51 @@ async function streamAssistantReply(input: {
       userMessage: input.userMessage,
     });
     void enqueueAiPostReplyTask(input.space, input.thread.id, async () => {
-      await maybeGenerateModelThreadTitleAfterReply({
-        branchScopes,
-        onUpdated: () => emitAiThreadPresentationUpdated(input.space, input.thread.id),
-        space: input.space,
-        thread: input.thread,
-      });
+      try {
+        await updateAssistantPromptSnapshot(input.space, input.assistantMessageId, generationId, finalPromptSnapshotJson);
+      } catch {
+        // 快照补写失败不阻断后续状态收敛与标题生成
+      }
+      try {
+        await recordSuccessfulProviderModel(input.space, provider.id, modelId);
+      } catch {
+        // 模型成功记录失败不影响其他收尾任务
+      }
+      try {
+        await runWithDatabaseSpace(input.space, async (db) => {
+          const activeImportSessionId = await aiThreadRepository.findActiveContinuityImportSessionIdForBranch(
+            db,
+            input.thread.id,
+            input.assistantMessageId
+          );
+          if (input.space === 'personal') {
+            const resumeAt = new Date().toISOString();
+            await db.runAsync(`UPDATE companion_runtime_jobs SET nextRunAt = ?, updatedAt = ? WHERE status = 'waiting_model' AND lastErrorCode = 'personal_remote_not_authorized'`, resumeAt, resumeAt);
+            await db.runAsync(`UPDATE companion_dream_jobs SET nextRunAt = ?, updatedAt = ? WHERE status = 'waiting_model' AND lastErrorCode = 'personal_remote_not_authorized'`, resumeAt, resumeAt);
+            await db.runAsync(`UPDATE companion_thought_jobs SET nextRunAt = ?, updatedAt = ? WHERE status = 'waiting_model' AND lastErrorCode = 'personal_remote_not_authorized'`, resumeAt, resumeAt);
+          }
+          return activeImportSessionId;
+        }).then(async (activeImportSessionId) => {
+          if (activeImportSessionId) {
+            await onContinuityImportConversationRoundCompleted({
+              importSessionId: activeImportSessionId,
+              space: input.space,
+            });
+          }
+        });
+      } catch {
+        // 连续性导入进度与隐私后台维护恢复失败不阻断标题生成
+      }
+      try {
+        await maybeGenerateModelThreadTitleAfterReply({
+          branchScopes,
+          onUpdated: () => emitAiThreadPresentationUpdated(input.space, input.thread.id),
+          space: input.space,
+          thread: input.thread,
+        });
+      } catch {
+        // 模型标题生成失败保留兜底标题
+      }
     });
     void scheduleDeferredCompanionMemoryMaintenance({
       assistantMessageId: input.assistantMessageId,
@@ -6261,15 +6668,11 @@ async function streamAssistantReply(input: {
       });
       void touchInjectedMemories(input.space, injectedClaimIds).catch(() => {});
     }
-    if (input.space === 'personal') {
-      const resumeAt = new Date().toISOString();
-      await runWithDatabaseSpace(input.space, async (db) => {
-        await db.runAsync(`UPDATE companion_runtime_jobs SET nextRunAt = ?, updatedAt = ? WHERE status = 'waiting_model' AND lastErrorCode = 'personal_remote_not_authorized'`, resumeAt, resumeAt);
-        await db.runAsync(`UPDATE companion_dream_jobs SET nextRunAt = ?, updatedAt = ? WHERE status = 'waiting_model' AND lastErrorCode = 'personal_remote_not_authorized'`, resumeAt, resumeAt);
-        await db.runAsync(`UPDATE companion_thought_jobs SET nextRunAt = ?, updatedAt = ? WHERE status = 'waiting_model' AND lastErrorCode = 'personal_remote_not_authorized'`, resumeAt, resumeAt);
-      });
-    }
     scheduleCompanionMaintenance({ allowRemoteModelForPersonal: input.space === 'personal', space: input.space });
+  } else {
+    void enqueueAiPostReplyTask(input.space, input.thread.id, async () => {
+      await updateAssistantPromptSnapshot(input.space, input.assistantMessageId, generationId, finalPromptSnapshotJson);
+    });
   }
   if (queuedDreamJobId) scheduleCompanionMaintenance({ allowRemoteModelForPersonal: input.space === 'personal', delayMs: 250, space: input.space });
   activateThoughtSession(completedThoughtSession);
@@ -6355,6 +6758,7 @@ export async function recoverInterruptedGeneration(input: {
     space: input.job.space,
     thread: frozenThread,
     userMessage: { id: userMessage.id, content: userMessage.content },
+    webSearchEnabled: snapshot.webSearchEnabled ?? frozenThread.webSearchEnabled,
   });
 }
 
@@ -6563,43 +6967,47 @@ export async function sendUserMessage(
     space: input.space,
     threadId: thread.id,
   });
+  const fallbackTitle = thread.titleStatus === 'fallback'
+    ? fallbackAiThreadTitle({ contextTitle: thread.title, contextType: thread.contextType, firstUserMessage: input.content })
+    : undefined;
+  const lastMessagePreview = input.content.slice(0, 80);
   await runWithDatabaseSpace(input.space, async (db) => {
-    markGenerationMetric(generationMetrics, 'userMessagePersistStartAt');
-    await aiThreadRepository.createMessage(db, {
-      id: userMessageId,
-      threadId: thread.id,
-      branchRootMessageId: input.branchRootMessageId ?? null,
-      branchVersionIndex: input.branchVersionIndex ?? null,
-      role: 'user',
-      status: 'completed',
-      content: input.content,
-      completedAt: new Date().toISOString(),
-      promptSnapshotJson: input.resetContext ? JSON.stringify({ resetContext: true }) : undefined,
-    });
-    markGenerationMetric(generationMetrics, 'userMessagePersistEndAt');
-    markGenerationMetric(generationMetrics, 'assistantPlaceholderPersistStartAt');
-    await aiThreadRepository.createMessage(db, {
-      id: assistantMessageId,
-      threadId: thread.id,
-      branchRootMessageId: input.branchRootMessageId ?? null,
-      branchVersionIndex: input.branchVersionIndex ?? null,
-      role: 'assistant',
-      status: 'generating',
-      content: '',
-      promptSnapshotJson: buildGenerationGuardSnapshotJson(generationMetrics),
-    });
-    markGenerationMetric(generationMetrics, 'assistantPlaceholderPersistEndAt');
-    await aiThreadRepository.updateThread(db, thread.id, {
-      title: thread.titleStatus === 'fallback'
-        ? fallbackAiThreadTitle({ contextTitle: thread.title, contextType: thread.contextType, firstUserMessage: input.content })
-        : undefined,
-      lastMessagePreview: input.content.slice(0, 80),
-      titleStatus: thread.titleStatus === 'fallback' ? 'fallback' : undefined,
-    });
-    await aiThreadRepository.setThreadCurrentBranch(db, {
-      branchRootMessageId: input.branchRootMessageId ?? null,
-      branchVersionIndex: input.branchVersionIndex ?? null,
-      threadId: thread.id,
+    await runWithTransactionRetry(db, async (txn) => {
+      markGenerationMetric(generationMetrics, 'userMessagePersistStartAt');
+      await aiThreadRepository.createMessage(txn, {
+        id: userMessageId,
+        threadId: thread.id,
+        branchRootMessageId: input.branchRootMessageId ?? null,
+        branchVersionIndex: input.branchVersionIndex ?? null,
+        role: 'user',
+        status: 'completed',
+        content: input.content,
+        completedAt: new Date().toISOString(),
+        promptSnapshotJson: input.resetContext ? JSON.stringify({ resetContext: true }) : undefined,
+      });
+      markGenerationMetric(generationMetrics, 'userMessagePersistEndAt');
+      markGenerationMetric(generationMetrics, 'assistantPlaceholderPersistStartAt');
+      await aiThreadRepository.createMessage(txn, {
+        id: assistantMessageId,
+        threadId: thread.id,
+        branchRootMessageId: input.branchRootMessageId ?? null,
+        branchVersionIndex: input.branchVersionIndex ?? null,
+        role: 'assistant',
+        status: 'generating',
+        content: '',
+        promptSnapshotJson: buildGenerationGuardSnapshotJson(generationMetrics),
+      });
+      markGenerationMetric(generationMetrics, 'assistantPlaceholderPersistEndAt');
+      await aiThreadRepository.updateThread(txn, thread.id, {
+        title: fallbackTitle,
+        lastMessagePreview,
+        titleStatus: thread.titleStatus === 'fallback' ? 'fallback' : undefined,
+      });
+      await aiThreadRepository.setThreadCurrentBranch(txn, {
+        branchRootMessageId: input.branchRootMessageId ?? null,
+        branchVersionIndex: input.branchVersionIndex ?? null,
+        threadId: thread.id,
+      });
     });
   });
   input.onCreated?.({
@@ -6649,7 +7057,14 @@ export async function sendUserMessage(
     input.onUpdated?.();
     throw error;
   }
-  const latestThread = await loadThreadForGeneration(input.space, thread.id);
+  const latestThread: AiThreadRecord = {
+    ...thread,
+    title: fallbackTitle ?? thread.title,
+    lastMessagePreview,
+    titleStatus: thread.titleStatus === 'fallback' ? 'fallback' : thread.titleStatus,
+    currentBranchRootMessageId: input.branchRootMessageId ?? null,
+    currentBranchVersionIndex: input.branchVersionIndex ?? null,
+  };
 
   await streamAssistantReply({
     attachments: persistedAttachments,
@@ -6661,6 +7076,9 @@ export async function sendUserMessage(
     onTimeout: input.onTimeout,
     onUpdated: input.onUpdated,
     resetContext: input.resetContext,
+    resumeFromRun: input.resumeFromRun,
+    versionIndex: 1,
+    webSearchEnabled: input.webSearchEnabled,
     signal: input.signal,
     space: input.space,
     thread: latestThread,
@@ -6671,6 +7089,7 @@ export async function sendUserMessage(
 }
 
 export async function regenerateAssistantMessage(input: RetryAssistantMessageInput): Promise<void> {
+  intentTelemetry.recordUserRegeneration(input.assistantMessageId);
   const thread = await runWithDatabaseSpace(input.space, (db) => aiThreadRepository.findThreadById(db, input.threadId));
   if (!thread || thread.space !== input.space) {
     throw new Error('AI thread was not found.');
@@ -6684,6 +7103,7 @@ export async function regenerateAssistantMessage(input: RetryAssistantMessageInp
     space: input.space,
     threadId: thread.id,
   });
+  let targetBranchVersionIndex = 1;
   const userMessage = await runWithDatabaseSpace(input.space, async (db) => {
     const assistantMessage = await aiThreadRepository.findMessageById(db, input.assistantMessageId);
     if (!assistantMessage || assistantMessage.threadId !== thread.id || assistantMessage.role !== 'assistant') {
@@ -6701,6 +7121,7 @@ export async function regenerateAssistantMessage(input: RetryAssistantMessageInp
     await db.withTransactionAsync(async () => {
       const previousAssistantVersion = await snapshotMessageVersion(db, assistantMessage);
       const nextBranchVersionIndex = previousAssistantVersion.versionIndex + 1;
+      targetBranchVersionIndex = nextBranchVersionIndex;
       await aiThreadRepository.markVisibleMessagesAfterAsBranch(db, thread.id, input.assistantMessageId, input.assistantMessageId, previousAssistantVersion.versionIndex, assistantMessage);
       await aiThreadRepository.updateThread(db, thread.id, {
         lastMessagePreview: previousUserMessage.content.slice(0, 80),
@@ -6724,8 +7145,13 @@ export async function regenerateAssistantMessage(input: RetryAssistantMessageInp
     });
     return previousUserMessage;
   });
+  cancelPendingPersistForMessage(input.assistantMessageId);
+  removeAgentRunSnapshot(input.space, input.assistantMessageId, targetBranchVersionIndex);
   const latestThread = await loadThreadForGeneration(input.space, thread.id);
-  if (isSystemAssistantThread(thread.id)) {
+  if (!isFileTransferThread(latestThread.id)) {
+    await ensureAgentSpaceBooted(input.space).catch(() => undefined);
+  }
+  if (isSystemAssistantThread(thread.id) && !shouldUseAgentRuntime(input.space, latestThread)) {
     await restartSystemTask(input.space, input.assistantMessageId, userMessage.id, userMessage.content);
   }
   const replayAttachments = await loadOutgoingAttachmentsForMessage({
@@ -6748,10 +7174,13 @@ export async function regenerateAssistantMessage(input: RetryAssistantMessageInp
     onMessagePatch: input.onMessagePatch,
     onTimeout: input.onTimeout,
     onUpdated: input.onUpdated,
+    resumeFromRun: input.resumeFromRun,
     signal: input.signal,
     space: input.space,
     thread: latestThread,
     userMessage,
+    versionIndex: targetBranchVersionIndex,
+    webSearchEnabled: input.webSearchEnabled,
   });
 }
 
@@ -6883,6 +7312,7 @@ export async function continueAssistantMessage(input: ContinueAssistantMessageIn
     space: input.space,
     thread: latestThread,
     userMessage: continuation.userMessage,
+    webSearchEnabled: input.webSearchEnabled,
   });
 }
 
@@ -6985,6 +7415,8 @@ export async function continueAssistantReply(input: ContinueAssistantReplyInput)
     space: input.space,
     thread: latestThread,
     userMessage: continuation.previousUserMessage,
+    versionIndex: 1,
+    webSearchEnabled: input.webSearchEnabled,
   });
 }
 
@@ -7140,6 +7572,8 @@ export async function replyToAssistantMessage(
     space: input.space,
     thread: latestThread,
     userMessage: { id: userMessageId, content: input.content },
+    versionIndex: 1,
+    webSearchEnabled: input.webSearchEnabled,
   });
 
   return { userMessageId, assistantMessageId };
@@ -7235,6 +7669,8 @@ export async function rewriteUserMessage(input: RewriteUserMessageInput): Promis
     space: input.space,
     thread: latestThread,
     userMessage: { id: input.userMessageId, content },
+    versionIndex: 1,
+    webSearchEnabled: input.webSearchEnabled,
   });
 
   return { userMessageId: input.userMessageId, assistantMessageId };

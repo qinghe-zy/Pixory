@@ -8,10 +8,12 @@ const ts = require('typescript');
  * 违规副作用/宿主库黑名单
  */
 const FORBIDDEN_MODULE_PATTERNS = [
+  /^react($|\/)/,
   /^expo(-|\/|$)/,
   /^react-native(-|\/|$)/,
   /^@react-native/,
   /database(\/|$)/,
+  /(^|\/)(ai|im|plugins|components|screens)(\/|$)/,
   /zustand/,
   /async-storage/,
 ];
@@ -126,6 +128,8 @@ test('G2 纯度门禁: 检查纯内核目录下的所有算法文件，严禁任
     path.resolve(process.cwd(), 'src/services/sandbox/pdf'),
     path.resolve(process.cwd(), 'src/services/agent/kernel'),
     path.resolve(process.cwd(), 'src/services/agent/orchestrator'),
+    path.resolve(process.cwd(), 'src/agent-core/kernel'),
+    path.resolve(process.cwd(), 'src/agent-core/protocol'),
   ];
   const pureFiles = [
     path.resolve(process.cwd(), 'src/services/agent/tools/cjkFts5Engine.ts'),

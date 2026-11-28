@@ -23,7 +23,7 @@ const TAB_ITEMS: Array<{
   { key: 'home', label: '首页', icon: 'home-outline' },
   { key: 'organize', label: '整理', icon: 'albums-outline' },
   { key: 'im', label: '伴聊', icon: 'chatbubbles-outline' },
-  { key: 'ai', label: '长聊', icon: 'sparkles-outline' },
+  { key: 'ai', label: '长聊', icon: 'chatbubble-ellipses-outline' },
   { key: 'me', label: '我的', icon: 'person-outline' },
 ];
 

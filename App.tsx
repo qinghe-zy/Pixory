@@ -18,17 +18,26 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import { AppDialog } from './src/components/AppDialog';
 import { AppScreen, FloatingFooterContext } from './src/components/AppScreen';
 import { AppToastProvider, useToast } from './src/components/AppToast';
+import { RootOverlayHost, RootOverlayProvider } from './src/components/RootOverlayPortal';
 import { ArchiveReaderScreen } from './src/screens/ArchiveReaderScreen';
 import { BackupExportManagerScreen } from './src/screens/BackupExportManagerScreen';
 import { BackupScreen } from './src/screens/BackupScreen';
 import { BottomTabBar, type RootTabKey } from './src/components/BottomTabBar';
 import { StrictPager } from './src/components/StrictPager';
+import { PersonalStealthCurtain } from './src/components/PersonalStealthCurtain';
 import { PersonalUnlockModal } from './src/components/PersonalUnlockModal';
 import { PrimaryButton } from './src/components/PrimaryButton';
 import { clearPersonalImageCache } from './src/components/SecureImage';
+import { subscribeTaxonomyChanged } from './src/taxonomy';
+import { clearLastViewedAssetId } from './src/services/globalViewState';
 import { clearPagedScreenCache } from './src/hooks/usePagedScreenLoad';
 import { clearScreenLoadCache } from './src/hooks/useScreenLoad';
 import { clearPersonalMediaReaderSessions } from './src/media/mediaReaderSessionCache';
+import { clearGalleryHeroTargetsBySpace } from './src/navigation/galleryHeroCoordinator';
+import { clearPersonalImagePaletteCache, type PaletteSwatch } from './src/services/imagePaletteService';
+import { pauseColorExtractionForBackground, resumeColorExtractionFromBackground } from './src/services/colorExtractionService';
+import type { ImageColorHueBucket } from './src/utils/colorSpectrum';
+import type { PaletteToneVariant, VisualSimilarityMode } from './src/utils/visualSimilarity';
 import { colors, spacing, typography, componentTokens, layout, radius, shadows } from './src/design/tokens';
 import { imageRepository, initDatabase, resetDatabaseSpaceCache, runWithDatabaseSpace, settingsRepository, type IpLibraryFilter, type PixorySpace } from './src/database';
 import { AllImagesScreen } from './src/screens/AllImagesScreen';
@@ -39,6 +48,7 @@ import { EditGroupScreen } from './src/screens/EditGroupScreen';
 import { EditIpScreen } from './src/screens/EditIpScreen';
 import { EditImageScreen } from './src/screens/EditImageScreen';
 import { FavoritesScreen } from './src/screens/FavoritesScreen';
+import { GlobalAssetWorkspaceScreen } from './src/screens/GlobalAssetWorkspaceScreen';
 import { GlobalGroupsScreen } from './src/screens/GlobalGroupsScreen';
 import { GlobalSearchHistoryScreen } from './src/screens/GlobalSearchHistoryScreen';
 import { GlobalSearchScreen } from './src/screens/GlobalSearchScreen';
@@ -93,6 +103,10 @@ import { FILE_TRANSFER_THREAD_ID } from './src/ai/systemAssistant/capabilityProf
 import type { AiBranchScope } from './src/database/repositories/aiThreadRepository';
 import { ImageDetailScreen } from './src/screens/ImageDetailScreen';
 import { ImageViewerScreen } from './src/screens/ImageViewerScreen';
+import type { HeroSourceRect } from './src/components/SharedAssetHeroOverlay';
+import type { AiComposerAttachment } from './src/components/ai/AiChatComposer';
+import type { ImageListItem } from './src/database';
+import { toAiComposerAttachments } from './src/utils/assetActions';
 import { ImportDevelopmentScreen } from './src/screens/ImportDevelopmentScreen';
 import { DuplicateReviewScreen } from './src/screens/DuplicateReviewScreen';
 import { ImportBatchHistoryScreen } from './src/screens/ImportBatchHistoryScreen';
@@ -169,6 +183,8 @@ import { ChatStorageUsageScreen } from './src/screens/ChatStorageUsageScreen';
 import { MilestonesDetailScreen } from './src/screens/MilestonesDetailScreen';
 import type { AiDocumentReaderLocator } from './src/ai/readers/readerTypes';
 import { getCachedAiSidebarStyleMode } from './src/services/aiChatPreferences';
+import { clearAssetListPreferencesCache } from './src/services/assetListPreferences';
+import { resumeColorExtraction, suspendColorExtraction } from './src/services/colorExtractionService';
 
 void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
@@ -183,7 +199,7 @@ type AppRoute =
   | { name: 'edit-image'; imageId: number; space: PixorySpace }
   | { name: 'edit-media'; imageId: number; space: PixorySpace }
   | { name: 'group-overview'; ipId: number; space: PixorySpace }
-  | { name: 'create-group'; ipId: number; space: PixorySpace }
+  | { name: 'create-group'; ipId?: number; space: PixorySpace }
   | { name: 'group-images'; ipId: number; groupId: number; space: PixorySpace }
   | {
       name: 'batch-manage-images';
@@ -200,8 +216,40 @@ type AppRoute =
   | { name: 'import-result'; ipId: number; imageIds: number[]; importBatchId: number | null; space: PixorySpace }
   | { name: 'import-batch-history'; ipId: number; space: PixorySpace }
   | { name: 'duplicate-review'; ipId?: number; importBatchId?: number | null; space: PixorySpace }
-  | { name: 'all-images'; ipId: number; space: PixorySpace }
-  | { name: 'image-viewer'; imageId: number; space: PixorySpace; context: ImageViewerContext }
+  | {
+      name: 'all-images';
+      ipId: number;
+      space: PixorySpace;
+      initialHueBucket?: ImageColorHueBucket | null;
+      initialIncludeSecondaryPalette?: boolean;
+      initialSimilarSeedImage?: ImageListItem | null;
+      initialSimilarityMode?: VisualSimilarityMode;
+      initialPaletteToneVariant?: PaletteToneVariant;
+      initialRecipeSwatches?: PaletteSwatch[] | null;
+    }
+  | {
+      name: 'global-assets';
+      space: PixorySpace;
+      initialHueBucket?: ImageColorHueBucket | null;
+      initialIncludeSecondaryPalette?: boolean;
+      initialSimilarSeedImage?: ImageListItem | null;
+      initialSimilarityMode?: VisualSimilarityMode;
+      initialPaletteToneVariant?: PaletteToneVariant;
+      initialRecipeSwatches?: PaletteSwatch[] | null;
+      initialIpIds?: number[];
+      initialTagIds?: number[];
+    }
+  | {
+      name: 'image-viewer';
+      imageId: number;
+      space: PixorySpace;
+      context: ImageViewerContext;
+      heroOriginRect?: HeroSourceRect | null;
+      heroScopeKey?: string;
+      sessionMode?: 'primary' | 'similar';
+      sessionLabel?: string;
+      routeKey?: string;
+    }
   | { name: 'image-detail'; imageId: number; space: PixorySpace; context?: ImageViewerContext }
   | { name: 'video-detail'; videoId: number; space: PixorySpace }
   | { name: 'video-player'; videoId: number; space: PixorySpace }
@@ -237,6 +285,7 @@ type AppRoute =
       knowledgeBaseId?: string;
       includeIpDocuments?: boolean;
       threadId?: string;
+      initialAttachments?: AiComposerAttachment[];
       routeKey?: string;
       modelRefreshKey?: number;
       searchTargetMessageId?: string;
@@ -599,6 +648,51 @@ export default function App() {
   const [libraryRefreshToken, setLibraryRefreshToken] = useState(0);
   const [initializationError, setInitializationError] = useState<string | null>(null);
   const [initializationKey, setInitializationKey] = useState(0);
+  const [checkingFixUpdate, setCheckingFixUpdate] = useState(false);
+
+  useEffect(() => {
+    const unsubNormal = subscribeTaxonomyChanged('normal', () => {
+      setLibraryRefreshToken((current) => current + 1);
+    });
+    const unsubPersonal = subscribeTaxonomyChanged('personal', () => {
+      setLibraryRefreshToken((current) => current + 1);
+    });
+    return () => {
+      unsubNormal();
+      unsubPersonal();
+    };
+  }, []);
+
+  // 初始化失败时（此时常规更新检查尚未运行）主动拉取 OTA 修复包，避免用户被困在失败页。
+  const handleCheckFixUpdate = useCallback(async (silent = false) => {
+    if (__DEV__ || !Updates.isEnabled) {
+      return;
+    }
+    setCheckingFixUpdate(true);
+    try {
+      const result = await Updates.checkForUpdateAsync();
+      if (result.isAvailable) {
+        await Updates.fetchUpdateAsync();
+        await Updates.reloadAsync();
+        return;
+      }
+      if (!silent) {
+        Alert.alert('提示', '暂无可用的修复更新。');
+      }
+    } catch (error) {
+      if (!silent) {
+        Alert.alert('检查更新失败', error instanceof Error ? error.message : '请检查网络后重试');
+      }
+    } finally {
+      setCheckingFixUpdate(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (initializationError) {
+      void handleCheckFixUpdate(true);
+    }
+  }, [handleCheckFixUpdate, initializationError]);
   const [globalSearchQuery, setGlobalSearchQuery] = useState('');
   const [personalSessionState, setPersonalSessionState] = useState<PersonalSessionState>('locked');
   const [personalSession, setPersonalSession] = useState<SpaceSession | null>(null);
@@ -609,6 +703,7 @@ export default function App() {
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
   const [availableAnnouncement, setAvailableAnnouncement] = useState<RemoteAnnouncementInfo | null>(null);
   const [isImSecondFloorActive, setIsImSecondFloorActive] = useState(false);
+  const [isOrganizeSelectionActive, setIsOrganizeSelectionActive] = useState(false);
   const personalGenerationRef = useRef(0);
   const personalTaskTokenRef = useRef<PersonalTaskToken | null>(null);
   const personalSessionStateRef = useRef(personalSessionState);
@@ -634,13 +729,14 @@ export default function App() {
     void initializeDiagnostics(activeSpace).catch(() => undefined);
     GlobalHeartbeatEngine.shared.start();
     let interaction: ReturnType<typeof InteractionManager.runAfterInteractions> | null = null;
+    const preloadDelayMs = activeSpace === 'personal' ? 5000 : 1600;
     const timer = setTimeout(() => {
       interaction = InteractionManager.runAfterInteractions(() => {
         if (!renderedTabsRef.current.has('ai')) {
           void preloadAiHomeData(activeSpace);
         }
       });
-    }, 1600);
+    }, preloadDelayMs);
     return () => {
       clearTimeout(timer);
       interaction?.cancel();
@@ -659,10 +755,15 @@ export default function App() {
     if (currentRoute.name !== 'root' || !currentTab) {
       return;
     }
+    // Keep Personal space tabs on-demand so unlocking does not silently mount heavy
+    // Home/Organize/IM/AI trees and contend with the serialized personal SQLite queue.
+    if (activeSpace === 'personal') {
+      return;
+    }
 
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const initialDelayMs = activeSpace === 'personal' ? 1800 : 900;
+    const initialDelayMs = 900;
     const pendingTabs = buildRootTabWarmupOrder(currentTab);
     const interaction = InteractionManager.runAfterInteractions(() => {
       const warmNextTab = () => {
@@ -961,6 +1062,7 @@ export default function App() {
         }
         void checkRemoteNotices().catch(() => undefined);
         resumeCompanionRuntimes();
+        resumeColorExtractionFromBackground();
         return;
       }
 
@@ -968,6 +1070,7 @@ export default function App() {
       schedulePersonalBackgroundLock();
       void settleActiveThoughtSessions().catch(() => undefined);
       scheduleAiChatMemoryMaintenanceForRoute(routeStackRef.current[routeStackRef.current.length - 1], 'app_background');
+      pauseColorExtractionForBackground();
       scheduleBackgroundMemoryCacheCleanup();
     });
 
@@ -1146,6 +1249,7 @@ export default function App() {
             if (!taskToken.isActive()) {
               return;
             }
+            resumeColorExtraction('personal');
             void coordinateDiaryRuntime({ allowPersonal: true, space: 'personal' }).catch(() => undefined);
             void aiGenerationManager.reconcileInterruptedGenerations('personal').catch(() => undefined);
             void reconcileThoughtSessions('personal')
@@ -1158,7 +1262,7 @@ export default function App() {
             });
           });
         }
-      }, 1400);
+      }, 4500);
     } catch (error) {
       setPersonalSessionState('locked');
       personalSessionStateRef.current = 'locked';
@@ -1218,6 +1322,9 @@ export default function App() {
 
     setPersonalSessionState((current) => (current === 'locked' ? 'locked' : 'locking'));
     personalSessionStateRef.current = 'locking';
+    suspendColorExtraction('personal');
+    clearAssetListPreferencesCache('personal');
+    clearLastViewedAssetId('personal');
     void setPersonalRecentsBlurEnabled(false).catch(() => undefined);
     setRenderedTabs(new Set([currentRouteRef.current.name === 'root' ? currentRouteRef.current.tab : 'home']));
     const lockingTaskToken = personalTaskTokenRef.current;
@@ -1245,8 +1352,10 @@ export default function App() {
     clearThreadMessagePrefetch('personal');
 
     const cleanupResults = await Promise.allSettled([
-      clearPersonalImageCache(),
       clearPersonalMediaReaderSessions(),
+      clearPersonalImageCache(),
+      clearPersonalImagePaletteCache(),
+      clearGalleryHeroTargetsBySpace('personal'),
       cleanupOldTempFiles('personal', 0),
       resetDatabaseSpaceCache('personal'),
     ]);
@@ -1423,6 +1532,129 @@ export default function App() {
     setAiHomeRefreshToken((current) => current + 1);
   }
 
+  const viewerActionsRef = useRef({
+    pushRoute,
+    openImageDetail,
+    openSimilarViewerSession,
+    openAiChatWithImages,
+    popRoute,
+  });
+  viewerActionsRef.current = {
+    pushRoute,
+    openImageDetail,
+    openSimilarViewerSession,
+    openAiChatWithImages,
+    popRoute,
+  };
+  const viewerSpaceRef = useRef<PixorySpace>(activeSpace);
+  const viewerContextRef = useRef<ImageViewerContext | undefined>(undefined);
+  if (currentRoute.name === 'image-viewer') {
+    viewerSpaceRef.current = currentRoute.space;
+    viewerContextRef.current = currentRoute.context;
+  }
+
+  const handleViewerBack = useCallback(() => {
+    viewerActionsRef.current.popRoute();
+  }, []);
+
+  const handleViewerExploreColor = useCallback((hueBucket: ImageColorHueBucket, ipId?: number) => {
+    const targetSpace = viewerSpaceRef.current;
+    if (ipId) {
+      viewerActionsRef.current.pushRoute({
+        name: 'all-images',
+        ipId,
+        space: targetSpace,
+        initialHueBucket: hueBucket,
+        initialIncludeSecondaryPalette: true,
+      });
+    } else {
+      viewerActionsRef.current.pushRoute({
+        name: 'global-assets',
+        space: targetSpace,
+        initialHueBucket: hueBucket,
+        initialIncludeSecondaryPalette: true,
+      });
+    }
+  }, []);
+
+  const handleViewerExploreSimilar = useCallback(
+    (
+      seedImage: ImageListItem,
+      scope?: 'ip' | 'global',
+      options?: {
+        similarityMode?: VisualSimilarityMode;
+        paletteToneVariant?: PaletteToneVariant;
+      },
+    ) => {
+      const targetSpace = viewerSpaceRef.current;
+      if (scope === 'global') {
+        viewerActionsRef.current.pushRoute({
+          name: 'global-assets',
+          space: targetSpace,
+          initialSimilarSeedImage: seedImage,
+          initialSimilarityMode: options?.similarityMode,
+          initialPaletteToneVariant: options?.paletteToneVariant,
+        });
+      } else {
+        viewerActionsRef.current.pushRoute({
+          name: 'all-images',
+          ipId: seedImage.ipId,
+          space: targetSpace,
+          initialSimilarSeedImage: seedImage,
+          initialSimilarityMode: options?.similarityMode,
+          initialPaletteToneVariant: options?.paletteToneVariant,
+        });
+      }
+    },
+    [],
+  );
+
+  const handleViewerExploreRecipe = useCallback((swatches: PaletteSwatch[], ipId?: number) => {
+    const targetSpace = viewerSpaceRef.current;
+    if (ipId) {
+      viewerActionsRef.current.pushRoute({
+        name: 'all-images',
+        ipId,
+        space: targetSpace,
+        initialRecipeSwatches: swatches,
+      });
+    } else {
+      viewerActionsRef.current.pushRoute({
+        name: 'global-assets',
+        space: targetSpace,
+        initialRecipeSwatches: swatches,
+      });
+    }
+  }, []);
+
+  const handleViewerOpenDetail = useCallback((imageId: number) => {
+    viewerActionsRef.current.openImageDetail(imageId, viewerContextRef.current);
+  }, []);
+
+  const handleViewerOpenGroup = useCallback((ipId: number, groupId: number) => {
+    viewerActionsRef.current.pushRoute({ name: 'group-images', ipId, groupId, space: viewerSpaceRef.current });
+  }, []);
+
+  const handleViewerOpenIp = useCallback((ipId: number) => {
+    viewerActionsRef.current.pushRoute({ name: 'ip-detail', ipId, space: viewerSpaceRef.current });
+  }, []);
+
+  const handleViewerOpenSimilarSession = useCallback((targetImageId: number, similarIds: number[], label?: string) => {
+    viewerActionsRef.current.openSimilarViewerSession(targetImageId, similarIds, viewerSpaceRef.current, label);
+  }, []);
+
+  const handleViewerOpenTag = useCallback((tagId: number) => {
+    viewerActionsRef.current.pushRoute({ name: 'tag-result', tagId, space: viewerSpaceRef.current });
+  }, []);
+
+  const handleViewerRefreshed = useCallback(() => {
+    setLibraryRefreshToken((current) => current + 1);
+  }, []);
+
+  const handleViewerSendToAi = useCallback((image: ImageListItem) => {
+    viewerActionsRef.current.openAiChatWithImages(viewerSpaceRef.current, [image]);
+  }, []);
+
   function resetHome(filter: IpLibraryFilter = 'all') {
     tabSwitchSourceRef.current = 'tap';
     setRouteStack([{ name: 'root', tab: 'home', initialFilter: filter }]);
@@ -1433,22 +1665,127 @@ export default function App() {
     setRouteStack([{ name: 'root', tab }]);
   }
 
-  function openImageViewer(imageId: number, context: ImageViewerContext) {
-    pushRoute({ name: 'image-viewer', imageId, space: context.space, context });
+  function openImageViewer(
+    imageId: number,
+    context: ImageViewerContext,
+    heroOriginRect?: HeroSourceRect | null,
+    heroScopeKey?: string,
+  ) {
+    const top = routeStackRef.current[routeStackRef.current.length - 1];
+    if (top?.name === 'image-viewer' && top.imageId === imageId && top.space === context.space) {
+      return;
+    }
+    pushRoute({
+      name: 'image-viewer',
+      imageId,
+      space: context.space,
+      context,
+      heroOriginRect,
+      heroScopeKey,
+      sessionMode: 'primary',
+      routeKey: `viewer-primary-${Date.now()}-${imageId}`,
+    });
+  }
+
+  function openSimilarViewerSession(
+    imageId: number,
+    imageIds: number[],
+    space: PixorySpace,
+    label?: string,
+  ) {
+    const similarRoute: AppRoute = {
+      name: 'image-viewer',
+      imageId,
+      space,
+      context: {
+        type: 'image-scope',
+        imageIds,
+        label: label ?? '同频视觉',
+        space,
+      },
+      heroOriginRect: null,
+      heroScopeKey: undefined,
+      sessionMode: 'similar',
+      sessionLabel: label ?? '同频视觉',
+      routeKey: `viewer-similar-${Date.now()}-${imageId}`,
+    };
+    const top = routeStackRef.current[routeStackRef.current.length - 1];
+    // Cap similar sub-session depth strictly at 1 to prevent unbounded full-screen viewer stacking / OOM.
+    if (top?.name === 'image-viewer' && top.sessionMode === 'similar') {
+      replaceCurrentRoute(similarRoute);
+      return;
+    }
+    pushRoute(similarRoute);
+  }
+
+  function openAiChatWithImages(space: PixorySpace, images: ImageListItem[], ipId?: number) {
+    const attachments = toAiComposerAttachments(images);
+    if (attachments.length === 0) {
+      return;
+    }
+    const inferredIpIds = [...new Set(images.map((item) => item.ipId).filter((id): id is number => id != null))];
+    const resolvedIpId = ipId ?? (inferredIpIds.length === 1 ? inferredIpIds[0] : undefined);
+    openAiChatRoute({
+      name: 'ai-chat',
+      space,
+      contextType: resolvedIpId ? 'ip' : 'normal',
+      ipId: resolvedIpId,
+      initialAttachments: attachments,
+      composerEntranceReason: 'open_thread',
+    });
   }
 
   function openImageDetail(imageId: number, context?: ImageViewerContext) {
     const routeSpace = context?.space ?? activeSpace;
+    const initialTop = routeStackRef.current[routeStackRef.current.length - 1];
+    if (
+      (initialTop?.name === 'image-detail' && initialTop.imageId === imageId && initialTop.space === routeSpace) ||
+      (initialTop?.name === 'video-player' && initialTop.videoId === imageId && initialTop.space === routeSpace)
+    ) {
+      return;
+    }
     void runWithDatabaseSpace(routeSpace, (db) => imageRepository.findById(db, imageId, { includeDeleted: true, mediaType: 'all' }))
       .then((asset) => {
+        const currentTop = routeStackRef.current[routeStackRef.current.length - 1];
         if (asset?.mediaType === 'video') {
+          if (currentTop?.name === 'video-player' && currentTop.videoId === imageId && currentTop.space === routeSpace) {
+            return;
+          }
           pushRoute({ name: 'video-player', videoId: imageId, space: routeSpace });
+          return;
+        }
+        if (currentTop?.name === 'image-detail' && currentTop.imageId === imageId && currentTop.space === routeSpace) {
           return;
         }
         pushRoute({ name: 'image-detail', imageId, space: routeSpace, context });
       })
       .catch(() => {
+        const currentTop = routeStackRef.current[routeStackRef.current.length - 1];
+        if (currentTop?.name === 'image-detail' && currentTop.imageId === imageId && currentTop.space === routeSpace) {
+          return;
+        }
         pushRoute({ name: 'image-detail', imageId, space: routeSpace, context });
+      });
+  }
+
+  function openTrashMedia(imageId: number, space: PixorySpace, trashIpId?: number | null) {
+    const trashViewerRequest = trashIpId != null
+      ? { deletedOnly: true, ipId: trashIpId }
+      : { deletedOnly: true, excludeDeletedIpAssets: true };
+    void runWithDatabaseSpace(space, (db) => imageRepository.findById(db, imageId, { includeDeleted: true, mediaType: 'all' }))
+      .then((asset) => {
+        if (asset?.mediaType === 'video') {
+          const currentTop = routeStackRef.current[routeStackRef.current.length - 1];
+          if (currentTop?.name === 'video-player' && currentTop.videoId === imageId && currentTop.space === space) {
+            return;
+          }
+          pushRoute({ name: 'video-player', videoId: imageId, space });
+          return;
+        }
+        openImageViewer(imageId, { type: 'media-query', space, request: trashViewerRequest });
+      })
+      .catch(() => {
+        openImageViewer(imageId, { type: 'media-query', space, request: trashViewerRequest });
       });
   }
 
@@ -1572,8 +1909,8 @@ export default function App() {
                   includeMarkdown: true,
                 });
                 Alert.alert('导出成功', `已将【${card.name}】导出至系统目录。`);
-              } catch (e: any) {
-                Alert.alert('导出失败', e?.message || '导出过程出现异常');
+              } catch (e: unknown) {
+                Alert.alert('导出失败', e instanceof Error ? e.message : '导出过程出现异常');
               }
             },
           },
@@ -1594,16 +1931,16 @@ export default function App() {
                   includeMarkdown: true,
                 });
                 Alert.alert('导出成功', `已将【${c.name}】导出至系统目录。`);
-              } catch (e: any) {
-                Alert.alert('导出失败', e?.message || '导出过程出现异常');
+              } catch (e: unknown) {
+                Alert.alert('导出失败', e instanceof Error ? e.message : '导出过程出现异常');
               }
             },
           })),
           { text: '取消', style: 'cancel' },
         ]
       );
-    } catch (e: any) {
-      Alert.alert('导出失败', e?.message || '读取角色卡失败');
+    } catch (e: unknown) {
+      Alert.alert('导出失败', e instanceof Error ? e.message : '读取角色卡失败');
     }
   }
 
@@ -1630,6 +1967,12 @@ export default function App() {
               <Text style={styles.title}>Pixory</Text>
               <Text style={styles.message}>初始化失败：{initializationError}</Text>
               <PrimaryButton label="重新初始化" onPress={() => setInitializationKey((current) => current + 1)} variant="outline" />
+              <PrimaryButton
+                label={checkingFixUpdate ? '正在检查修复更新…' : '检查修复更新'}
+                onPress={() => { void handleCheckFixUpdate(); }}
+                variant="outline"
+                disabled={checkingFixUpdate}
+              />
             </View>
           ) : null}
           <StatusBar style="light" />
@@ -1654,7 +1997,7 @@ export default function App() {
     <FloatingFooterProvider>
       <StrictPager
         activeIndex={baseRootRoute.tab ? ROOT_TABS.indexOf(baseRootRoute.tab) : 0}
-        enabled={!isImSecondFloorActive}
+        enabled={!isImSecondFloorActive && !isOrganizeSelectionActive}
         onChange={(index) => {
           const tab = ROOT_TABS[index];
           if (tab && baseRootRoute.tab !== tab) {
@@ -1669,6 +2012,7 @@ export default function App() {
               initialFilter={baseRootRoute.initialFilter ?? 'all'}
               isActive={currentTab === 'home'}
               onCreateIp={() => pushRoute({ name: 'create-ip', space: activeSpace })}
+              onOpenGlobalAssets={() => pushRoute({ name: 'global-assets', space: activeSpace })}
               onOpenGlobalSearch={() => {
                 setGlobalSearchQuery('');
                 pushRoute({ name: 'global-search', space: activeSpace });
@@ -1697,6 +2041,7 @@ export default function App() {
             <OrganizeScreen
               isActive={currentTab === 'organize'}
               space={activeSpace}
+              onChanged={refreshLibrary}
               onCreateFirstIp={() => pushRoute({ name: 'create-ip', space: activeSpace })}
               onCreateGroup={(ipId) => pushRoute({ name: 'create-group', ipId, space: activeSpace })}
               onOpenCoverPicker={(ipId, groupId) => pushRoute({ name: 'group-cover-picker', ipId, groupId, space: activeSpace })}
@@ -1704,7 +2049,11 @@ export default function App() {
               onImportImagesToGroup={(ipId, groupId) => pushRoute({ name: 'import-images', ipId, groupId, initialMediaPicker: 'images', space: activeSpace })}
               onImportVideosToGroup={(ipId, groupId) => pushRoute({ name: 'import-images', ipId, groupId, initialMediaPicker: 'videos', space: activeSpace })}
               onOpenGroup={(ipId, groupId) => pushRoute({ name: 'group-images', ipId, groupId, space: activeSpace })}
+              onOpenImage={openImageViewer}
+              onOpenImageDetail={openImageDetail}
               onOpenTag={(tagId) => pushRoute({ name: 'tag-result', tagId, space: activeSpace })}
+              onSelectionModeChange={setIsOrganizeSelectionActive}
+              onSendToAi={(images) => openAiChatWithImages(activeSpace, images)}
               refreshToken={libraryRefreshToken}
             />
           ) : null}
@@ -1716,17 +2065,21 @@ export default function App() {
               onCreateRole={() => pushRoute({ name: 'ai-role-card-editor', space: activeSpace, origin: 'im' })}
               onImportRole={() => pushRoute({ name: 'ai-role-card-editor', space: activeSpace, autoImport: true, origin: 'im' })}
               onOpenImChat={async (thread) => {
-                const effective = await getOrCreateImThread(activeSpace, thread.roleCardId, {
-                  defaultTitle: thread.title,
-                });
-                pushRoute({
-                  name: 'im-chat',
-                  space: activeSpace,
-                  threadId: effective.id,
-                  roleCardId: thread.roleCardId,
-                  roleName: thread.title,
-                  roleAvatarUri: effective.avatarUri ?? thread.avatarUri,
-                });
+                try {
+                  const effective = await getOrCreateImThread(activeSpace, thread.roleCardId, {
+                    defaultTitle: thread.title,
+                  });
+                  pushRoute({
+                    name: 'im-chat',
+                    space: activeSpace,
+                    threadId: effective.id,
+                    roleCardId: thread.roleCardId,
+                    roleName: thread.title,
+                    roleAvatarUri: effective.avatarUri ?? thread.avatarUri,
+                  });
+                } catch {
+                  // Ignore failed launch so the drawer/list stays responsive without an unhandled promise rejection.
+                }
               }}
               onOpenRoleLibrary={() => pushRoute({ name: 'ai-role-library', space: activeSpace })}
               onOpenRoleCardDetail={(roleCardId) => pushRoute({ name: 'ai-role-card-detail', roleCardId, space: activeSpace })}
@@ -1924,8 +2277,11 @@ export default function App() {
       <GroupImagesScreen
         groupId={currentRoute.groupId}
         ipId={currentRoute.ipId}
+        isFocused={isTop}
         space={currentRoute.space}
         onBack={popRoute}
+        onChanged={refreshLibrary}
+        onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images, currentRoute.ipId)}
         onImportImages={() =>
           pushRoute({
             name: 'import-images',
@@ -1971,6 +2327,7 @@ export default function App() {
         }
         onOpenImage={openImageViewer}
         onOpenImageDetail={openImageDetail}
+        onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images, currentRoute.ipId)}
         refreshToken={libraryRefreshToken}
         scopeImageIds={currentRoute.scopeImageIds}
         source={currentRoute.source}
@@ -2053,7 +2410,15 @@ export default function App() {
       <AllImagesScreen
         ipId={currentRoute.ipId}
         space={currentRoute.space}
+        initialHueBucket={currentRoute.initialHueBucket ?? null}
+        initialIncludeSecondaryPalette={currentRoute.initialIncludeSecondaryPalette}
+        initialPaletteToneVariant={currentRoute.initialPaletteToneVariant}
+        initialRecipeSwatches={currentRoute.initialRecipeSwatches ?? null}
+        initialSimilarSeedImage={currentRoute.initialSimilarSeedImage ?? null}
+        initialSimilarityMode={currentRoute.initialSimilarityMode}
         onBack={popRoute}
+        onChanged={refreshLibrary}
+        onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images, currentRoute.ipId)}
         onImportImages={() => pushRoute({ name: 'import-images', ipId: currentRoute.ipId, space: currentRoute.space })}
         onStartBatchManagement={(imageId) =>
           pushRoute({
@@ -2069,15 +2434,48 @@ export default function App() {
         refreshToken={libraryRefreshToken}
       />
     );
+  } else if (currentRoute.name === 'global-assets') {
+    content = (
+      <GlobalAssetWorkspaceScreen
+        space={currentRoute.space}
+        initialHueBucket={currentRoute.initialHueBucket ?? null}
+        initialIncludeSecondaryPalette={currentRoute.initialIncludeSecondaryPalette}
+        initialPaletteToneVariant={currentRoute.initialPaletteToneVariant}
+        initialRecipeSwatches={currentRoute.initialRecipeSwatches ?? null}
+        initialSimilarSeedImage={currentRoute.initialSimilarSeedImage ?? null}
+        initialSimilarityMode={currentRoute.initialSimilarityMode}
+        initialIpIds={currentRoute.initialIpIds}
+        initialTagIds={currentRoute.initialTagIds}
+        onBack={popRoute}
+        onChanged={refreshLibrary}
+        onOpenImage={openImageViewer}
+        onOpenImageDetail={openImageDetail}
+        onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images)}
+        refreshToken={libraryRefreshToken}
+      />
+    );
   } else if (currentRoute.name === 'image-viewer') {
     content = (
       <ImageViewerScreen
         context={currentRoute.context}
+        heroOriginRect={currentRoute.heroOriginRect}
+        heroScopeKey={currentRoute.heroScopeKey}
         imageId={currentRoute.imageId}
-        onBack={popRoute}
-        onOpenDetail={(imageId) => openImageDetail(imageId, currentRoute.context)}
-        onRefreshed={() => setLibraryRefreshToken((current) => current + 1)}
+        isFocused={isTop}
+        onBack={handleViewerBack}
+        onExploreColorInGallery={handleViewerExploreColor}
+        onExploreRecipeInGallery={handleViewerExploreRecipe}
+        onExploreSimilarInGallery={handleViewerExploreSimilar}
+        onOpenDetail={handleViewerOpenDetail}
+        onOpenGroup={handleViewerOpenGroup}
+        onOpenIp={handleViewerOpenIp}
+        onOpenSimilarSession={handleViewerOpenSimilarSession}
+        onOpenTag={handleViewerOpenTag}
+        onRefreshed={handleViewerRefreshed}
+        onSendToAi={handleViewerSendToAi}
         refreshToken={libraryRefreshToken}
+        sessionLabel={currentRoute.sessionLabel}
+        sessionMode={currentRoute.sessionMode ?? 'primary'}
       />
     );
   } else if (currentRoute.name === 'image-detail') {
@@ -2091,7 +2489,15 @@ export default function App() {
         onEdit={(imageId) => pushRoute({ name: 'edit-image', imageId, space: currentRoute.space })}
         onMoveGroup={(imageId) => pushRoute({ name: 'move-image-group', imageId, space: currentRoute.space })}
         onNavigateImage={(imageId, context) => replaceCurrentRoute({ name: 'image-detail', imageId, space: context?.space ?? currentRoute.space, context })}
-        onOpenViewer={(imageId, context) => pushRoute({ name: 'image-viewer', imageId, space: context?.space ?? currentRoute.space, context: context ?? { type: 'image-scope', space: currentRoute.space, imageIds: [imageId] } })}
+        onOpenGroup={(ipId, groupId) => pushRoute({ name: 'group-images', ipId, groupId, space: currentRoute.space })}
+        onOpenIp={(ipId) => pushRoute({ name: 'ip-detail', ipId, space: currentRoute.space })}
+        onOpenTag={(tagId) => pushRoute({ name: 'tag-result', tagId, space: currentRoute.space })}
+        onOpenViewer={(imageId, context) =>
+          openImageViewer(
+            imageId,
+            context ?? { type: 'image-scope', space: currentRoute.space, imageIds: [imageId] },
+          )
+        }
         onRefreshed={() => setLibraryRefreshToken((current) => current + 1)}
         refreshToken={libraryRefreshToken}
       />
@@ -2180,8 +2586,10 @@ export default function App() {
     content = (
       <TagResultScreen
         onBack={popRoute}
+        onChanged={refreshLibrary}
         onOpenImage={openImageViewer}
         onOpenImageDetail={openImageDetail}
+        onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images)}
         onStartBatchManagement={(ipId, imageId) =>
           pushRoute({
             name: 'batch-manage-images',
@@ -2200,11 +2608,13 @@ export default function App() {
     content = (
       <FavoritesScreen
         onBack={popRoute}
+        onChanged={refreshLibrary}
         onOpenAiMessageFavorite={(favorite) =>
           openAiChatRoute(buildAiChatRouteFromFavorite(favorite, currentRoute.space))
         }
         onOpenImage={openImageViewer}
         onOpenImageDetail={openImageDetail}
+        onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images)}
         onStartBatchManagement={(ipId, imageId) =>
           pushRoute({
             name: 'batch-manage-images',
@@ -2225,6 +2635,7 @@ export default function App() {
         onOpenImage={openImageViewer}
         onOpenImageDetail={openImageDetail}
         onRefreshed={refreshLibrary}
+        onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images)}
         onStartBatchManagement={(ipId, imageId) =>
           pushRoute({
             name: 'batch-manage-images',
@@ -2257,7 +2668,8 @@ export default function App() {
         onBack={popRoute}
         onChangeQuery={setGlobalSearchQuery}
         onOpenGroup={(ipId, groupId) => pushRoute({ name: 'group-images', ipId, groupId, space: currentRoute.space })}
-        onOpenImageDetail={(imageId) => pushRoute({ name: 'image-detail', imageId, space: currentRoute.space })}
+        onOpenImage={openImageViewer}
+        onOpenImageDetail={(imageId) => openImageDetail(imageId, { type: 'image-scope', imageIds: [imageId], label: '搜索结果', space: currentRoute.space })}
         onOpenIp={(ipId) => pushRoute({ name: 'ip-detail', ipId, space: currentRoute.space })}
         onOpenTag={(tagId) => pushRoute({ name: 'tag-result', tagId, space: currentRoute.space })}
         onOpenThread={(threadId, messageId) => pushRoute({ name: 'ai-chat', threadId, space: currentRoute.space, searchTargetMessageId: messageId, searchTargetKey: messageId ? String(Date.now()) : undefined })}
@@ -2284,13 +2696,14 @@ export default function App() {
       <GlobalGroupsScreen
         space={currentRoute.space}
         onCreateFirstIp={() => pushRoute({ name: 'create-ip', space: currentRoute.space })}
-          onCreateGroup={(ipId) => pushRoute({ name: 'create-group', ipId, space: currentRoute.space })}
+        onCreateGroup={(ipId) => pushRoute({ name: 'create-group', ipId, space: currentRoute.space })}
         onOpenCoverPicker={(ipId, groupId) => pushRoute({ name: 'group-cover-picker', ipId, groupId, space: currentRoute.space })}
         onEditGroup={(ipId, groupId) => pushRoute({ name: 'edit-group', ipId, groupId, space: currentRoute.space })}
         onImportImagesToGroup={(ipId, groupId) => pushRoute({ name: 'import-images', ipId, groupId, initialMediaPicker: 'images', space: currentRoute.space })}
         onImportVideosToGroup={(ipId, groupId) => pushRoute({ name: 'import-images', ipId, groupId, initialMediaPicker: 'videos', space: currentRoute.space })}
         onOpenGroup={(ipId, groupId) => pushRoute({ name: 'group-images', ipId, groupId, space: currentRoute.space })}
         refreshToken={libraryRefreshToken}
+        onBack={popRoute}
       />
     );
   } else if (currentRoute.name === 'tags-overview') {
@@ -2299,10 +2712,11 @@ export default function App() {
         space={currentRoute.space}
         onOpenTag={(tagId) => pushRoute({ name: 'tag-result', tagId, space: currentRoute.space })}
         refreshToken={libraryRefreshToken}
+        onBack={popRoute}
       />
     );
   } else if (currentRoute.name === 'trash') {
-    content = <GlobalTrashScreen onBack={popRoute} onChanged={refreshLibrary} refreshToken={libraryRefreshToken} space={currentRoute.space} storageMode={currentRoute.storageMode} onOpenThread={(thread) => openAiChatRoute({ name: 'ai-chat', composerEntranceReason: 'open_thread', contextTitle: thread.title, contextType: thread.contextType, includeIpDocuments: thread.includeIpDocuments, ipId: thread.boundIpId ?? undefined, knowledgeBaseId: thread.boundKnowledgeBaseId ?? undefined, space: thread.space, threadId: thread.id })} onOpenImage={(imageId) => openImageViewer(imageId, { type: 'media-query', space: currentRoute.space, request: { deletedOnly: true } })} />;
+    content = <GlobalTrashScreen onBack={popRoute} onChanged={refreshLibrary} refreshToken={libraryRefreshToken} space={currentRoute.space} storageMode={currentRoute.storageMode} onOpenThread={(thread) => openAiChatRoute({ name: 'ai-chat', composerEntranceReason: 'open_thread', contextTitle: thread.title, contextType: thread.contextType, includeIpDocuments: thread.includeIpDocuments, ipId: thread.boundIpId ?? undefined, knowledgeBaseId: thread.boundKnowledgeBaseId ?? undefined, space: thread.space, threadId: thread.id })} onOpenImage={(imageId, ipId) => openTrashMedia(imageId, currentRoute.space, ipId)} />;
   } else if (currentRoute.name === 'backup') {
     content = (
       <BackupScreen
@@ -2349,7 +2763,7 @@ export default function App() {
       <IpStorageDetailScreen
         ipId={currentRoute.ipId}
         onBack={popRoute}
-        onOpenImage={(imageId) => pushRoute({ name: 'image-detail', imageId, space: currentRoute.space })}
+        onOpenImage={(imageId) => openImageDetail(imageId, { type: 'ip-all', ipId: currentRoute.ipId, filter: { type: 'all' }, space: currentRoute.space })}
         refreshToken={libraryRefreshToken}
         space={currentRoute.space}
       />
@@ -2374,6 +2788,7 @@ export default function App() {
         contextType={currentRoute.contextType ?? 'normal'}
         boundIpId={currentRoute.ipId}
         boundKnowledgeBaseId={currentRoute.knowledgeBaseId}
+        initialAttachments={currentRoute.initialAttachments}
         includeIpDocuments={currentRoute.includeIpDocuments}
         branchTreeSelection={currentRoute.branchTreeSelection}
         onOpenHistory={() => pushRoute({ name: 'ai-history', space: currentRoute.space })}
@@ -2429,9 +2844,26 @@ export default function App() {
         onNavigateToImportImages={(ipId) => pushRoute({ name: 'import-images', ipId, space: activeSpace })}
         onNavigateToStorageUsage={() => pushRoute({ name: 'storage-usage', space: activeSpace })}
         onNavigateToTrash={() => pushRoute({ name: 'trash', space: activeSpace })}
-        onNavigateToGlobalRoute={(route, routeParams) => pushRoute({ name: route as any, space: activeSpace, ...routeParams })}
+        onNavigateToGlobalRoute={(route, routeParams) => {
+          if (route === 'batch-manage-images' && typeof routeParams.ipId === 'number' && !routeParams.source) {
+            pushRoute({ name: 'batch-manage-images', space: activeSpace, ...routeParams, source: 'all-images' } as AppRoute);
+            return;
+          }
+          pushRoute({ name: route as any, space: activeSpace, ...routeParams });
+        }}
         onNavigateToIpDetail={(ipId) => pushRoute({ name: 'ip-detail', ipId, space: activeSpace })}
-        onNavigateToPersonalSpaceLock={() => { void lockPersonalSpace('manual'); }}
+        canLockPersonalSpace={() => {
+          const st = personalSessionStateRef.current;
+          return st !== 'locked' || Boolean(personalTaskTokenRef.current);
+        }}
+        onNavigateToPersonalSpaceLock={() => {
+          const st = personalSessionStateRef.current;
+          if (st === 'locking' || (st === 'locked' && !personalTaskTokenRef.current)) {
+            return false;
+          }
+          void lockPersonalSpace('manual');
+          return true;
+        }}
         onOpenMemoryBoard={(threadId) => pushRoute({ name: 'ai-memory-board', space: currentRoute.space, threadId })}
         onOpenDiary={(diaryId, versionId) => pushRoute({ name: 'diary-reader', space: currentRoute.space, diaryId, versionId })}
         onOpenDream={(dreamId) => pushRoute({ name: 'dream-reader', space: currentRoute.space, dreamId })}
@@ -2864,6 +3296,7 @@ export default function App() {
     <GestureHandlerRootView style={styles.gestureRoot}>
       <SafeAreaProvider>
       <KeyboardProvider>
+      <RootOverlayProvider>
       <AppToastProvider>
         <AppUpdateAppliedNotice isReady={isReady} />
         <AppOtaUpdateFetchNotice isReady={isReady} />
@@ -2878,10 +3311,14 @@ export default function App() {
             const isTop = index === routeStack.length - 1;
             const routeContent = renderRouteContent(route, index);
             if (routeContent == null) return null;
+            const routeWrapperKey =
+              route.name === 'image-viewer' && route.routeKey
+                ? `${route.routeKey}-${index}`
+                : `${route.name}-${index}`;
             return (
-              <View 
-                key={`${route.name}-${index}`} 
-                style={[StyleSheet.absoluteFill, { zIndex: 10 + index }]} 
+              <View
+                key={routeWrapperKey}
+                style={[StyleSheet.absoluteFill, { zIndex: 10 + index }]}
                 pointerEvents={isTop ? 'auto' : 'none'}
               >
                 {routeContent}
@@ -2892,13 +3329,17 @@ export default function App() {
           {currentRoute.name === 'root' && baseRootRoute ? (
             <FloatingRootFooter
               activeTab={baseRootRoute.tab}
-              hidden={isImSecondFloorActive && baseRootRoute.tab === 'im'}
+              hidden={
+                (isImSecondFloorActive && baseRootRoute.tab === 'im') ||
+                (isOrganizeSelectionActive && baseRootRoute.tab === 'organize')
+              }
               onSelectTab={switchRootTab}
               scrollOffset={globalScrollOffset}
               space={activeSpace}
             />
           ) : null}
         </View>
+        <RootOverlayHost />
         <PersonalUnlockModal
           hasCredential={personalCredentialAvailable}
           loading={personalAuthBusy}
@@ -2968,8 +3409,12 @@ export default function App() {
             </ScrollView>
           ) : null}
         </AppDialog>
+        <PersonalStealthCurtain
+          space={activeSpace === 'personal' || (currentRoute.name !== 'root' && 'space' in currentRoute && currentRoute.space === 'personal') ? 'personal' : 'normal'}
+        />
         <StatusBar style="dark" />
       </AppToastProvider>
+      </RootOverlayProvider>
       </KeyboardProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>

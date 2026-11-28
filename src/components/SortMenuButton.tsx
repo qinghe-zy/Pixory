@@ -1,11 +1,13 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useState } from 'react';
-import { Pressable, StyleSheet, Text, View, Modal, Dimensions } from 'react-native';
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { Platform, Pressable, ScrollView, StatusBar, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Path } from 'react-native-svg';
 
-import type { ImageSortOrder } from '../database';
-import { colors, radius, shadows, spacing, typography } from '../design/tokens';
+import type { ImageSortOrder, PixorySpace } from '../database';
+import { colors, metrics, radius, spacing, typography } from '../design/tokens';
+import { InWindowModal as Modal } from './InWindowModal';
+import { PersonalStealthCurtain } from './PersonalStealthCurtain';
 
 export const IMAGE_SORT_OPTIONS: Array<{ value: ImageSortOrder; label: string }> = [
   { value: 'lastViewedAtDesc', label: '最近查看' },
@@ -16,6 +18,7 @@ export const IMAGE_SORT_OPTIONS: Array<{ value: ImageSortOrder; label: string }>
   { value: 'createdAtAsc', label: '最早导入' },
   { value: 'updatedAtDesc', label: '最近更新' },
   { value: 'updatedAtAsc', label: '最早更新' },
+  { value: 'chromaAsc', label: '色彩光谱' },
   { value: 'filenameAsc', label: '名称 A-Z' },
   { value: 'filenameDesc', label: '名称 Z-A' },
   { value: 'fileSizeDesc', label: '文件大到小' },
@@ -33,6 +36,7 @@ export function SortMenuButton({
   hasActiveFilters,
   filterIcon,
   compact,
+  space = 'normal',
 }: {
   orderBy: ImageSortOrder;
   compact?: boolean;
@@ -40,27 +44,54 @@ export function SortMenuButton({
   onFilterPress?: () => void;
   hasActiveFilters?: boolean;
   filterIcon?: keyof typeof Ionicons.glyphMap;
+  space?: PixorySpace;
 }) {
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const statusBarTop = Platform.OS === 'android'
+    ? Math.max(StatusBar.currentHeight ?? 0, insets.top)
+    : insets.top;
+  const safeTop = Math.max(24, statusBarTop + 8);
+  const safeBottom = Math.max(24, insets.bottom + 12);
   const [sortMenuVisible, setSortMenuVisible] = useState(false);
   const [menuPos, setMenuPos] = useState({ top: 0, left: 0, width: 0 });
   const buttonRef = useRef<View>(null);
+
+  const maxMenuHeight = Math.min(340, Math.max(180, windowHeight - safeTop - safeBottom - 24));
+
+  useEffect(() => {
+    setSortMenuVisible(false);
+  }, [windowHeight, windowWidth]);
 
   const handleOpen = () => {
     if (sortMenuVisible) {
       setSortMenuVisible(false);
       return;
     }
-    buttonRef.current?.measure((x, y, w, h, px, py) => {
-      setMenuPos({ top: py + h, left: px, width: w });
+    buttonRef.current?.measureInWindow((px, py, w, h) => {
+      if (w <= 0 || h <= 0) {
+        return;
+      }
+      const menuWidth = Math.min(Math.max(w, 136), Math.max(136, windowWidth - 24));
+      const clampedLeft = Math.max(12, Math.min(px, windowWidth - menuWidth - 12));
+      const spaceBelow = windowHeight - safeBottom - (py + h + 4);
+      const estimatedHeight = Math.min(maxMenuHeight, IMAGE_SORT_OPTIONS.length * metrics.minTouchSize + 8);
+      const preferredTop = spaceBelow < Math.min(estimatedHeight, 180) && py - safeTop > spaceBelow
+        ? py - estimatedHeight - 4
+        : py + h + 4;
+      const clampedTop = Math.max(safeTop, Math.min(preferredTop, windowHeight - maxMenuHeight - safeBottom));
+      setMenuPos({ top: clampedTop, left: clampedLeft, width: menuWidth });
       setSortMenuVisible(true);
     });
   };
 
   return (
-    <View style={styles.wrap} ref={buttonRef}>
-      <View style={[styles.pillContainer, compact && { height: 28 }, { minWidth: compact ? 96 : 110 }, sortMenuVisible && styles.pillContainerOpen]}>
+    <View collapsable={false} style={styles.wrap} ref={buttonRef}>
+      <View style={[styles.pillContainer, compact && { height: 28 }, { minWidth: compact ? 84 : 110 }, sortMenuVisible && styles.pillContainerOpen]}>
         <Pressable
           accessibilityLabel="选择素材排序"
+          accessibilityRole="button"
+          hitSlop={8}
           onPress={handleOpen}
           style={({ pressed }) => [
             styles.sortButton, compact && { paddingHorizontal: 8 },
@@ -68,13 +99,13 @@ export function SortMenuButton({
             pressed && styles.pressed,
           ]}
         >
-          <Svg width={compact ? 12 : 14} height={compact ? 12 : 14} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" color="#6B7280">
+          <Svg width={compact ? 12 : 14} height={compact ? 12 : 14} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" color={colors.text.secondary}>
             <Path d="M3 4.5h14.25M3 9h9.75M3 13.5h9.75m4.5-4.5v12m0 0-3.75-3.75M17.25 21 21 17.25" strokeLinecap="round" strokeLinejoin="round" />
           </Svg>
           <Text numberOfLines={1} style={[styles.text, compact && { fontSize: 11 }, sortMenuVisible && styles.textActive]}>
             {getImageSortLabel(orderBy)}
           </Text>
-          <Svg width={compact ? 10 : 12} height={compact ? 10 : 12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" color="#9CA3AF">
+          <Svg width={compact ? 10 : 12} height={compact ? 10 : 12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" color={colors.text.secondary}>
             <Path d="m19.5 8.25-7.5 7.5-7.5-7.5" strokeLinecap="round" strokeLinejoin="round" />
           </Svg>
         </Pressable>
@@ -84,6 +115,8 @@ export function SortMenuButton({
             <View style={styles.divider} />
             <Pressable
               accessibilityLabel="打开筛选"
+              accessibilityRole="button"
+              hitSlop={8}
               onPress={onFilterPress}
               style={({ pressed }) => [
                 styles.filterButton, compact && { paddingHorizontal: 8 },
@@ -100,29 +133,33 @@ export function SortMenuButton({
       <Modal
         visible={sortMenuVisible}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setSortMenuVisible(false)}
       >
         <Pressable accessibilityLabel="关闭排序选择" onPress={() => setSortMenuVisible(false)} style={StyleSheet.absoluteFill} />
-        <View style={[styles.menu, { top: menuPos.top, left: menuPos.left, width: menuPos.width }]}>
-          {IMAGE_SORT_OPTIONS.map((option) => {
-            const selected = option.value === orderBy;
-            return (
-              <Pressable
-                accessibilityRole="button"
-                key={option.value}
-                onPress={() => {
-                  onChange(option.value);
-                  setSortMenuVisible(false);
-                }}
-                style={({ pressed }) => [styles.menuRow, selected ? styles.menuRowActive : null, pressed && styles.pressed]}
-              >
-                <Text numberOfLines={1} style={[styles.menuText, selected ? styles.menuTextActive : null]}>{option.label}</Text>
-                {selected && <Ionicons color="#111827" name="checkmark" size={15} />}
-              </Pressable>
-            );
-          })}
+        <View style={[styles.menu, { top: menuPos.top, left: menuPos.left, width: menuPos.width, maxHeight: maxMenuHeight }]}>
+          <ScrollView nestedScrollEnabled showsVerticalScrollIndicator={false}>
+            {IMAGE_SORT_OPTIONS.map((option) => {
+              const selected = option.value === orderBy;
+              return (
+                <Pressable
+                  accessibilityRole="button"
+                  key={option.value}
+                  onPress={() => {
+                    onChange(option.value);
+                    setSortMenuVisible(false);
+                  }}
+                  style={({ pressed }) => [styles.menuRow, selected ? styles.menuRowActive : null, pressed && styles.pressed]}
+                >
+                  <Text numberOfLines={1} style={[styles.menuText, selected ? styles.menuTextActive : null]}>{option.label}</Text>
+                  {selected && <Ionicons color="#111827" name="checkmark" size={15} />}
+                </Pressable>
+              );
+            })}
+          </ScrollView>
         </View>
+        <PersonalStealthCurtain space={space} />
       </Modal>
     </View>
   );
@@ -170,15 +207,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   textActive: {
-    color: '#111827',
-  },
-  dismissLayer: {
-    bottom: -1000,
-    left: -1000,
-    position: 'absolute',
-    right: -1000,
-    top: -1000,
-    zIndex: 21,
+    color: colors.text.heading,
   },
   pillContainerOpen: {
     // Menu renders in a Modal and positions absolutely — keep pill border intact
@@ -205,7 +234,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     flexDirection: 'row',
     gap: spacing[2],
-    minHeight: 34,
+    minHeight: metrics.minTouchSize,
     paddingHorizontal: spacing[2],
   },
   menuRowActive: {

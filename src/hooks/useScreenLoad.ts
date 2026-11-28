@@ -1,5 +1,5 @@
 import { InteractionManager } from 'react-native';
-import { useEffect, useRef, useState, type DependencyList } from 'react';
+import { useCallback, useEffect, useRef, useState, type DependencyList, type SetStateAction } from 'react';
 
 import { createPagedRequestGate } from './pagedRequestGate';
 
@@ -8,6 +8,7 @@ interface UseScreenLoadOptions<T> {
   initialData?: T;
   deferUntilInteractions?: boolean;
   keepPreviousData?: boolean;
+  enabled?: boolean;
 }
 
 const MAX_SCREEN_DATA_CACHE_ENTRIES = 32;
@@ -58,32 +59,35 @@ export function useScreenLoad<T>(
 ) {
   const isMountedRef = useRef(true);
   const requestGateRef = useRef(createPagedRequestGate('screen-load'));
+  const enabled = options?.enabled ?? true;
   const loaderRef = useRef(loader);
   const formatErrorRef = useRef(options?.formatError);
   const deferUntilInteractionsRef = useRef(options?.deferUntilInteractions);
   const keepPreviousDataRef = useRef(options?.keepPreviousData);
-  // Keep the current deps key in a ref so the load callback always reads the latest key.
-  const cacheKeyRef = useRef(JSON.stringify(deps));
+  const initialDataRef = useRef(options?.initialData);
+  const currentCacheKey = JSON.stringify(deps);
+  const cacheKeyRef = useRef(currentCacheKey);
+  const lastAppliedCacheKeyRef = useRef(currentCacheKey);
 
-  const [data, setData] = useState<T | undefined>(() => {
-    const key = cacheKeyRef.current;
-    const cached = peekScreenDataCacheEntry<T>(key);
+  const [state, setState] = useState<{ cacheKey: string; value: T | undefined }>(() => {
+    const cached = peekScreenDataCacheEntry<T>(currentCacheKey);
     if (cached !== undefined) {
-      touchScreenDataCacheEntry(key);
-      return cached;
+      touchScreenDataCacheEntry(currentCacheKey);
+      return { cacheKey: currentCacheKey, value: cached };
     }
-    return options?.initialData;
+    return { cacheKey: currentCacheKey, value: options?.initialData };
   });
-  const [isLoading, setIsLoading] = useState(() => !peekScreenDataCacheEntry(cacheKeyRef.current));
+  const [isLoading, setIsLoading] = useState(() => enabled && peekScreenDataCacheEntry(currentCacheKey) === undefined);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
-  // Keep refs in sync every render (no hook rules violation — these are plain assignments).
+  // Keep refs in sync every render (plain ref assignments only).
   loaderRef.current = loader;
   formatErrorRef.current = options?.formatError;
   deferUntilInteractionsRef.current = options?.deferUntilInteractions;
   keepPreviousDataRef.current = options?.keepPreviousData;
-  cacheKeyRef.current = JSON.stringify(deps);
+  initialDataRef.current = options?.initialData;
+  cacheKeyRef.current = currentCacheKey;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -96,16 +100,34 @@ export function useScreenLoad<T>(
   useEffect(() => {
     const cacheKey = cacheKeyRef.current;
     const keepPreviousData = keepPreviousDataRef.current;
+    const cachedNow = peekScreenDataCacheEntry<T>(cacheKey);
+    const keyChanged = lastAppliedCacheKeyRef.current !== cacheKey;
+
+    if (!enabled) {
+      requestGateRef.current.invalidate();
+      if (keyChanged) {
+        lastAppliedCacheKeyRef.current = cacheKey;
+        setState({
+          cacheKey,
+          value: cachedNow !== undefined ? cachedNow : initialDataRef.current,
+        });
+      }
+      setIsLoading(false);
+      setErrorMessage(null);
+      return;
+    }
+
+    lastAppliedCacheKeyRef.current = cacheKey;
     const request = requestGateRef.current.beginRequest();
 
-    // Reset stale cross-key data immediately when cache misses and keepPreviousData is off.
-    const cachedNow = peekScreenDataCacheEntry<T>(cacheKey);
-    if (cachedNow === undefined && !keepPreviousData) {
-      setData(undefined);
+    if (cachedNow === undefined) {
+      if (!keepPreviousData) {
+        setState({ cacheKey, value: initialDataRef.current });
+      }
       setIsLoading(true);
-    } else if (cachedNow !== undefined) {
+    } else {
       touchScreenDataCacheEntry(cacheKey);
-      setData(cachedNow);
+      setState({ cacheKey, value: cachedNow });
       setIsLoading(false);
     }
     setErrorMessage(null);
@@ -130,7 +152,7 @@ export function useScreenLoad<T>(
         }
         if (isMountedRef.current && requestGateRef.current.isCurrent(request)) {
           setScreenDataCacheEntry(cacheKey, nextData);
-          setData(nextData);
+          setState({ cacheKey, value: nextData });
         }
       } catch (error) {
         if (error instanceof Error && error.message === 'cancelled') {
@@ -159,17 +181,55 @@ export function useScreenLoad<T>(
       requestGateRef.current.invalidate();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reloadKey, ...deps]);
+  }, [enabled, reloadKey, ...deps]);
 
-  const reload = () => {
+  const reload = useCallback(() => {
     setReloadKey((current) => current + 1);
-  };
+  }, []);
+
+  const setData = useCallback((updater: SetStateAction<T | undefined>) => {
+    setState((prev) => {
+      const activeKey = cacheKeyRef.current;
+      const baseValue = prev.cacheKey === activeKey ? prev.value : initialDataRef.current;
+      const next =
+        typeof updater === 'function'
+          ? (updater as (prevState: T | undefined) => T | undefined)(baseValue)
+          : updater;
+      return { cacheKey: activeKey, value: next };
+    });
+  }, []);
+
+  const mutateData = useCallback((updater: T | ((prev: T | undefined) => T)) => {
+    setState((prev) => {
+      const activeKey = cacheKeyRef.current;
+      const baseValue = prev.cacheKey === activeKey ? prev.value : initialDataRef.current;
+      const next = typeof updater === 'function' ? (updater as (prevVal: T | undefined) => T)(baseValue) : updater;
+      setScreenDataCacheEntry(activeKey, next);
+      return { cacheKey: activeKey, value: next };
+    });
+  }, []);
+
+  const isCurrentKey = state.cacheKey === currentCacheKey;
+  const cachedOnRender = !isCurrentKey ? peekScreenDataCacheEntry<T>(currentCacheKey) : undefined;
+  const effectiveData = isCurrentKey
+    ? state.value
+    : cachedOnRender !== undefined
+      ? cachedOnRender
+      : options?.keepPreviousData
+        ? state.value
+        : options?.initialData;
+  const effectiveLoading = !enabled
+    ? false
+    : isCurrentKey
+      ? isLoading
+      : cachedOnRender === undefined;
 
   return {
-    data,
-    isLoading,
-    errorMessage,
+    data: effectiveData,
+    isLoading: effectiveLoading,
+    errorMessage: !enabled ? null : isCurrentKey ? errorMessage : null,
     reload,
     setData,
+    mutateData,
   };
 }

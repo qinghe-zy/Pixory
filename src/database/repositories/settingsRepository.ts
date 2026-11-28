@@ -1,6 +1,19 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type { AppSettingRecord, ImageSortOrder, IpSortOrder } from '../types';
 import { createTimestamp } from '../utils';
+import {
+  DEFAULT_GALLERY_DENSITY_STATE,
+  normalizeAssetListViewMode,
+  normalizeCardPresentationMode,
+  normalizeGalleryDensityState,
+  type AssetCardPresentationMode,
+  type AssetListViewMode,
+  type GalleryDensityState,
+} from '../../utils/galleryDensityPolicy';
+import {
+  normalizeMoodboardConfig,
+  type CollectionMoodboardConfig,
+} from '../../utils/moodboardTemplates';
 
 const PROFILE_AVATAR_KEY = 'profileAvatarUri';
 const PROFILE_NICKNAME_KEY = 'profileNickname';
@@ -19,6 +32,7 @@ export const DIAGNOSTICS_RETENTION_DAYS_KEY = 'diagnosticsRetentionDays';
 export const DIAGNOSTICS_MAX_EVENTS_KEY = 'diagnosticsMaxEvents';
 export const SYSTEM_ASSISTANT_ENABLED_KEY = 'systemAssistantEnabled';
 export const FILE_TRANSFER_ENABLED_KEY = 'fileTransferEnabled';
+export const AI_WEB_SEARCH_DEFAULT_ENABLED_KEY = 'aiWebSearchDefaultEnabled';
 
 export const MEMORY_MAINTENANCE_MODE_KEY = 'memoryMaintenanceMode';
 export const MEMORY_MAINTENANCE_PROVIDER_ID_KEY = 'memoryMaintenanceProviderId';
@@ -30,7 +44,20 @@ export const MEMORY_MAINTENANCE_TESTED_PROVIDER_ID_KEY = 'memoryMaintenanceTeste
 export const MEMORY_MAINTENANCE_TESTED_MODEL_ID_KEY = 'memoryMaintenanceTestedModelId';
 export const MEMORY_MAINTENANCE_TESTED_BASE_URL_HASH_KEY = 'memoryMaintenanceTestedBaseUrlHash';
 export const ASSET_LIST_VIEW_MODE_KEY = 'assetListViewMode';
+export const ASSET_LIST_DENSITY_STATE_KEY = 'assetListDensityState';
+export const ASSET_LIST_CARD_PRESENTATION_KEY = 'assetListCardPresentation';
 export const ASSET_LIST_SORT_ORDER_KEY = 'assetListSortOrder';
+export const COLLECTION_MOODBOARD_CONFIG_KEY_PREFIX = 'collectionMoodboardConfig:';
+
+export interface CollectionMoodboardBackupEntry {
+  targetType: 'group' | 'tag';
+  targetId: number;
+  config: CollectionMoodboardConfig;
+}
+
+export function buildCollectionMoodboardConfigKey(targetType: 'group' | 'tag', targetId: number): string {
+  return `${COLLECTION_MOODBOARD_CONFIG_KEY_PREFIX}${targetType}:${targetId}`;
+}
 export const IP_LIST_SORT_ORDER_KEY = 'ipListSortOrder';
 export const IMAGE_IMPORT_SOURCE_MODE_KEY = 'imageImportSourceMode';
 export const VIDEO_IMPORT_NAMING_MODE_KEY = 'videoImportNamingMode';
@@ -74,7 +101,7 @@ export interface NotificationSettingsRecord {
   vibrationEnabled: boolean;
 }
 
-export type AssetListViewMode = 'grid' | 'detail' | 'justified';
+export type { AssetListViewMode, AssetCardPresentationMode, GalleryDensityState };
 export type ImageImportSourceMode = 'copy' | 'move';
 export type MediaPickerSource = 'album' | 'files';
 export type VideoImportNamingMode = 'generated' | 'preserveOriginal';
@@ -145,6 +172,7 @@ const VALID_SORT_ORDERS: ImageSortOrder[] = [
   'lastViewedAtAsc',
   'sourceOrderAsc',
   'sourceOrderDesc',
+  'chromaAsc',
   'filenameAsc',
   'filenameDesc',
   'fileSizeDesc',
@@ -417,11 +445,36 @@ export const settingsRepository = {
 
   async getAssetListViewMode(db: SQLiteDatabase): Promise<AssetListViewMode> {
     const value = await this.getValue(db, ASSET_LIST_VIEW_MODE_KEY);
-    return value === 'detail' ? 'detail' : value === 'grid' ? 'grid' : 'justified';
+    return normalizeAssetListViewMode(value);
   },
 
   async setAssetListViewMode(db: SQLiteDatabase, mode: AssetListViewMode): Promise<void> {
     await this.setValue(db, ASSET_LIST_VIEW_MODE_KEY, mode);
+  },
+
+  async getGalleryDensityState(db: SQLiteDatabase): Promise<GalleryDensityState> {
+    const raw = await this.getValue(db, ASSET_LIST_DENSITY_STATE_KEY);
+    if (!raw) {
+      return DEFAULT_GALLERY_DENSITY_STATE;
+    }
+    try {
+      return normalizeGalleryDensityState(JSON.parse(raw) as Partial<Record<keyof GalleryDensityState, unknown>>);
+    } catch {
+      return DEFAULT_GALLERY_DENSITY_STATE;
+    }
+  },
+
+  async setGalleryDensityState(db: SQLiteDatabase, state: GalleryDensityState): Promise<void> {
+    await this.setValue(db, ASSET_LIST_DENSITY_STATE_KEY, JSON.stringify(normalizeGalleryDensityState(state)));
+  },
+
+  async getCardPresentationMode(db: SQLiteDatabase): Promise<AssetCardPresentationMode> {
+    const value = await this.getValue(db, ASSET_LIST_CARD_PRESENTATION_KEY);
+    return normalizeCardPresentationMode(value);
+  },
+
+  async setCardPresentationMode(db: SQLiteDatabase, mode: AssetCardPresentationMode): Promise<void> {
+    await this.setValue(db, ASSET_LIST_CARD_PRESENTATION_KEY, mode);
   },
 
   async getAssetListSortOrder(db: SQLiteDatabase, fallback: ImageSortOrder = 'createdAtDesc'): Promise<ImageSortOrder> {
@@ -521,6 +574,15 @@ export const settingsRepository = {
 
   async setFileTransferEnabled(db: SQLiteDatabase, enabled: boolean): Promise<void> {
     await this.setValue(db, FILE_TRANSFER_ENABLED_KEY, enabled ? 'true' : 'false');
+  },
+
+  async getAiWebSearchDefaultEnabled(db: SQLiteDatabase): Promise<boolean> {
+    const value = await this.getValue(db, AI_WEB_SEARCH_DEFAULT_ENABLED_KEY);
+    return value !== 'false';
+  },
+
+  async setAiWebSearchDefaultEnabled(db: SQLiteDatabase, enabled: boolean): Promise<void> {
+    await this.setValue(db, AI_WEB_SEARCH_DEFAULT_ENABLED_KEY, enabled ? 'true' : 'false');
   },
 
   async getAiHistoryLongMessageFoldingEnabled(db: SQLiteDatabase): Promise<boolean> {
@@ -725,6 +787,95 @@ export const settingsRepository = {
       tasks.push(this.setValue(db, NOTIFICATION_VIBRATION_ENABLED_KEY, settings.vibrationEnabled ? '1' : '0'));
     }
     await Promise.all(tasks);
+  },
+
+  async getCollectionMoodboardConfig(
+    db: SQLiteDatabase,
+    targetType: 'group' | 'tag',
+    targetId: number
+  ): Promise<CollectionMoodboardConfig | null> {
+    if (!Number.isInteger(targetId) || targetId <= 0) {
+      return null;
+    }
+    const raw = await this.getValue(db, buildCollectionMoodboardConfigKey(targetType, targetId));
+    if (!raw) {
+      return null;
+    }
+    try {
+      return normalizeMoodboardConfig(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  },
+
+  async setCollectionMoodboardConfig(
+    db: SQLiteDatabase,
+    targetType: 'group' | 'tag',
+    targetId: number,
+    config: CollectionMoodboardConfig | null
+  ): Promise<void> {
+    if (!Number.isInteger(targetId) || targetId <= 0) {
+      return;
+    }
+    const key = buildCollectionMoodboardConfigKey(targetType, targetId);
+    const normalized = config ? normalizeMoodboardConfig(config) : null;
+    if (!normalized) {
+      await db.runAsync('DELETE FROM app_settings WHERE key = ?', key);
+      return;
+    }
+    await this.setValue(db, key, JSON.stringify(normalized));
+  },
+
+  async listAllCollectionMoodboardConfigs(db: SQLiteDatabase): Promise<CollectionMoodboardBackupEntry[]> {
+    const rows = await db.getAllAsync<AppSettingRecord>(
+      'SELECT key, value, updatedAt FROM app_settings WHERE key LIKE ? ORDER BY key ASC',
+      `${COLLECTION_MOODBOARD_CONFIG_KEY_PREFIX}%`
+    );
+    const entries: CollectionMoodboardBackupEntry[] = [];
+    for (const row of rows) {
+      if (!row.key.startsWith(COLLECTION_MOODBOARD_CONFIG_KEY_PREFIX)) {
+        continue;
+      }
+      const suffix = row.key.slice(COLLECTION_MOODBOARD_CONFIG_KEY_PREFIX.length);
+      const separatorIdx = suffix.indexOf(':');
+      if (separatorIdx <= 0) {
+        continue;
+      }
+      const targetType = suffix.slice(0, separatorIdx);
+      const targetId = Number(suffix.slice(separatorIdx + 1));
+      if (!row.value || (targetType !== 'group' && targetType !== 'tag') || !Number.isInteger(targetId) || targetId <= 0) {
+        continue;
+      }
+      try {
+        const config = normalizeMoodboardConfig(JSON.parse(row.value));
+        if (config) {
+          entries.push({ targetType, targetId, config });
+        }
+      } catch {
+        // Ignore malformed legacy entries during export
+      }
+    }
+    return entries;
+  },
+
+  async deleteCollectionMoodboardConfigs(
+    db: SQLiteDatabase,
+    targetType: 'group' | 'tag',
+    targetIds: number[]
+  ): Promise<void> {
+    const validIds = [...new Set(targetIds.filter((id) => Number.isInteger(id) && id > 0))];
+    if (validIds.length === 0) {
+      return;
+    }
+    const batchSize = 400;
+    for (let offset = 0; offset < validIds.length; offset += batchSize) {
+      const batch = validIds.slice(offset, offset + batchSize);
+      const keys = batch.map((id) => buildCollectionMoodboardConfigKey(targetType, id));
+      await db.runAsync(
+        `DELETE FROM app_settings WHERE key IN (${keys.map(() => '?').join(', ')})`,
+        ...keys
+      );
+    }
   },
 };
 

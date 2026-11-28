@@ -14,6 +14,7 @@ import {
 } from './base';
 import { classifyAiProviderError, toUserProviderErrorMessage } from '../aiProviderErrorClassifier';
 import { assertDeepSeekInlineRequestBodyBytes, isOfficialDeepSeekVisionModel } from '../deepseekVisionPolicy';
+import { streamOpenAiAgentTurn } from '../../services/agent/transport/openAiAgentAdapter';
 
 interface OpenAiModelListResponse {
   data?: Array<{ id?: string }>;
@@ -434,6 +435,10 @@ export const openAiCompatibleProvider: AiProviderAdapter = {
       }
       await onEvent({ type: 'error', message: error instanceof Error ? error.message : 'AI chat request failed' });
     }
+  },
+
+  async streamAgentTurn(input, onEvent) {
+    await streamOpenAiAgentTurn(input, onEvent);
   },
 
   async embedText(input) {

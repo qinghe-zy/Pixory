@@ -3,7 +3,6 @@ import { Image as ExpoImage } from 'expo-image';
 import React, { memo, useEffect, useState } from 'react';
 import {
   Alert,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { InWindowModal as Modal } from '../components/InWindowModal';
 
 const FILE_TRANSFER_AVATAR = require('../../assets/file_transfer_avatar.png');
 import type { PixorySpace } from '../database';

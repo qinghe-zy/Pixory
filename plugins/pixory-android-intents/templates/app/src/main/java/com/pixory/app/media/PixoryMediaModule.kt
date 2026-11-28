@@ -15,7 +15,19 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
+import android.graphics.ColorSpace
 import android.media.MediaMetadataRetriever
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
@@ -122,8 +134,6 @@ class PixoryMediaModule(private val reactContext: ReactApplicationContext) : Rea
           }
           smartPromise.resolve(result)
         }
-        return
-      }
         return
       }
       val promise = speechRecognitionPromise ?: return
@@ -771,27 +781,77 @@ class PixoryMediaModule(private val reactContext: ReactApplicationContext) : Rea
       val retriever = MediaMetadataRetriever()
       var bitmap: Bitmap? = null
       try {
-      setRetrieverSource(retriever, sourceUri)
-      bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-        retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, THUMBNAIL_MAX_SIZE, THUMBNAIL_MAX_SIZE)
-      } else {
-        retriever.frameAtTime
-      } ?: throw IllegalStateException("Unable to read a video frame.")
-      val destination = fileFromUri(destinationUri)
-      destination.parentFile?.mkdirs()
-      FileOutputStream(destination).use { output ->
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 82, output)
-      }
+        setRetrieverSource(retriever, sourceUri)
+        val durationMs = metadataLong(retriever, MediaMetadataRetriever.METADATA_KEY_DURATION)
+        val firstTimeUs = if (durationMs > 1000L) {
+          ((durationMs * 12L) / 100L).coerceAtMost(8000L) * 1000L
+        } else {
+          0L
+        }
+        var selected = extractScaledFrameSync(retriever, firstTimeUs)
+        if (selected != null && durationMs > 1500L && sampleBitmapAverageLuma(selected) < 0.06) {
+          val retryTimeUs = ((durationMs * 25L) / 100L).coerceAtMost(15000L) * 1000L
+          if (retryTimeUs > firstTimeUs + 500_000L) {
+            val retryFrame = extractScaledFrameSync(retriever, retryTimeUs)
+            if (retryFrame != null) {
+              if (sampleBitmapAverageLuma(retryFrame) > sampleBitmapAverageLuma(selected)) {
+                selected.recycle()
+                selected = retryFrame
+              } else {
+                retryFrame.recycle()
+              }
+            }
+          }
+        }
+        bitmap = selected ?: throw IllegalStateException("Unable to read a video frame.")
+        val destination = fileFromUri(destinationUri)
+        destination.parentFile?.mkdirs()
+        FileOutputStream(destination).use { output ->
+          bitmap.compress(Bitmap.CompressFormat.JPEG, 82, output)
+        }
 
-      val result = Arguments.createMap()
-      result.putString("uri", destination.toURI().toString())
-      result.putDouble("size", destination.length().toDouble())
-      promise.resolve(result)
+        val result = Arguments.createMap()
+        result.putString("uri", destination.toURI().toString())
+        result.putDouble("size", destination.length().toDouble())
+        promise.resolve(result)
       } finally {
         bitmap?.recycle()
         retriever.release()
       }
     }
+  }
+
+  private fun extractScaledFrameSync(retriever: MediaMetadataRetriever, timeUs: Long): Bitmap? {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+      retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, THUMBNAIL_MAX_SIZE, THUMBNAIL_MAX_SIZE)
+    } else {
+      retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    }
+  }
+
+  private fun sampleBitmapAverageLuma(bitmap: Bitmap): Double {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return 0.0
+    val stepX = max(1, w / 16)
+    val stepY = max(1, h / 16)
+    var sum = 0.0
+    var count = 0
+    var y = 0
+    while (y < h) {
+      var x = 0
+      while (x < w) {
+        val pixel = bitmap.getPixel(x, y)
+        val r = (pixel shr 16) and 0xff
+        val g = (pixel shr 8) and 0xff
+        val b = pixel and 0xff
+        sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+        count += 1
+        x += stepX
+      }
+      y += stepY
+    }
+    return if (count > 0) sum / count else 0.0
   }
 
   @ReactMethod
@@ -951,27 +1011,942 @@ class PixoryMediaModule(private val reactContext: ReactApplicationContext) : Rea
   }
 
   @ReactMethod
-  fun computeImageDHash(sourceUri: String, promise: Promise) {
-    runOnIo(promise, "PIXORY_DHASH_FAILED") {
-      val bitmap = openInput(Uri.parse(sourceUri)).use { input ->
-        BitmapFactory.decodeStream(input)
-      } ?: throw IllegalArgumentException("Unable to decode image for visual hash.")
-      val scaled = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
-      var hash = 0UL
-      for (y in 0 until 8) {
-        for (x in 0 until 8) {
-          val left = gray(scaled.getPixel(x, y))
-          val right = gray(scaled.getPixel(x + 1, y))
-          if (left > right) {
-            hash = hash or (1UL shl (y * 8 + x))
+  fun computeImageDominantColor(sourceUri: String, promise: Promise) {
+    runOnIo(promise, "PIXORY_DOMINANT_COLOR_FAILED") {
+      val uri = Uri.parse(sourceUri)
+      val bitmap = decodeSampledStreamBitmap(uri, 256)
+        ?: throw IllegalArgumentException("Unable to decode image for dominant color.")
+      var scaled: Bitmap? = null
+      val payload = try {
+        val target = Bitmap.createScaledBitmap(bitmap, 24, 24, true)
+        scaled = target
+        var vividWeightSum = 0.0
+        var vividHueSin = 0.0
+        var vividHueCos = 0.0
+        var vividR = 0.0
+        var vividG = 0.0
+        var vividB = 0.0
+        var allWeightSum = 0.0
+        var allR = 0.0
+        var allG = 0.0
+        var allB = 0.0
+
+        for (y in 0 until 24) {
+          for (x in 0 until 24) {
+            val pixel = target.getPixel(x, y)
+            val alpha = (pixel ushr 24) and 0xff
+            if (alpha < 40) continue
+            val r = (pixel shr 16) and 0xff
+            val g = (pixel shr 8) and 0xff
+            val b = pixel and 0xff
+            val maxC = maxOf(r, g, b) / 255.0
+            val minC = minOf(r, g, b) / 255.0
+            val delta = maxC - minC
+            val sat = if (maxC > 0.0) delta / maxC else 0.0
+            val lum = (r * 0.299 + g * 0.587 + b * 0.114) / 255.0
+
+            allR += r
+            allG += g
+            allB += b
+            allWeightSum += 1.0
+
+            if (sat >= 0.16 && lum in 0.12..0.90) {
+              var hue = when {
+                delta == 0.0 -> 0.0
+                maxC == r / 255.0 -> 60.0 * ((((g - b) / 255.0) / delta + 6.0) % 6.0)
+                maxC == g / 255.0 -> 60.0 * (((b - r) / 255.0) / delta + 2.0)
+                else -> 60.0 * (((r - g) / 255.0) / delta + 4.0)
+              }
+              if (hue < 0.0) hue += 360.0
+              val w = 0.35 + sat * 1.4
+              val rad = Math.toRadians(hue)
+              vividHueSin += Math.sin(rad) * w
+              vividHueCos += Math.cos(rad) * w
+              vividR += r * w
+              vividG += g * w
+              vividB += b * w
+              vividWeightSum += w
+            }
+          }
+        }
+
+        val map = Arguments.createMap()
+        if (vividWeightSum > 8.0) {
+          val outR = (vividR / vividWeightSum).toInt().coerceIn(0, 255)
+          val outG = (vividG / vividWeightSum).toInt().coerceIn(0, 255)
+          val outB = (vividB / vividWeightSum).toInt().coerceIn(0, 255)
+          var meanHue = Math.toDegrees(Math.atan2(vividHueSin, vividHueCos))
+          if (meanHue < 0.0) meanHue += 360.0
+          map.putString("hex", String.format("#%02X%02X%02X", outR, outG, outB))
+          map.putDouble("hue", meanHue)
+        } else if (allWeightSum > 0.0) {
+          val outR = (allR / allWeightSum).toInt().coerceIn(0, 255)
+          val outG = (allG / allWeightSum).toInt().coerceIn(0, 255)
+          val outB = (allB / allWeightSum).toInt().coerceIn(0, 255)
+          map.putString("hex", String.format("#%02X%02X%02X", outR, outG, outB))
+          map.putDouble("hue", -1.0)
+        } else {
+          map.putString("hex", "#808080")
+          map.putDouble("hue", -1.0)
+        }
+        map
+      } finally {
+        if (scaled != null && scaled !== bitmap) {
+          scaled.recycle()
+        }
+        bitmap.recycle()
+      }
+      promise.resolve(payload)
+    }
+  }
+
+  private fun decodeSampledStreamBitmap(uri: Uri, targetMaxDim: Int = 256): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    openInput(uri).use { input ->
+      BitmapFactory.decodeStream(input, null, bounds)
+    }
+    val decodeOptions = BitmapFactory.Options().apply {
+      inPreferredConfig = Bitmap.Config.ARGB_8888
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+      }
+      val maxDim = max(bounds.outWidth, bounds.outHeight)
+      var sample = 1
+      while (maxDim / (sample * 2) >= targetMaxDim) {
+        sample *= 2
+      }
+      inSampleSize = sample
+    }
+    return openInput(uri).use { input ->
+      BitmapFactory.decodeStream(input, null, decodeOptions)
+    }
+  }
+
+  @ReactMethod
+  fun computeImageVisualFeatures(sourceUri: String, includeStructural: Boolean, promise: Promise) {
+    runOnIo(promise, "PIXORY_VISUAL_FEATURES_FAILED") {
+      val uri = Uri.parse(sourceUri)
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      openInput(uri).use { input ->
+        BitmapFactory.decodeStream(input, null, bounds)
+      }
+      val decodeOptions = BitmapFactory.Options().apply {
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+        }
+        val maxDim = max(bounds.outWidth, bounds.outHeight)
+        var sample = 1
+        while (maxDim / (sample * 2) >= 256) {
+          sample *= 2
+        }
+        inSampleSize = sample
+      }
+      val bitmap = openInput(uri).use { input ->
+        BitmapFactory.decodeStream(input, null, decodeOptions)
+      } ?: throw IllegalArgumentException("Unable to decode image for visual features.")
+
+      val pixels64: IntArray
+      try {
+        pixels64 = downsampleBitmapArea64(bitmap)
+      } finally {
+        bitmap.recycle()
+      }
+
+      val colorResult = extractOklabColorProfileFrom64(pixels64)
+        ?: throw IllegalStateException("No opaque pixels available for visual features.")
+      val pixels32 = pool64To32Rgba(pixels64)
+      val spatial = extractSpatialDescriptorsFrom32(pixels32, includeStructural)
+
+      val payload = Arguments.createMap()
+      payload.putString("dominantHex", colorResult.dominantHex)
+      payload.putDouble("dominantHue", colorResult.dominantHue)
+      payload.putDouble("dominantL", colorResult.dominantL)
+      payload.putDouble("dominantS", colorResult.dominantS)
+      payload.putDouble("dominantOkHue", colorResult.dominantOkHue)
+      payload.putString("paletteVec", colorResult.paletteVec)
+      payload.putString("paletteJson", colorResult.paletteJson)
+      payload.putString("pHash", spatial.pHash)
+      payload.putString("pHashFlip", spatial.pHashFlip)
+      payload.putString("cldL", spatial.cldL)
+      payload.putString("cldAb", spatial.cldAb)
+      payload.putString("miniEhd", spatial.miniEhd)
+      promise.resolve(payload)
+    }
+  }
+
+  private fun downsampleBitmapArea64(bitmap: Bitmap): IntArray {
+    val srcW = bitmap.width
+    val srcH = bitmap.height
+    if (srcW <= 0 || srcH <= 0) {
+      throw IllegalArgumentException("Invalid bitmap dimensions.")
+    }
+    val allPixels = IntArray(srcW * srcH)
+    bitmap.getPixels(allPixels, 0, srcW, 0, 0, srcW, srcH)
+    val out = IntArray(64 * 64)
+    for (dy in 0 until 64) {
+      val y0 = (dy * srcH) / 64
+      val y1 = max(y0 + 1, ((dy + 1) * srcH) / 64)
+      val stepY = max(1, (y1 - y0) / 8)
+      for (dx in 0 until 64) {
+        val x0 = (dx * srcW) / 64
+        val x1 = max(x0 + 1, ((dx + 1) * srcW) / 64)
+        val stepX = max(1, (x1 - x0) / 8)
+        var sumA = 0L
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        var cnt = 0L
+        var sy = y0
+        while (sy < y1) {
+          val rowOff = sy * srcW
+          var sx = x0
+          while (sx < x1) {
+            val px = allPixels[rowOff + sx]
+            sumA += (px ushr 24) and 0xff
+            sumR += (px ushr 16) and 0xff
+            sumG += (px ushr 8) and 0xff
+            sumB += px and 0xff
+            cnt += 1L
+            sx += stepX
+          }
+          sy += stepY
+        }
+        val aOut = ((sumA + cnt / 2L) / cnt).toInt().coerceIn(0, 255)
+        val rOut = ((sumR + cnt / 2L) / cnt).toInt().coerceIn(0, 255)
+        val gOut = ((sumG + cnt / 2L) / cnt).toInt().coerceIn(0, 255)
+        val bOut = ((sumB + cnt / 2L) / cnt).toInt().coerceIn(0, 255)
+        out[dy * 64 + dx] = (aOut shl 24) or (rOut shl 16) or (gOut shl 8) or bOut
+      }
+    }
+    return out
+  }
+
+  private fun pool64To32Rgba(pixels64: IntArray): IntArray {
+    val out = IntArray(32 * 32)
+    for (y in 0 until 32) {
+      val sy0 = y * 2
+      val sy1 = sy0 + 1
+      for (x in 0 until 32) {
+        val sx0 = x * 2
+        val sx1 = sx0 + 1
+        val p00 = pixels64[sy0 * 64 + sx0]
+        val p01 = pixels64[sy0 * 64 + sx1]
+        val p10 = pixels64[sy1 * 64 + sx0]
+        val p11 = pixels64[sy1 * 64 + sx1]
+        val a = (((p00 ushr 24) and 0xff) + ((p01 ushr 24) and 0xff) + ((p10 ushr 24) and 0xff) + ((p11 ushr 24) and 0xff) + 2) shr 2
+        val r = (((p00 ushr 16) and 0xff) + ((p01 ushr 16) and 0xff) + ((p10 ushr 16) and 0xff) + ((p11 ushr 16) and 0xff) + 2) shr 2
+        val g = (((p00 ushr 8) and 0xff) + ((p01 ushr 8) and 0xff) + ((p10 ushr 8) and 0xff) + ((p11 ushr 8) and 0xff) + 2) shr 2
+        val b = ((p00 and 0xff) + (p01 and 0xff) + (p10 and 0xff) + (p11 and 0xff) + 2) shr 2
+        out[y * 32 + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+      }
+    }
+    return out
+  }
+
+  private data class NativeOklabColorResult(
+    val dominantHex: String,
+    val dominantHue: Double,
+    val dominantL: Double,
+    val dominantS: Double,
+    val dominantOkHue: Double,
+    val paletteVec: String,
+    val paletteJson: String,
+  )
+
+  private data class NativeSpatialDescriptors(
+    val pHash: String,
+    val pHashFlip: String,
+    val cldL: String,
+    val cldAb: String,
+    val miniEhd: String,
+  )
+
+  private fun srgbChannelToLinear(channel8: Int): Double {
+    val c = channel8.coerceIn(0, 255) / 255.0
+    return if (c <= 0.04045) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+  }
+
+  private fun linearChannelToSrgb(linear: Double): Int {
+    val c = linear.coerceIn(0.0, 1.0)
+    val srgb = if (c <= 0.0031308) c * 12.92 else 1.055 * Math.pow(c, 1.0 / 2.4) - 0.055
+    return (srgb * 255.0).roundToInt().coerceIn(0, 255)
+  }
+
+  private fun srgbPixelToOklab(r: Int, g: Int, b: Int, out: DoubleArray) {
+    val lr = srgbChannelToLinear(r)
+    val lg = srgbChannelToLinear(g)
+    val lb = srgbChannelToLinear(b)
+    val l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb
+    val m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb
+    val s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb
+    val l_ = Math.cbrt(l)
+    val m_ = Math.cbrt(m)
+    val s_ = Math.cbrt(s)
+    out[0] = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    out[1] = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    out[2] = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+  }
+
+  private fun oklabToLinearSrgb(L: Double, a: Double, b: Double): DoubleArray {
+    val l_ = L + 0.3963377774 * a + 0.2158037573 * b
+    val m_ = L - 0.1055613458 * a - 0.0638541728 * b
+    val s_ = L - 0.0894841775 * a - 1.2914855480 * b
+    val l = l_ * l_ * l_
+    val m = m_ * m_ * m_
+    val s = s_ * s_ * s_
+    return doubleArrayOf(
+      +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+      -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+    )
+  }
+
+  private fun computeMaxSaturation(a_: Double, b_: Double): Double {
+    val k0: Double; val k1: Double; val k2: Double; val k3: Double; val k4: Double
+    val wl: Double; val wm: Double; val ws: Double
+    if (-1.88170328 * a_ - 0.80936493 * b_ > 1.0) {
+      k0 = +1.19086277; k1 = +1.76576728; k2 = +0.59662641; k3 = +0.75515197; k4 = +0.56771245
+      wl = +4.0767416621; wm = -3.3077115913; ws = +0.2309699292
+    } else if (1.81444104 * a_ - 1.19445276 * b_ > 1.0) {
+      k0 = +0.73956515; k1 = -0.45954404; k2 = +0.08285427; k3 = +0.12541070; k4 = +0.14503204
+      wl = -1.2684380046; wm = +2.6097574011; ws = -0.3413193965
+    } else {
+      k0 = +1.35733652; k1 = -0.00915799; k2 = -1.15130210; k3 = -0.50559606; k4 = +0.00692167
+      wl = -0.0041960863; wm = -0.7034186147; ws = +1.7076147010
+    }
+    var S = k0 + k1 * a_ + k2 * b_ + k3 * a_ * a_ + k4 * a_ * b_
+    val kL = +0.3963377774 * a_ + 0.2158037573 * b_
+    val kM = -0.1055613458 * a_ - 0.0638541728 * b_
+    val kS = -0.0894841775 * a_ - 1.2914855480 * b_
+    val l_ = 1.0 + S * kL
+    val m_ = 1.0 + S * kM
+    val s_ = 1.0 + S * kS
+    val l = l_ * l_ * l_
+    val m = m_ * m_ * m_
+    val s = s_ * s_ * s_
+    val lDs = 3.0 * kL * l_ * l_
+    val mDs = 3.0 * kM * m_ * m_
+    val sDs = 3.0 * kS * s_ * s_
+    val lDs2 = 6.0 * kL * kL * l_
+    val mDs2 = 6.0 * kM * kM * m_
+    val sDs2 = 6.0 * kS * kS * s_
+    val f = wl * l + wm * m + ws * s
+    val f1 = wl * lDs + wm * mDs + ws * sDs
+    val f2 = wl * lDs2 + wm * mDs2 + ws * sDs2
+    val denom = f1 * f1 - 0.5 * f * f2
+    if (abs(denom) > 1e-12) {
+      S -= (f * f1) / denom
+    }
+    return max(1e-4, S)
+  }
+
+  private fun computeMaxChromaInSrgb(L: Double, a_: Double, b_: Double): Double {
+    if (L <= 0.0 || L >= 1.0) return 0.0
+    val sCusp = computeMaxSaturation(a_, b_)
+    val rgb1 = oklabToLinearSrgb(1.0, sCusp * a_, sCusp * b_)
+    val maxRgb = max(rgb1[0], max(rgb1[1], max(rgb1[2], 1e-9)))
+    val lCusp = Math.cbrt(1.0 / maxRgb)
+    val cCusp = lCusp * sCusp
+    if (L <= lCusp) {
+      return if (lCusp > 1e-6) (cCusp * L) / lCusp else 0.0
+    }
+    var c = cCusp * ((1.0 - L) / max(1e-6, 1.0 - lCusp))
+    val kL = +0.3963377774 * a_ + 0.2158037573 * b_
+    val kM = -0.1055613458 * a_ - 0.0638541728 * b_
+    val kS = -0.0894841775 * a_ - 1.2914855480 * b_
+    for (step in 0 until 2) {
+      val l_ = L + c * kL
+      val m_ = L + c * kM
+      val s_ = L + c * kS
+      val l = l_ * l_ * l_
+      val m = m_ * m_ * m_
+      val s = s_ * s_ * s_
+      val lDc = 3.0 * kL * l_ * l_
+      val mDc = 3.0 * kM * m_ * m_
+      val sDc = 3.0 * kS * s_ * s_
+      val lDc2 = 6.0 * kL * kL * l_
+      val mDc2 = 6.0 * kM * kM * m_
+      val sDc2 = 6.0 * kS * kS * s_
+
+      val vals = arrayOf(
+        doubleArrayOf(+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s - 1.0, +4.0767416621 * lDc - 3.3077115913 * mDc + 0.2309699292 * sDc, +4.0767416621 * lDc2 - 3.3077115913 * mDc2 + 0.2309699292 * sDc2),
+        doubleArrayOf(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s - 1.0, -1.2684380046 * lDc + 2.6097574011 * mDc - 0.3413193965 * sDc, -1.2684380046 * lDc2 + 2.6097574011 * mDc2 - 0.3413193965 * sDc2),
+        doubleArrayOf(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s - 1.0, -0.0041960863 * lDc - 0.7034186147 * mDc + 1.7076147010 * sDc, -0.0041960863 * lDc2 - 0.7034186147 * mDc2 + 1.7076147010 * sDc2),
+      )
+      var bestDelta = 0.0
+      var bestT = Double.POSITIVE_INFINITY
+      for (triple in vals) {
+        val f = triple[0]; val f1 = triple[1]; val f2 = triple[2]
+        if (f1 <= 1e-9) continue
+        val denom = f1 * f1 - 0.5 * f * f2
+        if (abs(denom) <= 1e-12) continue
+        val delta = -(f * f1) / denom
+        val nextC = c + delta
+        if (nextC > 0.0 && nextC < bestT) {
+          bestT = nextC
+          bestDelta = delta
+        }
+      }
+      if (!bestT.isFinite()) break
+      c = max(0.0, c + bestDelta)
+    }
+    return max(0.0, c)
+  }
+
+  private fun oklabToRelativeSaturation(L: Double, a: Double, b: Double): Double {
+    val c = Math.hypot(a, b)
+    if (c < 1e-6 || L <= 0.001 || L >= 0.999) return 0.0
+    val cMax = computeMaxChromaInSrgb(L, a / c, b / c)
+    if (cMax <= 1e-6) return 0.0
+    return (c / cMax).coerceIn(0.0, 1.0)
+  }
+
+  private fun normalizeHueDeg(deg: Double): Double {
+    if (!deg.isFinite()) return 0.0
+    val wrapped = ((deg % 360.0) + 360.0) % 360.0
+    return if (wrapped >= 359.999) 0.0 else wrapped
+  }
+
+  private fun quantizeOklabAb(value: Double): Int {
+    val scaled = ((value / 0.35) * 127.0).roundToInt() + 128
+    return scaled.coerceIn(1, 255)
+  }
+
+  private fun resolveHueBucketFromColor(hsvHue: Double, oklabL: Double, oklabC: Double): String {
+    if (oklabC < 0.032 || oklabL < 0.08 || oklabL > 0.96) return "monochrome"
+    val h = normalizeHueDeg(hsvHue).roundToInt() % 360
+    return when {
+      h >= 330 || h < 22 -> "red"
+      h < 48 -> "orange"
+      h < 75 -> "yellow"
+      h < 168 -> "green"
+      h < 252 -> "blue"
+      else -> "purple"
+    }
+  }
+
+  private fun extractOklabColorProfileFrom64(pixels64: IntArray): NativeOklabColorResult? {
+    val width = 64
+    val height = 64
+    val pixelCount = width * height
+    val pxL = DoubleArray(pixelCount)
+    val pxA = DoubleArray(pixelCount)
+    val pxB = DoubleArray(pixelCount)
+    val pxC = DoubleArray(pixelCount)
+    val pxValid = BooleanArray(pixelCount)
+
+    val histSize = 512
+    val borderBinCount = IntArray(histSize)
+    val borderSumL = DoubleArray(histSize)
+    val borderSumA = DoubleArray(histSize)
+    val borderSumB = DoubleArray(histSize)
+    var validBorderCount = 0
+    var totalValidCount = 0
+    val labTmp = DoubleArray(3)
+
+    fun binIndexOf(L: Double, a: Double, b: Double): Int {
+      val lIdx = floor(L * 8.0).toInt().coerceIn(0, 7)
+      val aIdx = floor(((a + 0.35) / 0.70) * 8.0).toInt().coerceIn(0, 7)
+      val bIdx = floor(((b + 0.35) / 0.70) * 8.0).toInt().coerceIn(0, 7)
+      return (lIdx shl 6) or (aIdx shl 3) or bIdx
+    }
+
+    for (y in 0 until height) {
+      val isBorderY = y == 0 || y == height - 1
+      for (x in 0 until width) {
+        val idx = y * width + x
+        val px = pixels64[idx]
+        val alpha = (px ushr 24) and 0xff
+        if (alpha < 28) continue
+        val r = (px ushr 16) and 0xff
+        val g = (px ushr 8) and 0xff
+        val b = px and 0xff
+        srgbPixelToOklab(r, g, b, labTmp)
+        val l = labTmp[0]; val a = labTmp[1]; val bb = labTmp[2]
+        val c = Math.hypot(a, bb)
+        pxL[idx] = l; pxA[idx] = a; pxB[idx] = bb; pxC[idx] = c; pxValid[idx] = true
+        totalValidCount += 1
+        if (isBorderY || x == 0 || x == width - 1) {
+          val bin = binIndexOf(l, a, bb)
+          borderBinCount[bin] += 1
+          borderSumL[bin] += l
+          borderSumA[bin] += a
+          borderSumB[bin] += bb
+          validBorderCount += 1
+        }
+      }
+    }
+    if (totalValidCount == 0) return null
+
+    var hasUniformBg = false
+    var bgL = 0.0; var bgA = 0.0; var bgB = 0.0
+    if (validBorderCount >= 16) {
+      var bestBin = -1
+      var bestCount = 0
+      for (bin in 0 until histSize) {
+        if (borderBinCount[bin] > bestCount) {
+          bestCount = borderBinCount[bin]
+          bestBin = bin
+        }
+      }
+      if (bestBin >= 0 && bestCount.toDouble() / validBorderCount >= 0.30) {
+        hasUniformBg = true
+        bgL = borderSumL[bestBin] / bestCount
+        bgA = borderSumA[bestBin] / bestCount
+        bgB = borderSumB[bestBin] / bestCount
+      }
+    }
+
+    val pxWeight = DoubleArray(pixelCount)
+    val histW = DoubleArray(histSize)
+    val histL = DoubleArray(histSize)
+    val histA = DoubleArray(histSize)
+    val histB = DoubleArray(histSize)
+    var chromaticPixels = 0
+
+    for (y in 0 until height) {
+      val ny = (y + 0.5) / height - 0.5
+      for (x in 0 until width) {
+        val idx = y * width + x
+        if (!pxValid[idx]) continue
+        val l = pxL[idx]; val a = pxA[idx]; val b = pxB[idx]; val c = pxC[idx]
+        if (c >= 0.032 && l >= 0.08 && l <= 0.96) {
+          chromaticPixels += 1
+        }
+        var wBorder = 1.0
+        if (hasUniformBg) {
+          val dl = l - bgL; val da = a - bgA; val db = b - bgB
+          if (dl * dl + da * da + db * db < 0.04 * 0.04) {
+            wBorder = 0.25
+          }
+        }
+        val nx = (x + 0.5) / width - 0.5
+        val r2 = nx * nx + ny * ny
+        val w = wBorder * exp(-r2 / 0.18) * (1.0 + 2.5 * Math.pow(c, 1.2))
+        pxWeight[idx] = w
+        val bin = binIndexOf(l, a, b)
+        histW[bin] += w
+        histL[bin] += l * w
+        histA[bin] += a * w
+        histB[bin] += b * w
+      }
+    }
+
+    val binList = ArrayList<DoubleArray>()
+    var bestStartIdx = 0
+    for (bin in 0 until histSize) {
+      val w = histW[bin]
+      if (w <= 0.0) continue
+      if (binList.isEmpty() || w > binList[bestStartIdx][0]) {
+        bestStartIdx = binList.size
+      }
+      binList.add(doubleArrayOf(w, histL[bin] / w, histA[bin] / w, histB[bin] / w))
+    }
+    if (binList.isEmpty()) return null
+
+    val targetK = min(5, binList.size)
+    val centL = DoubleArray(targetK)
+    val centA = DoubleArray(targetK)
+    val centB = DoubleArray(targetK)
+    centL[0] = binList[bestStartIdx][1]
+    centA[0] = binList[bestStartIdx][2]
+    centB[0] = binList[bestStartIdx][3]
+
+    val minBinDistSq = DoubleArray(binList.size) { i ->
+      val dl = binList[i][1] - centL[0]
+      val da = binList[i][2] - centA[0]
+      val db = binList[i][3] - centB[0]
+      dl * dl + da * da + db * db
+    }
+
+    for (cIdx in 1 until targetK) {
+      var pickIdx = 0
+      var pickScore = -1.0
+      for (i in binList.indices) {
+        val score = binList[i][0] * minBinDistSq[i]
+        if (score > pickScore) {
+          pickScore = score
+          pickIdx = i
+        }
+      }
+      centL[cIdx] = binList[pickIdx][1]
+      centA[cIdx] = binList[pickIdx][2]
+      centB[cIdx] = binList[pickIdx][3]
+      for (i in binList.indices) {
+        val dl = binList[i][1] - centL[cIdx]
+        val da = binList[i][2] - centA[cIdx]
+        val db = binList[i][3] - centB[cIdx]
+        val d2 = dl * dl + da * da + db * db
+        if (d2 < minBinDistSq[i]) minBinDistSq[i] = d2
+      }
+    }
+
+    val clusterSumW = DoubleArray(targetK)
+    val clusterSumL = DoubleArray(targetK)
+    val clusterSumA = DoubleArray(targetK)
+    val clusterSumB = DoubleArray(targetK)
+
+    for (iter in 0 until 8) {
+      clusterSumW.fill(0.0); clusterSumL.fill(0.0); clusterSumA.fill(0.0); clusterSumB.fill(0.0)
+      for (idx in 0 until pixelCount) {
+        if (!pxValid[idx]) continue
+        val l = pxL[idx]; val a = pxA[idx]; val b = pxB[idx]; val w = pxWeight[idx]
+        var bestC = 0
+        var bestDist = Double.POSITIVE_INFINITY
+        for (k in 0 until targetK) {
+          val dl = l - centL[k]; val da = a - centA[k]; val db = b - centB[k]
+          val d2 = dl * dl + da * da + db * db
+          if (d2 < bestDist) {
+            bestDist = d2
+            bestC = k
+          }
+        }
+        clusterSumW[bestC] += w
+        clusterSumL[bestC] += l * w
+        clusterSumA[bestC] += a * w
+        clusterSumB[bestC] += b * w
+      }
+      var maxShiftSq = 0.0
+      for (k in 0 until targetK) {
+        val w = clusterSumW[k]
+        if (w <= 0.0) continue
+        val nl = clusterSumL[k] / w
+        val na = clusterSumA[k] / w
+        val nb = clusterSumB[k] / w
+        val shift = (nl - centL[k]) * (nl - centL[k]) + (na - centA[k]) * (na - centA[k]) + (nb - centB[k]) * (nb - centB[k])
+        if (shift > maxShiftSq) maxShiftSq = shift
+        centL[k] = nl; centA[k] = na; centB[k] = nb
+      }
+      if (maxShiftSq < 1e-7) break
+    }
+
+    val rawClusters = ArrayList<DoubleArray>()
+    for (k in 0 until targetK) {
+      if (clusterSumW[k] > 0.0) {
+        rawClusters.add(doubleArrayOf(centL[k], centA[k], centB[k], clusterSumW[k]))
+      }
+    }
+    rawClusters.sortByDescending { it[3] }
+
+    val merged = ArrayList<DoubleArray>()
+    val mergeSq = 0.045 * 0.045
+    for (cand in rawClusters) {
+      var absorbed = false
+      for (target in merged) {
+        val dl = cand[0] - target[0]; val da = cand[1] - target[1]; val db = cand[2] - target[2]
+        if (dl * dl + da * da + db * db < mergeSq) {
+          val sumW = target[3] + cand[3]
+          target[0] = (target[0] * target[3] + cand[0] * cand[3]) / sumW
+          target[1] = (target[1] * target[3] + cand[1] * cand[3]) / sumW
+          target[2] = (target[2] * target[3] + cand[2] * cand[3]) / sumW
+          target[3] = sumW
+          absorbed = true
+          break
+        }
+      }
+      if (!absorbed) merged.add(cand.copyOf())
+    }
+    merged.sortByDescending { it[3] }
+    val count = min(5, merged.size)
+    if (count == 0) return null
+
+    val totalW = max(1e-9, merged.take(count).sumOf { it[3] })
+    val qWeights = IntArray(count)
+    val rems = ArrayList<Pair<Int, Double>>(count)
+    var assigned = 0
+    for (i in 0 until count) {
+      val exact = (merged[i][3] / totalW) * 255.0
+      val base = max(1, floor(exact).toInt())
+      qWeights[i] = base
+      assigned += base
+      rems.add(Pair(i, exact - floor(exact)))
+    }
+    if (assigned < 255) {
+      rems.sortWith(compareByDescending<Pair<Int, Double>> { it.second }.thenBy { it.first })
+      var idx = 0
+      while (assigned < 255) {
+        qWeights[rems[idx % count].first] += 1
+        assigned += 1
+        idx += 1
+      }
+    } else if (assigned > 255) {
+      rems.sortWith(compareBy<Pair<Int, Double>> { it.second }.thenBy { it.first })
+      var idx = 0
+      while (assigned > 255 && idx < count * 4) {
+        val ti = rems[idx % count].first
+        if (qWeights[ti] > 1) {
+          qWeights[ti] -= 1
+          assigned -= 1
+        }
+        idx += 1
+      }
+    }
+
+    val paletteVecBuilder = StringBuilder(40)
+    val paletteArray = JSONArray()
+    var primaryHex = "#808080"
+    var primaryHsvHue = -1.0
+    var primaryL = 0.5
+    var primaryS = 0.0
+    var primaryOkHue = -1.0
+    var primaryC = 0.0
+
+    for (i in 0 until 5) {
+      if (i < count) {
+        val cl = merged[i][0].coerceIn(0.0, 1.0)
+        val ca = merged[i][1]
+        val cb = merged[i][2]
+        val cc = Math.hypot(ca, cb)
+        val cw = (merged[i][3] / totalW)
+        val lin = oklabToLinearSrgb(cl, ca, cb)
+        val sr = linearChannelToSrgb(lin[0])
+        val sg = linearChannelToSrgb(lin[1])
+        val sb = linearChannelToSrgb(lin[2])
+        val hex = String.format(Locale.ROOT, "#%02X%02X%02X", sr, sg, sb)
+
+        val maxC = max(sr, max(sg, sb)) / 255.0
+        val minC = min(sr, min(sg, sb)) / 255.0
+        val delta = maxC - minC
+        var hsvHue = 0.0
+        if (delta > 1e-6) {
+          hsvHue = when {
+            maxC == sr / 255.0 -> 60.0 * ((((sg - sb) / 255.0) / delta) % 6.0)
+            maxC == sg / 255.0 -> 60.0 * (((sb - sr) / 255.0) / delta + 2.0)
+            else -> 60.0 * (((sr - sg) / 255.0) / delta + 4.0)
+          }
+          if (hsvHue < 0.0) hsvHue += 360.0
+        }
+        hsvHue = normalizeHueDeg(hsvHue)
+        val okHue = if (cc < 1e-6) 0.0 else normalizeHueDeg(Math.toDegrees(Math.atan2(cb, ca)))
+        val relS = oklabToRelativeSaturation(cl, ca, cb)
+        val mono = cc < 0.032 || cl < 0.08 || cl > 0.96
+        val bucket = resolveHueBucketFromColor(hsvHue, cl, cc)
+
+        val qL = (cl * 255.0).roundToInt().coerceIn(0, 255)
+        val qA = quantizeOklabAb(ca)
+        val qB = quantizeOklabAb(cb)
+        paletteVecBuilder.append(String.format(Locale.ROOT, "%02X%02X%02X%02X", qL, qA, qB, qWeights[i]))
+
+        val obj = JSONObject()
+        obj.put("hex", hex)
+        obj.put("l", (cl * 10000.0).roundToInt() / 10000.0)
+        obj.put("a", (ca * 100000.0).roundToInt() / 100000.0)
+        obj.put("b", (cb * 100000.0).roundToInt() / 100000.0)
+        obj.put("c", (cc * 10000.0).roundToInt() / 10000.0)
+        obj.put("s", (relS * 10000.0).roundToInt() / 10000.0)
+        obj.put("okHue", if (mono) -1.0 else (okHue * 100.0).roundToInt() / 100.0)
+        obj.put("hsvHue", if (mono) -1 else hsvHue.roundToInt() % 360)
+        obj.put("hueBucket", bucket)
+        obj.put("weight", (cw * 10000.0).roundToInt() / 10000.0)
+        paletteArray.put(obj)
+
+        if (i == 0) {
+          primaryHex = hex
+          primaryHsvHue = if (mono) -1.0 else (hsvHue.roundToInt() % 360).toDouble()
+          primaryL = (cl * 10000.0).roundToInt() / 10000.0
+          primaryS = (relS * 10000.0).roundToInt() / 10000.0
+          primaryOkHue = if (mono) -1.0 else (okHue * 100.0).roundToInt() / 100.0
+          primaryC = cc
+        }
+      } else {
+        paletteVecBuilder.append("00000000")
+      }
+    }
+
+    val chromaticRatio = chromaticPixels.toDouble() / max(1, totalValidCount)
+    val forceMono = (primaryC < 0.032 || primaryL < 0.08 || primaryL > 0.96) && chromaticRatio < 0.04
+
+    return NativeOklabColorResult(
+      dominantHex = primaryHex,
+      dominantHue = if (forceMono || primaryHsvHue < 0.0) -1.0 else primaryHsvHue,
+      dominantL = primaryL,
+      dominantS = primaryS,
+      dominantOkHue = if (forceMono || primaryOkHue < 0.0) -1.0 else primaryOkHue,
+      paletteVec = paletteVecBuilder.toString(),
+      paletteJson = paletteArray.toString(),
+    )
+  }
+
+  private val dctCosTable: DoubleArray by lazy {
+    val table = DoubleArray(8 * 32)
+    for (k in 0 until 8) {
+      val scale = if (k == 0) sqrt(1.0 / 32.0) else sqrt(2.0 / 32.0)
+      for (n in 0 until 32) {
+        table[k * 32 + n] = scale * cos(((2 * n + 1) * k * Math.PI) / 64.0)
+      }
+    }
+    table
+  }
+
+  private fun extractSpatialDescriptorsFrom32(pixels32: IntArray, includeStructural: Boolean): NativeSpatialDescriptors {
+    val cldLBuilder = StringBuilder(32)
+    val cldAbBuilder = StringBuilder(64)
+    val labTmp = DoubleArray(3)
+
+    for (cy in 0 until 4) {
+      for (cx in 0 until 4) {
+        var sumL = 0.0; var sumA = 0.0; var sumB = 0.0; var cnt = 0
+        val yStart = cy * 8
+        val xStart = cx * 8
+        for (y in yStart until yStart + 8) {
+          for (x in xStart until xStart + 8) {
+            val px = pixels32[y * 32 + x]
+            val alpha = (px ushr 24) and 0xff
+            if (alpha < 28) continue
+            srgbPixelToOklab((px ushr 16) and 0xff, (px ushr 8) and 0xff, px and 0xff, labTmp)
+            sumL += labTmp[0]; sumA += labTmp[1]; sumB += labTmp[2]
+            cnt += 1
+          }
+        }
+        if (cnt == 0) {
+          cldLBuilder.append("80")
+          cldAbBuilder.append("8080")
+        } else {
+          val qL = ((sumL / cnt) * 255.0).roundToInt().coerceIn(0, 255)
+          val qA = quantizeOklabAb(sumA / cnt)
+          val qB = quantizeOklabAb(sumB / cnt)
+          cldLBuilder.append(String.format(Locale.ROOT, "%02x", qL))
+          cldAbBuilder.append(String.format(Locale.ROOT, "%02x%02x", qA, qB))
+        }
+      }
+    }
+
+    if (!includeStructural) {
+      return NativeSpatialDescriptors("", "", cldLBuilder.toString(), cldAbBuilder.toString(), "")
+    }
+
+    val gray32 = DoubleArray(32 * 32)
+    for (i in 0 until 32 * 32) {
+      val px = pixels32[i]
+      val r = (px ushr 16) and 0xff
+      val g = (px ushr 8) and 0xff
+      val b = px and 0xff
+      gray32[i] = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    }
+
+    val rowDct = DoubleArray(32 * 8)
+    for (y in 0 until 32) {
+      val rowOff = y * 32
+      for (u in 0 until 8) {
+        val cosOff = u * 32
+        var sum = 0.0
+        for (x in 0 until 32) {
+          sum += gray32[rowOff + x] * dctCosTable[cosOff + x]
+        }
+        rowDct[y * 8 + u] = sum
+      }
+    }
+
+    val ac = DoubleArray(63)
+    val acFlip = DoubleArray(63)
+    var acIdx = 0
+    for (v in 0 until 8) {
+      val cosOff = v * 32
+      for (u in 0 until 8) {
+        if (v == 0 && u == 0) continue
+        var coeff = 0.0
+        for (y in 0 until 32) {
+          coeff += rowDct[y * 8 + u] * dctCosTable[cosOff + y]
+        }
+        val cleanCoeff = if (abs(coeff) < 1e-7) 0.0 else coeff
+        ac[acIdx] = cleanCoeff
+        acFlip[acIdx] = if ((u and 1) == 1) -cleanCoeff else cleanCoeff
+        acIdx += 1
+      }
+    }
+
+    fun encode63(arr: DoubleArray): String {
+      val sorted = arr.copyOf()
+      sorted.sort()
+      val median = sorted[31]
+      var lo = 0L
+      var hi = 0L
+      for (k in 0 until 63) {
+        if (arr[k] > median) {
+          if (k < 32) lo = lo or (1L shl k) else hi = hi or (1L shl (k - 32))
+        }
+      }
+      return String.format(Locale.ROOT, "%08x%08x", hi and 0xffffffffL, lo and 0xffffffffL)
+    }
+
+    val ehdBuilder = StringBuilder(16)
+    for (cy in 0 until 4) {
+      for (cx in 0 until 4) {
+        var sumH = 0.0; var sumV = 0.0; var sum45 = 0.0; var sum135 = 0.0; var samples = 0
+        val yStart = cy * 8
+        val xStart = cx * 8
+        val yEnd = min(31, yStart + 8)
+        val xEnd = min(31, xStart + 8)
+        for (y in yStart until yEnd) {
+          for (x in xStart until xEnd) {
+            val p00 = gray32[y * 32 + x]
+            val p01 = gray32[y * 32 + (x + 1)]
+            val p10 = gray32[(y + 1) * 32 + x]
+            val p11 = gray32[(y + 1) * 32 + (x + 1)]
+            sumH += abs((p00 + p01) - (p10 + p11))
+            sumV += abs((p00 + p10) - (p01 + p11))
+            sum45 += 1.4142135623730951 * abs(p01 - p10)
+            sum135 += 1.4142135623730951 * abs(p00 - p11)
+            samples += 1
+          }
+        }
+        if (samples == 0) {
+          ehdBuilder.append('0')
+        } else {
+          val avgH = sumH / (2.0 * samples)
+          val avgV = sumV / (2.0 * samples)
+          val avg45 = sum45 / (2.0 * samples)
+          val avg135 = sum135 / (2.0 * samples)
+          val maxEdge = max(max(avgH, avgV), max(avg45, avg135))
+          when {
+            maxEdge < 0.055 -> ehdBuilder.append('0')
+            maxEdge == avgH -> ehdBuilder.append('1')
+            maxEdge == avgV -> ehdBuilder.append('2')
+            maxEdge == avg45 -> ehdBuilder.append('3')
+            else -> ehdBuilder.append('4')
           }
         }
       }
-      if (scaled !== bitmap) {
-        scaled.recycle()
+    }
+
+    return NativeSpatialDescriptors(
+      pHash = encode63(ac),
+      pHashFlip = encode63(acFlip),
+      cldL = cldLBuilder.toString(),
+      cldAb = cldAbBuilder.toString(),
+      miniEhd = ehdBuilder.toString(),
+    )
+  }
+
+  @ReactMethod
+  fun computeImageDHash(sourceUri: String, promise: Promise) {
+    runOnIo(promise, "PIXORY_DHASH_FAILED") {
+      val uri = Uri.parse(sourceUri)
+      val bitmap = decodeSampledStreamBitmap(uri, 256)
+        ?: throw IllegalArgumentException("Unable to decode image for visual hash.")
+      var scaled: Bitmap? = null
+      val hashStr = try {
+        val target = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
+        scaled = target
+        var hash = 0UL
+        for (y in 0 until 8) {
+          for (x in 0 until 8) {
+            val left = gray(target.getPixel(x, y))
+            val right = gray(target.getPixel(x + 1, y))
+            if (left > right) {
+              hash = hash or (1UL shl (y * 8 + x))
+            }
+          }
+        }
+        hash.toString(16).padStart(16, '0')
+      } finally {
+        if (scaled != null && scaled !== bitmap) {
+          scaled.recycle()
+        }
+        bitmap.recycle()
       }
-      bitmap.recycle()
-      promise.resolve(hash.toString(16).padStart(16, '0'))
+      promise.resolve(hashStr)
     }
   }
 

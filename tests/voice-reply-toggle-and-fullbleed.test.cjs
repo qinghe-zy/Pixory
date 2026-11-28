@@ -57,25 +57,41 @@ test('ImSettingsRepository: voiceReplyEnabled persistence and setVoiceReplyEnabl
 
   assert.ok(repoCode.includes('voiceReplyEnabled?: boolean;'), 'ImThreadSettings must define voiceReplyEnabled');
   assert.ok(repoCode.includes('setVoiceReplyEnabledForAll'), 'Must export setVoiceReplyEnabledForAll function');
+  assert.ok(
+    repoCode.includes("chat_mode = 'im'") && repoCode.includes('archivedAt IS NULL') && repoCode.includes('space = ?'),
+    'setVoiceReplyEnabledForAll must filter by space, chat_mode = im, and archivedAt IS NULL'
+  );
 
-  // SQLite in-memory simulation for setVoiceReplyEnabledForAll
+  // SQLite in-memory simulation for setVoiceReplyEnabledForAll (filtering standard, archived, other space, and hidden rows)
   const db = new DatabaseSync(':memory:');
   db.exec(`
     CREATE TABLE ai_threads (
       id TEXT PRIMARY KEY,
+      space TEXT NOT NULL,
+      chat_mode TEXT NOT NULL DEFAULT 'standard',
       roleCardId TEXT,
+      archivedAt TEXT,
+      im_hidden_from_list INTEGER DEFAULT 0,
       im_settings_json TEXT
     );
-    INSERT INTO ai_threads (id, roleCardId, im_settings_json) VALUES
-      ('t1', 'r1', '{"personalization":null}'),
-      ('t2', 'r2', '{"voiceReplyEnabled":false}'),
-      ('t3', 'r3', null);
+    INSERT INTO ai_threads (id, space, chat_mode, roleCardId, archivedAt, im_hidden_from_list, im_settings_json) VALUES
+      ('im1', 'normal', 'im', 'r1', NULL, 0, '{"personalization":null}'),
+      ('im2', 'normal', 'im', 'r2', NULL, 0, '{"voiceReplyEnabled":false}'),
+      ('im_hidden', 'normal', 'im', 'r3', NULL, 1, null),
+      ('im_archived', 'normal', 'im', 'r4', '2026-01-01T00:00:00.000Z', 0, null),
+      ('im_personal', 'personal', 'im', 'r5', NULL, 0, null),
+      ('std1', 'normal', 'standard', 'r1', NULL, 0, null);
   `);
 
-  const rows = db.prepare('SELECT id, im_settings_json FROM ai_threads;').all();
+  const rows = db.prepare(`
+    SELECT id, im_settings_json, COALESCE(im_hidden_from_list, 0) AS isHidden
+    FROM ai_threads
+    WHERE space = ? AND chat_mode = 'im' AND archivedAt IS NULL;
+  `).all('normal');
   assert.equal(rows.length, 3);
 
-  // Simulate updating all to true
+  // Simulate updating active IM threads in current space to true, counting only visible ones
+  let visibleCount = 0;
   for (const row of rows) {
     let parsed = {};
     if (row.im_settings_json) {
@@ -83,22 +99,29 @@ test('ImSettingsRepository: voiceReplyEnabled persistence and setVoiceReplyEnabl
     }
     parsed.voiceReplyEnabled = true;
     db.prepare('UPDATE ai_threads SET im_settings_json = ? WHERE id = ?').run(JSON.stringify(parsed), row.id);
+    if (!row.isHidden) visibleCount++;
   }
+  assert.equal(visibleCount, 2, 'Only non-hidden active IM threads in current space should be counted');
 
-  const updatedRows = db.prepare('SELECT id, im_settings_json FROM ai_threads;').all();
-  for (const row of updatedRows) {
+  const updatedImRows = db.prepare("SELECT id, im_settings_json FROM ai_threads WHERE id IN ('im1', 'im2', 'im_hidden');").all();
+  for (const row of updatedImRows) {
     const parsed = JSON.parse(row.im_settings_json);
     assert.strictEqual(parsed.voiceReplyEnabled, true, `Thread ${row.id} must have voiceReplyEnabled=true`);
   }
 
-  // Simulate updating all to false
-  for (const row of updatedRows) {
-    let parsed = JSON.parse(row.im_settings_json);
+  const untouchedRows = db.prepare("SELECT id, im_settings_json FROM ai_threads WHERE id IN ('im_archived', 'im_personal', 'std1');").all();
+  for (const row of untouchedRows) {
+    assert.strictEqual(row.im_settings_json, null, `Non-target thread ${row.id} must remain untouched`);
+  }
+
+  // Simulate updating to false
+  for (const row of rows) {
+    let parsed = JSON.parse(db.prepare('SELECT im_settings_json FROM ai_threads WHERE id = ?').get(row.id).im_settings_json);
     parsed.voiceReplyEnabled = false;
     db.prepare('UPDATE ai_threads SET im_settings_json = ? WHERE id = ?').run(JSON.stringify(parsed), row.id);
   }
 
-  const updatedFalseRows = db.prepare('SELECT id, im_settings_json FROM ai_threads;').all();
+  const updatedFalseRows = db.prepare("SELECT id, im_settings_json FROM ai_threads WHERE id IN ('im1', 'im2', 'im_hidden');").all();
   for (const row of updatedFalseRows) {
     const parsed = JSON.parse(row.im_settings_json);
     assert.strictEqual(parsed.voiceReplyEnabled, false, `Thread ${row.id} must have voiceReplyEnabled=false`);

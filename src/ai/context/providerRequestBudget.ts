@@ -31,6 +31,12 @@ export function requestInputBudget(policy: RequestBudgetPolicy): Omit<RequestBud
   };
 }
 
+function estimateStructuredTokens(value: unknown, options?: TokenCalibrationOptions): number {
+  const serialized = typeof value === 'string' ? value : JSON.stringify(value);
+  if (!serialized) return 0;
+  return options ? estimateCalibratedPromptTokens(serialized, options) : estimatePromptTokens(serialized);
+}
+
 function contentTokens(value: unknown, options?: TokenCalibrationOptions): number {
   if (typeof value === 'string') {
     return options ? estimateCalibratedPromptTokens(value, options) : estimatePromptTokens(value);
@@ -41,7 +47,14 @@ function contentTokens(value: unknown, options?: TokenCalibrationOptions): numbe
   // Image encodings are bytes, not prompt text. Reserve separately; actual vision tokenization is provider-specific.
   if (item.type === 'image_url' || item.type === 'image' || item.inlineData) return 4096;
   let tokens = 0;
-  for (const key of ['text', 'content', 'parts']) if (key in item) tokens += contentTokens(item[key], options);
+  for (const key of ['text', 'content', 'parts', 'thinking']) {
+    if (key in item) tokens += contentTokens(item[key], options);
+  }
+  for (const key of ['tool_calls', 'functionCall', 'functionResponse', 'input']) {
+    if (key in item && item[key] !== undefined && item[key] !== null) {
+      tokens += estimateStructuredTokens(item[key], options);
+    }
+  }
   return tokens;
 }
 
@@ -49,9 +62,15 @@ export function estimateCompiledRequestTokens(body: Record<string, unknown>, pol
   const options: TokenCalibrationOptions | undefined = policy && (policy.providerProtocol || policy.isDeepSeek !== undefined)
     ? { isDeepSeek: policy.isDeepSeek, providerProtocol: policy.providerProtocol }
     : undefined;
-  const messages = body.messages ?? body.contents;
+  const messages = body.messages ?? body.contents ?? (Array.isArray(body.input) ? body.input : undefined);
   let tokens = 256 + (Array.isArray(messages) ? messages.length * 16 : 0);
-  tokens += contentTokens(messages, options) + contentTokens(body.system, options) + contentTokens(body.systemInstruction, options);
+  tokens += contentTokens(messages, options)
+    + contentTokens(body.system, options)
+    + contentTokens(body.systemInstruction, options)
+    + contentTokens(body.instructions, options);
+  if (Array.isArray(body.tools) && body.tools.length > 0) {
+    tokens += estimateStructuredTokens(body.tools, options);
+  }
   const schema = body.response_format ?? body.output_config
     ?? (body.generationConfig as Record<string, unknown> | undefined)?.responseSchema;
   if (schema) tokens += estimatePromptTokens(JSON.stringify(schema));

@@ -133,20 +133,53 @@ function parseModelMemoryUpdate(text: string): ModelMemoryUpdate | null {
   }
 }
 
-function buildMemoryConversationText(messages: AiMessageRecord[]): string {
-  return messages
-    .filter((message) => message.status === 'completed' && message.role !== 'system')
+const UNTRUSTED_ENVELOPE_PATTERN = /<\/?untrusted_content(?:\s|>|$)/i;
+
+/**
+ * 记忆准入防火墙（§13.2 & T-11）：
+ * 1. 永远剔除 tool 角色消息及携带 `<untrusted_content>` 信封的内容；
+ * 2. 当运行已被外部不可信数据污染（taintLevel === 1）时，仅允许抽取用户消息，
+ *    禁止助手总结不可信内容后反写入 L1 长期记忆看板。
+ */
+export function filterMessagesForMemoryExtraction(
+  messages: AiMessageRecord[],
+  options?: { taintLevel?: 0 | 1 },
+): AiMessageRecord[] {
+  const taintLevel = options?.taintLevel ?? 0;
+  return messages.filter((message) => {
+    if (message.status !== 'completed' || message.role === 'system') {
+      return false;
+    }
+    if ((message.role as string) === 'tool') {
+      return false;
+    }
+    if (typeof message.content === 'string' && UNTRUSTED_ENVELOPE_PATTERN.test(message.content)) {
+      return false;
+    }
+    if (taintLevel === 1 && message.role !== 'user') {
+      return false;
+    }
+    return true;
+  });
+}
+
+function buildMemoryConversationText(messages: AiMessageRecord[], options?: { taintLevel?: 0 | 1 }): string {
+  return filterMessagesForMemoryExtraction(messages, options)
     .slice(-MEMORY_MODEL_CONTEXT_LIMIT)
     .map((message) => `${message.role === 'assistant' ? 'AI' : '用户'}：${truncateForPrompt(message.content, 420)}`)
     .join('\n\n');
 }
 
-function buildMemoryModelPrompt(messages: AiMessageRecord[], candidateMemories: AiMemoryRecord[]): string {
+function buildMemoryModelPrompt(
+  messages: AiMessageRecord[],
+  candidateMemories: AiMemoryRecord[],
+  options?: { taintLevel?: 0 | 1 },
+): string {
   return [
     '只输出 JSON，不要输出 Markdown 或解释。',
     buildMemoryReconciliationPrompt({
       candidateMemories,
-      conversationText: buildMemoryConversationText(messages),
+      conversationText: buildMemoryConversationText(messages, options),
     }),
   ].join('\n\n');
 }
@@ -280,6 +313,7 @@ export async function captureDeepMemoryForExchange(input: {
   allowRemoteModel?: boolean;
   reversibleImportSessionId?: string | null;
   allowIrreversibleImportEffects?: boolean;
+  taintLevel?: 0 | 1;
   signal?: AbortSignal;
 }): Promise<MemoryMaintenanceStepResult> {
   if (input.allowIrreversibleImportEffects === false) {
@@ -302,7 +336,8 @@ export async function captureDeepMemoryForExchange(input: {
       });
       return null;
     }
-    const messages = await aiThreadRepository.listMessages(db, input.thread.id, 80, input.branchScopes);
+    const rawMessages = await aiThreadRepository.listMessages(db, input.thread.id, 80, input.branchScopes);
+    const messages = filterMessagesForMemoryExtraction(rawMessages, { taintLevel: input.taintLevel });
     const localCandidates = extractMemoryCandidates(input.userMessage.content, input.thread);
     const candidateQuery = [input.userMessage.content, ...localCandidates.map((candidate) => candidate.content)].join('\n');
     const maintenanceQueries = buildMaintenanceSearchQueries(input.userMessage.content, localCandidates);
@@ -371,7 +406,7 @@ export async function captureDeepMemoryForExchange(input: {
       space: input.space,
       systemPrompt: '你是 Pixory 的后台记忆整理器。你只输出可解析 JSON。',
       thread: input.thread,
-      userPrompt: buildMemoryModelPrompt(prepared.messages, prepared.relatedMemories),
+      userPrompt: buildMemoryModelPrompt(prepared.messages, prepared.relatedMemories, { taintLevel: input.taintLevel }),
     });
   const modelUpdate = modelResult.text ? parseModelMemoryUpdate(modelResult.text) : null;
   const modelOperations = modelResult.text ? parseMemoryReconciliationOperations(modelResult.text) : [];

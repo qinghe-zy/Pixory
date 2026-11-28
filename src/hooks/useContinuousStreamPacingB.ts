@@ -4,7 +4,13 @@ import {
   calculateBurstAwareElasticVelocity,
   updateThroughputEstimate,
 } from '../ai/aiStreamingSmoother';
-import { fastSafeSlice } from './useThinkingSmoothText';
+import {
+  advanceStreamingWatermark,
+  fastSafeSlice,
+  resolveInitialStreamingLength,
+  setStreamingWatermark,
+  shouldPreserveStreamProgress,
+} from './streamingWatermarkStore';
 
 export interface ContinuousStreamPacingResult {
   /** Text that is smoothly advanced and displayed on screen */
@@ -25,39 +31,81 @@ export interface ContinuousStreamPacingResult {
  * - 0ms instant settlement on completion/stop/phase change.
  * - Micro-step batching: skips React re-render when integer boundary is unchanged.
  */
-export function useContinuousStreamPacingB(rawText: string, isStreaming: boolean): string {
-  const [displayedText, setDisplayedText] = useState(() => (isStreaming ? '' : rawText));
-  const visibleLengthRef = useRef(isStreaming ? 0 : rawText.length);
-  const floatLengthRef = useRef(isStreaming ? 0 : rawText.length);
+export function useContinuousStreamPacingB(
+  rawText: string,
+  isStreaming: boolean,
+  watermarkKey?: string,
+): string {
+  const [mountInitialLen] = useState(() =>
+    resolveInitialStreamingLength(rawText, isStreaming, watermarkKey),
+  );
+  const [displayedText, setDisplayedText] = useState(() => {
+    if (!isStreaming) return rawText;
+    return mountInitialLen > 0 ? fastSafeSlice(rawText, mountInitialLen) : '';
+  });
+  const visibleLengthRef = useRef(mountInitialLen);
+  const floatLengthRef = useRef(mountInitialLen);
   const velocityRef = useRef(0);
   const idleFramesRef = useRef(0);
   const idleElapsedMsRef = useRef(0);
   const lastTickTimeRef = useRef(0);
+  const lastCommitTimeRef = useRef(0);
   const rafIdRef = useRef<number | null>(null);
 
   // Network and throughput tracker (O(1) scalar bookkeeping)
   const lastChunkTimeRef = useRef(0);
-  const lastRawLengthRef = useRef(isStreaming ? 0 : rawText.length);
+  const lastRawLengthRef = useRef(isStreaming ? mountInitialLen : rawText.length);
   const modelThroughputRef = useRef(0);
 
   const rawTextRef = useRef(rawText);
+  const prevRawTextRef = useRef(rawText);
   rawTextRef.current = rawText;
   const isStreamingRef = useRef(isStreaming);
   isStreamingRef.current = isStreaming;
   const wasStreamingRef = useRef(isStreaming);
+  const prevWatermarkKeyRef = useRef<string | undefined>(watermarkKey);
+  const watermarkKeyRef = useRef<string | undefined>(watermarkKey);
+  watermarkKeyRef.current = watermarkKey;
 
   useEffect(() => {
-    // When a new stream starts afresh, cleanly reset internal cursor
-    if (!wasStreamingRef.current && isStreaming) {
+    const watermarkKeyChanged = prevWatermarkKeyRef.current !== watermarkKey;
+    prevWatermarkKeyRef.current = watermarkKey;
+    const prevRawText = prevRawTextRef.current;
+    prevRawTextRef.current = rawText;
+
+    const shouldPreserve = shouldPreserveStreamProgress({
+      nextRawText: rawText,
+      previousRawText: prevRawText,
+      previousVisibleLength: visibleLengthRef.current,
+      watermarkKeyChanged,
+    });
+
+    if (watermarkKeyChanged) {
+      const seededLen = resolveInitialStreamingLength(rawText, isStreaming, watermarkKey);
+      visibleLengthRef.current = seededLen;
+      floatLengthRef.current = seededLen;
+      velocityRef.current = 0;
+      idleFramesRef.current = 0;
+      idleElapsedMsRef.current = 0;
+      lastTickTimeRef.current = 0;
+      lastCommitTimeRef.current = 0;
+      lastChunkTimeRef.current = 0;
+      lastRawLengthRef.current = seededLen;
+      modelThroughputRef.current = 0;
+      setDisplayedText(isStreaming ? fastSafeSlice(rawText, seededLen) : rawText);
+    } else if (!wasStreamingRef.current && isStreaming && !shouldPreserve) {
+      // When a new stream starts afresh, cleanly reset internal cursor
       visibleLengthRef.current = 0;
       floatLengthRef.current = 0;
       velocityRef.current = 0;
       idleFramesRef.current = 0;
       idleElapsedMsRef.current = 0;
       lastTickTimeRef.current = 0;
+      lastCommitTimeRef.current = 0;
       lastChunkTimeRef.current = 0;
       lastRawLengthRef.current = 0;
       modelThroughputRef.current = 0;
+      setStreamingWatermark(watermarkKey, 0);
       setDisplayedText('');
     }
     wasStreamingRef.current = isStreaming;
@@ -74,9 +122,11 @@ export function useContinuousStreamPacingB(rawText: string, isStreaming: boolean
       idleFramesRef.current = 0;
       idleElapsedMsRef.current = 0;
       lastTickTimeRef.current = 0;
+      lastCommitTimeRef.current = 0;
       lastChunkTimeRef.current = 0;
       lastRawLengthRef.current = rawText.length;
       modelThroughputRef.current = 0;
+      advanceStreamingWatermark(watermarkKey, rawText.length);
       setDisplayedText(rawText);
       return;
     }
@@ -105,6 +155,8 @@ export function useContinuousStreamPacingB(rawText: string, isStreaming: boolean
       idleFramesRef.current = 0;
       idleElapsedMsRef.current = 0;
       lastTickTimeRef.current = 0;
+      lastCommitTimeRef.current = 0;
+      setStreamingWatermark(watermarkKey, rawText.length);
       setDisplayedText(rawText);
     }
 
@@ -118,6 +170,7 @@ export function useContinuousStreamPacingB(rawText: string, isStreaming: boolean
       const tick = () => {
         const target = rawTextRef.current;
         const streaming = isStreamingRef.current;
+        const activeWatermarkKey = watermarkKeyRef.current;
 
         if (!streaming) {
           visibleLengthRef.current = target.length;
@@ -126,6 +179,7 @@ export function useContinuousStreamPacingB(rawText: string, isStreaming: boolean
           idleFramesRef.current = 0;
           idleElapsedMsRef.current = 0;
           lastTickTimeRef.current = 0;
+          advanceStreamingWatermark(activeWatermarkKey, target.length);
           setDisplayedText(target);
           rafIdRef.current = null;
           return;
@@ -173,9 +227,17 @@ export function useContinuousStreamPacingB(rawText: string, isStreaming: boolean
         floatLengthRef.current = Math.min(targetLen, floatLengthRef.current + velocityRef.current * dt);
         const nextLen = Math.min(targetLen, Math.floor(floatLengthRef.current));
 
-        // Micro-step batching: only trigger React re-render when integer boundary has advanced
-        if (nextLen !== visibleLengthRef.current) {
+        // Micro-step batching + long-reply frame commit cap (<=30Hz beyond 3k chars, <=60Hz beyond 1k chars)
+        const commitMinIntervalMs =
+          targetLen > 3000 ? 33 : targetLen > 1000 ? 16 : 0;
+        const shouldCommitFrame =
+          nextLen === targetLen ||
+          commitMinIntervalMs === 0 ||
+          nowTick - lastCommitTimeRef.current >= commitMinIntervalMs;
+        if (nextLen !== visibleLengthRef.current && shouldCommitFrame) {
           visibleLengthRef.current = nextLen;
+          lastCommitTimeRef.current = nowTick;
+          advanceStreamingWatermark(activeWatermarkKey, nextLen);
           setDisplayedText(fastSafeSlice(target, nextLen));
         }
 
@@ -189,7 +251,7 @@ export function useContinuousStreamPacingB(rawText: string, isStreaming: boolean
 
       rafIdRef.current = requestAnimationFrame(tick);
     }
-  }, [rawText, isStreaming]);
+  }, [rawText, isStreaming, watermarkKey]);
 
   useEffect(() => {
     return () => {

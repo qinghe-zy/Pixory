@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -14,6 +13,7 @@ import {
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { Ionicons } from '@expo/vector-icons';
+import { InWindowModal as Modal } from '../../../components/InWindowModal';
 import type { PixorySpace } from '../../../database';
 import { memoryRepository } from '../../../core/memory/memoryRepository';
 import type { MemoryGraphHealthReport } from '../../../core/memory/memoryMetabolismService';
@@ -605,7 +605,7 @@ export function ImCompanionMemoryModal({
                       <ActivityIndicator color={colors.text.title} size="small" />
                     ) : (
                       <>
-                        <Ionicons name="sparkles-outline" size={13} color={colors.text.title} />
+                        <Ionicons name="sync-outline" size={13} color={colors.text.title} />
                         <Text style={styles.healBtnText}>深度整理</Text>
                       </>
                     )}

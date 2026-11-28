@@ -1,52 +1,92 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useMemo, useState } from 'react';
-import { Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View, Platform } from 'react-native';
+import { ActivityIndicator, BackHandler, Pressable, ScrollView, StyleSheet, Text, View, Platform, useWindowDimensions } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
+import Animated, { FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Path as SvgPath } from 'react-native-svg';
 
-import { GROUP_TYPE_OPTIONS, getGroupTypeLabel, type GroupTypeValue } from '../constants/groups';
-import { GROUP_NAME_MAX_LENGTH } from '../constants/limits';
-import { groupRepository, imageRepository, ipRepository, runWithDatabaseSpace, tagRepository, type GroupRecord, type ImageListItem, type IpRecord, type PixorySpace } from '../database';
+import { getGroupTypeLabel } from '../constants/groups';
+import { groupRepository, imageRepository, ipRepository, runWithDatabaseSpace, tagRepository, type GroupRecord, type ImageListItem, type ImportTemplateRecord, type IpRecord, type PixorySpace, type TagUsageItem } from '../database';
 import { colors, radius, spacing, typography } from '../design/tokens';
+import { emitAssetDeleted, emitAssetPatched } from '../services/assetMutationEvents';
+import { captureBatchUndoSnapshot, restoreBatchUndoSnapshot } from '../services/batchUndoService';
 import { moveAssetsToIp } from '../services/videoMoveService';
-import { mergeDraftTagNames } from '../utils/tagDrafts';
+import { emitTaxonomyChanged, removeTagsFromImagesAndNotify } from '../taxonomy';
+import { mergeDelimitedDraftTagNames } from '../utils/tagDrafts';
 import { AppDialog } from './AppDialog';
 import { AlbumSaveDialog } from './AlbumSaveDialog';
 import { LightFormSection } from './LightFormSection';
 import { OptionSelectRow } from './OptionSelectRow';
 import { PrimaryButton } from './PrimaryButton';
-import { TagMultiSelectPanel } from './TagMultiSelectPanel';
+import { QuickCreateGroupDialog, UnifiedTagPicker } from './taxonomy';
 import { useToast } from './AppToast';
 
-type OrganizeMode = 'idle' | 'replace-group' | 'add-group' | 'remove-group' | 'add-tags' | 'move-asset-ip';
+type OrganizeMode = 'idle' | 'replace-group' | 'add-group' | 'remove-group' | 'add-tags' | 'remove-tags' | 'move-asset-ip' | 'apply-template';
 
 interface BatchImageOrganizePanelProps {
   selectedImages: ImageListItem[];
   space?: PixorySpace;
   totalCount: number;
+  totalAvailableCount?: number;
   currentGroupId?: number | null;
   onClearSelection: () => void;
   onChanged: () => void;
   onDeleted: () => void;
+  onFindSimilarVisual?: (image: ImageListItem) => void;
+  onSendToAi?: (images: ImageListItem[]) => void;
+  allowEmptyDock?: boolean;
+  enableUndoSnackbar?: boolean;
+  hideExpandedCloseButton?: boolean;
+  hideMoveIpAction?: boolean;
+  dockTemplateShortcut?: boolean;
+  showSplitFavoriteActions?: boolean;
+  importTemplates?: ImportTemplateRecord[];
+  initialMode?: OrganizeMode;
+  onApplyTemplate?: (template: ImportTemplateRecord) => Promise<void> | void;
+  onRequestSaveToAlbum?: () => void;
+  onRequestDeleteSelected?: () => void;
 }
 
 export function BatchImageOrganizePanel({
   selectedImages,
   space = 'normal',
   totalCount,
+  totalAvailableCount,
   currentGroupId = null,
   onClearSelection,
   onChanged,
   onDeleted,
+  onFindSimilarVisual,
+  onSendToAi,
+  allowEmptyDock = false,
+  enableUndoSnackbar = false,
+  hideExpandedCloseButton = false,
+  hideMoveIpAction = false,
+  dockTemplateShortcut = false,
+  showSplitFavoriteActions = false,
+  importTemplates = [],
+  initialMode = 'idle',
+  onApplyTemplate,
+  onRequestSaveToAlbum,
+  onRequestDeleteSelected,
 }: BatchImageOrganizePanelProps) {
-  const { showToast } = useToast();
+  const { showToast, showUndoSnackbar } = useToast();
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
+  const reducedMotion = useReducedMotion();
+  const displayTotalCount =
+    totalAvailableCount != null && totalAvailableCount > totalCount
+      ? `${totalCount}/${totalAvailableCount}`
+      : String(totalCount);
   const [groups, setGroups] = useState<GroupRecord[]>([]);
   const [ips, setIps] = useState<IpRecord[]>([]);
-  const [availableTags, setAvailableTags] = useState<Awaited<ReturnType<typeof tagRepository.findUsageOverviewByIpId>>>([]);
-  const [mode, setMode] = useState<OrganizeMode>('idle');
-  const [isExpanded, setIsExpanded] = useState(false);
+  const [selectedImagesTags, setSelectedImagesTags] = useState<TagUsageItem[]>([]);
+  const [isLoadingSelectedTags, setIsLoadingSelectedTags] = useState(false);
+  const [selectedTagsError, setSelectedTagsError] = useState<string | null>(null);
+  const [selectedTagsNonce, setSelectedTagsNonce] = useState(0);
+  const [mode, setMode] = useState<OrganizeMode>(initialMode);
+  const [isExpanded, setIsExpanded] = useState(initialMode !== 'idle');
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(currentGroupId);
   const [tagInput, setTagInput] = useState('');
   const [draftTags, setDraftTags] = useState<string[]>([]);
@@ -54,8 +94,6 @@ export function BatchImageOrganizePanel({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDeleteDialogVisible, setIsDeleteDialogVisible] = useState(false);
   const [isCreateGroupDialogVisible, setIsCreateGroupDialogVisible] = useState(false);
-  const [newGroupName, setNewGroupName] = useState('');
-  const [newGroupType, setNewGroupType] = useState<GroupTypeValue | null>(null);
   const [isAlbumDialogVisible, setIsAlbumDialogVisible] = useState(false);
   const [isSavingToAlbum, setIsSavingToAlbum] = useState(false);
   const [targetIpId, setTargetIpId] = useState<number | null>(null);
@@ -69,23 +107,24 @@ export function BatchImageOrganizePanel({
   const moveTargetIps = useMemo(() => ips.filter((ip) => !selectedIpIds.includes(ip.id)), [ips, selectedIpIds]);
 
   useEffect(() => {
+    setSelectedGroupId(currentGroupId);
+  }, [currentGroupId, singleIpId]);
+
+  useEffect(() => {
     let isMounted = true;
 
     async function loadGroups() {
       if (singleIpId == null) {
         setGroups([]);
-        setAvailableTags([]);
         return;
       }
 
       try {
-        const [nextGroups, nextTags] = await runWithDatabaseSpace(space, (db) => Promise.all([
-          groupRepository.findByIpId(db, singleIpId),
-          tagRepository.findUsageOverviewByIpId(db, singleIpId),
-        ]));
+        const nextGroups = await runWithDatabaseSpace(space, (db) =>
+          groupRepository.findByIpId(db, singleIpId)
+        );
         if (isMounted) {
           setGroups(nextGroups);
-          setAvailableTags(nextTags);
         }
       } catch (error) {
         if (isMounted) {
@@ -98,11 +137,43 @@ export function BatchImageOrganizePanel({
     return () => {
       isMounted = false;
     };
-  }, [singleIpId]);
+  }, [singleIpId, space]);
+
+  useEffect(() => {
+    if (mode !== 'remove-tags' || selectedImageIds.length === 0) {
+      setSelectedImagesTags([]);
+      setIsLoadingSelectedTags(false);
+      setSelectedTagsError(null);
+      return undefined;
+    }
+    let isMounted = true;
+    setIsLoadingSelectedTags(true);
+    setSelectedTagsError(null);
+    void runWithDatabaseSpace(space, (db) => tagRepository.findByImageIds(db, selectedImageIds))
+      .then((nextTags) => {
+        if (isMounted) {
+          setSelectedImagesTags(nextTags);
+        }
+      })
+      .catch((error) => {
+        if (isMounted) {
+          setSelectedImagesTags([]);
+          setSelectedTagsError(error instanceof Error ? error.message : '读取已选素材标签失败');
+        }
+      })
+      .finally(() => {
+        if (isMounted) {
+          setIsLoadingSelectedTags(false);
+        }
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, [mode, selectedImageIds, selectedTagsNonce, space]);
 
   useEffect(() => {
     let isMounted = true;
-    if (selectedCount === 0) {
+    if (selectedCount === 0 || hideMoveIpAction) {
       setIps([]);
       return () => {
         isMounted = false;
@@ -124,18 +195,40 @@ export function BatchImageOrganizePanel({
     return () => {
       isMounted = false;
     };
-  }, [selectedCount, space]);
+  }, [selectedCount, space, hideMoveIpAction]);
 
   useEffect(() => {
-    if (selectedCount === 0) {
-      resetMode();
+    if (selectedCount === 0 && !allowEmptyDock) {
+      resetMode('idle');
+      setIsExpanded(false);
     }
-  }, [selectedCount]);
+  }, [allowEmptyDock, selectedCount]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android' || (selectedCount === 0 && !allowEmptyDock) || (!isExpanded && mode === 'idle')) {
+      return undefined;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (mode !== 'idle') {
+        resetMode('idle');
+        return true;
+      }
+      if (isExpanded) {
+        setIsExpanded(false);
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [allowEmptyDock, isExpanded, mode, selectedCount]);
 
   function resetMode(nextMode: OrganizeMode = 'idle') {
     setMode(nextMode);
     setErrorMessage(null);
-    if (nextMode !== 'add-tags') {
+    if (nextMode !== 'add-tags' && nextMode !== 'remove-tags') {
+      setTagInput('');
+      setDraftTags([]);
+    } else if (nextMode !== mode) {
       setTagInput('');
       setDraftTags([]);
     }
@@ -157,39 +250,11 @@ export function BatchImageOrganizePanel({
       showToast('请先选择至少一个素材');
       return;
     }
+    if (onRequestSaveToAlbum) {
+      onRequestSaveToAlbum();
+      return;
+    }
     setIsAlbumDialogVisible(true);
-  }
-
-  async function handleCreateGroup() {
-    if (singleIpId == null) {
-      showToast('跨 IP 选择时不能新建分组');
-      return;
-    }
-
-    const trimmedName = newGroupName.trim();
-    if (!trimmedName) {
-      showToast('请输入分组名称');
-      return;
-    }
-    if (!newGroupType) {
-      showToast('请选择分组类型');
-      return;
-    }
-
-    try {
-      const group = await runWithDatabaseSpace(space, (db) =>
-        groupRepository.create(db, { ipId: singleIpId, name: trimmedName, type: newGroupType })
-      );
-      setGroups((current) => [group, ...current]);
-      setSelectedGroupId(group.id);
-      setNewGroupName('');
-      setNewGroupType(null);
-      setIsCreateGroupDialogVisible(false);
-      onChanged();
-      showToast('已新建分组');
-    } catch (error) {
-      showToast(error instanceof Error ? `新建分组失败：${error.message}` : '新建分组失败');
-    }
   }
 
   async function runAction(action: () => Promise<string>, after?: () => void) {
@@ -208,14 +273,46 @@ export function BatchImageOrganizePanel({
         showToast(message);
       }
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : '操作失败');
+      const msg = error instanceof Error ? error.message : '操作失败';
+      setErrorMessage(msg);
+      if (mode === 'idle') {
+        showToast(msg);
+      }
     } finally {
       setIsSubmitting(false);
     }
   }
 
+  async function withOptionalUndo(fn: () => Promise<string>): Promise<string> {
+    const snapshot = enableUndoSnackbar
+      ? await runWithDatabaseSpace(space, (db) => captureBatchUndoSnapshot(db, selectedImageIds))
+      : null;
+    const message = await fn();
+    if (snapshot && message) {
+      showUndoSnackbar({
+        message,
+        onUndo: () => {
+          void (async () => {
+            try {
+              const restoredCount = await runWithDatabaseSpace(space, (db) => restoreBatchUndoSnapshot(db, snapshot));
+              if (restoredCount > 0) {
+                emitTaxonomyChanged(space, 'all');
+                onChanged();
+                showToast(`已撤销 ${restoredCount} 项`);
+              }
+            } catch (error) {
+              showToast(error instanceof Error ? `撤销失败：${error.message}` : '撤销失败');
+            }
+          })();
+        },
+      });
+      return '';
+    }
+    return message;
+  }
+
   function handleGroupUpdate() {
-    void runAction(async () => {
+    void runAction(() => withOptionalUndo(async () => {
       if (selectedCount === 0) {
         throw new Error('请先选择至少一个素材。');
       }
@@ -224,8 +321,7 @@ export function BatchImageOrganizePanel({
         throw new Error('跨 IP 选择时不能调整分组。');
       }
 
-      let changedCount = 0;
-      changedCount = await runWithDatabaseSpace(space, async (db) => {
+      const changedCount = await runWithDatabaseSpace(space, async (db) => {
         if (mode === 'replace-group') {
           return imageRepository.updateManyGroup(db, selectedImageIds, selectedGroupId);
         }
@@ -244,6 +340,7 @@ export function BatchImageOrganizePanel({
       if (changedCount === 0) {
         throw new Error('没有需要更新的素材。');
       }
+      emitTaxonomyChanged(space, 'groups');
 
       if (mode === 'add-group') {
         return '已加入分组';
@@ -252,12 +349,12 @@ export function BatchImageOrganizePanel({
         return '已移出分组';
       }
       return '已替换分组';
-    });
+    }));
   }
 
   function handleAddTags() {
-    void runAction(async () => {
-      const preparedTags = mergeDraftTagNames(draftTags, tagInput);
+    void runAction(() => withOptionalUndo(async () => {
+      const preparedTags = mergeDelimitedDraftTagNames(draftTags, tagInput);
       if (selectedCount === 0) {
         throw new Error('请先选择至少一个素材。');
       }
@@ -269,13 +366,37 @@ export function BatchImageOrganizePanel({
       if (addedTags.length === 0) {
         throw new Error('没有可添加的标签。');
       }
+      emitTaxonomyChanged(space, 'tags');
 
       return '已添加标签';
-    });
+    }));
+  }
+
+  function handleRemoveTags() {
+    void runAction(() => withOptionalUndo(async () => {
+      if (selectedCount === 0) {
+        throw new Error('请先选择至少一个素材。');
+      }
+      const selectedKeys = new Set(draftTags.map((name) => name.trim().toLowerCase()));
+      const targetTagIds = selectedImagesTags
+        .filter((tag) => selectedKeys.has(tag.name.toLowerCase()))
+        .map((tag) => tag.id);
+
+      if (targetTagIds.length === 0) {
+        throw new Error('请先选择要移出的标签。');
+      }
+
+      const removedCount = await removeTagsFromImagesAndNotify(space, selectedImageIds, targetTagIds);
+      if (removedCount === 0) {
+        throw new Error('所选素材上没有对应的标签关联。');
+      }
+
+      return `已移出 ${targetTagIds.length} 个标签`;
+    }));
   }
 
   function handleFavoriteUpdate(isFavorite: boolean) {
-    void runAction(async () => {
+    void runAction(() => withOptionalUndo(async () => {
       if (selectedCount === 0) {
         throw new Error('请先选择至少一个素材。');
       }
@@ -284,9 +405,36 @@ export function BatchImageOrganizePanel({
       if (changedCount === 0) {
         throw new Error('没有可更新的素材。');
       }
+      for (const id of selectedImageIds) {
+        emitAssetPatched(space, id, { isFavorite });
+      }
 
       return isFavorite ? '已收藏' : '已取消收藏';
+    }));
+  }
+
+  function handleApplyTemplateSelect(template: ImportTemplateRecord) {
+    if (!onApplyTemplate) {
+      return;
+    }
+    void runAction(async () => {
+      if (selectedCount === 0) {
+        throw new Error('请先选择至少一个素材。');
+      }
+      await onApplyTemplate(template);
+      return '';
     });
+  }
+
+  function handleDeleteTrigger() {
+    if (selectedCount === 0 || isSubmitting) {
+      return;
+    }
+    if (onRequestDeleteSelected) {
+      onRequestDeleteSelected();
+      return;
+    }
+    setIsDeleteDialogVisible(true);
   }
 
   function handleMoveAssetsToIp() {
@@ -299,11 +447,11 @@ export function BatchImageOrganizePanel({
         if (result.movedCount === 0) {
           throw new Error('没有可移动的素材。');
         }
+        emitTaxonomyChanged(space, 'all');
         return '已移动到目标 IP';
       },
       () => {
         onClearSelection();
-        onChanged();
       }
     );
   }
@@ -318,6 +466,10 @@ export function BatchImageOrganizePanel({
         if (deletedCount === 0) {
           throw new Error('没有可删除的素材。');
         }
+        emitTaxonomyChanged(space, 'all');
+        for (const id of idsToDelete) {
+          emitAssetDeleted(space, id);
+        }
         return '';
       },
       () => {
@@ -329,10 +481,15 @@ export function BatchImageOrganizePanel({
           durationMs: 5200,
           onAction: () => {
             void (async () => {
-              const restoredCount = await runWithDatabaseSpace(space, (db) => imageRepository.restoreMany(db, idsToDelete));
-              if (restoredCount > 0) {
-                onChanged();
-                showToast('已恢复');
+              try {
+                const restoredCount = await runWithDatabaseSpace(space, (db) => imageRepository.restoreMany(db, idsToDelete));
+                if (restoredCount > 0) {
+                  emitTaxonomyChanged(space, 'all');
+                  onChanged();
+                  showToast('已恢复');
+                }
+              } catch (error) {
+                showToast(error instanceof Error ? `恢复失败：${error.message}` : '恢复失败');
               }
             })();
           },
@@ -341,26 +498,37 @@ export function BatchImageOrganizePanel({
     );
   }
 
-  if (selectedCount === 0) {
+  if (selectedCount === 0 && !allowEmptyDock) {
     return null;
   }
+
+  const dockDisabled = selectedCount === 0 || isSubmitting;
 
   const renderDock = () => (
     <View style={styles.dockContainer}>
       {/* Selection counter badge - left side */}
       <View style={styles.dockBadge}>
         <Text style={styles.dockBadgeText} numberOfLines={1}>
-          <Text style={styles.dockBadgeTextBold}>{selectedCount}</Text>/{totalCount}
+          <Text style={styles.dockBadgeTextBold}>{selectedCount}</Text>/{displayTotalCount}
         </Text>
       </View>
 
-      {/* Quick action buttons + more button - right side flex */}
-      <View style={styles.dockActions}>
+      {/* Quick action buttons scrollable on narrow screens + pinned more button */}
+      <ScrollView
+        contentContainerStyle={styles.dockActions}
+        horizontal
+        keyboardShouldPersistTaps="handled"
+        showsHorizontalScrollIndicator={false}
+        style={styles.dockScrollArea}
+      >
         {/* 加入分组 - folder icon from stitch design */}
         <Pressable
-          disabled={!canUseGroupActions || isSubmitting}
+          accessibilityLabel="加入分组"
+          accessibilityRole="button"
+          accessibilityState={{ disabled: dockDisabled || !canUseGroupActions }}
+          disabled={dockDisabled || !canUseGroupActions}
           onPress={() => resetMode('add-group')}
-          style={({ pressed }) => [styles.dockButton, (!canUseGroupActions || isSubmitting) && styles.disabled, pressed && styles.pressed]}
+          style={({ pressed }) => [styles.dockButton, (dockDisabled || !canUseGroupActions) && styles.disabled, pressed && styles.pressed]}
         >
           <Svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="#374151" strokeWidth="1.6">
             <SvgPath strokeLinecap="round" strokeLinejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
@@ -370,9 +538,12 @@ export function BatchImageOrganizePanel({
 
         {/* 添加标签 - tag icon from stitch design */}
         <Pressable
-          disabled={isSubmitting}
+          accessibilityLabel="添加标签"
+          accessibilityRole="button"
+          accessibilityState={{ disabled: dockDisabled }}
+          disabled={dockDisabled}
           onPress={() => resetMode('add-tags')}
-          style={({ pressed }) => [styles.dockButton, isSubmitting && styles.disabled, pressed && styles.pressed]}
+          style={({ pressed }) => [styles.dockButton, dockDisabled && styles.disabled, pressed && styles.pressed]}
         >
           <Svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="#374151" strokeWidth="1.6">
             <SvgPath strokeLinecap="round" strokeLinejoin="round" d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z" />
@@ -380,30 +551,50 @@ export function BatchImageOrganizePanel({
           <Text style={styles.dockButtonText} numberOfLines={1}>添加标签</Text>
         </Pressable>
 
-        {/* 收藏 - star icon from stitch design */}
-        <Pressable
-          disabled={isSubmitting}
-          onPress={() => handleFavoriteUpdate(!allFavorite)}
-          style={({ pressed }) => [styles.dockButton, isSubmitting && styles.disabled, pressed && styles.pressed]}
-        >
-          <Svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="#374151" strokeWidth="1.6">
-            <SvgPath strokeLinecap="round" strokeLinejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
-          </Svg>
-          <Text style={styles.dockButtonText} numberOfLines={1}>{allFavorite ? '取消收藏' : '收藏'}</Text>
-        </Pressable>
+        {dockTemplateShortcut && onApplyTemplate ? (
+          <Pressable
+            accessibilityLabel="套用模板"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: dockDisabled }}
+            disabled={dockDisabled}
+            onPress={() => resetMode('apply-template')}
+            style={({ pressed }) => [styles.dockButton, dockDisabled && styles.disabled, pressed && styles.pressed]}
+          >
+            <Ionicons name="color-wand-outline" size={14} color="#374151" />
+            <Text style={styles.dockButtonText} numberOfLines={1}>套用模板</Text>
+          </Pressable>
+        ) : (
+          <Pressable
+            accessibilityLabel={allFavorite ? '取消收藏' : '收藏'}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: dockDisabled }}
+            disabled={dockDisabled}
+            onPress={() => handleFavoriteUpdate(!allFavorite)}
+            style={({ pressed }) => [styles.dockButton, dockDisabled && styles.disabled, pressed && styles.pressed]}
+          >
+            <Svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="#374151" strokeWidth="1.6">
+              <SvgPath strokeLinecap="round" strokeLinejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
+            </Svg>
+            <Text style={styles.dockButtonText} numberOfLines={1}>{allFavorite ? '取消收藏' : '收藏'}</Text>
+          </Pressable>
+        )}
+      </ScrollView>
 
-        {/* 更多 - black pill from stitch design */}
-        <Pressable
-          disabled={isSubmitting}
-          onPress={() => setIsExpanded(true)}
-          style={({ pressed }) => [styles.dockMoreButton, pressed && styles.pressed]}
-        >
-          <Text style={styles.dockMoreText}>更多</Text>
-          <Svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" strokeWidth="2">
-            <SvgPath strokeLinecap="round" strokeLinejoin="round" d="M5 15l7-7 7 7" />
-          </Svg>
-        </Pressable>
-      </View>
+      {/* 更多 - black pill pinned right */}
+      <Pressable
+        accessibilityLabel="展开更多批量操作"
+        accessibilityRole="button"
+        accessibilityState={{ disabled: isSubmitting }}
+        disabled={isSubmitting}
+        hitSlop={6}
+        onPress={() => setIsExpanded(true)}
+        style={({ pressed }) => [styles.dockMoreButton, pressed && styles.pressed]}
+      >
+        <Text style={styles.dockMoreText}>更多</Text>
+        <Svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" strokeWidth="2">
+          <SvgPath strokeLinecap="round" strokeLinejoin="round" d="M5 15l7-7 7 7" />
+        </Svg>
+      </Pressable>
     </View>
   );
 
@@ -412,18 +603,28 @@ export function BatchImageOrganizePanel({
     <View style={styles.sheetHeader}>
       <View style={styles.sheetHeaderLeft}>
         <View style={styles.sheetHeaderDot} />
-        <Text style={styles.sheetHeaderTitle}>批量素材管理</Text>
+        <Text numberOfLines={1} style={styles.sheetHeaderTitle}>批量素材管理</Text>
         <View style={styles.sheetHeaderBadge}>
-          <Text style={styles.sheetHeaderBadgeText}>已选 {selectedCount} / {totalCount} 项</Text>
+          <Text numberOfLines={1} style={styles.sheetHeaderBadgeText}>已选 {selectedCount} / {displayTotalCount} 项</Text>
         </View>
       </View>
       <View style={styles.sheetHeaderRight}>
-        <Pressable onPress={() => setIsExpanded(false)} style={({ pressed }) => [styles.sheetIconBtn, pressed && styles.pressed]}>
+        <Pressable
+          accessibilityLabel="收起批量面板"
+          onPress={() => setIsExpanded(false)}
+          style={({ pressed }) => [styles.sheetIconBtn, pressed && styles.pressed]}
+        >
           <Ionicons name="chevron-down" size={18} color="#6B7280" />
         </Pressable>
-        <Pressable onPress={onClearSelection} style={({ pressed }) => [styles.sheetIconBtn, pressed && styles.pressed]}>
-          <Ionicons name="close" size={18} color="#6B7280" />
-        </Pressable>
+        {!hideExpandedCloseButton ? (
+          <Pressable
+            accessibilityLabel="退出选择模式"
+            onPress={onClearSelection}
+            style={({ pressed }) => [styles.sheetIconBtn, pressed && styles.pressed]}
+          >
+            <Ionicons name="close" size={18} color="#6B7280" />
+          </Pressable>
+        ) : null}
       </View>
     </View>
   );
@@ -433,25 +634,67 @@ export function BatchImageOrganizePanel({
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>分类与整理 (ORGANIZE)</Text>
         <View style={styles.grid2}>
-          <SheetActionItem icon="folder-open-outline" label="加入分组" onPress={() => resetMode('add-group')} disabled={!canUseGroupActions} />
-          <SheetActionItem icon="remove-circle-outline" label="移出分组" onPress={() => resetMode('remove-group')} disabled={!canUseGroupActions} />
-          <SheetActionItem icon="swap-horizontal-outline" label="替换分组" onPress={() => resetMode('replace-group')} disabled={!canUseGroupActions} />
-          <SheetActionItem icon="pricetags-outline" label="添加标签" onPress={() => resetMode('add-tags')} />
+          <SheetActionItem icon="folder-open-outline" label="加入分组" onPress={() => resetMode('add-group')} disabled={dockDisabled || !canUseGroupActions} />
+          <SheetActionItem icon="remove-circle-outline" label="移出分组" onPress={() => resetMode('remove-group')} disabled={dockDisabled || !canUseGroupActions} />
+          <SheetActionItem icon="swap-horizontal-outline" label="替换分组" onPress={() => resetMode('replace-group')} disabled={dockDisabled || !canUseGroupActions} />
+          <SheetActionItem icon="pricetags-outline" label="添加标签" onPress={() => resetMode('add-tags')} disabled={dockDisabled} />
+          <SheetActionItem icon="pricetag-outline" label="移出标签" onPress={() => resetMode('remove-tags')} disabled={dockDisabled} />
+          {onApplyTemplate ? (
+            <SheetActionItem icon="color-wand-outline" label="套用模板" onPress={() => resetMode('apply-template')} disabled={dockDisabled} />
+          ) : null}
         </View>
       </View>
 
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>存储与流转 (EXPORT & STORAGE)</Text>
         <View style={styles.grid3}>
-          <SheetVerticalItem icon={allFavorite ? 'star-half-outline' : 'star-outline'} iconColor="#111111" label={allFavorite ? '取消收藏' : '加入收藏'} onPress={() => handleFavoriteUpdate(!allFavorite)} />
-          <SheetVerticalItem icon="download-outline" iconColor="#111111" label={isSavingToAlbum ? '保存中' : '保存相册'} onPress={handleSaveToAlbum} disabled={isSavingToAlbum} />
-          <SheetVerticalItem icon="trail-sign-outline" iconColor="#111111" label="移动到 IP" onPress={() => resetMode('move-asset-ip')} disabled={moveTargetIps.length === 0} />
+          {showSplitFavoriteActions ? (
+            <>
+              <SheetVerticalItem icon="star-outline" iconColor="#111111" label="批量收藏" onPress={() => handleFavoriteUpdate(true)} disabled={dockDisabled} />
+              <SheetVerticalItem icon="star-half-outline" iconColor="#111111" label="取消收藏" onPress={() => handleFavoriteUpdate(false)} disabled={dockDisabled} />
+            </>
+          ) : (
+            <SheetVerticalItem icon={allFavorite ? 'star-half-outline' : 'star-outline'} iconColor="#111111" label={allFavorite ? '取消收藏' : '加入收藏'} onPress={() => handleFavoriteUpdate(!allFavorite)} disabled={dockDisabled} />
+          )}
+          <SheetVerticalItem icon="download-outline" iconColor="#111111" label={isSavingToAlbum ? '保存中' : '保存相册'} onPress={handleSaveToAlbum} disabled={dockDisabled || isSavingToAlbum} />
+          {!hideMoveIpAction ? (
+            <SheetVerticalItem icon="trail-sign-outline" iconColor="#111111" label="移动到 IP" onPress={() => resetMode('move-asset-ip')} disabled={dockDisabled || moveTargetIps.length === 0} />
+          ) : null}
+          {onSendToAi ? (
+            <SheetVerticalItem
+              icon="chatbubble-ellipses-outline"
+              iconColor="#111111"
+              label="发给 AI"
+              disabled={dockDisabled || !selectedImages.some((item) => item.mediaType === 'image')}
+              onPress={() => {
+                setIsExpanded(false);
+                onSendToAi(selectedImages);
+              }}
+            />
+          ) : null}
+          {onFindSimilarVisual && selectedImages.length === 1 && selectedImages[0]?.mediaType === 'image' ? (
+            <SheetVerticalItem
+              icon="aperture-outline"
+              iconColor="#111111"
+              label="找同频"
+              onPress={() => {
+                setIsExpanded(false);
+                onFindSimilarVisual(selectedImages[0]);
+              }}
+            />
+          ) : null}
         </View>
       </View>
 
       <View style={styles.dangerSection}>
-        <Pressable style={styles.dangerBtn} onPress={() => setIsDeleteDialogVisible(true)}>
-          <Ionicons name="trash-outline" size={16} color="#E11D48" />
+        <Pressable
+          accessibilityLabel="移动到回收站"
+          accessibilityRole="button"
+          disabled={dockDisabled}
+          style={({ pressed }) => [styles.dangerBtn, dockDisabled && styles.disabled, pressed && !dockDisabled && styles.pressed]}
+          onPress={handleDeleteTrigger}
+        >
+          <Ionicons name="trash-outline" size={16} color="#BE123C" />
           <Text style={styles.dangerBtnText}>移动到回收站</Text>
         </Pressable>
       </View>
@@ -461,12 +704,23 @@ export function BatchImageOrganizePanel({
   return (
     <>
       {(!isExpanded && mode === 'idle') ? (
-        <View style={{ paddingBottom: insets.bottom > 0 ? insets.bottom : 12 }}>
+        <Animated.View
+          entering={reducedMotion ? undefined : FadeInDown.springify().damping(18).stiffness(220)}
+          style={{ paddingBottom: insets.bottom > 0 ? insets.bottom : 12 }}
+        >
           {renderDock()}
-        </View>
+        </Animated.View>
       ) : (
         <KeyboardAvoidingView behavior="padding">
-          <View style={[styles.expandedSheet, { paddingBottom: Math.max(insets.bottom, 20) }]}>
+          <View
+            style={[
+              styles.expandedSheet,
+              {
+                maxHeight: Math.round(windowHeight * 0.86),
+                paddingBottom: Math.max(insets.bottom, 20),
+              },
+            ]}
+          >
           {/* Handle */}
           <View style={styles.sheetHandleWrap}>
             <View style={styles.sheetHandle} />
@@ -475,18 +729,23 @@ export function BatchImageOrganizePanel({
           {mode === 'idle' ? (
             <>
               {renderExpandedHeader()}
-              {renderExpandedContent()}
+              <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+                {renderExpandedContent()}
+              </ScrollView>
             </>
           ) : (
-            <View style={styles.subModeContainer}>
+            <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+              <View style={styles.subModeContainer}>
               <View style={styles.subModeHeader}>
-                <Pressable onPress={() => resetMode('idle')} style={({ pressed }) => [styles.backButton, pressed && styles.pressed]}>
+                <Pressable accessibilityLabel="返回" accessibilityRole="button" hitSlop={8} onPress={() => resetMode('idle')} style={({ pressed }) => [styles.backButton, pressed && styles.pressed]}>
                   <Ionicons name="chevron-back" size={20} color={colors.text.title} />
                 </Pressable>
-                <Text style={styles.subModeTitle}>{getGroupModeTitle(mode) || (mode === 'add-tags' ? '添加标签' : '移动到 IP')}</Text>
+                <Text style={styles.subModeTitle}>
+                  {getGroupModeTitle(mode) || (mode === 'add-tags' ? '添加标签' : mode === 'remove-tags' ? '移出标签' : mode === 'apply-template' ? '套用模板' : '移动到 IP')}
+                </Text>
                 <View style={styles.headerSpacer} />
               </View>
-              {errorMessage ? <Text style={styles.errorText}>{errorMessage}</Text> : null}
+              {errorMessage ? <Text accessibilityRole="alert" style={styles.errorText}>{errorMessage}</Text> : null}
 
               {isGroupMode(mode) ? (
                 <View style={styles.inlinePanel}>
@@ -494,7 +753,12 @@ export function BatchImageOrganizePanel({
                     {currentGroupId != null && mode === 'remove-group' ? (
                       <Text style={styles.helperText}>直接从当前分组移出，不需要再次选择分组。</Text>
                     ) : (
-                      <ScrollView style={styles.optionScroll} contentContainerStyle={styles.optionList}>
+                      <ScrollView
+                        contentContainerStyle={styles.optionList}
+                        keyboardShouldPersistTaps="handled"
+                        nestedScrollEnabled
+                        style={styles.optionScroll}
+                      >
                         {mode === 'replace-group' ? (
                         <OptionSelectRow label="无分组" meta="保留在当前 IP" onPress={() => setSelectedGroupId(null)} selected={selectedGroupId == null} />
                         ) : null}
@@ -528,13 +792,14 @@ export function BatchImageOrganizePanel({
                 </View>
               ) : mode === 'add-tags' ? (
                 <View style={styles.inlinePanel}>
-                  <LightFormSection title="添加标签">
-                    <TagMultiSelectPanel
-                      availableTags={availableTags}
+                  <LightFormSection hint="全局标签库智能补全，支持拼音与模糊防重。" title="添加标签">
+                    <UnifiedTagPicker
                       inputValue={tagInput}
+                      ipId={singleIpId}
                       onInputChange={setTagInput}
                       onSelectedTagNamesChange={setDraftTags}
                       selectedTagNames={draftTags}
+                      space={space}
                     />
                   </LightFormSection>
                   <View style={styles.inlineActions}>
@@ -544,10 +809,61 @@ export function BatchImageOrganizePanel({
                     <PrimaryButton fullWidth={false} label="取消" onPress={() => resetMode()} variant="ghost" />
                   </View>
                 </View>
+              ) : mode === 'remove-tags' ? (
+                <View style={styles.inlinePanel}>
+                  <LightFormSection hint="仅移除所选素材与标签的关联，不会删除标签本身或其他素材。" title="移出标签">
+                    {isLoadingSelectedTags ? (
+                      <View style={styles.inlineStateRow}>
+                        <ActivityIndicator color={colors.primary.default} size="small" />
+                        <Text style={styles.helperText}>正在读取已选素材标签…</Text>
+                      </View>
+                    ) : selectedTagsError ? (
+                      <View style={styles.inlineStateRow}>
+                        <Text accessibilityRole="alert" style={styles.errorText}>{selectedTagsError}</Text>
+                        <Pressable
+                          accessibilityLabel="重试读取标签"
+                          accessibilityRole="button"
+                          hitSlop={8}
+                          onPress={() => setSelectedTagsNonce((n) => n + 1)}
+                          style={({ pressed }) => [styles.retryPill, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.retryPillText}>重试</Text>
+                        </Pressable>
+                      </View>
+                    ) : (
+                      <UnifiedTagPicker
+                        customTags={selectedImagesTags}
+                        inputValue={tagInput}
+                        mode="select-existing"
+                        onInputChange={setTagInput}
+                        onSelectedTagNamesChange={setDraftTags}
+                        selectedTagNames={draftTags}
+                        space={space}
+                      />
+                    )}
+                  </LightFormSection>
+                  <View style={styles.inlineActions}>
+                    <View style={styles.primaryGrow}>
+                      <PrimaryButton
+                        disabled={isSubmitting || draftTags.length === 0}
+                        label="确认移出标签"
+                        loading={isSubmitting}
+                        onPress={handleRemoveTags}
+                        tone="dark"
+                      />
+                    </View>
+                    <PrimaryButton fullWidth={false} label="取消" onPress={() => resetMode()} variant="ghost" />
+                  </View>
+                </View>
               ) : mode === 'move-asset-ip' ? (
                 <View style={styles.inlinePanel}>
                   <LightFormSection title="移动到 IP">
-                    <ScrollView style={styles.optionScroll} contentContainerStyle={styles.optionList}>
+                    <ScrollView
+                      contentContainerStyle={styles.optionList}
+                      keyboardShouldPersistTaps="handled"
+                      nestedScrollEnabled
+                      style={styles.optionScroll}
+                    >
                       {moveTargetIps.map((ip) => (
                         <OptionSelectRow
                           key={ip.id}
@@ -566,8 +882,45 @@ export function BatchImageOrganizePanel({
                     <PrimaryButton fullWidth={false} label="取消" onPress={() => resetMode()} variant="ghost" />
                   </View>
                 </View>
+              ) : mode === 'apply-template' ? (
+                <View style={styles.inlinePanel}>
+                  <LightFormSection title="套用模板" hint="选择模板会覆盖分组、补充标签与备注，并同步收藏状态。">
+                    {importTemplates.length === 0 ? (
+                      <Text style={styles.helperText}>暂无可套用的导入模板。</Text>
+                    ) : (
+                      <ScrollView
+                        contentContainerStyle={styles.optionList}
+                        keyboardShouldPersistTaps="handled"
+                        nestedScrollEnabled
+                        style={styles.optionScroll}
+                      >
+                        {importTemplates.map((template) => (
+                          <Pressable
+                            key={template.key}
+                            disabled={dockDisabled}
+                            onPress={() => handleApplyTemplateSelect(template)}
+                            style={({ pressed }) => [styles.templateChip, dockDisabled && styles.disabled, pressed && !dockDisabled && styles.pressed]}
+                          >
+                            <Ionicons color={colors.primary.active} name="albums-outline" size={16} />
+                            <View style={styles.templateCopy}>
+                              <Text style={styles.templateTitle}>{template.name}</Text>
+                              {template.tags.length > 0 ? (
+                                <Text numberOfLines={1} style={styles.templateMeta}>
+                                  {template.tags.map((tagName) => `#${tagName}`).join(' ')}
+                                </Text>
+                              ) : null}
+                            </View>
+                            <Ionicons color={colors.text.secondary} name="chevron-forward" size={16} />
+                          </Pressable>
+                        ))}
+                      </ScrollView>
+                    )}
+                  </LightFormSection>
+                  <PrimaryButton fullWidth={false} label="取消" onPress={() => resetMode()} variant="ghost" />
+                </View>
               ) : null}
-            </View>
+              </View>
+            </ScrollView>
           )}
           </View>
         </KeyboardAvoidingView>
@@ -580,50 +933,35 @@ export function BatchImageOrganizePanel({
         onClose={() => setIsDeleteDialogVisible(false)}
         onPrimary={confirmSoftDelete}
         primaryLabel="删除到回收站"
+        space={space}
         title="确认删除"
         visible={isDeleteDialogVisible}
       />
-      <AppDialog
+      <QuickCreateGroupDialog
+        ipId={singleIpId}
         onClose={() => setIsCreateGroupDialogVisible(false)}
-        onPrimary={() => void handleCreateGroup()}
-        primaryDisabled={!newGroupName.trim() || !newGroupType}
-        primaryLabel="创建分组"
-        title="新建分组"
+        onCreated={(group) => {
+          setGroups((current) => [group, ...current.filter((item) => item.id !== group.id)]);
+          setSelectedGroupId(group.id);
+          onChanged();
+        }}
+        space={space}
         visible={isCreateGroupDialogVisible}
-      >
-        <TextInput
-          autoCapitalize="none"
-          autoCorrect={false}
-          maxLength={GROUP_NAME_MAX_LENGTH}
-          onChangeText={setNewGroupName}
-          placeholder="输入分组名称"
-          placeholderTextColor={colors.text.placeholder}
-          selectionColor={colors.primary.default}
-          style={styles.dialogInput}
-          value={newGroupName}
-        />
-        <View style={styles.dialogTypeList}>
-          {GROUP_TYPE_OPTIONS.map((option) => (
-            <OptionSelectRow
-              key={option.value}
-              label={option.label}
-              meta={option.description}
-              onPress={() => setNewGroupType(option.value)}
-              selected={newGroupType === option.value}
-            />
-          ))}
-        </View>
-      </AppDialog>
+      />
       <AlbumSaveDialog
         imageUris={selectedImages.map((image) => image.originalFileUri)}
         isSavingToAlbum={isSavingToAlbum}
         onClose={() => setIsAlbumDialogVisible(false)}
-        onError={(message) => setErrorMessage(message)}
+        onError={(message) => {
+          setErrorMessage(message);
+          showToast(message);
+        }}
         onSaved={(message) => {
           onChanged();
           showToast(message);
         }}
         onSavingChange={setIsSavingToAlbum}
+        space={space}
         visible={isAlbumDialogVisible}
       />
     </>
@@ -643,6 +981,9 @@ function SheetActionItem({
 }) {
   return (
     <Pressable
+      accessibilityLabel={label}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [styles.sheetActionItem, disabled && styles.disabled, pressed && !disabled && styles.pressed]}
@@ -672,6 +1013,9 @@ function SheetVerticalItem({
 }) {
   return (
     <Pressable
+      accessibilityLabel={label}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [styles.sheetVerticalItem, disabled && styles.disabled, pressed && !disabled && styles.pressed]}
@@ -834,30 +1178,36 @@ const styles = StyleSheet.create({
     paddingBottom: 16,
   },
   sheetHeaderLeft: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+    minWidth: 0,
+    paddingRight: 8,
   },
   sheetHeaderDot: {
     width: 8,
     height: 8,
     borderRadius: 4,
     backgroundColor: '#10B981',
+    flexShrink: 0,
   },
   sheetHeaderTitle: {
     fontSize: 16,
     fontWeight: 'bold',
     color: '#111827',
+    flexShrink: 1,
   },
   sheetHeaderBadge: {
     backgroundColor: '#F3F4F6',
     paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: 9999,
+    flexShrink: 1,
   },
   sheetHeaderBadgeText: {
     fontSize: 12,
-    color: '#9CA3AF',
+    color: colors.text.secondary,
     fontWeight: '500',
   },
   sheetHeaderRight: {
@@ -879,7 +1229,7 @@ const styles = StyleSheet.create({
   sectionTitle: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#9CA3AF',
+    color: colors.text.secondary,
     letterSpacing: 0.5,
     marginBottom: 8,
     paddingHorizontal: 4,
@@ -930,17 +1280,45 @@ const styles = StyleSheet.create({
   },
   grid3: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
-    justifyContent: 'space-between',
   },
   sheetVerticalItem: {
-    flex: 1,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '30%',
+    minWidth: '30%',
     alignItems: 'center',
     padding: 12,
     borderRadius: 14,
     backgroundColor: '#F8F9FA',
     borderColor: '#F3F4F6',
     borderWidth: 1,
+  },
+  templateChip: {
+    alignItems: 'center',
+    backgroundColor: '#F8F9FA',
+    borderColor: '#E5E7EB',
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: spacing[2],
+    minHeight: 46,
+    paddingHorizontal: spacing[3],
+    paddingVertical: spacing[2],
+  },
+  templateCopy: {
+    flex: 1,
+    gap: 2,
+    minWidth: 0,
+  },
+  templateTitle: {
+    ...typography.textStyles.bodyStrong,
+    color: colors.text.title,
+  },
+  templateMeta: {
+    ...typography.textStyles.micro,
+    color: colors.text.secondary,
   },
   sheetVerticalIconBox: {
     width: 32,
@@ -984,7 +1362,7 @@ const styles = StyleSheet.create({
   dangerBtnText: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#E11D48',
+    color: '#BE123C',
     letterSpacing: 0.5,
   },
 
@@ -1033,6 +1411,26 @@ const styles = StyleSheet.create({
   inlinePanel: {
     gap: spacing[3],
   },
+  inlineStateRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+    paddingVertical: spacing[2],
+  },
+  retryPill: {
+    backgroundColor: colors.background.input,
+    borderColor: colors.border.subtle,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    minHeight: 30,
+    justifyContent: 'center',
+    paddingHorizontal: spacing[3],
+  },
+  retryPillText: {
+    ...typography.textStyles.caption,
+    color: colors.primary.default,
+    fontWeight: '600',
+  },
   inlineActions: {
     alignItems: 'center',
     flexDirection: 'row',
@@ -1073,18 +1471,5 @@ const styles = StyleSheet.create({
   createGroupMeta: {
     ...typography.textStyles.micro,
     color: colors.text.secondary,
-  },
-  dialogInput: {
-    ...typography.textStyles.body,
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    color: colors.text.title,
-    minHeight: 44,
-    paddingHorizontal: spacing[3],
-  },
-  dialogTypeList: {
-    gap: spacing[1],
   },
 });

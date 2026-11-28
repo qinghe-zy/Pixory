@@ -32,7 +32,7 @@ test('Pixory system assistant keeps thinking content hidden without changing oth
   assert.match(bubble, /const shouldRenderThinking =\s*[\s\S]*!isUser &&\s*!isSystemAssistant/);
   assert.match(screen, /const isSystemAssistant = threadId === (?:'pixory-system-assistant'|SYSTEM_ASSISTANT_THREAD_ID)/);
   assert.match(screen, /!isSystemAssistantRef\.current[\s\S]*activeLanes/);
-  assert.match(screen, /!isSystemAssistant &&\s*Boolean\(thinkingExpandedByMessageIdRef/);
+  assert.match(screen, /const ACTIVE_DETACHED_TAIL_LANES:\s*\("content"\s*\|\s*"reasoning"\)\[\]\s*=\s*\["content"\]/);
   assert.match(bubble, /previous\.isSystemAssistant === next\.isSystemAssistant/);
 });
 
@@ -66,7 +66,7 @@ test('AI chat persists and exposes message versions for edits and regenerations'
   const service = read('src/ai/aiChatService.ts');
   const bubble = read('src/components/ai/AiMessageBubble.tsx');
 
-  assert.match(schema, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|7[0-9])/);
+  assert.match(schema, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|[78][0-9])/);
   assert.match(schema, /CREATE TABLE IF NOT EXISTS ai_message_versions/);
   assert.match(schema, /originalMessageId TEXT NOT NULL/);
   assert.match(schema, /versionIndex INTEGER NOT NULL/);
@@ -366,7 +366,7 @@ test('AI chat buffers streaming patches while reading history and only flushes a
   assert.match(chat, /const flushBufferedStreamingState = useCallback/);
   assert.match(chat, /const applyOrBufferStreamingMessagePatch = useCallback/);
   assert.match(chat, /const queueFollowLatestMessageAfterLayout = useCallback/);
-  assert.match(chat, /requestAnimationFrame\(\(\) => \{[\s\S]{0,180}followLatestMessage\(animated\)/);
+  assert.match(chat, /requestAnimationFrame\(\(\) => \{[\s\S]{0,260}followLatestMessage\(animated\)/);
   assert.match(chat, /function clearLatestJumpTimeouts\(\)[\s\S]{0,180}latestJumpTimeoutsRef\.current\.forEach\(\(timeout\) => clearTimeout\(timeout\)\)/);
   assert.match(chat, /function scheduleIntentionalLatestJump\(animated = false\)[\s\S]{0,700}followLatestMessage\(animated\);[\s\S]{0,700}queueFollowLatestMessageAfterLayout\(animated\);[\s\S]{0,700}ACTIVE_LATEST_JUMP_RETRY_DELAYS_MS\.forEach\(\(delay\) => \{/);
   // assert.match(chat, /setTimeout\(\(\) => \{[\s\S]{0,160}followLatestMessage\(animated\);[\s\S]{0,80}\}, delay\)/);
@@ -925,7 +925,7 @@ test('AI editing a user message keeps full branch history instead of deleting la
   const chat = read('src/screens/AiChatScreen.tsx');
   const rewriteBlock = /export async function rewriteUserMessage[\s\S]*?\r?\n}\r?\n\r?\nexport async function stopStreamingMessage/.exec(service)?.[0] ?? '';
 
-  assert.match(schema, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|7[0-9])/);
+  assert.match(schema, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|[78][0-9])/);
   assert.match(schema, /branchRootMessageId TEXT/);
   assert.match(schema, /branchVersionIndex INTEGER/);
   assert.match(schema, /MIGRATION_STATEMENTS_V31/);
@@ -988,7 +988,7 @@ test('AI branch scoping keeps hidden branches out of prompts retrieval and memor
   const contextPlanService = read('src/ai/memory/memoryContextPlanService.ts');
   const retrievalService = read('src/ai/memory/memoryRetrievalService.ts');
 
-  assert.match(schema, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|7[0-9])/);
+  assert.match(schema, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|[78][0-9])/);
   assert.match(schema, /CREATE VIRTUAL TABLE IF NOT EXISTS ai_message_version_fts USING fts5/);
   assert.match(db, /MIGRATION_STATEMENTS_V32/);
   assert.match(db, /currentVersion < 32/);
@@ -1264,8 +1264,9 @@ test('AI streaming first-token path keeps the live subscriber attached instead o
   assert.match(chat, /const activeStreamingIdentity = activeStreamingIdentityRef\.current/);
   assert.match(chat, /const streamingIdentity = activeStreamingIdentity\?\.messageId === message\.id \? activeStreamingIdentity : null/);
   assert.match(chat, /const streamingReadModeActive = hasPendingStreamingReadBuffer\(\) && message\.status === 'generating'/);
-  assert.match(chat, /const streamingRendererActive = Boolean\(streamingIdentity\) && generating && message\.id === activeAssistantId && !streamingReadModeActive/);
-  assert.match(chat, /streaming=\{streamingRendererActive\}/);
+  assert.match(chat, /const streamingMountActive = Boolean\(streamingIdentity\) && generating && message\.id === activeAssistantId/);
+  assert.match(chat, /streaming=\{streamingMountActive\}/);
+  assert.match(chat, /streamingReadFrozen=\{streamingReadModeActive\}/);
   assert.match(
     bubble,
     /const waitingForFirstToken =\s*generating && !message\.content\.trim\(\) && !thinkingActive/,
@@ -1621,7 +1622,7 @@ test('AI memory retrieval uses FTS candidates without full history scans', () =>
   const memoryService = read('src/ai/aiMemoryService.ts');
   const retrievalService = read('src/ai/memory/memoryRetrievalService.ts');
 
-  assert.match(schema, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|7[0-9])/);
+  assert.match(schema, /DATABASE_VERSION = (?:5[1-9]|6[0-9]|[78][0-9])/);
   assert.match(schema, /CREATE VIRTUAL TABLE IF NOT EXISTS ai_message_fts USING fts5/);
   assert.match(schema, /CREATE VIRTUAL TABLE IF NOT EXISTS ai_memory_fts USING fts5/);
   assert.match(db, /MIGRATION_STATEMENTS_V26/);

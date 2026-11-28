@@ -3,14 +3,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
+const { loadTsModule } = require('./helpers/loadTsModule.cjs');
+
 const root = path.resolve(__dirname, '..');
 const file = fs.readFileSync(path.join(root, 'src/components/ai/AiMessageContent.tsx'), 'utf8');
-
-// Extract splitStreamingParagraphs definition for pure unit testing
-const fnMatch = /function splitStreamingParagraphs\(content: string\): string\[\] \{([\s\S]*?)\n\}/.exec(file);
-assert.ok(fnMatch, 'splitStreamingParagraphs should be defined in AiMessageContent.tsx');
-
-const splitStreamingParagraphs = new Function('content', fnMatch[1]);
+const { splitStreamingParagraphs } = loadTsModule('src/utils/streamingParagraphSplitter.ts');
+assert.equal(typeof splitStreamingParagraphs, 'function', 'splitStreamingParagraphs should be exported from shared splitter helper');
 
 test('splitStreamingParagraphs handles single paragraph content', () => {
   const result = splitStreamingParagraphs('这是一个单段落的内容。');
