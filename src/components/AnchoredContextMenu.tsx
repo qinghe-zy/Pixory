@@ -1,6 +1,6 @@
 import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BackHandler,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,7 +12,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { PixorySpace } from '../database';
-import { colors, metrics, radius, shadows, spacing, typography } from '../design/tokens';
+import { colors, metrics, radius, spacing, typography } from '../design/tokens';
 import { InWindowModal } from './InWindowModal';
 import { PersonalStealthCurtain } from './PersonalStealthCurtain';
 import { RootOverlayPortal } from './RootOverlayPortal';
@@ -67,7 +67,7 @@ export function AnchoredContextMenu({
   dismissAccessibilityLabel,
   layout = 'list',
   onClose,
-  presentation = 'modal',
+  presentation = 'portal',
   space = 'normal',
   timeLabel,
   visible,
@@ -94,17 +94,6 @@ export function AnchoredContextMenu({
       }
     };
   }, []);
-
-  useEffect(() => {
-    if (!isPortal || !visible) {
-      return;
-    }
-    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      onClose();
-      return true;
-    });
-    return () => subscription.remove();
-  }, [isPortal, onClose, visible]);
 
   const position = useMemo(
     () =>
@@ -269,7 +258,7 @@ export function AnchoredContextMenu({
   };
 
   const overlayContent = (
-    <View style={[styles.overlay, isGrid && styles.gridOverlayScrim]}>
+    <View style={[styles.overlay, isGrid ? styles.gridOverlayScrim : styles.listOverlayScrim]}>
       <Pressable
         accessibilityLabel={dismissAccessibilityLabel}
         accessibilityRole="button"
@@ -278,6 +267,7 @@ export function AnchoredContextMenu({
       />
       <View
         accessibilityRole="menu"
+        collapsable={false}
         onLayout={(event) => {
           const { height, width } = event.nativeEvent.layout;
           if (height !== menuSize.height || width !== menuSize.width) {
@@ -302,21 +292,26 @@ export function AnchoredContextMenu({
           </View>
         ) : null}
       </View>
-      {!isPortal ? <PersonalStealthCurtain space={space} /> : null}
+      <PersonalStealthCurtain space={space} />
     </View>
   );
 
   if (isPortal) {
     return (
-      <RootOverlayPortal order={50} visible={visible}>
-        {overlayContent}
+      <RootOverlayPortal
+        interceptBackPress
+        onRequestClose={onClose}
+        order={50}
+        visible={visible}
+      >
+        {visible ? overlayContent : null}
       </RootOverlayPortal>
     );
   }
 
   return (
     <InWindowModal
-      animationType="fade"
+      animationType="none"
       navigationBarTranslucent
       onRequestClose={onClose}
       overlayOrder={50}
@@ -333,24 +328,37 @@ const styles = StyleSheet.create({
   overlay: {
     ...StyleSheet.absoluteFillObject,
   },
+  listOverlayScrim: {
+    // Gentle scrim isolates the floating menu card from light cards beneath without needing harsh Android elevation halos.
+    backgroundColor: 'rgba(26, 28, 28, 0.08)',
+  },
   gridOverlayScrim: {
     // Softer than colors.overlay.scrim so underlying IP cards stay clear while elevating the menu.
     backgroundColor: 'rgba(26, 28, 28, 0.10)',
   },
   menu: {
     backgroundColor: colors.background.surface,
-    borderColor: colors.border.subtle,
+    borderColor: 'rgba(15, 17, 21, 0.08)',
     borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
+    // Keep Android elevation 0 so HWUI never draws a blurry dark outer rim around floating white menus.
+    elevation: 0,
     // Context menus need a compact readable column; no shared dimension token models this width.
     minWidth: 190,
     overflow: 'hidden',
     position: 'absolute',
-    ...shadows.floating,
+    ...(Platform.OS === 'ios'
+      ? {
+          shadowColor: '#0F1115',
+          shadowOffset: { width: 0, height: 6 },
+          shadowOpacity: 0.1,
+          shadowRadius: 14,
+        }
+      : null),
   },
   gridMenu: {
-    ...shadows.sm,
     borderColor: colors.border.default,
+    elevation: 0,
     minWidth: 0,
     paddingHorizontal: spacing[2],
     paddingVertical: spacing[1],
@@ -401,6 +409,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing[4],
   },
   actionList: {
+    backgroundColor: colors.background.surface,
     flexShrink: 1,
   },
   actionLabel: {

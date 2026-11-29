@@ -3,11 +3,13 @@ import { memo } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { colors, radius, spacing } from '../design/tokens';
+import { GlassPillOverlay, type GallerySurfaceTone, glassPillStyles, glassSurfaceColors } from './GlassPillSurface';
 
 export interface GallerySelectTriggerButtonProps {
   onPress: () => void;
   disabled?: boolean;
   compact?: boolean;
+  tone?: GallerySurfaceTone;
 }
 
 /**
@@ -17,7 +19,9 @@ export const GallerySelectTriggerButton = memo(function GallerySelectTriggerButt
   onPress,
   disabled = false,
   compact = false,
+  tone = 'default',
 }: GallerySelectTriggerButtonProps) {
+  const isGlass = tone === 'glass';
   return (
     <Pressable
       accessibilityLabel="进入多选"
@@ -27,13 +31,15 @@ export const GallerySelectTriggerButton = memo(function GallerySelectTriggerButt
       onPress={onPress}
       style={({ pressed }) => [
         styles.iconButton,
+        isGlass && glassPillStyles.idlePill,
         compact && styles.iconButtonCompact,
         disabled && styles.disabled,
         pressed && !disabled && styles.pressed,
       ]}
     >
+      {isGlass ? <GlassPillOverlay /> : null}
       <Ionicons
-        color={colors.text.primary}
+        color={isGlass ? glassSurfaceColors.idleIcon : colors.text.primary}
         name="checkbox-outline"
         size={compact ? 16 : 17}
       />
@@ -46,6 +52,7 @@ export interface GallerySelectAllIconButtonProps {
   onPress: () => void;
   disabled?: boolean;
   compact?: boolean;
+  tone?: GallerySurfaceTone;
 }
 
 /**
@@ -56,7 +63,9 @@ export const GallerySelectAllIconButton = memo(function GallerySelectAllIconButt
   onPress,
   disabled = false,
   compact = false,
+  tone = 'default',
 }: GallerySelectAllIconButtonProps) {
+  const isGlass = tone === 'glass';
   return (
     <Pressable
       accessibilityLabel={allSelected ? '取消全选' : '全选'}
@@ -67,14 +76,24 @@ export const GallerySelectAllIconButton = memo(function GallerySelectAllIconButt
       onPress={onPress}
       style={({ pressed }) => [
         styles.iconButton,
+        isGlass && (allSelected ? glassPillStyles.activePill : glassPillStyles.idlePill),
         compact && styles.iconButtonCompact,
-        allSelected && styles.iconButtonActive,
+        allSelected && !isGlass && styles.iconButtonActive,
         disabled && styles.disabled,
         pressed && !disabled && styles.pressed,
       ]}
     >
+      {isGlass ? <GlassPillOverlay active={allSelected} /> : null}
       <Ionicons
-        color={allSelected ? colors.text.inverse : colors.text.primary}
+        color={
+          isGlass
+            ? allSelected
+              ? glassSurfaceColors.activeText
+              : glassSurfaceColors.idleIcon
+            : allSelected
+              ? colors.text.inverse
+              : colors.text.primary
+        }
         name={allSelected ? 'checkmark-done' : 'checkmark-done-outline'}
         size={compact ? 16 : 17}
       />
@@ -86,6 +105,7 @@ export interface GalleryCompleteSelectionIconButtonProps {
   onPress: () => void;
   compact?: boolean;
   accessibilityLabel?: string;
+  tone?: GallerySurfaceTone;
 }
 
 /**
@@ -96,7 +116,9 @@ export const GalleryCompleteSelectionIconButton = memo(function GalleryCompleteS
   onPress,
   compact = false,
   accessibilityLabel = '退出多选',
+  tone = 'default',
 }: GalleryCompleteSelectionIconButtonProps) {
+  const isGlass = tone === 'glass';
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -105,12 +127,14 @@ export const GalleryCompleteSelectionIconButton = memo(function GalleryCompleteS
       onPress={onPress}
       style={({ pressed }) => [
         styles.iconButton,
+        isGlass && glassPillStyles.idlePill,
         compact && styles.iconButtonCompact,
         pressed && styles.pressed,
       ]}
     >
+      {isGlass ? <GlassPillOverlay /> : null}
       <Ionicons
-        color={colors.text.primary}
+        color={isGlass ? glassSurfaceColors.idleIcon : colors.text.primary}
         name="close"
         size={compact ? 16 : 18}
       />
@@ -124,6 +148,7 @@ export interface GallerySelectionModeActionsProps {
   onComplete: () => void;
   selectAllDisabled?: boolean;
   compact?: boolean;
+  tone?: GallerySurfaceTone;
 }
 
 /**
@@ -135,6 +160,7 @@ export const GallerySelectionModeActions = memo(function GallerySelectionModeAct
   onComplete,
   selectAllDisabled = false,
   compact = false,
+  tone = 'default',
 }: GallerySelectionModeActionsProps) {
   return (
     <View style={styles.pairRow}>
@@ -143,8 +169,9 @@ export const GallerySelectionModeActions = memo(function GallerySelectionModeAct
         compact={compact}
         disabled={selectAllDisabled}
         onPress={onToggleSelectAll}
+        tone={tone}
       />
-      <GalleryCompleteSelectionIconButton compact={compact} onPress={onComplete} />
+      <GalleryCompleteSelectionIconButton compact={compact} onPress={onComplete} tone={tone} />
     </View>
   );
 });

@@ -108,7 +108,15 @@ export const ThumbnailTile = memo(function ThumbnailTile({
   }, [hideFavoriteBadge, image.isFavorite, image.note, image.originalFilename, isLastViewed, isVideo, selected]);
 
   const tileRadius = densityTokens ? densityTokens.borderRadius : 0;
-  const suppressFrameChrome = tileRadius === 0 || Boolean(densityTokens && densityTokens.gap <= 2);
+  const resolvedBorderWidth = densityTokens?.borderWidth;
+  const resolvedHasShadow = densityTokens?.hasShadow;
+  const suppressLegacyFrameChrome = tileRadius === 0 || Boolean(densityTokens && densityTokens.gap <= 2);
+  const showTileShadow =
+    resolvedHasShadow !== undefined ? resolvedHasShadow : !suppressLegacyFrameChrome;
+  const showOuterBorder =
+    resolvedBorderWidth !== undefined ? resolvedBorderWidth > 0 : !suppressLegacyFrameChrome;
+  const showInnerHairline =
+    resolvedBorderWidth !== undefined ? resolvedBorderWidth > 0 : true;
   const useFillContainer = aspectRatio === 'auto' && typeof imageHeight !== 'number';
   const useLegacyThreeColumnWidth = !densityTokens && !useFillContainer && typeof imageHeight !== 'number';
   const showSecondaryBadges = densityTokens ? densityTokens.showSecondaryBadges : true;
@@ -132,6 +140,11 @@ export const ThumbnailTile = memo(function ThumbnailTile({
   const mediaFrameStyle = useMemo(
     () => [
       styles.mediaFrame,
+      tileRadius > 0
+        ? showAnnotationFooter
+          ? { borderTopLeftRadius: tileRadius, borderTopRightRadius: tileRadius }
+          : { borderRadius: tileRadius }
+        : null,
       typeof imageHeight === 'number' && Number.isFinite(imageHeight) && imageHeight > 0
         ? { height: imageHeight }
         : typeof aspectRatio === 'number' && Number.isFinite(aspectRatio) && aspectRatio > 0
@@ -139,7 +152,7 @@ export const ThumbnailTile = memo(function ThumbnailTile({
           : styles.autoFill,
       { backgroundColor: placeholderBackground },
     ],
-    [aspectRatio, imageHeight, placeholderBackground],
+    [aspectRatio, imageHeight, placeholderBackground, showAnnotationFooter, tileRadius],
   );
 
   const annotationLine = useMemo(() => {
@@ -171,10 +184,6 @@ export const ThumbnailTile = memo(function ThumbnailTile({
     const windowWidth = Dimensions.get('window').width || 390;
     const scale = Math.min(Math.max(PixelRatio.get(), 1), 2);
     const maxEdge = space === 'personal' ? 360 : 480;
-    const explicitHeight =
-      typeof imageHeight === 'number' && Number.isFinite(imageHeight) && imageHeight > 0
-        ? imageHeight
-        : densityTokens?.targetHeight;
     const imageNaturalAspect =
       image.width && image.height && image.width > 0 && image.height > 0
         ? image.width / image.height
@@ -184,23 +193,43 @@ export const ThumbnailTile = memo(function ThumbnailTile({
         ? aspectRatio
         : imageNaturalAspect;
 
+    // Keep gallery decode size invariant across column-count & view-mode switches so expo-image
+    // reuses decoded bitmaps in-memory instead of re-decoding and flashing on layout transitions.
+    if (densityTokens) {
+      const decodeColumns =
+        densityTokens.columns >= 2 || typeof densityTokens.targetHeight === 'number' ? 2 : 1;
+      const stableAspect =
+        image.width && image.height && image.width > 0 && image.height > 0
+          ? imageNaturalAspect
+          : numericAspect;
+      const width = Math.max(120, Math.min(maxEdge, Math.round((windowWidth / decodeColumns) * scale)));
+      const height = Math.max(120, Math.min(maxEdge, Math.round(width / stableAspect)));
+      return { width, height };
+    }
+
+    const explicitHeight =
+      typeof imageHeight === 'number' && Number.isFinite(imageHeight) && imageHeight > 0
+        ? imageHeight
+        : undefined;
+
     if (explicitHeight && explicitHeight > 0) {
       const height = Math.max(120, Math.min(maxEdge, Math.round(explicitHeight * scale)));
       const width = Math.max(120, Math.min(maxEdge, Math.round(height * numericAspect)));
       return { width, height };
     }
 
-    const columns = Math.max(1, densityTokens?.columns ?? 3);
-    const width = Math.max(120, Math.min(maxEdge, Math.round((windowWidth / columns) * scale)));
+    const width = Math.max(120, Math.min(maxEdge, Math.round((windowWidth / 3) * scale)));
     const height = Math.max(120, Math.min(maxEdge, Math.round(width / numericAspect)));
     return { width, height };
-  }, [aspectRatio, densityTokens?.columns, densityTokens?.targetHeight, image.height, image.width, imageHeight, space]);
+  }, [aspectRatio, densityTokens, image.height, image.width, imageHeight, space]);
 
   const content = (
     <View
       style={[
         styles.tile,
-        !suppressFrameChrome && styles.tileFloating,
+        showTileShadow && styles.tileShadow,
+        showOuterBorder && styles.tileOuterBorder,
+        showOuterBorder && resolvedBorderWidth !== undefined && { borderWidth: resolvedBorderWidth },
         { borderRadius: tileRadius },
         useFillContainer && styles.autoFill,
       ]}
@@ -283,10 +312,18 @@ export const ThumbnailTile = memo(function ThumbnailTile({
 
         {selected ? <View pointerEvents="none" style={styles.selectedScrim} /> : null}
         <BookmarkRibbon visible={isLastViewed && !selected && !isSelectionMode} />
-        <View
-          pointerEvents="none"
-          style={[styles.innerHairlineFrame, { borderRadius: tileRadius }]}
-        />
+        {showInnerHairline ? (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.innerHairlineFrame,
+              { borderRadius: tileRadius },
+              resolvedBorderWidth !== undefined && resolvedBorderWidth > 0
+                ? { borderWidth: resolvedBorderWidth }
+                : null,
+            ]}
+          />
+        ) : null}
       </View>
 
       {showAnnotationFooter && (annotationLine || dimensionLabel) ? (
@@ -360,8 +397,10 @@ const styles = StyleSheet.create({
     position: 'relative',
     width: '100%',
   },
-  tileFloating: {
+  tileShadow: {
     ...shadows.xs,
+  },
+  tileOuterBorder: {
     borderColor: 'rgba(15, 17, 21, 0.06)',
     borderWidth: StyleSheet.hairlineWidth,
   },

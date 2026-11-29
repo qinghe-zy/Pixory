@@ -954,6 +954,7 @@ export function TagResultScreen({
       return (
         <GallerySkeleton
           columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
+          justifiedTargetHeight={densityState.justified}
           viewMode={viewMode}
           withTopInset={false}
         />
@@ -1194,7 +1195,7 @@ export function TagResultScreen({
       </AssetFilterDrawer>
 
       <PageStateBlock
-        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} viewMode={viewMode} />}
+        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} viewMode={viewMode} />}
         emptyActionLabel={undefined}
         emptyDescription="这个标签当前没有关联中的图片，可能都已移入回收站或还没被使用。"
         emptyIconName="search-outline"

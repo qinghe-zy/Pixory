@@ -112,3 +112,40 @@ test('compact justified mode scales height proportionally on incomplete last por
   assert.ok(rows[0].height > 105, `expected raised height > 105 to preserve portrait aspect, got ${rows[0].height}`);
   assert.ok(rows[0].cells[0].renderedWidth < rows[0].height, 'portrait trailing item must remain taller than wide');
 });
+
+test('computeJustifiedLayout respects 3-tier padding, horizontal gap, and vertical rowGap across 210/150/105 densities', () => {
+  const sample = Array.from({ length: 7 }, (_, idx) => ({
+    id: idx + 1,
+    width: idx % 2 === 0 ? 1200 : 900,
+    height: idx % 2 === 0 ? 900 : 1200,
+  }));
+
+  const specs = [
+    { targetHeight: 210, horizontalPadding: 5, gap: 3, rowGap: 4 },
+    { targetHeight: 150, horizontalPadding: 4, gap: 2.5, rowGap: 3 },
+    { targetHeight: 105, horizontalPadding: 3, gap: 2, rowGap: 3 },
+  ];
+
+  for (const spec of specs) {
+    const containerWidth = 390;
+    const expectedInnerWidth = containerWidth - spec.horizontalPadding * 2;
+    const rows = computeJustifiedLayout(sample, {
+      containerWidth,
+      ...spec,
+    });
+    assert.ok(rows.length >= 2);
+    let expectedTop = 0;
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+      const row = rows[rowIndex];
+      assert.equal(row.top, expectedTop);
+      const cellsWidth = row.cells.reduce((sum, cell) => sum + cell.renderedWidth, 0);
+      const totalWithGaps = cellsWidth + spec.gap * Math.max(0, row.cells.length - 1);
+      if (rowIndex < rows.length - 1) {
+        assert.equal(totalWithGaps, expectedInnerWidth);
+      } else {
+        assert.ok(totalWithGaps <= expectedInnerWidth);
+      }
+      expectedTop += row.height + spec.rowGap;
+    }
+  }
+});

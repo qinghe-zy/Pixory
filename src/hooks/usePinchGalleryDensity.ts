@@ -6,9 +6,7 @@ import {
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
-  withSequence,
   withSpring,
-  withTiming,
 } from 'react-native-reanimated';
 
 import {
@@ -59,7 +57,6 @@ export function usePinchGalleryDensity({
   const [activeTierLabel, setActiveTierLabel] = useState<string | null>(null);
 
   const pinchVisualScale = useSharedValue(1);
-  const crossfadeOpacity = useSharedValue(1);
   const steppedInStroke = useSharedValue(false);
 
   useEffect(() => {
@@ -97,24 +94,16 @@ export function usePinchGalleryDensity({
       }
 
       onCaptureAnchorRef.current?.();
-      if (!reducedMotion) {
-        crossfadeOpacity.value = withSequence(
-          withTiming(0.92, { duration: 70 }),
-          withTiming(1, { duration: 150 }),
-        );
-        // Gentle counter-scale absorption makes the column switch feel continuous
-        // while keeping FlashList Masonry column-width caches cleanly isolated.
-        pinchVisualScale.value = direction === 'in' ? 1.06 : 0.94;
-        pinchVisualScale.value = withSpring(1, { damping: 22, stiffness: 240 });
-      } else {
-        crossfadeOpacity.value = 1;
-        pinchVisualScale.value = 1;
-      }
+      // Release the live pinch scale back to 1 smoothly while inner cells run their FLIP glide,
+      // avoiding any container opacity dip or reverse-scale flash.
+      pinchVisualScale.value = reducedMotion
+        ? 1
+        : withSpring(1, { damping: 24, stiffness: 260 });
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       showTierPillTemporarily(label);
       onChangeRef.current(nextState);
     },
-    [crossfadeOpacity, pinchVisualScale, reducedMotion, showTierPillTemporarily],
+    [pinchVisualScale, reducedMotion, showTierPillTemporarily],
   );
 
   const isPinchAvailable = enabled && viewMode !== 'detail';
@@ -158,7 +147,6 @@ export function usePinchGalleryDensity({
   );
 
   const animatedContainerStyle = useAnimatedStyle(() => ({
-    opacity: crossfadeOpacity.value,
     transform: [{ scale: pinchVisualScale.value }],
   }));
 

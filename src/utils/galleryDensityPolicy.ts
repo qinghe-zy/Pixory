@@ -1,3 +1,6 @@
+import { radius } from '../design/tokens/radius';
+import { spacing } from '../design/tokens/spacing';
+
 export type AssetListViewMode = 'masonry' | 'justified' | 'grid' | 'detail';
 export type AssetCardPresentationMode = 'pure' | 'annotated';
 
@@ -18,6 +21,8 @@ export interface GalleryDensityTokens {
   rowGap: number;
   horizontalPadding: number;
   borderRadius: number;
+  borderWidth?: number;
+  hasShadow?: boolean;
   maxHeightRatio: number;
   showSecondaryBadges: boolean;
   showNoteIndicator: boolean;
@@ -130,10 +135,13 @@ export function getDensityVisualTokens(
     if (cols === 2) {
       return {
         columns: 2,
-        gap: 1,
-        rowGap: 1,
-        horizontalPadding: 0,
-        borderRadius: 0,
+        // Exact halved 2-col waterfall spacing specs (matches loose justified tier)
+        gap: 3,
+        rowGap: spacing[1], // 4dp vertical gap
+        horizontalPadding: 5, // 5dp page margin
+        borderRadius: radius.sm, // 12dp radius
+        borderWidth: 0,
+        hasShadow: false,
         maxHeightRatio: 2.0,
         showSecondaryBadges: true,
         showNoteIndicator: true,
@@ -144,10 +152,14 @@ export function getDensityVisualTokens(
     if (cols === 3) {
       return {
         columns: 3,
-        gap: 1,
-        rowGap: 1,
-        horizontalPadding: 0,
-        borderRadius: 0,
+        // Exact halved 3-col waterfall spacing specs (matches standard justified tier)
+        gap: 2.5,
+        rowGap: 3, // 3dp vertical gap
+        horizontalPadding: spacing[1], // 4dp page margin
+        // Exact 3-col waterfall corner radius spec (no 10dp token in radius)
+        borderRadius: 10,
+        borderWidth: 0,
+        hasShadow: false,
         maxHeightRatio: 1.75,
         showSecondaryBadges: true,
         showNoteIndicator: true,
@@ -157,10 +169,14 @@ export function getDensityVisualTokens(
     }
     return {
       columns: 4,
-      gap: 1,
-      rowGap: 1,
-      horizontalPadding: 0,
-      borderRadius: 0,
+      // Exact halved 4-col waterfall spacing specs (matches compact justified tier)
+      gap: 2, // 2dp column gap
+      rowGap: 3, // 3dp vertical gap
+      horizontalPadding: 3, // 3dp page margin
+      // Exact 4-col waterfall corner radius spec (between radius.xs=6 and radius.sm=12)
+      borderRadius: 8,
+      borderWidth: 0,
+      hasShadow: false,
       maxHeightRatio: 1.4,
       showSecondaryBadges: false,
       showNoteIndicator: false,
@@ -171,17 +187,59 @@ export function getDensityVisualTokens(
 
   if (viewMode === 'justified') {
     const targetHeight = densityState.justified;
+    const loose = targetHeight >= 200;
     const compact = targetHeight <= 115;
+    if (loose) {
+      return {
+        columns: 1,
+        targetHeight,
+        // Exact halved loose justified spacing specs (sub-4dp / 5dp values have no spacing token)
+        gap: 3,
+        rowGap: spacing[1], // 4dp vertical gap
+        horizontalPadding: 5, // 5dp page margin
+        borderRadius: radius.sm, // 12dp radius
+        borderWidth: 0,
+        hasShadow: false,
+        maxHeightRatio: 1.6,
+        showSecondaryBadges: true,
+        showNoteIndicator: true,
+        allowPanoramaSpan: false,
+        allowAnnotationFooter: false,
+      };
+    }
+    if (compact) {
+      return {
+        columns: 1,
+        targetHeight,
+        // Exact halved compact justified spacing specs (sub-4dp values have no spacing token)
+        gap: 2, // 2dp horizontal gap
+        rowGap: 3, // 3dp vertical gap
+        horizontalPadding: 3, // 3dp page margin
+        // Exact compact tier radius matching 4-col waterfall (between radius.xs=6 and radius.sm=12)
+        borderRadius: 8,
+        borderWidth: 0,
+        hasShadow: false,
+        maxHeightRatio: 1.6,
+        showSecondaryBadges: false,
+        showNoteIndicator: false,
+        allowPanoramaSpan: false,
+        allowAnnotationFooter: false,
+      };
+    }
     return {
       columns: 1,
       targetHeight,
-      gap: 0,
-      rowGap: 0,
-      horizontalPadding: 0,
-      borderRadius: 0,
+      // Exact halved standard justified spacing specs (sub-4dp values have no spacing token)
+      gap: 2.5,
+      rowGap: 3, // 3dp vertical gap
+      horizontalPadding: spacing[1], // 4dp page margin
+      // Exact standard tier corner radius matching 3-col waterfall (no 10dp token in radius)
+      borderRadius: 10,
+      borderWidth: 0,
+      hasShadow: false,
       maxHeightRatio: 1.6,
-      showSecondaryBadges: !compact,
-      showNoteIndicator: !compact,
+      showSecondaryBadges: true,
+      showNoteIndicator: true,
       allowPanoramaSpan: false,
       allowAnnotationFooter: false,
     };

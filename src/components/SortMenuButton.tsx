@@ -6,6 +6,13 @@ import Svg, { Path } from 'react-native-svg';
 
 import type { ImageSortOrder, PixorySpace } from '../database';
 import { colors, metrics, radius, spacing, typography } from '../design/tokens';
+import {
+  GlassPillOverlay,
+  type GallerySurfaceTone,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+} from './GlassPillSurface';
 import { InWindowModal as Modal } from './InWindowModal';
 import { PersonalStealthCurtain } from './PersonalStealthCurtain';
 
@@ -37,6 +44,7 @@ export function SortMenuButton({
   filterIcon,
   compact,
   space = 'normal',
+  tone = 'default',
 }: {
   orderBy: ImageSortOrder;
   compact?: boolean;
@@ -45,7 +53,9 @@ export function SortMenuButton({
   hasActiveFilters?: boolean;
   filterIcon?: keyof typeof Ionicons.glyphMap;
   space?: PixorySpace;
+  tone?: GallerySurfaceTone;
 }) {
+  const isGlass = tone === 'glass';
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const statusBarTop = Platform.OS === 'android'
@@ -87,44 +97,91 @@ export function SortMenuButton({
 
   return (
     <View collapsable={false} style={styles.wrap} ref={buttonRef}>
-      <View style={[styles.pillContainer, compact && { height: 28 }, { minWidth: compact ? 84 : 110 }, sortMenuVisible && styles.pillContainerOpen]}>
+      <View
+        style={[
+          styles.pillContainer,
+          isGlass && glassPillStyles.idlePill,
+          compact && { height: 28 },
+          { minWidth: compact ? 84 : 110 },
+          sortMenuVisible && (isGlass ? glassPillStyles.openPill : styles.pillContainerOpen),
+        ]}
+      >
+        {isGlass ? <GlassPillOverlay /> : null}
         <Pressable
           accessibilityLabel="选择素材排序"
           accessibilityRole="button"
           hitSlop={8}
           onPress={handleOpen}
           style={({ pressed }) => [
-            styles.sortButton, compact && { paddingHorizontal: 8 },
-            sortMenuVisible && styles.buttonActive,
+            styles.sortButton,
+            compact && { paddingHorizontal: 8 },
+            sortMenuVisible && !isGlass && styles.buttonActive,
             pressed && styles.pressed,
           ]}
         >
-          <Svg width={compact ? 12 : 14} height={compact ? 12 : 14} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" color={colors.text.secondary}>
+          <Svg
+            width={compact ? 12 : 14}
+            height={compact ? 12 : 14}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            color={isGlass ? glassSurfaceColors.idleIcon : colors.text.secondary}
+          >
             <Path d="M3 4.5h14.25M3 9h9.75M3 13.5h9.75m4.5-4.5v12m0 0-3.75-3.75M17.25 21 21 17.25" strokeLinecap="round" strokeLinejoin="round" />
           </Svg>
-          <Text numberOfLines={1} style={[styles.text, compact && { fontSize: 11 }, sortMenuVisible && styles.textActive]}>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.text,
+              isGlass && styles.glassText,
+              compact && { fontSize: 11 },
+              sortMenuVisible && !isGlass && styles.textActive,
+            ]}
+          >
             {getImageSortLabel(orderBy)}
           </Text>
-          <Svg width={compact ? 10 : 12} height={compact ? 10 : 12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" color={colors.text.secondary}>
+          <Svg
+            width={compact ? 10 : 12}
+            height={compact ? 10 : 12}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            color={isGlass ? glassSurfaceColors.idleIcon : colors.text.secondary}
+          >
             <Path d="m19.5 8.25-7.5 7.5-7.5-7.5" strokeLinecap="round" strokeLinejoin="round" />
           </Svg>
         </Pressable>
 
         {onFilterPress && (
           <>
-            <View style={styles.divider} />
+            <View style={[styles.divider, isGlass && styles.glassDivider]} />
             <Pressable
               accessibilityLabel="打开筛选"
               accessibilityRole="button"
               hitSlop={8}
               onPress={onFilterPress}
               style={({ pressed }) => [
-                styles.filterButton, compact && { paddingHorizontal: 8 },
-                hasActiveFilters && styles.buttonActive,
+                styles.filterButton,
+                compact && { paddingHorizontal: 8 },
+                hasActiveFilters && (isGlass ? styles.glassButtonActive : styles.buttonActive),
                 pressed && styles.pressed,
               ]}
             >
-              <Ionicons color={hasActiveFilters ? colors.primary.active : colors.text.secondary} name={filterIcon ?? 'funnel-outline'} size={14} />
+              <Ionicons
+                color={
+                  hasActiveFilters
+                    ? isGlass
+                      ? glassSurfaceColors.activeText
+                      : colors.primary.active
+                    : isGlass
+                      ? glassSurfaceColors.idleIcon
+                      : colors.text.secondary
+                }
+                name={filterIcon ?? 'funnel-outline'}
+                size={14}
+              />
             </Pressable>
           </>
         )}
@@ -198,13 +255,23 @@ const styles = StyleSheet.create({
     height: '40%',
     backgroundColor: colors.border.subtle,
   },
+  glassDivider: {
+    backgroundColor: glassSurfaceColors.divider,
+  },
   buttonActive: {
     backgroundColor: '#E5E7EB',
+  },
+  glassButtonActive: {
+    backgroundColor: glassSurfaceColors.activeFill,
   },
   text: {
     ...typography.textStyles.micro,
     color: colors.text.secondary,
     fontWeight: '700',
+  },
+  glassText: {
+    color: glassSurfaceColors.idleText,
+    ...glassTypographyShadow,
   },
   textActive: {
     color: colors.text.heading,

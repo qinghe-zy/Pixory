@@ -14,6 +14,13 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { PixorySpace } from '../database';
 import { colors, metrics, radius, shadows, spacing, typography } from '../design/tokens';
+import {
+  GlassPillOverlay,
+  type GallerySurfaceTone,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+} from './GlassPillSurface';
 import { InWindowModal as Modal } from './InWindowModal';
 import {
   DEFAULT_GALLERY_DENSITY_STATE,
@@ -35,6 +42,7 @@ export interface LayoutMenuButtonProps {
   onChangeDensityState?: (next: GalleryDensityState) => void;
   compact?: boolean;
   space?: PixorySpace;
+  tone?: GallerySurfaceTone;
 }
 
 interface LayoutMenuOption {
@@ -84,7 +92,9 @@ export const LayoutMenuButton = memo(function LayoutMenuButton({
   onChangeDensityState,
   compact = false,
   space = 'normal',
+  tone = 'default',
 }: LayoutMenuButtonProps) {
+  const isGlass = tone === 'glass';
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const statusBarTop = Platform.OS === 'android'
@@ -201,13 +211,21 @@ export const LayoutMenuButton = memo(function LayoutMenuButton({
         onPress={handleOpen}
         style={({ pressed }) => [
           styles.pillButton,
+          isGlass && glassPillStyles.idlePill,
           compact && styles.pillButtonCompact,
-          menuVisible && styles.pillButtonOpen,
+          menuVisible && (isGlass ? glassPillStyles.openPill : styles.pillButtonOpen),
           pressed && styles.pressed,
         ]}
       >
+        {isGlass ? <GlassPillOverlay /> : null}
         <Ionicons
-          color={menuVisible ? colors.text.heading : colors.text.secondary}
+          color={
+            isGlass
+              ? glassSurfaceColors.idleIcon
+              : menuVisible
+                ? colors.text.heading
+                : colors.text.secondary
+          }
           name={VIEW_MODE_ICON[viewMode]}
           size={compact ? 13 : 14}
         />
@@ -215,14 +233,21 @@ export const LayoutMenuButton = memo(function LayoutMenuButton({
           numberOfLines={1}
           style={[
             styles.pillText,
+            isGlass && styles.glassPillText,
             compact && styles.pillTextCompact,
-            menuVisible && styles.pillTextActive,
+            menuVisible && !isGlass && styles.pillTextActive,
           ]}
         >
           {buttonLabel}
         </Text>
         <Ionicons
-          color={menuVisible ? colors.text.heading : colors.text.tertiary}
+          color={
+            isGlass
+              ? glassSurfaceColors.idleIcon
+              : menuVisible
+                ? colors.text.heading
+                : colors.text.tertiary
+          }
           name="chevron-down"
           size={compact ? 11 : 12}
         />
@@ -323,6 +348,10 @@ const styles = StyleSheet.create({
     ...typography.textStyles.micro,
     color: colors.text.secondary,
     fontWeight: '700',
+  },
+  glassPillText: {
+    color: glassSurfaceColors.idleText,
+    ...glassTypographyShadow,
   },
   pillTextCompact: {
     fontSize: 11,

@@ -37,6 +37,14 @@ async function touchIpUpdatedAt(db: SQLiteDatabase, ipId: number): Promise<void>
 
 const GROUP_TOTAL_ASSET_COUNT_EXPR = 'COUNT(CASE WHEN image_assets.deletedAt IS NULL THEN image_assets.id END)';
 
+export interface GroupCoverContext {
+  group: GroupRecord;
+  coverImageAssetId: number | null;
+  coverThumbnailFileUri: string | null;
+  coverDominantHex: string | null;
+  coverPaletteJson: string | null;
+}
+
 const GROUP_OVERVIEW_SELECT = `
   SELECT
     groups.id,
@@ -149,6 +157,58 @@ export const groupRepository = {
   async findById(db: SQLiteDatabase, id: number): Promise<GroupRecord | null> {
     const row = await db.getFirstAsync<GroupRow>('SELECT * FROM groups WHERE id = ?', id);
     return row ? mapGroupRow(row) : null;
+  },
+
+  async findCoverContextById(db: SQLiteDatabase, id: number): Promise<GroupCoverContext | null> {
+    const row = await db.getFirstAsync<GroupRow>('SELECT * FROM groups WHERE id = ?', id);
+    if (!row) {
+      return null;
+    }
+    const group = mapGroupRow(row);
+    let coverRow =
+      group.coverImageAssetId != null
+        ? await db.getFirstAsync<{
+            id: number;
+            thumbnailFileUri: string | null;
+            dominantHex: string | null;
+            paletteJson: string | null;
+          }>(
+            `SELECT id, thumbnailFileUri, dominantHex, paletteJson
+             FROM image_assets
+             WHERE id = ?
+               AND deletedAt IS NULL
+               AND thumbnailFileUri IS NOT NULL
+             LIMIT 1`,
+            group.coverImageAssetId,
+          )
+        : null;
+
+    if (!coverRow) {
+      coverRow = await db.getFirstAsync<{
+        id: number;
+        thumbnailFileUri: string | null;
+        dominantHex: string | null;
+        paletteJson: string | null;
+      }>(
+        `SELECT image_assets.id, image_assets.thumbnailFileUri, image_assets.dominantHex, image_assets.paletteJson
+         FROM image_assets
+         INNER JOIN image_groups ON image_groups.imageAssetId = image_assets.id
+         WHERE image_groups.groupId = ?
+           AND image_assets.deletedAt IS NULL
+           AND image_assets.thumbnailFileUri IS NOT NULL
+         ORDER BY image_assets.createdAt DESC, image_assets.id DESC
+         LIMIT 1`,
+        id,
+      );
+    }
+
+    return {
+      group,
+      coverImageAssetId: coverRow?.id ?? null,
+      coverThumbnailFileUri: normalizeOptionalText(coverRow?.thumbnailFileUri) ?? null,
+      coverDominantHex: normalizeOptionalText(coverRow?.dominantHex) ?? null,
+      coverPaletteJson: normalizeOptionalText(coverRow?.paletteJson) ?? null,
+    };
   },
 
   async findAll(db: SQLiteDatabase): Promise<GroupRecord[]> {

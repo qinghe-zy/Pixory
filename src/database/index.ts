@@ -20,7 +20,7 @@ export {
 } from './sqliteSerialization';
 export { DATABASE_NAME, PERSONAL_DATABASE_NAME, DATABASE_VERSION } from './schema';
 export { seedDevelopmentData } from './seed';
-export { groupRepository } from './repositories/groupRepository';
+export { groupRepository, type GroupCoverContext } from './repositories/groupRepository';
 export { assetRepository } from './repositories/assetRepository';
 export { imageRepository } from './repositories/imageRepository';
 export { importBatchRepository } from './repositories/importBatchRepository';
@@ -30,7 +30,7 @@ export { aiRoleCardRepository } from './repositories/aiRoleCardRepository';
 export { aiThreadRepository } from './repositories/aiThreadRepository';
 export { aiKnowledgeRepository } from './repositories/aiKnowledgeRepository';
 export { importTemplateRepository } from './repositories/importTemplateRepository';
-export { ipRepository } from './repositories/ipRepository';
+export { ipRepository, type IpCoverContext } from './repositories/ipRepository';
 export {
   settingsRepository,
   AI_SIDEBAR_SPATIAL_PRESET_KEY,

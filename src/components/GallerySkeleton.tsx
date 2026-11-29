@@ -4,11 +4,17 @@ import { useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, layout, radius, rhythm, spacing } from '../design/tokens';
-import type { AssetListViewMode } from '../utils/galleryDensityPolicy';
+import {
+  getDensityVisualTokens,
+  type AssetListViewMode,
+  type JustifiedDensityTier,
+  type MasonryDensityTier,
+} from '../utils/galleryDensityPolicy';
 
 export interface GallerySkeletonProps {
   viewMode?: AssetListViewMode;
   columns?: number;
+  justifiedTargetHeight?: JustifiedDensityTier;
   withTopInset?: boolean;
 }
 
@@ -33,11 +39,13 @@ const MASONRY_RATIOS_BY_COL: Record<number, number[][]> = {
 function ShimmerBlock({
   aspectRatio,
   blockRadius,
+  borderWidth = StyleSheet.hairlineWidth,
   opacity,
   height,
 }: {
   aspectRatio?: number;
   blockRadius: number;
+  borderWidth?: number;
   opacity: Animated.Value;
   height?: number;
 }) {
@@ -48,6 +56,7 @@ function ShimmerBlock({
         {
           opacity,
           borderRadius: blockRadius,
+          borderWidth,
           ...(height ? { height } : { aspectRatio: aspectRatio ?? 1 }),
         },
       ]}
@@ -60,7 +69,12 @@ function ShimmerBlock({
  * (staggered masonry columns, justified filmstrip rows, square grids, or detail list rows)
  * so initial load never flashes mismatched squares before hydrating.
  */
-export function GallerySkeleton({ viewMode = 'masonry', columns = 2, withTopInset = false }: GallerySkeletonProps) {
+export function GallerySkeleton({
+  viewMode = 'masonry',
+  columns = 2,
+  justifiedTargetHeight = 150,
+  withTopInset = false,
+}: GallerySkeletonProps) {
   const reducedMotion = useReducedMotion();
   const pulse = useRef(new Animated.Value(reducedMotion ? 0.65 : 0.45)).current;
   const { width: windowWidth } = useWindowDimensions();
@@ -102,6 +116,12 @@ export function GallerySkeleton({ viewMode = 'masonry', columns = 2, withTopInse
   }
 
   if (viewMode === 'justified') {
+    const justifiedTokens = getDensityVisualTokens('justified', {
+      masonry: 2,
+      justified: justifiedTargetHeight,
+      grid: 3,
+    });
+    const justifiedRowHeight = Math.round((justifiedTokens.targetHeight ?? 150) * 0.96);
     const justifiedRows = [
       [1.3, 0.9],
       [0.75, 1.15, 0.95],
@@ -109,13 +129,36 @@ export function GallerySkeleton({ viewMode = 'masonry', columns = 2, withTopInse
       [0.9, 0.95, 1.1],
     ];
     return (
-      <View style={[styles.justifiedContainer, topOffset > 0 ? { paddingTop: topOffset } : null]}>
+      <View
+        style={[
+          styles.justifiedContainer,
+          {
+            gap: justifiedTokens.rowGap,
+            paddingHorizontal: justifiedTokens.horizontalPadding,
+            paddingTop: topOffset + justifiedTokens.rowGap,
+          },
+        ]}
+      >
         {justifiedRows.map((weights, rowIdx) => (
-          <View key={`j-row-${rowIdx}`} style={styles.justifiedRow}>
+          <View
+            key={`j-row-${rowIdx}`}
+            style={[
+              styles.justifiedRow,
+              { gap: justifiedTokens.gap, height: justifiedRowHeight },
+            ]}
+          >
             {weights.map((weight, cellIdx) => (
               <Animated.View
                 key={`j-cell-${rowIdx}-${cellIdx}`}
-                style={[styles.justifiedCell, { flex: weight, opacity: pulse }]}
+                style={[
+                  styles.justifiedCell,
+                  {
+                    borderRadius: justifiedTokens.borderRadius,
+                    borderWidth: justifiedTokens.borderWidth ?? 0,
+                    flex: weight,
+                    opacity: pulse,
+                  },
+                ]}
               />
             ))}
           </View>
@@ -150,18 +193,36 @@ export function GallerySkeleton({ viewMode = 'masonry', columns = 2, withTopInse
     );
   }
 
-  const masonryCols = columns >= 4 ? 4 : columns === 3 ? 3 : 2;
+  const masonryCols: MasonryDensityTier = columns >= 4 ? 4 : columns === 3 ? 3 : 2;
+  const masonryTokens = getDensityVisualTokens('masonry', {
+    masonry: masonryCols,
+    justified: 150,
+    grid: 3,
+  });
   const colRatios = MASONRY_RATIOS_BY_COL[masonryCols] ?? MASONRY_RATIOS_BY_COL[2];
 
   return (
-    <View style={[styles.masonryContainer, topOffset > 0 ? { paddingTop: topOffset } : null]}>
+    <View
+      style={[
+        styles.masonryContainer,
+        {
+          gap: masonryTokens.gap,
+          paddingHorizontal: masonryTokens.horizontalPadding,
+          paddingTop: topOffset + masonryTokens.rowGap,
+        },
+      ]}
+    >
       {colRatios.map((ratios, colIdx) => (
-        <View key={`m-col-${colIdx}`} style={styles.masonryColumn}>
+        <View
+          key={`m-col-${colIdx}`}
+          style={[styles.masonryColumn, { gap: masonryTokens.rowGap }]}
+        >
           {ratios.map((ratio, itemIdx) => (
             <ShimmerBlock
               key={`m-tile-${colIdx}-${itemIdx}`}
               aspectRatio={ratio}
-              blockRadius={0}
+              blockRadius={masonryTokens.borderRadius}
+              borderWidth={masonryTokens.borderWidth ?? 0}
               opacity={pulse}
             />
           ))}

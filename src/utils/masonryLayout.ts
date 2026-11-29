@@ -54,6 +54,7 @@ export interface MasonryLayoutOptions {
   containerWidth: number;
   columns: number;
   gap: number;
+  rowGap?: number;
   horizontalPadding: number;
   maxHeightRatio?: number;
   allowPanoramaSpan?: boolean;
@@ -148,11 +149,13 @@ export function computeMasonryEstimates(
     containerWidth,
     columns,
     gap,
+    rowGap,
     horizontalPadding,
     maxHeightRatio = MASONRY_DEFAULT_MAX_HEIGHT_RATIO,
     allowPanoramaSpan = false,
     extraBottomHeight,
   } = options;
+  const verticalGap = rowGap ?? gap;
 
   const safeCols = Math.max(1, Math.floor(columns));
   if (containerWidth <= 0 || items.length === 0) {
@@ -189,7 +192,7 @@ export function computeMasonryEstimates(
         height: totalCardHeight,
         isTallOverflow: aspect.isTallOverflow,
       });
-      const nextY = top + totalCardHeight + gap;
+      const nextY = top + totalCardHeight + verticalGap;
       for (let c = 0; c < safeCols; c++) {
         colHeights[c] = nextY;
       }
@@ -216,13 +219,13 @@ export function computeMasonryEstimates(
       height: totalCardHeight,
       isTallOverflow: aspect.isTallOverflow,
     });
-    colHeights[shortestCol] = top + totalCardHeight + gap;
+    colHeights[shortestCol] = top + totalCardHeight + verticalGap;
   }
 
   const maxColHeight = colHeights.length > 0 ? Math.max(...colHeights) : 0;
   return {
     placements,
-    totalHeight: Math.max(0, maxColHeight - (items.length > 0 ? gap : 0)),
+    totalHeight: Math.max(0, maxColHeight - (items.length > 0 ? verticalGap : 0)),
     columnWidth,
   };
 }

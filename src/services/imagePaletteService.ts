@@ -288,6 +288,106 @@ export function buildAmbientGradientColors(
   return [top, mid, bottom];
 }
 
+export interface ImmersiveBackdropTheme {
+  baseSolidColor: string;
+  stickyHeaderBg: string;
+  stickyBorderColor: string;
+  heroFadeColors: [string, string, string];
+  pageGradientColors: [string, string, string, string];
+  bottomGlassColors: [string, string];
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) {
+    return `rgba(46, 56, 82, ${alpha})`;
+  }
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+}
+
+function tuneHexTone(
+  hex: string | null | undefined,
+  options: {
+    targetLightness: number;
+    maxSaturation: number;
+    minSaturation?: number;
+    fallback: string;
+  },
+): string {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) {
+    return options.fallback;
+  }
+  const [h, s] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+  const minS = options.minSaturation ?? 0.08;
+  const mutedS = s < 0.06 ? 0.05 : Math.max(minS, Math.min(options.maxSaturation, s * 0.72));
+  const clampedL = Math.max(0.16, Math.min(0.95, options.targetLightness));
+  const [outR, outG, outB] = hslToRgb(h, mutedS, clampedL);
+  return toHex(outR, outG, outB);
+}
+
+/**
+ * Generates an atmospheric, medium-muted dominant-color gradient theme from an IP cover image
+ * for Group / All-Assets immersive headers, full-page frosted glass backdrops, and sticky headers.
+ */
+export function buildImmersiveBackdropTheme(
+  dominantHex: string | null | undefined,
+  palette?: readonly PaletteSwatch[] | null,
+): ImmersiveBackdropTheme {
+  const primaryHex = dominantHex || palette?.[0]?.hex || null;
+  const secondaryHex =
+    palette?.find((swatch) => swatch.hex.toUpperCase() !== primaryHex?.toUpperCase())?.hex ??
+    primaryHex;
+
+  // Keep the sticky / top-anchor color in a calm medium-dark atmospheric band (L ~0.26)
+  // so white typography and frosted smoked glass pills maintain crisp readability over any cover.
+  const baseSolid = tuneHexTone(primaryHex, {
+    targetLightness: 0.25,
+    maxSaturation: 0.42,
+    minSaturation: 0.14,
+    fallback: '#38435C',
+  });
+  const midDominant = tuneHexTone(primaryHex, {
+    targetLightness: 0.34,
+    maxSaturation: 0.38,
+    minSaturation: 0.12,
+    fallback: '#4B5773',
+  });
+  const lowerWash = tuneHexTone(secondaryHex, {
+    targetLightness: 0.74,
+    maxSaturation: 0.24,
+    minSaturation: 0.08,
+    fallback: '#C9D0E0',
+  });
+  const bottomTint = tuneHexTone(secondaryHex, {
+    targetLightness: 0.89,
+    maxSaturation: 0.16,
+    minSaturation: 0.04,
+    fallback: '#EBEEF5',
+  });
+
+  return {
+    baseSolidColor: baseSolid,
+    stickyHeaderBg: hexToRgba(baseSolid, 0.94),
+    stickyBorderColor: 'rgba(255, 255, 255, 0.18)',
+    heroFadeColors: [
+      hexToRgba(baseSolid, 0.04),
+      hexToRgba(baseSolid, 0.48),
+      hexToRgba(baseSolid, 0.88),
+    ],
+    pageGradientColors: [
+      hexToRgba(baseSolid, 0.88),
+      hexToRgba(midDominant, 0.74),
+      hexToRgba(lowerWash, 0.68),
+      hexToRgba(bottomTint, 0.82),
+    ],
+    bottomGlassColors: [
+      hexToRgba(bottomTint, 0.0),
+      hexToRgba(midDominant, 0.46),
+    ],
+  };
+}
+
 /**
  * Maps any HEX swatch to Pixory's OKLab/OKLCh chromatic hue bucket matching SQLite `image_palettes`.
  */

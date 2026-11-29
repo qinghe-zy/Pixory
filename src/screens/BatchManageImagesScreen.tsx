@@ -790,7 +790,7 @@ export function BatchManageImagesScreen({
       </AssetFilterDrawer>
 
       <PageStateBlock
-        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} viewMode={viewMode} />}
+        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} viewMode={viewMode} />}
         emptyActionLabel={commonButtonCopy.importImages}
         emptyDescription="导入图片后，这里可以用于批量移动分组、加标签、收藏和软删除。"
         emptyIconName="albums-outline"
@@ -812,6 +812,7 @@ export function BatchManageImagesScreen({
             combinedLoading && images.length === 0 ? (
               <GallerySkeleton
                 columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
+                justifiedTargetHeight={densityState.justified}
                 viewMode={viewMode}
                 withTopInset={false}
               />

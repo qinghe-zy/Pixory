@@ -528,7 +528,7 @@ export function RecentViewedScreen({
           errorMessage={combinedError}
           isEmpty={!similarSeedImage && !combinedLoading && images.length === 0}
           loading={combinedLoading}
-          loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} viewMode={viewMode} />}
+          loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} viewMode={viewMode} />}
           loadingDescription="本地最近查看索引读取完成后，这里会展示最近查看过的图片。"
           loadingTitle="正在读取最近查看"
           onEmptyAction={onBack}

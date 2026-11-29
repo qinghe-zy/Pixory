@@ -7,6 +7,7 @@ import { JUSTIFIED_GAP } from '../utils/justifiedLayout';
 interface JustifiedRowViewProps {
   row: JustifiedRow;
   gap?: number;
+  cellRadius?: number;
   /**
    * Render one cell.  Receives the item id and the precomputed pixel width
    * and height for that specific cell — the parent does not need to know
@@ -32,6 +33,7 @@ interface JustifiedRowViewProps {
 export const JustifiedRowView = memo(function JustifiedRowView({
   row,
   gap = JUSTIFIED_GAP,
+  cellRadius = 0,
   renderCell,
 }: JustifiedRowViewProps) {
   return (
@@ -42,6 +44,7 @@ export const JustifiedRowView = memo(function JustifiedRowView({
           style={[
             styles.cell,
             { width: cell.renderedWidth },
+            cellRadius > 0 && { borderRadius: cellRadius },
             cellIndex > 0 && { marginLeft: gap },
           ]}
         >

@@ -96,3 +96,23 @@ test('getMasonryItemType classifies aspect buckets consistently', () => {
   assert.equal(getMasonryItemType(1000, 1000), 'square');
   assert.equal(getMasonryItemType(1600, 900), 'landscape');
 });
+
+test('computeMasonryEstimates respects distinct horizontal gap and vertical rowGap', () => {
+  const items = [
+    { id: 1, width: 1000, height: 1000 },
+    { id: 2, width: 1000, height: 1000 },
+    { id: 3, width: 1000, height: 1000 },
+  ];
+  const { placements, columnWidth } = computeMasonryEstimates(items, {
+    containerWidth: 373,
+    columns: 2,
+    gap: 3,
+    rowGap: 4,
+    horizontalPadding: 5,
+  });
+  // usable = 373 - 10 = 363; columnWidth = (363 - 3) / 2 = 180
+  assert.equal(columnWidth, 180);
+  assert.equal(placements[0].y, 0);
+  assert.equal(placements[1].y, 0);
+  assert.equal(placements[2].y, 184); // 180 + rowGap(4)
+});

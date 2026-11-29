@@ -1225,6 +1225,7 @@ export function GlobalAssetWorkspaceScreen({
       return (
         <GallerySkeleton
           columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
+          justifiedTargetHeight={densityState.justified}
           viewMode={viewMode}
           withTopInset={false}
         />

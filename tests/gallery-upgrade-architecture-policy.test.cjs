@@ -103,8 +103,10 @@ test('Gallery screens implement Option B peek modal, parameterless selection ent
   assert.match(allImages, /measureAssetRect/);
 
   const groupImages = readProjectFile('src/screens/GroupImagesScreen.tsx');
-  assert.match(groupImages, /CollectionMoodboardHeader/);
-  assert.match(groupImages, /coverBlurEnabled=\{false\}/);
+  assert.match(groupImages, /ImmersiveIpHeroHeader/);
+  assert.match(groupImages, /groupRepository\.findCoverContextById/);
+  assert.match(groupImages, /groupCover\?\.coverThumbnailFileUri/);
+  assert.match(groupImages, /useIpImmersiveBackdrop/);
   assert.match(groupImages, /AssetPeekModal/);
 
   const tagResult = readProjectFile('src/screens/TagResultScreen.tsx');
@@ -150,17 +152,26 @@ test('Round 2 privacy hardening, modal stealth curtains, and back-button contrac
   assert.match(filterDrawer, /KeyboardAvoidingView/);
 
   const allImages = readProjectFile('src/screens/AllImagesScreen.tsx');
-  assert.doesNotMatch(allImages, /onBack=\{onBack\}/);
+  assert.match(allImages, /showBackButton=\{hasVisualPresetEntry\}/);
+  assert.match(allImages, /<ImmersivePageBackdrop/);
+  assert.match(allImages, /<ImmersiveIpHeroHeader/);
+  assert.match(allImages, /<ImmersiveIpStickyHeader/);
+  assert.match(allImages, /<ImmersiveBottomGlassEdge/);
+  assert.match(allImages, /tone="glass"/);
 
-  for (const screen of [
-    'src/screens/GroupImagesScreen.tsx',
-    'src/screens/TagResultScreen.tsx',
-  ]) {
-    const src = readProjectFile(screen);
-    assert.match(src, /<GalleryCompactHeader[\s\S]{0,600}onBack=\{onBack\}[\s\S]{0,600}staticMode=\{true\}/);
-    assert.match(src, /<CollectionMoodboardHeader/);
-    assert.doesNotMatch(src, /<GalleryNormalHeader/);
-  }
+  const groupImages = readProjectFile('src/screens/GroupImagesScreen.tsx');
+  assert.match(groupImages, /<ImmersivePageBackdrop/);
+  assert.match(groupImages, /<ImmersiveIpHeroHeader/);
+  assert.match(groupImages, /<ImmersiveIpStickyHeader/);
+  assert.match(groupImages, /<ImmersiveBottomGlassEdge/);
+  assert.match(groupImages, /useCompactHeaderAnimation/);
+  assert.match(groupImages, /MoodboardEditorModal/);
+  assert.doesNotMatch(groupImages, /<GalleryNormalHeader/);
+
+  const tagResult = readProjectFile('src/screens/TagResultScreen.tsx');
+  assert.match(tagResult, /<GalleryCompactHeader[\s\S]{0,600}onBack=\{onBack\}[\s\S]{0,600}staticMode=\{true\}/);
+  assert.match(tagResult, /<CollectionMoodboardHeader/);
+  assert.doesNotMatch(tagResult, /<GalleryNormalHeader/);
 
   for (const screen of [
     'src/screens/BatchManageImagesScreen.tsx',
@@ -192,7 +203,10 @@ test('Android hardware bitmap crash fix, drag-only scrubber, drawer contrast, ma
   assert.match(filterDrawer, /color:\s*colors\.text\.inverse/);
 
   const collection = readProjectFile('src/components/VirtualizedAssetCollection.tsx');
-  assert.match(collection, /masonry-\$\{densityTokens\.columns\}-\$\{useAnnotatedCard \? 'annotated' : 'pure'\}/);
+  assert.match(collection, /const layoutModeSignature = isJustified[\s\S]{0,240}masonry-\$\{densityTokens\.columns\}-\$\{useAnnotatedCard \? 'annotated' : 'pure'\}/);
+  assert.match(collection, /const flashListKey =[\s\S]{0,160}collection-root/);
+  assert.match(collection, /CellRendererComponent=\{AnimatedGalleryCell\}/);
+  assert.match(collection, /computeMasonryEstimates/);
   assert.match(collection, /savedOffset\s*<=\s*16/);
   assert.match(collection, /manualActivation\(true\)/);
   assert.match(collection, /maintainVisibleContentPosition=\{\{\s*disabled:\s*true\s*\}\}/);

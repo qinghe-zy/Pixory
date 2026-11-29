@@ -1,8 +1,11 @@
 import { FlashList, type FlashListRef, type ListRenderItemInfo, type ViewToken } from '@shopify/flash-list';
 import { BlurView } from 'expo-blur';
 import {
+  createContext,
+  forwardRef,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useImperativeHandle,
@@ -23,6 +26,7 @@ import {
   useWindowDimensions,
   View,
   type GestureResponderHandlers,
+  type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   type ScrollViewProps,
@@ -30,7 +34,15 @@ import {
   type ViewStyle,
 } from 'react-native';
 import { Gesture, GestureDetector, ScrollView as GestureScrollView } from 'react-native-gesture-handler';
-import Animated, { type SharedValue } from 'react-native-reanimated';
+import Animated, {
+  cancelAnimation,
+  Easing,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withTiming,
+  type SharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { ImageListItem, ImageSortOrder, PixorySpace } from '../database';
@@ -47,7 +59,11 @@ import {
   type GalleryDensityTokens,
 } from '../utils/galleryDensityPolicy';
 import { computeJustifiedLayout, type JustifiedRow } from '../utils/justifiedLayout';
-import { getMasonryItemType, resolveMasonryAspectInfo } from '../utils/masonryLayout';
+import {
+  computeMasonryEstimates,
+  getMasonryItemType,
+  resolveMasonryAspectInfo,
+} from '../utils/masonryLayout';
 import { createScrollHandlers, markScrollEnded } from '../utils/scrollState';
 import {
   GalleryFastScrubber,
@@ -130,6 +146,243 @@ function formatScrubDateLabel(timestamp: string | number): string {
   return `${date.getFullYear()}年${date.getMonth() + 1}月`;
 }
 
+interface LiveCellRect {
+  screenX: number;
+  listY: number;
+  width: number;
+  height: number;
+}
+
+type LayoutTransitionKind = 'none' | 'flip' | 'cross-mode';
+
+interface ActiveLayoutTransition {
+  id: number;
+  kind: LayoutTransitionKind;
+  phase: 'measuring' | 'animating' | 'done';
+  prevRects: Map<string, LiveCellRect>;
+  expectedLayouts: Map<string, { x: number; y: number; width: number; height: number }> | null;
+  settledKeys: Set<string>;
+  measureWaitFrames: number;
+  prevScrollY: number;
+  nextScrollY: number;
+  startedAt: number;
+  expiresAt: number;
+}
+
+interface GalleryCellTransitionContextValue {
+  listDataRef: { current: readonly any[] };
+  isJustifiedRef: { current: boolean };
+  containerOffsetXRef: { current: number };
+  layoutSignatureRef: { current: string };
+  liveCellRectsRef: { current: Map<string, LiveCellRect> };
+  transitionRef: { current: ActiveLayoutTransition | null };
+  activeTransitionId: SharedValue<number>;
+  transitionProgress: SharedValue<number>;
+}
+
+const GalleryCellTransitionContext = createContext<GalleryCellTransitionContextValue | null>(null);
+
+function resolveCollectionItemKey(rawItem: any, index: number, isJustified: boolean): string {
+  if (!rawItem) {
+    return `idx-${index}`;
+  }
+  if (isJustified && 'cells' in rawItem && Array.isArray(rawItem.cells)) {
+    const firstId = rawItem.cells[0]?.item?.id;
+    return firstId !== undefined ? `jr-${firstId}` : `jr-${index}`;
+  }
+  if (rawItem.id !== undefined) {
+    return String(rawItem.id);
+  }
+  return `idx-${index}`;
+}
+
+const AnimatedGalleryCell = memo(
+  forwardRef<View, any>(function AnimatedGalleryCell(
+    { children, index, onLayout, style, ...rest },
+    ref,
+  ) {
+    const ctx = useContext(GalleryCellTransitionContext);
+    const activeTransitionIdShared = ctx?.activeTransitionId;
+    const transitionProgressShared = ctx?.transitionProgress;
+    const flatStyle = StyleSheet.flatten(style) as ViewStyle | undefined;
+    const left = typeof flatStyle?.left === 'number' ? flatStyle.left : 0;
+    const top = typeof flatStyle?.top === 'number' ? flatStyle.top : 0;
+    const width = typeof flatStyle?.width === 'number' ? flatStyle.width : 0;
+
+    const rawItem = ctx?.listDataRef.current[index];
+    const cellKey = ctx
+      ? resolveCollectionItemKey(rawItem, index, ctx.isJustifiedRef.current)
+      : `idx-${index}`;
+    const layoutSignature = ctx?.layoutSignatureRef.current ?? '';
+
+    const ctxRef = useRef(ctx);
+    ctxRef.current = ctx;
+    const cellKeyRef = useRef(cellKey);
+    cellKeyRef.current = cellKey;
+    const leftRef = useRef(left);
+    leftRef.current = left;
+    const topRef = useRef(top);
+    topRef.current = top;
+    const widthRef = useRef(width);
+    widthRef.current = width;
+    const measuredSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+
+    const cellTransitionId = useSharedValue(0);
+    const startDx = useSharedValue(0);
+    const startDy = useSharedValue(0);
+    const startSx = useSharedValue(1);
+    const startSy = useSharedValue(1);
+    const startOpacity = useSharedValue(1);
+
+    useLayoutEffect(() => {
+      const currentCtx = ctxRef.current;
+      if (!currentCtx) {
+        return;
+      }
+      const active = currentCtx.transitionRef.current;
+      const now = Date.now();
+      const curW = width > 0 ? width : measuredSizeRef.current.width;
+      const curH = measuredSizeRef.current.height;
+
+      if (!active || active.kind === 'none' || active.phase === 'done' || now > active.expiresAt) {
+        if (cellTransitionId.value !== 0) {
+          cellTransitionId.value = 0;
+        }
+        if (curW > 0 && curH > 0) {
+          currentCtx.liveCellRectsRef.current.set(cellKey, {
+            screenX: currentCtx.containerOffsetXRef.current + left,
+            listY: top,
+            width: curW,
+            height: curH,
+          });
+        }
+        return;
+      }
+
+      if (active.phase === 'measuring') {
+        if (active.kind === 'flip') {
+          const prev = active.prevRects.get(cellKey);
+          const expected = active.expectedLayouts?.get(cellKey);
+          if (!expected || (Math.abs(top - expected.y) <= 4 && Math.abs(left - expected.x) <= 4)) {
+            active.settledKeys.add(cellKey);
+          }
+          const resolvedW = expected?.width ?? (curW > 0 ? curW : (prev?.width ?? 120));
+          const resolvedH = expected?.height ?? (curH > 0 ? curH : (prev?.height ?? 120));
+          if (prev && resolvedW > 0 && resolvedH > 0) {
+            const curScreenX = currentCtx.containerOffsetXRef.current + left;
+            const curScreenY = top - active.nextScrollY;
+            const prevScreenY = prev.listY - active.prevScrollY;
+            startDx.value = prev.screenX + prev.width / 2 - (curScreenX + resolvedW / 2);
+            startDy.value = prevScreenY + prev.height / 2 - (curScreenY + resolvedH / 2);
+            startSx.value = Math.max(0.25, Math.min(4, prev.width / resolvedW));
+            startSy.value = Math.max(0.25, Math.min(4, prev.height / resolvedH));
+            startOpacity.value = 1;
+          } else {
+            startDx.value = 0;
+            startDy.value = 0;
+            startSx.value = 0.92;
+            startSy.value = 0.92;
+            startOpacity.value = 0;
+          }
+        } else {
+          active.settledKeys.add(cellKey);
+          startDx.value = 0;
+          startDy.value = 0;
+          startSx.value = 0.97;
+          startSy.value = 0.97;
+          startOpacity.value = 0.35;
+        }
+        cellTransitionId.value = active.id;
+      } else if (cellTransitionId.value !== active.id && now - active.startedAt < 120) {
+        startDx.value = 0;
+        startDy.value = 0;
+        startSx.value = 0.94;
+        startSy.value = 0.94;
+        startOpacity.value = 0;
+        cellTransitionId.value = active.id;
+      }
+    }, [
+      cellKey,
+      cellTransitionId,
+      layoutSignature,
+      left,
+      startDx,
+      startDy,
+      startOpacity,
+      startSx,
+      startSy,
+      top,
+      width,
+    ]);
+
+    const handleLayout = useCallback(
+      (event: LayoutChangeEvent) => {
+        onLayout?.(event);
+        const { width: mw, height: mh } = event.nativeEvent.layout;
+        measuredSizeRef.current = { width: mw, height: mh };
+        const currentCtx = ctxRef.current;
+        if (!currentCtx || mw <= 0 || mh <= 0) {
+          return;
+        }
+        const active = currentCtx.transitionRef.current;
+        if (!active || active.phase !== 'measuring' || Date.now() > active.expiresAt) {
+          currentCtx.liveCellRectsRef.current.set(cellKeyRef.current, {
+            screenX: currentCtx.containerOffsetXRef.current + leftRef.current,
+            listY: topRef.current,
+            width: mw,
+            height: mh,
+          });
+        }
+      },
+      [onLayout],
+    );
+
+    const animatedStyle = useAnimatedStyle(() => {
+      if (!activeTransitionIdShared || !transitionProgressShared) {
+        return {
+          opacity: 1,
+          transform: [
+            { translateX: 0 },
+            { translateY: 0 },
+            { scaleX: 1 },
+            { scaleY: 1 },
+          ],
+        };
+      }
+      const p = transitionProgressShared.value;
+      if (activeTransitionIdShared.value !== cellTransitionId.value || p >= 1) {
+        return {
+          opacity: 1,
+          transform: [
+            { translateX: 0 },
+            { translateY: 0 },
+            { scaleX: 1 },
+            { scaleY: 1 },
+          ],
+        };
+      }
+      const invP = 1 - p;
+      return {
+        opacity: startOpacity.value + (1 - startOpacity.value) * p,
+        transform: [
+          { translateX: startDx.value * invP },
+          { translateY: startDy.value * invP },
+          { scaleX: startSx.value + (1 - startSx.value) * p },
+          { scaleY: startSy.value + (1 - startSy.value) * p },
+        ],
+      };
+    });
+
+    return (
+      <View ref={ref} onLayout={handleLayout} style={style} {...rest}>
+        <Animated.View style={[styles.cellAnimatedInner, animatedStyle]}>
+          {children}
+        </Animated.View>
+      </View>
+    );
+  }),
+);
+
 export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollection({
   emptyComponent,
   headerComponent,
@@ -207,72 +460,67 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
 
   const useAnnotatedCard =
     cardPresentation === 'annotated' && densityTokens.allowAnnotationFooter;
-  const listKey = isJustified
+  const layoutModeSignature = isJustified
     ? `justified-${densityTokens.targetHeight ?? 150}`
     : isDetail
       ? 'detail'
       : isGrid
         ? `grid-${densityTokens.columns}`
         : `masonry-${densityTokens.columns}-${useAnnotatedCard ? 'annotated' : 'pure'}`;
+  // Keep a single FlashList mounted across all viewMode and column-count switches so
+  // ViewHolderCollection never drops to opacity 0 on remount (zero white-screen flash).
   const flashListKey =
     datasetResetKey !== undefined && datasetResetKey !== null
-      ? `${listKey}-ds-${String(datasetResetKey)}`
-      : listKey;
+      ? `collection-ds-${String(datasetResetKey)}`
+      : 'collection-root';
 
+  const reducedMotion = useReducedMotion();
   const prevDatasetResetKeyRef = useRef(datasetResetKey);
-  const layoutModeSignature = listKey;
   const prevLayoutSignatureRef = useRef(layoutModeSignature);
+  const prevModeStateRef = useRef({
+    viewMode,
+    isSingleAssetTile: isMasonry || isGrid,
+  });
 
-  useLayoutEffect(() => {
-    if (prevDatasetResetKeyRef.current !== datasetResetKey) {
-      prevDatasetResetKeyRef.current = datasetResetKey;
-      pendingAnchorIdRef.current = null;
-      capturedScrollOffsetRef.current = 0;
-      effectiveScrollOffsetRef.current = 0;
-      if (scrollY) {
-        scrollY.value = 0;
-      }
-    }
-  }, [datasetResetKey, effectiveScrollOffsetRef, scrollY]);
+  const liveCellRectsRef = useRef<Map<string, LiveCellRect>>(new Map());
+  const transitionRef = useRef<ActiveLayoutTransition | null>(null);
+  const transitionIdCounterRef = useRef(0);
+  const transitionRafRef = useRef<number | null>(null);
+  const transitionCleanupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSyncScrollRef = useRef<number | null>(null);
+  const pendingTransitionSetupRef = useRef<{ id: number; reset: boolean } | null>(null);
 
-  useLayoutEffect(() => {
-    if (prevLayoutSignatureRef.current !== layoutModeSignature) {
-      prevLayoutSignatureRef.current = layoutModeSignature;
-      const preservedOffset = Math.max(
-        effectiveScrollOffsetRef.current,
-        capturedScrollOffsetRef.current,
-      );
-      if (preservedOffset > 16) {
-        capturedScrollOffsetRef.current = preservedOffset;
-        if (pendingAnchorIdRef.current === null) {
-          pendingAnchorIdRef.current = anchorImageIdRef.current ?? images[0]?.id ?? null;
-        }
-      } else {
-        pendingAnchorIdRef.current = null;
-        effectiveScrollOffsetRef.current = 0;
-        capturedScrollOffsetRef.current = 0;
-        if (scrollY) {
-          scrollY.value = 0;
-        }
-      }
-    }
-  }, [effectiveScrollOffsetRef, images, layoutModeSignature, scrollY]);
-
-  useEffect(() => {
-    if (!enableFastScrubber) {
-      setIsCollectionScrolling(false);
-    }
-  }, [enableFastScrubber]);
+  const activeTransitionId = useSharedValue(0);
+  const transitionProgress = useSharedValue(1);
+  const listDataRef = useRef<readonly any[]>(images);
+  const containerOffsetXRef = useRef(
+    isMasonry || isGrid ? densityTokens.horizontalPadding - densityTokens.gap / 2 : 0,
+  );
+  containerOffsetXRef.current =
+    isMasonry || isGrid ? densityTokens.horizontalPadding - densityTokens.gap / 2 : 0;
+  const layoutSignatureRef = useRef(layoutModeSignature);
+  layoutSignatureRef.current = layoutModeSignature;
 
   useEffect(() => {
     const callbacksMap = cellRefCallbacksMapRef.current;
     const viewsMap = cellViewsMapRef.current;
+    const liveRects = liveCellRectsRef.current;
     return () => {
+      if (transitionRafRef.current !== null) {
+        cancelAnimationFrame(transitionRafRef.current);
+        transitionRafRef.current = null;
+      }
+      if (transitionCleanupTimerRef.current !== null) {
+        clearTimeout(transitionCleanupTimerRef.current);
+        transitionCleanupTimerRef.current = null;
+      }
+      cancelAnimation(transitionProgress);
       callbacksMap.clear();
       viewsMap.clear();
+      liveRects.clear();
       markScrollEnded();
     };
-  }, [flashListKey]);
+  }, [flashListKey, transitionProgress]);
 
   const assignListRef = useCallback(
     (node: FlashListRef<any> | null) => {
@@ -587,6 +835,294 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
     [enableFastScrubber, horizontalSwipeGesture, pinchGesture, scrubberPanGesture],
   );
 
+  const masonryColumnWidth = useMemo(() => {
+    const safeCols = Math.max(1, densityTokens.columns);
+    const usable = windowWidth - densityTokens.horizontalPadding * 2;
+    return Math.max(72, (usable - densityTokens.gap * Math.max(0, safeCols - 1)) / safeCols);
+  }, [densityTokens.columns, densityTokens.gap, densityTokens.horizontalPadding, windowWidth]);
+
+  const gridCellSize = useMemo(() => {
+    const safeCols = Math.max(1, densityTokens.columns);
+    const usable = windowWidth - densityTokens.horizontalPadding * 2;
+    return Math.max(56, Math.round((usable - densityTokens.gap * Math.max(0, safeCols - 1)) / safeCols));
+  }, [densityTokens.columns, densityTokens.gap, densityTokens.horizontalPadding, windowWidth]);
+
+  const listData = isJustified ? justifiedRows : images;
+  listDataRef.current = listData;
+
+  const isSingleAssetTile = isMasonry || isGrid;
+  const didDatasetReset = prevDatasetResetKeyRef.current !== datasetResetKey;
+
+  if (didDatasetReset) {
+    prevDatasetResetKeyRef.current = datasetResetKey;
+    prevLayoutSignatureRef.current = layoutModeSignature;
+    prevModeStateRef.current = { viewMode, isSingleAssetTile };
+    pendingAnchorIdRef.current = null;
+    pendingSyncScrollRef.current = 0;
+    capturedScrollOffsetRef.current = 0;
+    transitionRef.current = null;
+    liveCellRectsRef.current.clear();
+    pendingTransitionSetupRef.current = { id: 0, reset: true };
+  } else if (prevLayoutSignatureRef.current !== layoutModeSignature) {
+    const prevModeState = prevModeStateRef.current;
+    prevLayoutSignatureRef.current = layoutModeSignature;
+    prevModeStateRef.current = { viewMode, isSingleAssetTile };
+
+    const preservedOffset = Math.max(
+      effectiveScrollOffsetRef.current,
+      capturedScrollOffsetRef.current,
+    );
+    const prevRectsSnapshot = new Map(liveCellRectsRef.current);
+
+    const transitionKind: LayoutTransitionKind =
+      reducedMotion || images.length === 0
+        ? 'none'
+        : prevModeState.isSingleAssetTile && isSingleAssetTile
+          ? 'flip'
+          : 'cross-mode';
+
+    let expectedLayouts: Map<string, { x: number; y: number; width: number; height: number }> | null =
+      null;
+    if (transitionKind === 'flip') {
+      if (isMasonry && !useAnnotatedCard) {
+        const estimate = computeMasonryEstimates(images, {
+          containerWidth: windowWidth,
+          columns: densityTokens.columns,
+          gap: densityTokens.gap,
+          rowGap: densityTokens.rowGap,
+          horizontalPadding: densityTokens.horizontalPadding,
+          maxHeightRatio: densityTokens.maxHeightRatio,
+          allowPanoramaSpan: densityTokens.allowPanoramaSpan,
+        });
+        expectedLayouts = new Map();
+        const containerOffset = densityTokens.horizontalPadding - densityTokens.gap / 2;
+        for (const p of estimate.placements) {
+          expectedLayouts.set(String(p.id), {
+            x: p.x - containerOffset - densityTokens.gap / 2,
+            y: p.y,
+            width: p.width + densityTokens.gap,
+            height: p.height + densityTokens.rowGap,
+          });
+        }
+      } else if (isGrid) {
+        expectedLayouts = new Map();
+        const cols = Math.max(1, densityTokens.columns);
+        const colStride = gridCellSize + densityTokens.gap;
+        const rowStride = gridCellSize + densityTokens.rowGap;
+        for (let i = 0; i < images.length; i += 1) {
+          const col = i % cols;
+          const row = Math.floor(i / cols);
+          expectedLayouts.set(String(images[i].id), {
+            x: col * colStride,
+            y: row * rowStride,
+            width: colStride,
+            height: rowStride,
+          });
+        }
+      }
+    }
+
+    let targetScrollY = 0;
+    let estimatedTotalHeight = 0;
+    if (preservedOffset > 16) {
+      const targetId = anchorImageIdRef.current ?? images[0]?.id ?? null;
+      const prevAnchorRect =
+        targetId !== null ? prevRectsSnapshot.get(String(targetId)) : undefined;
+      let newAnchorY: number | undefined;
+
+      if (expectedLayouts && targetId !== null) {
+        newAnchorY = expectedLayouts.get(String(targetId))?.y;
+      }
+      if (isMasonry) {
+        const estimate =
+          newAnchorY !== undefined
+            ? null
+            : computeMasonryEstimates(images, {
+                containerWidth: windowWidth,
+                columns: densityTokens.columns,
+                gap: densityTokens.gap,
+                rowGap: densityTokens.rowGap,
+                horizontalPadding: densityTokens.horizontalPadding,
+                maxHeightRatio: densityTokens.maxHeightRatio,
+                allowPanoramaSpan: densityTokens.allowPanoramaSpan,
+                extraBottomHeight: useAnnotatedCard ? () => 30 : undefined,
+              });
+        if (estimate) {
+          estimatedTotalHeight = estimate.totalHeight;
+          if (targetId !== null) {
+            newAnchorY = estimate.placements.find((p) => Number(p.id) === targetId)?.y;
+          }
+        } else if (expectedLayouts && images.length > 0) {
+          let maxBottom = 0;
+          expectedLayouts.forEach((v) => {
+            maxBottom = Math.max(maxBottom, v.y + v.height);
+          });
+          estimatedTotalHeight = maxBottom;
+        }
+      } else if (isGrid) {
+        const cols = Math.max(1, densityTokens.columns);
+        const rowStride = gridCellSize + densityTokens.rowGap;
+        estimatedTotalHeight = Math.ceil(images.length / cols) * rowStride;
+        if (newAnchorY === undefined && targetId !== null) {
+          const idx = indexById.get(targetId);
+          if (idx !== undefined) {
+            newAnchorY = Math.floor(idx / cols) * rowStride;
+          }
+        }
+      } else if (isJustified) {
+        let accY = 0;
+        const targetRowIdx =
+          targetId !== null ? (justifiedRowIndexById.get(targetId) ?? -1) : -1;
+        for (let r = 0; r < justifiedRows.length; r += 1) {
+          if (r === targetRowIdx) {
+            newAnchorY = accY;
+          }
+          accY += justifiedRows[r].height + densityTokens.rowGap;
+        }
+        estimatedTotalHeight = accY;
+      } else {
+        const approxRowHeight = 82;
+        estimatedTotalHeight = images.length * approxRowHeight;
+        if (targetId !== null) {
+          const idx = indexById.get(targetId);
+          if (idx !== undefined) {
+            newAnchorY = idx * approxRowHeight;
+          }
+        }
+      }
+
+      if (preservedOffset <= 180) {
+        targetScrollY = preservedOffset;
+      } else if (newAnchorY !== undefined && prevAnchorRect) {
+        targetScrollY = Math.max(0, preservedOffset + (newAnchorY - prevAnchorRect.listY));
+      } else if (newAnchorY !== undefined) {
+        targetScrollY = Math.max(0, newAnchorY);
+      } else {
+        targetScrollY = preservedOffset;
+        pendingAnchorIdRef.current = targetId;
+      }
+
+      if (estimatedTotalHeight > 0 && viewportHeightRef.current > 0) {
+        const approxMaxScroll = Math.max(0, estimatedTotalHeight + 220 - viewportHeightRef.current);
+        targetScrollY = Math.min(targetScrollY, approxMaxScroll);
+      }
+      capturedScrollOffsetRef.current = targetScrollY;
+    } else {
+      pendingAnchorIdRef.current = null;
+      capturedScrollOffsetRef.current = 0;
+      targetScrollY = 0;
+    }
+
+    pendingSyncScrollRef.current = targetScrollY;
+
+    if (transitionKind !== 'none') {
+      const nextId = transitionIdCounterRef.current + 1;
+      transitionIdCounterRef.current = nextId;
+      pendingTransitionSetupRef.current = { id: nextId, reset: false };
+      transitionRef.current = {
+        id: nextId,
+        kind: transitionKind,
+        phase: 'measuring',
+        prevRects: prevRectsSnapshot,
+        expectedLayouts,
+        settledKeys: new Set(),
+        measureWaitFrames: 0,
+        prevScrollY: preservedOffset,
+        nextScrollY: targetScrollY,
+        startedAt: Date.now(),
+        expiresAt: Date.now() + 360,
+      };
+    } else {
+      transitionRef.current = null;
+      pendingTransitionSetupRef.current = { id: 0, reset: true };
+    }
+  }
+
+  const scheduleTransitionAnimation = useCallback(() => {
+    const active = transitionRef.current;
+    if (!active || active.kind === 'none' || active.phase !== 'measuring') {
+      return;
+    }
+    if (transitionRafRef.current !== null) {
+      cancelAnimationFrame(transitionRafRef.current);
+    }
+    const scheduledId = active.id;
+    const stepWaitOrStart = () => {
+      transitionRafRef.current = null;
+      const current = transitionRef.current;
+      if (!current || current.id !== scheduledId || current.phase !== 'measuring') {
+        return;
+      }
+      if (
+        current.kind === 'flip' &&
+        current.expectedLayouts &&
+        current.settledKeys.size === 0 &&
+        current.measureWaitFrames < 3
+      ) {
+        current.measureWaitFrames += 1;
+        transitionRafRef.current = requestAnimationFrame(stepWaitOrStart);
+        return;
+      }
+      current.phase = 'animating';
+      const duration = current.kind === 'flip' ? 260 : 200;
+      transitionProgress.value = withTiming(1, {
+        duration,
+        easing: Easing.bezier(0.22, 1, 0.36, 1),
+      });
+      if (transitionCleanupTimerRef.current !== null) {
+        clearTimeout(transitionCleanupTimerRef.current);
+      }
+      transitionCleanupTimerRef.current = setTimeout(() => {
+        transitionCleanupTimerRef.current = null;
+        if (transitionRef.current?.id === scheduledId) {
+          transitionRef.current.phase = 'done';
+        }
+      }, duration + 40);
+    };
+    transitionRafRef.current = requestAnimationFrame(stepWaitOrStart);
+  }, [transitionProgress]);
+
+  useLayoutEffect(() => {
+    if (!enableFastScrubber) {
+      setIsCollectionScrolling(false);
+    }
+  }, [enableFastScrubber]);
+
+  useLayoutEffect(() => {
+    if (pendingTransitionSetupRef.current !== null) {
+      const setup = pendingTransitionSetupRef.current;
+      pendingTransitionSetupRef.current = null;
+      cancelAnimation(transitionProgress);
+      if (setup.reset) {
+        activeTransitionId.value = 0;
+        transitionProgress.value = 1;
+      } else {
+        activeTransitionId.value = setup.id;
+        transitionProgress.value = 0;
+      }
+    }
+    if (pendingSyncScrollRef.current !== null) {
+      const targetOffset = pendingSyncScrollRef.current;
+      pendingSyncScrollRef.current = null;
+      fallbackListRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
+      effectiveScrollOffsetRef.current = targetOffset;
+      if (scrollY) {
+        scrollY.value = targetOffset;
+      }
+    }
+    if (transitionRef.current?.phase === 'measuring') {
+      scheduleTransitionAnimation();
+    }
+  }, [
+    activeTransitionId,
+    datasetResetKey,
+    effectiveScrollOffsetRef,
+    layoutModeSignature,
+    scheduleTransitionAnimation,
+    scrollY,
+    transitionProgress,
+  ]);
+
   const restorePendingAnchor = useCallback(() => {
     const targetId = pendingAnchorIdRef.current;
     const savedOffset = capturedScrollOffsetRef.current;
@@ -627,14 +1163,26 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
     }
   }, [effectiveScrollOffsetRef, indexById, isJustified, justifiedRows, scrollY]);
 
-  // Keep layout-change fallback in sync with FlashList commit timing.
-  useLayoutEffect(() => {
-    if (pendingAnchorIdRef.current === null) {
-      return;
+  const handleCommitLayoutEffect = useCallback(() => {
+    restorePendingAnchor();
+    if (transitionRef.current?.phase === 'measuring') {
+      scheduleTransitionAnimation();
     }
-    const raf = requestAnimationFrame(restorePendingAnchor);
-    return () => cancelAnimationFrame(raf);
-  }, [densityTokens.columns, densityTokens.targetHeight, restorePendingAnchor, useAnnotatedCard, viewMode]);
+  }, [restorePendingAnchor, scheduleTransitionAnimation]);
+
+  const cellTransitionContextValue = useMemo<GalleryCellTransitionContextValue>(
+    () => ({
+      listDataRef,
+      isJustifiedRef,
+      containerOffsetXRef,
+      layoutSignatureRef,
+      liveCellRectsRef,
+      transitionRef,
+      activeTransitionId,
+      transitionProgress,
+    }),
+    [activeTransitionId, transitionProgress],
+  );
 
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 25 }).current;
 
@@ -655,18 +1203,6 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
     },
     [],
   );
-
-  const masonryColumnWidth = useMemo(() => {
-    const safeCols = Math.max(1, densityTokens.columns);
-    const usable = windowWidth - densityTokens.horizontalPadding * 2;
-    return Math.max(72, (usable - densityTokens.gap * Math.max(0, safeCols - 1)) / safeCols);
-  }, [densityTokens.columns, densityTokens.gap, densityTokens.horizontalPadding, windowWidth]);
-
-  const gridCellSize = useMemo(() => {
-    const safeCols = Math.max(1, densityTokens.columns);
-    const usable = windowWidth - densityTokens.horizontalPadding * 2;
-    return Math.max(56, Math.round((usable - densityTokens.gap * Math.max(0, safeCols - 1)) / safeCols));
-  }, [densityTokens.columns, densityTokens.gap, densityTokens.horizontalPadding, windowWidth]);
 
   const getItemType = useCallback(
     (rawItem: any) => {
@@ -741,6 +1277,7 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
             }}
           >
             <JustifiedRowView
+              cellRadius={densityTokens.borderRadius}
               gap={densityTokens.gap}
               renderCell={renderJustifiedCell}
               row={row}
@@ -876,8 +1413,6 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
     [isJustified],
   );
 
-  const listData = isJustified ? justifiedRows : images;
-
   const extraData = useMemo(
     () => ({
       viewMode,
@@ -983,14 +1518,39 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
     [densityTokens.gap, isGrid, isMasonry],
   );
   const safeScrubberTopInset = scrubberTopInset ?? Math.max(insets.top + 108, 120);
+  // Keep header/empty slots full-bleed across 0..windowWidth when FlashList applies masonry horizontalPadding + edgeBleedStyle.
+  const outerBleedCompensation =
+    isMasonry || isGrid ? densityTokens.horizontalPadding - densityTokens.gap / 2 : 0;
 
   const listEmptyElement = useMemo(
-    () => (emptyComponent ? <View style={styles.emptyWrap}>{emptyComponent}</View> : null),
-    [emptyComponent],
+    () =>
+      emptyComponent ? (
+        <View
+          style={[
+            styles.emptyWrap,
+            outerBleedCompensation !== 0 ? { marginHorizontal: -outerBleedCompensation } : null,
+          ]}
+        >
+          {emptyComponent}
+        </View>
+      ) : null,
+    [emptyComponent, outerBleedCompensation],
   );
   const listHeaderElement = useMemo(
-    () => (headerComponent ? <>{headerComponent}</> : null),
-    [headerComponent],
+    () =>
+      headerComponent ? (
+        <View
+          style={[
+            outerBleedCompensation !== 0 ? { marginHorizontal: -outerBleedCompensation } : null,
+            (isMasonry || isJustified) && images.length > 0 && densityTokens.rowGap > 0
+              ? { marginBottom: densityTokens.rowGap }
+              : null,
+          ]}
+        >
+          {headerComponent}
+        </View>
+      ) : null,
+    [densityTokens.rowGap, headerComponent, images.length, isJustified, isMasonry, outerBleedCompensation],
   );
 
   const handleContainerLayout = useCallback(
@@ -1059,40 +1619,43 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
       >
         <View style={styles.listViewport}>
           <Animated.View style={[styles.listWrapper, animatedContainerStyle, edgeBleedStyle]}>
-            <FlashList
-              key={flashListKey}
-              ref={assignListRef}
-              contentContainerStyle={resolvedContentContainerStyle}
-              data={listData}
-              drawDistance={520}
-              extraData={extraData}
-              getItemType={getItemType}
-              keyExtractor={keyExtractor}
-              ListEmptyComponent={listEmptyElement}
-              ListFooterComponent={footerNode}
-              ListHeaderComponent={listHeaderElement}
-              maintainVisibleContentPosition={{ disabled: true }}
-              masonry={isMasonry}
-              numColumns={isJustified || isDetail ? 1 : densityTokens.columns}
-              onCommitLayoutEffect={restorePendingAnchor}
-              onContentSizeChange={handleContentSizeChange}
-              onEndReached={onEndReached}
-              onEndReachedThreshold={0.65}
-              onMomentumScrollBegin={handleMomentumScrollBegin}
-              onMomentumScrollEnd={handleMomentumScrollEnd}
-              onScroll={handleScroll}
-              onScrollBeginDrag={handleScrollBeginDrag}
-              onScrollEndDrag={handleScrollEndDrag}
-              onViewableItemsChanged={handleViewableItemsChanged}
-              optimizeItemArrangement={isMasonry}
-              overrideItemLayout={overrideItemLayout}
-              renderItem={renderItem}
-              renderScrollComponent={GestureScrollView as unknown as ComponentType<ScrollViewProps>}
-              scrollEnabled={scrollEnabled && !isScrubbing}
-              scrollEventThrottle={16}
-              showsVerticalScrollIndicator={false}
-              viewabilityConfig={viewabilityConfig}
-            />
+            <GalleryCellTransitionContext.Provider value={cellTransitionContextValue}>
+              <FlashList
+                key={flashListKey}
+                ref={assignListRef}
+                CellRendererComponent={AnimatedGalleryCell}
+                contentContainerStyle={resolvedContentContainerStyle}
+                data={listData}
+                drawDistance={520}
+                extraData={extraData}
+                getItemType={getItemType}
+                keyExtractor={keyExtractor}
+                ListEmptyComponent={listEmptyElement}
+                ListFooterComponent={footerNode}
+                ListHeaderComponent={listHeaderElement}
+                maintainVisibleContentPosition={{ disabled: true }}
+                masonry={isMasonry}
+                numColumns={isJustified || isDetail ? 1 : densityTokens.columns}
+                onCommitLayoutEffect={handleCommitLayoutEffect}
+                onContentSizeChange={handleContentSizeChange}
+                onEndReached={onEndReached}
+                onEndReachedThreshold={0.65}
+                onMomentumScrollBegin={handleMomentumScrollBegin}
+                onMomentumScrollEnd={handleMomentumScrollEnd}
+                onScroll={handleScroll}
+                onScrollBeginDrag={handleScrollBeginDrag}
+                onScrollEndDrag={handleScrollEndDrag}
+                onViewableItemsChanged={handleViewableItemsChanged}
+                optimizeItemArrangement={isMasonry}
+                overrideItemLayout={overrideItemLayout}
+                renderItem={renderItem}
+                renderScrollComponent={GestureScrollView as unknown as ComponentType<ScrollViewProps>}
+                scrollEnabled={scrollEnabled && !isScrubbing}
+                scrollEventThrottle={16}
+                showsVerticalScrollIndicator={false}
+                viewabilityConfig={viewabilityConfig}
+              />
+            </GalleryCellTransitionContext.Provider>
           </Animated.View>
         </View>
 
@@ -1142,9 +1705,11 @@ const styles = StyleSheet.create({
   listWrapper: {
     flex: 1,
   },
+  cellAnimatedInner: {
+    width: '100%',
+  },
   emptyWrap: {
     minHeight: 320,
-    paddingHorizontal: spacing[4],
   },
   footerLoader: {
     alignItems: 'center',

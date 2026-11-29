@@ -27,6 +27,14 @@ import { invalidateVisualFeatureIndex } from '../../services/visualFeatureIndexS
 import { getRegisteredDatabaseSpace } from '../databaseSpaceRegistry';
 import { settingsRepository } from './settingsRepository';
 
+export interface IpCoverContext {
+  ip: IpRecord;
+  coverImageAssetId: number | null;
+  coverThumbnailFileUri: string | null;
+  coverDominantHex: string | null;
+  coverPaletteJson: string | null;
+}
+
 const IP_LIBRARY_SELECT = `
   SELECT
     ips.id,
@@ -395,6 +403,44 @@ export const ipRepository = {
   async findById(db: SQLiteDatabase, id: number): Promise<IpRecord | null> {
     const row = await db.getFirstAsync<IpRow>('SELECT * FROM ips WHERE id = ? AND deletedAt IS NULL', id);
     return row ? mapIpRow(row) : null;
+  },
+
+  async findCoverContextById(db: SQLiteDatabase, id: number): Promise<IpCoverContext | null> {
+    const ipRow = await db.getFirstAsync<IpRow>('SELECT * FROM ips WHERE id = ? AND deletedAt IS NULL', id);
+    if (!ipRow) {
+      return null;
+    }
+    const ip = mapIpRow(ipRow);
+    const coverRow = await db.getFirstAsync<{
+      id: number;
+      thumbnailFileUri: string | null;
+      dominantHex: string | null;
+      paletteJson: string | null;
+    }>(
+      ip.coverImageAssetId != null
+        ? `SELECT id, thumbnailFileUri, dominantHex, paletteJson
+           FROM image_assets
+           WHERE ipId = ?
+             AND deletedAt IS NULL
+             AND thumbnailFileUri IS NOT NULL
+           ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, updatedAt DESC, id DESC
+           LIMIT 1`
+        : `SELECT id, thumbnailFileUri, dominantHex, paletteJson
+           FROM image_assets
+           WHERE ipId = ?
+             AND deletedAt IS NULL
+             AND thumbnailFileUri IS NOT NULL
+           ORDER BY updatedAt DESC, id DESC
+           LIMIT 1`,
+      ...(ip.coverImageAssetId != null ? [id, ip.coverImageAssetId] : [id]),
+    );
+    return {
+      ip,
+      coverImageAssetId: coverRow?.id ?? null,
+      coverThumbnailFileUri: normalizeOptionalText(coverRow?.thumbnailFileUri) ?? null,
+      coverDominantHex: normalizeOptionalText(coverRow?.dominantHex) ?? null,
+      coverPaletteJson: normalizeOptionalText(coverRow?.paletteJson) ?? null,
+    };
   },
 
   async findByName(db: SQLiteDatabase, name: string): Promise<IpRecord | null> {

@@ -15,6 +15,7 @@ import {
   GallerySelectionModeActions,
   GallerySelectTriggerButton,
 } from './GallerySelectionActions';
+import { GlassPillOverlay, type GallerySurfaceTone, glassPillStyles, glassSurfaceColors } from './GlassPillSurface';
 import { LayoutMenuButton } from './LayoutMenuButton';
 import { SortMenuButton } from './SortMenuButton';
 
@@ -37,6 +38,7 @@ export interface GalleryToolbarRowProps {
   showLayoutToggle?: boolean;
   compact?: boolean;
   space?: PixorySpace;
+  tone?: GallerySurfaceTone;
   leadingSlot?: ReactNode;
   trailingSlot?: ReactNode;
 }
@@ -64,9 +66,11 @@ export function GalleryToolbarRow({
   showLayoutToggle = true,
   compact = false,
   space = 'normal',
+  tone = 'default',
   leadingSlot,
   trailingSlot,
 }: GalleryToolbarRowProps) {
+  const isGlass = tone === 'glass';
   const showAnnotatedToggle =
     Boolean(onToggleCardPresentation) &&
     viewMode === 'masonry' &&
@@ -84,41 +88,63 @@ export function GalleryToolbarRow({
             onFilterPress={onFilterPress}
             orderBy={sortOrder}
             space={space}
+            tone={tone}
           />
         ) : null}
       </View>
 
       <View style={styles.rightGroup}>
         {showAnnotatedToggle ? (
-          <Pressable
-            accessibilityLabel={cardPresentation === 'annotated' ? '切换为纯净画廊卡片' : '切换为注记卡片'}
-            accessibilityRole="button"
-            hitSlop={8}
-            onPress={onToggleCardPresentation}
-            style={({ pressed }) => [
-              styles.iconPill,
-              compact && styles.iconPillCompact,
-              cardPresentation === 'annotated' && styles.iconPillActive,
-              pressed && styles.pressed,
-            ]}
-          >
-            <Ionicons
-              color={cardPresentation === 'annotated' ? colors.text.inverse : colors.text.primary}
-              name="document-text-outline"
-              size={compact ? 13 : 14}
-            />
-          </Pressable>
+          <>
+            <Pressable
+              accessibilityLabel={cardPresentation === 'annotated' ? '切换为纯净画廊卡片' : '切换为注记卡片'}
+              accessibilityRole="button"
+              hitSlop={8}
+              onPress={onToggleCardPresentation}
+              style={({ pressed }) => [
+                styles.iconPill,
+                isGlass && (cardPresentation === 'annotated' ? glassPillStyles.activePill : glassPillStyles.idlePill),
+                compact && styles.iconPillCompact,
+                cardPresentation === 'annotated' && !isGlass && styles.iconPillActive,
+                pressed && styles.pressed,
+              ]}
+            >
+              {isGlass ? <GlassPillOverlay active={cardPresentation === 'annotated'} /> : null}
+              <Ionicons
+                color={
+                  isGlass
+                    ? cardPresentation === 'annotated'
+                      ? glassSurfaceColors.activeText
+                      : glassSurfaceColors.idleIcon
+                    : cardPresentation === 'annotated'
+                      ? colors.text.inverse
+                      : colors.text.primary
+                }
+                name="document-text-outline"
+                size={compact ? 13 : 14}
+              />
+            </Pressable>
+            {isGlass && (showLayoutToggle || onToggleSelectionMode) ? (
+              <View style={glassPillStyles.verticalDivider} />
+            ) : null}
+          </>
         ) : null}
 
         {showLayoutToggle ? (
-          <LayoutMenuButton
-            compact={compact}
-            densityState={densityState}
-            onChangeDensityState={onChangeDensityState}
-            onChangeViewMode={onChangeViewMode}
-            space={space}
-            viewMode={viewMode}
-          />
+          <>
+            <LayoutMenuButton
+              compact={compact}
+              densityState={densityState}
+              onChangeDensityState={onChangeDensityState}
+              onChangeViewMode={onChangeViewMode}
+              space={space}
+              tone={tone}
+              viewMode={viewMode}
+            />
+            {isGlass && onToggleSelectionMode ? (
+              <View style={glassPillStyles.verticalDivider} />
+            ) : null}
+          </>
         ) : null}
 
         {onToggleSelectionMode ? (
@@ -130,11 +156,13 @@ export function GalleryToolbarRow({
                 onComplete={onToggleSelectionMode}
                 onToggleSelectAll={onToggleSelectAll}
                 selectAllDisabled={selectionDisabled}
+                tone={tone}
               />
             ) : (
               <GalleryCompleteSelectionIconButton
                 compact={compact}
                 onPress={onToggleSelectionMode}
+                tone={tone}
               />
             )
           ) : (
@@ -142,6 +170,7 @@ export function GalleryToolbarRow({
               compact={compact}
               disabled={selectionDisabled}
               onPress={onToggleSelectionMode}
+              tone={tone}
             />
           )
         ) : null}

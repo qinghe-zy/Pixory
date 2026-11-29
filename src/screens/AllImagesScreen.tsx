@@ -9,8 +9,7 @@ import {
   Text,
   View,
 } from 'react-native';
-import Animated, { useSharedValue } from 'react-native-reanimated';
-import { BlurView } from 'expo-blur';
+import { useSharedValue } from 'react-native-reanimated';
 import Svg, { Path } from 'react-native-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -24,10 +23,24 @@ import { BatchImageOrganizePanel } from '../components/BatchImageOrganizePanel';
 import { ChromaticRibbon } from '../components/ChromaticRibbon';
 import { SimilarModeFilterSection } from '../components/SimilarModeFilterSection';
 import { EmptyState } from '../components/EmptyState';
-import { FilterIcon, GalleryStatusBarShield, galleryHeaderStyles } from '../components/GalleryHeaders';
+import { FilterIcon } from '../components/GalleryHeaders';
 import { GallerySelectionModeActions } from '../components/GallerySelectionActions';
 import { GallerySkeleton } from '../components/GallerySkeleton';
 import { GalleryToolbarRow } from '../components/GalleryToolbarRow';
+import {
+  GlassPillOverlay,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+} from '../components/GlassPillSurface';
+import {
+  ImmersiveBottomGlassEdge,
+  ImmersiveGlassIconButton,
+  ImmersiveImportPillButton,
+  ImmersiveIpHeroHeader,
+  ImmersiveIpStickyHeader,
+  ImmersivePageBackdrop,
+} from '../components/ImmersiveIpGalleryChrome';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
 import { ScreenScaffold } from '../components/ScreenScaffold';
@@ -41,13 +54,14 @@ import {
 } from '../components/VirtualizedAssetCollection';
 import { commonButtonCopy, commonEmptyStateCopy } from '../constants/copy';
 import { getGroupTypeLabel } from '../constants/groups';
-import { imageRepository, ipRepository, runWithDatabaseSpace, type ImageAspectRatioFilter, type ImageListItem, type IpRecord, type PixorySpace, type TagMatchMode } from '../database';
-import { colors, componentTokens, layout, metrics, radius, rhythm, spacing, typography } from '../design/tokens';
+import { imageRepository, ipRepository, runWithDatabaseSpace, type ImageAspectRatioFilter, type ImageListItem, type IpCoverContext, type PixorySpace, type TagMatchMode } from '../database';
+import { colors, componentTokens, metrics, radius, rhythm, spacing, typography } from '../design/tokens';
 import { useCrossIpFilterScope } from '../hooks/taxonomy/useCrossIpFilterScope';
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
 import { useEdgeFilterDrawerGesture } from '../hooks/useEdgeFilterDrawerGesture';
 import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
+import { useIpImmersiveBackdrop } from '../hooks/useIpImmersiveBackdrop';
 import { useMediaCursorCollection } from '../hooks/useMediaCursorCollection';
 import {
   buildOrderedIdsKey,
@@ -276,12 +290,12 @@ export function AllImagesScreen({
   }, [isFilterDrawerOpen, space]);
 
   const { data, isLoading: isMetadataLoading, errorMessage: metadataErrorMessage, reload: reloadMetadata } = useScreenLoad<{
-    ip: IpRecord | null;
+    ipCover: IpCoverContext | null;
   }>(
     async () => {
       return runWithDatabaseSpace(space, async (db) => {
-        const ip = await ipRepository.findById(db, ipId);
-        return { ip };
+        const ipCover = await ipRepository.findCoverContextById(db, ipId);
+        return { ipCover };
       });
     },
     ['AllImagesScreen:meta', ipId, refreshToken, space],
@@ -290,10 +304,13 @@ export function AllImagesScreen({
         const message = error instanceof Error ? error.message : '未知错误';
         return `读取图片库失败：${message}`;
       },
-      initialData: { ip: null },
+      initialData: { ipCover: null },
       deferUntilInteractions: true,
     }
   );
+  const ipCover = data?.ipCover ?? null;
+  const { coverUri: ipCoverUri, coverBlurRadius: ipCoverBlurRadius, theme: backdropTheme } =
+    useIpImmersiveBackdrop(ipCover, space);
 
   const drawerScope = useCrossIpFilterScope(space, {
     enabled: true,
@@ -398,7 +415,7 @@ export function AllImagesScreen({
     space,
   });
 
-  const ip = data?.ip ?? null;
+  const ip = ipCover?.ip ?? null;
   const images = media.items;
   const selectableAssets = images;
   const tags = drawerScope.tags;
@@ -819,134 +836,176 @@ export function AllImagesScreen({
 
   const headingNode = useMemo(
     () => (
-    <Animated.View
-      animatedProps={heroAnimatedProps}
-      style={[{ paddingTop: statusBarHeight + 12, paddingBottom: 10, paddingHorizontal: layout.pagePaddingHorizontal, backgroundColor: colors.background.surface, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border.subtle }, heroStyle]}
-    >
-      {/* Row 1: Title and Actions */}
-      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing[2], flex: 1, marginRight: spacing[4] }}>
-          {hasVisualPresetEntry ? (
-            <Pressable
-              accessibilityLabel="返回"
-              accessibilityRole="button"
-              hitSlop={8}
-              onPress={onBack}
-              style={styles.presetBackBtn}
+      <ImmersiveIpHeroHeader
+        animatedProps={heroAnimatedProps}
+        animatedStyle={heroStyle}
+        countText={`${media.totalCount ?? images.length} 张素材`}
+        coverBlurRadius={ipCoverBlurRadius}
+        coverUri={ipCoverUri}
+        footerSlot={
+          <ActiveFilterStrip
+            chips={activeFilterChips}
+            notice={singleSeedNotice}
+            onClearAll={handleClearAllFilters}
+            onRemoveChip={handleRemoveFilterChip}
+            resultCount={media.totalCount ?? images.length}
+            tone="glass"
+          />
+        }
+        middleSlot={
+          <View style={styles.heroFilterRow}>
+            <ScrollView
+              contentContainerStyle={styles.heroFilterScrollContent}
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={styles.heroFilterScroll}
             >
-              <Ionicons color={colors.text.primary} name="chevron-back" size={20} />
-            </Pressable>
-          ) : null}
-          <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 10, flex: 1 }}>
-            <Text numberOfLines={1} style={{ fontFamily: Platform.OS === 'ios' ? 'PingFang SC' : 'sans-serif', fontSize: 24, fontWeight: 'bold', letterSpacing: -0.5, color: colors.text.primary, flexShrink: 1 }}>
-              {ip ? (ip.name.length > 5 ? ip.name : `全部素材.${ip.name}`) : '全部素材'}
-            </Text>
-            <Text style={{ fontFamily: Platform.OS === 'ios' ? 'PingFang SC' : 'sans-serif', fontSize: 12, fontWeight: '500', color: colors.text.secondary, flexShrink: 0 }}>
-              {media.totalCount ?? images.length} 张素材
-            </Text>
-          </View>
-        </View>
-
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-          <Pressable accessibilityLabel="导入素材" accessibilityRole="button" hitSlop={6} style={styles.importPillButton} onPress={onImportImages}>
-            <Svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" color={colors.text.inverse}>
-              <Path d="M12 4.5v15m7.5-7.5h-15" strokeLinecap="round" strokeLinejoin="round" />
-            </Svg>
-            <Text style={styles.importPillText}>导入</Text>
-          </Pressable>
-        </View>
-      </View>
-
-      {/* Row 2: Quick Filter Chips */}
-      <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 12 }}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, paddingRight: 16 }} style={{ flex: 1, marginRight: 4 }}>
-          <Pressable
-            accessibilityLabel="显示全部素材"
-            accessibilityRole="button"
-            accessibilityState={{ selected: !hasActiveFilters }}
-            onPress={handleClearAllFilters}
-            style={[styles.filterChip, !hasActiveFilters && styles.filterChipActive]}
-          >
-            <Text style={[styles.filterChipText, !hasActiveFilters && styles.filterChipTextActive]}>全部</Text>
-          </Pressable>
-          
-          <Pressable
-            accessibilityLabel="筛选收藏素材"
-            accessibilityRole="button"
-            accessibilityState={{ selected: activeFilters.favorite }}
-            onPress={() => setActiveFilters(prev => ({...prev, favorite: !prev.favorite}))}
-            style={[styles.filterChip, activeFilters.favorite && styles.filterChipActive]}
-          >
-            <Svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" color={activeFilters.favorite ? colors.text.inverse : colors.text.tertiary} style={{ marginRight: 4 }}>
-              <Path d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.601a.562.562 0 0 1 .321-.989l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z" strokeLinecap="round" strokeLinejoin="round" />
-            </Svg>
-            <Text style={[styles.filterChipText, activeFilters.favorite && styles.filterChipTextActive]}>收藏</Text>
-          </Pressable>
-
-          {drawerScope.visibleGroups.map(group => {
-            const selected = activeFilters.groupIds.includes(group.id);
-            return (
               <Pressable
-                key={group.id}
-                accessibilityLabel={`筛选分组 ${group.name}`}
+                accessibilityLabel="显示全部素材"
                 accessibilityRole="button"
-                accessibilityState={{ selected }}
-                onPress={() => toggleGroupFilter(group.id)}
-                style={[styles.filterChip, selected && styles.filterChipActive]}
+                accessibilityState={{ selected: !hasActiveFilters }}
+                onPress={handleClearAllFilters}
+                style={({ pressed }) => [
+                  styles.filterChip,
+                  !hasActiveFilters ? glassPillStyles.activePill : glassPillStyles.idlePill,
+                  pressed && styles.pressed,
+                ]}
               >
-                <Text style={[styles.filterChipText, selected && styles.filterChipTextActive]}>{group.name}</Text>
+                <GlassPillOverlay active={!hasActiveFilters} />
+                <Text
+                  style={[
+                    styles.filterChipText,
+                    !hasActiveFilters ? styles.filterChipTextActive : styles.glassFilterChipText,
+                  ]}
+                >
+                  全部
+                </Text>
               </Pressable>
-            );
-          })}
-        </ScrollView>
 
-        <View style={{ backgroundColor: colors.background.surface, paddingLeft: 6 }}>
-          <Pressable
-            accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
-            accessibilityRole="button"
-            accessibilityState={{ expanded: isFilterDrawerOpen }}
-            hitSlop={8}
-            style={styles.advancedFilterButton}
-            onPress={() => setIsFilterDrawerOpen(true)}
-          >
-            <FilterIcon color={colors.text.secondary} />
-            <Text style={styles.advancedFilterText}>筛选</Text>
-          </Pressable>
-        </View>
-      </View>
+              <Pressable
+                accessibilityLabel="筛选收藏素材"
+                accessibilityRole="button"
+                accessibilityState={{ selected: activeFilters.favorite }}
+                onPress={() => setActiveFilters((prev) => ({ ...prev, favorite: !prev.favorite }))}
+                style={({ pressed }) => [
+                  styles.filterChip,
+                  activeFilters.favorite ? glassPillStyles.activePill : glassPillStyles.idlePill,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <GlassPillOverlay active={activeFilters.favorite} />
+                <Svg
+                  color={activeFilters.favorite ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon}
+                  fill="none"
+                  height="12"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  style={{ marginRight: 4 }}
+                  viewBox="0 0 24 24"
+                  width="12"
+                >
+                  <Path
+                    d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.601a.562.562 0 0 1 .321-.989l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </Svg>
+                <Text
+                  style={[
+                    styles.filterChipText,
+                    activeFilters.favorite ? styles.filterChipTextActive : styles.glassFilterChipText,
+                  ]}
+                >
+                  收藏
+                </Text>
+              </Pressable>
 
-      {/* Row 3: Unified Sort, Layout Dropdown & Icon Selection Controls */}
-      <View style={styles.toolbarWrapper}>
-        <GalleryToolbarRow
-          allSelected={multiSelect.allSelected}
-          cardPresentation={cardPresentation}
-          densityState={densityState}
-          isSelectionMode={multiSelect.isSelectionMode}
-          onChangeDensityState={setDensityState}
-          onChangeSortOrder={handleChangeSortOrder}
-          onChangeViewMode={setViewMode}
-          onToggleCardPresentation={toggleCardPresentation}
-          onToggleSelectAll={multiSelect.toggleSelectAll}
-          onToggleSelectionMode={handleToggleSelectionMode}
-          selectionDisabled={selectableAssets.length === 0}
-          sortOrder={sortOrder}
-          space={space}
-          viewMode={viewMode}
-        />
-        <ActiveFilterStrip
-          chips={activeFilterChips}
-          notice={singleSeedNotice}
-          onClearAll={handleClearAllFilters}
-          onRemoveChip={handleRemoveFilterChip}
-          resultCount={media.totalCount ?? images.length}
-        />
-      </View>
-    </Animated.View>
+              {drawerScope.visibleGroups.map((group) => {
+                const selected = activeFilters.groupIds.includes(group.id);
+                return (
+                  <Pressable
+                    key={group.id}
+                    accessibilityLabel={`筛选分组 ${group.name}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    onPress={() => toggleGroupFilter(group.id)}
+                    style={({ pressed }) => [
+                      styles.filterChip,
+                      selected ? glassPillStyles.activePill : glassPillStyles.idlePill,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <GlassPillOverlay active={selected} />
+                    <Text
+                      style={[
+                        styles.filterChipText,
+                        selected ? styles.filterChipTextActive : styles.glassFilterChipText,
+                      ]}
+                    >
+                      {group.name}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            <Pressable
+              accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: isFilterDrawerOpen }}
+              hitSlop={8}
+              onPress={() => setIsFilterDrawerOpen(true)}
+              style={({ pressed }) => [
+                styles.advancedFilterButton,
+                hasActiveFilters ? glassPillStyles.activePill : glassPillStyles.idlePill,
+                pressed && styles.pressed,
+              ]}
+            >
+              <GlassPillOverlay active={hasActiveFilters} />
+              <FilterIcon color={hasActiveFilters ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon} />
+              <Text
+                style={[
+                  styles.advancedFilterText,
+                  hasActiveFilters ? styles.filterChipTextActive : styles.glassFilterChipText,
+                ]}
+              >
+                筛选
+              </Text>
+            </Pressable>
+          </View>
+        }
+        onBack={onBack}
+        rightActions={<ImmersiveImportPillButton onPress={onImportImages} />}
+        showBackButton={hasVisualPresetEntry}
+        space={space}
+        theme={backdropTheme}
+        title={ip ? (ip.name.length > 5 ? ip.name : `全部素材.${ip.name}`) : '全部素材'}
+        toolbarSlot={
+          <GalleryToolbarRow
+            allSelected={multiSelect.allSelected}
+            cardPresentation={cardPresentation}
+            densityState={densityState}
+            isSelectionMode={multiSelect.isSelectionMode}
+            onChangeDensityState={setDensityState}
+            onChangeSortOrder={handleChangeSortOrder}
+            onChangeViewMode={setViewMode}
+            onToggleCardPresentation={toggleCardPresentation}
+            onToggleSelectAll={multiSelect.toggleSelectAll}
+            onToggleSelectionMode={handleToggleSelectionMode}
+            selectionDisabled={selectableAssets.length === 0}
+            sortOrder={sortOrder}
+            space={space}
+            tone="glass"
+            viewMode={viewMode}
+          />
+        }
+      />
     ),
     [
       activeFilterChips,
       activeFilters.favorite,
       activeFilters.groupIds,
+      backdropTheme,
       cardPresentation,
       densityState,
       drawerScope.visibleGroups,
@@ -960,6 +1019,8 @@ export function AllImagesScreen({
       heroStyle,
       images.length,
       ip,
+      ipCoverBlurRadius,
+      ipCoverUri,
       isFilterDrawerOpen,
       media.totalCount,
       multiSelect.allSelected,
@@ -973,7 +1034,6 @@ export function AllImagesScreen({
       singleSeedNotice,
       sortOrder,
       space,
-      statusBarHeight,
       toggleCardPresentation,
       viewMode,
     ],
@@ -984,6 +1044,7 @@ export function AllImagesScreen({
       return (
         <GallerySkeleton
           columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
+          justifiedTargetHeight={densityState.justified}
           viewMode={viewMode}
           withTopInset={false}
         />
@@ -1081,8 +1142,14 @@ export function AllImagesScreen({
 
   return (
     <View style={styles.host} {...swipeFilterDrawerPanResponder.panHandlers}>
+    <ImmersivePageBackdrop
+      coverBlurRadius={ipCoverBlurRadius}
+      coverUri={ipCoverUri}
+      space={space}
+      theme={backdropTheme}
+    />
     <ScreenScaffold
-      backgroundColor={colors.background.page}
+      backgroundColor="transparent"
       footer={footer}
       footerNaked={true}
       showHeader={false}
@@ -1090,95 +1157,57 @@ export function AllImagesScreen({
       fullScreen={true}
       contentContainerStyle={{ paddingHorizontal: 0, paddingTop: 0, paddingBottom: 0, gap: 0, flex: 1 }}
     >
-      {!showFallbackStateHeader ? <GalleryStatusBarShield /> : null}
       {showFallbackStateHeader ? (
-        <View style={{ paddingTop: statusBarHeight, backgroundColor: colors.background.surface, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border.subtle }}>
-          <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, marginRight: 10 }}>
-              {hasVisualPresetEntry ? (
-                <Pressable accessibilityLabel="返回" accessibilityRole="button" hitSlop={8} onPress={onBack} style={styles.presetBackBtn}>
-                  <Ionicons color={colors.text.primary} name="chevron-back" size={20} />
-                </Pressable>
-              ) : null}
-              <Text numberOfLines={1} style={{ fontSize: 16, fontWeight: '700', color: colors.text.primary, flexShrink: 1 }}>
-                {ip ? (ip.name.length > 5 ? ip.name : `全部素材.${ip.name}`) : '全部素材'}
-              </Text>
-            </View>
-            <Pressable accessibilityLabel="导入素材" accessibilityRole="button" hitSlop={8} onPress={onImportImages} style={{ height: 28, paddingHorizontal: 10, borderRadius: radius.pill, backgroundColor: colors.primary.default, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <Svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" color={colors.text.inverse}>
-                <Path d="M12 4.5v15m7.5-7.5h-15" strokeLinecap="round" strokeLinejoin="round" />
-              </Svg>
-              <Text style={{ fontSize: 11, fontWeight: '500', color: colors.text.inverse, letterSpacing: 0.5 }}>导入</Text>
-            </Pressable>
-          </View>
-        </View>
+        <ImmersiveIpStickyHeader
+          onBack={onBack}
+          rightActions={<ImmersiveImportPillButton compact onPress={onImportImages} />}
+          showBackButton={hasVisualPresetEntry}
+          staticFallback
+          theme={backdropTheme}
+          title={ip ? (ip.name.length > 5 ? ip.name : `全部素材.${ip.name}`) : '全部素材'}
+        />
       ) : (
-        /* Compact Sticky Header (keeps AllImagesScreen back-button free per UX preference unless opened from visual filter preset) */
-        <Animated.View
-          style={[
-            { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10, paddingTop: statusBarHeight, height: statusBarHeight + 48, overflow: 'hidden', elevation: Platform.OS === 'android' ? 2 : 0 },
-            compactHeaderStyle,
-          ]}
+        /* Compact Sticky Header: image-free solid/translucent dominant color backdrop */
+        <ImmersiveIpStickyHeader
           animatedProps={compactAnimatedProps}
-        >
-          {Platform.OS === 'ios' ? (
-            <BlurView intensity={75} style={StyleSheet.absoluteFill} tint="light" />
-          ) : null}
-          <View style={{ position: 'absolute', top: 0, left: 0, right: 0, height: statusBarHeight, backgroundColor: Platform.OS === 'ios' ? colors.overlay.softSurface : colors.background.surface }} />
-          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, backgroundColor: Platform.OS === 'ios' ? colors.overlay.softSurface : colors.background.surface, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border.subtle }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, overflow: 'hidden', flex: 1, marginRight: 10 }}>
-              {hasVisualPresetEntry ? (
-                <Pressable accessibilityLabel="返回" accessibilityRole="button" hitSlop={8} onPress={onBack} style={styles.presetBackBtn}>
-                  <Ionicons color={colors.text.primary} name="chevron-back" size={18} />
-                </Pressable>
-              ) : null}
-              <Text numberOfLines={1} style={{ fontSize: 14, fontWeight: '600', color: colors.text.primary, letterSpacing: -0.2, flexShrink: 1 }}>
-                {ip ? (ip.name.length > 5 ? ip.name : `全部素材.${ip.name}`) : '全部素材'}
-              </Text>
-              <View style={{ backgroundColor: colors.background.soft, paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius.pill, flexShrink: 0 }}>
-                <Text style={{ fontSize: 10, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', fontWeight: '500', color: colors.text.secondary, lineHeight: 12 }}>
-                  {media.totalCount ?? images.length}
-                </Text>
-              </View>
-            </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-              {multiSelect.isSelectionMode ? (
-                <GallerySelectionModeActions
-                  allSelected={multiSelect.allSelected}
+          animatedStyle={compactHeaderStyle}
+          count={media.totalCount ?? images.length}
+          onBack={onBack}
+          rightActions={
+            multiSelect.isSelectionMode ? (
+              <GallerySelectionModeActions
+                allSelected={multiSelect.allSelected}
+                compact={true}
+                onComplete={multiSelect.clearSelection}
+                onToggleSelectAll={multiSelect.toggleSelectAll}
+                selectAllDisabled={selectableAssets.length === 0}
+                tone="glass"
+              />
+            ) : (
+              <>
+                <SortMenuButton
+                  onChange={handleChangeSortOrder}
+                  orderBy={sortOrder}
                   compact={true}
-                  onComplete={multiSelect.clearSelection}
-                  onToggleSelectAll={multiSelect.toggleSelectAll}
-                  selectAllDisabled={selectableAssets.length === 0}
+                  space={space}
+                  tone="glass"
                 />
-              ) : (
-                <>
-                  <SortMenuButton
-                    onChange={handleChangeSortOrder}
-                    orderBy={sortOrder}
-                    compact={true}
-                    space={space}
-                  />
-                  <Pressable
-                    accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded: isFilterDrawerOpen }}
-                    hitSlop={8}
-                    onPress={() => setIsFilterDrawerOpen(true)}
-                    style={galleryHeaderStyles.filterButton}
-                  >
-                    <FilterIcon color={hasActiveFilters ? colors.text.primary : colors.text.secondary} />
-                  </Pressable>
-                  <Pressable accessibilityLabel="导入素材" accessibilityRole="button" hitSlop={8} onPress={onImportImages} style={{ height: 28, paddingHorizontal: 10, borderRadius: radius.pill, backgroundColor: colors.primary.default, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                    <Svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" color={colors.text.inverse}>
-                      <Path d="M12 4.5v15m7.5-7.5h-15" strokeLinecap="round" strokeLinejoin="round" />
-                    </Svg>
-                    <Text style={{ fontSize: 11, fontWeight: '500', color: colors.text.inverse, letterSpacing: 0.5 }}>导入</Text>
-                  </Pressable>
-                </>
-              )}
-            </View>
-          </View>
-        </Animated.View>
+                <ImmersiveGlassIconButton
+                  accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+                  active={hasActiveFilters}
+                  compact
+                  onPress={() => setIsFilterDrawerOpen(true)}
+                >
+                  <FilterIcon color={hasActiveFilters ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon} />
+                </ImmersiveGlassIconButton>
+                <ImmersiveImportPillButton compact onPress={onImportImages} />
+              </>
+            )
+          }
+          showBackButton={hasVisualPresetEntry}
+          theme={backdropTheme}
+          title={ip ? (ip.name.length > 5 ? ip.name : `全部素材.${ip.name}`) : '全部素材'}
+        />
       )}
 
       <AssetFilterDrawer
@@ -1283,7 +1312,7 @@ export function AllImagesScreen({
       </AssetFilterDrawer>
 
       <PageStateBlock
-        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} viewMode={viewMode} withTopInset={false} />}
+        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} viewMode={viewMode} withTopInset={false} />}
         emptyActionLabel={commonButtonCopy.importImages}
         emptyDescription="上传第一张图片后，就可以在这里按分组和标签进行管理"
         emptyIconName="images-outline"
@@ -1325,6 +1354,7 @@ export function AllImagesScreen({
           viewMode={viewMode}
         />
       </PageStateBlock>
+      {!multiSelect.isSelectionMode ? <ImmersiveBottomGlassEdge theme={backdropTheme} /> : null}
     </ScreenScaffold>
     <AssetPeekModal
       image={peekImage}
@@ -1362,77 +1392,51 @@ const styles = StyleSheet.create({
   host: {
     flex: 1,
   },
-  importPillButton: {
+  pressed: {
+    opacity: 0.78,
+  },
+  heroFilterRow: {
+    alignItems: 'center',
+    flex: 1,
     flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.primary.default,
-    height: 36,
-    paddingHorizontal: 14,
-    borderRadius: radius.pill,
-    gap: 6,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.1,
-    shadowRadius: 2,
-    elevation: 2,
+    gap: spacing[1.5],
   },
-  presetBackBtn: {
-    alignItems: 'center',
-    height: 32,
-    justifyContent: 'center',
-    marginLeft: -4,
-    width: 28,
+  heroFilterScroll: {
+    flex: 1,
   },
-  importPillText: {
-    color: colors.text.inverse,
-    fontSize: 12,
-    fontWeight: '600',
-    letterSpacing: 0.5,
+  heroFilterScrollContent: {
+    alignItems: 'center',
+    gap: spacing[1.5],
+    paddingRight: spacing[2],
   },
   filterChip: {
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.background.soft,
-    flexDirection: 'row',
     alignItems: 'center',
-  },
-  filterChipActive: {
-    backgroundColor: colors.primary.default,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.1,
-    shadowRadius: 1.5,
-    elevation: 2,
+    flexDirection: 'row',
+    paddingHorizontal: spacing[3],
+    paddingVertical: 6,
   },
   filterChipText: {
     fontSize: 12,
-    fontWeight: '500',
-    color: colors.text.secondary,
+    fontWeight: '600',
+  },
+  glassFilterChipText: {
+    color: glassSurfaceColors.idleText,
+    ...glassTypographyShadow,
   },
   filterChipTextActive: {
-    color: colors.text.inverse,
+    color: glassSurfaceColors.activeText,
   },
   advancedFilterButton: {
-    flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.background.soft,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border.subtle,
+    flexDirection: 'row',
+    flexShrink: 0,
+    gap: 4,
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: radius.pill,
-    gap: 4,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 1,
-    elevation: 1,
   },
   advancedFilterText: {
     fontSize: 12,
-    fontWeight: '500',
-    color: colors.text.secondary,
+    fontWeight: '600',
   },
   drawerSections: {
     gap: rhythm.cardContentGap,
@@ -1449,13 +1453,6 @@ const styles = StyleSheet.create({
   },
   filterDrawerList: {
     maxHeight: 250,
-  },
-  toolbarWrapper: {
-    borderTopColor: 'rgba(0,0,0,0.06)',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    marginHorizontal: -layout.pagePaddingHorizontal,
-    marginTop: 10,
-    paddingTop: 6,
   },
   fillCell: {
     width: '100%',

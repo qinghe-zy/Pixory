@@ -1,11 +1,12 @@
+import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
-  Pressable,
+  Platform,
+  StatusBar,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
-import Svg, { Path } from 'react-native-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSharedValue } from 'react-native-reanimated';
 
@@ -18,17 +19,21 @@ import { AssetPeekModal } from '../components/AssetPeekModal';
 import { BatchImageOrganizePanel } from '../components/BatchImageOrganizePanel';
 import { ChromaticRibbon } from '../components/ChromaticRibbon';
 import { SimilarModeFilterSection } from '../components/SimilarModeFilterSection';
-import { CollectionMoodboardHeader, CollectionStickyHeaderTitle } from '../components/CollectionMoodboardHeader';
 import { EmptyState } from '../components/EmptyState';
 import { MoodboardEditorModal } from '../components/MoodboardEditorModal';
-import {
-  FilterIcon,
-  GalleryCompactHeader,
-  galleryHeaderStyles,
-} from '../components/GalleryHeaders';
+import { FilterIcon } from '../components/GalleryHeaders';
 import { GallerySelectionModeActions } from '../components/GallerySelectionActions';
 import { GallerySkeleton } from '../components/GallerySkeleton';
 import { GalleryToolbarRow } from '../components/GalleryToolbarRow';
+import { glassSurfaceColors } from '../components/GlassPillSurface';
+import {
+  ImmersiveBottomGlassEdge,
+  ImmersiveGlassIconButton,
+  ImmersiveImportPillButton,
+  ImmersiveIpHeroHeader,
+  ImmersiveIpStickyHeader,
+  ImmersivePageBackdrop,
+} from '../components/ImmersiveIpGalleryChrome';
 import { emitAssetPatched } from '../services/assetMutationEvents';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
@@ -42,13 +47,15 @@ import {
   type VirtualizedAssetCollectionHandle,
 } from '../components/VirtualizedAssetCollection';
 import { commonButtonCopy, commonEmptyStateCopy } from '../constants/copy';
-import { groupRepository, imageRepository, ipRepository, runWithDatabaseSpace, type GroupRecord, type ImageAspectRatioFilter, type ImageListItem, type IpRecord, type PixorySpace, type TagMatchMode } from '../database';
+import { groupRepository, imageRepository, ipRepository, runWithDatabaseSpace, type GroupCoverContext, type ImageAspectRatioFilter, type ImageListItem, type IpCoverContext, type PixorySpace, type TagMatchMode } from '../database';
 import { colors, componentTokens, metrics, radius, rhythm, spacing, typography } from '../design/tokens';
 import { useCrossIpFilterScope } from '../hooks/taxonomy/useCrossIpFilterScope';
 import { useCollectionMoodboard } from '../hooks/useCollectionMoodboard';
+import { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { useEdgeFilterDrawerGesture } from '../hooks/useEdgeFilterDrawerGesture';
 import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
+import { useIpImmersiveBackdrop } from '../hooks/useIpImmersiveBackdrop';
 import { useMediaCursorCollection } from '../hooks/useMediaCursorCollection';
 import {
   buildOrderedIdsKey,
@@ -203,19 +210,19 @@ export function GroupImagesScreen({
   }, [isFilterDrawerOpen, space]);
 
   const { data, isLoading: isMetadataLoading, errorMessage: metadataErrorMessage, reload: reloadMetadata } = useScreenLoad<{
-    ip: IpRecord | null;
-    group: GroupRecord | null;
+    ipCover: IpCoverContext | null;
+    groupCover: GroupCoverContext | null;
   }>(
     async () => {
       return runWithDatabaseSpace(space, async (db) => {
-        const [ip, group] = await Promise.all([
-          ipRepository.findById(db, ipId),
-          groupRepository.findById(db, groupId),
+        const [ipCover, groupCover] = await Promise.all([
+          ipRepository.findCoverContextById(db, ipId),
+          groupRepository.findCoverContextById(db, groupId),
         ]);
-        if (!group) {
+        if (!groupCover) {
           throw new Error('没有找到这个分组。');
         }
-        return { ip, group };
+        return { ipCover, groupCover };
       });
     },
     ['GroupImagesScreen:meta', groupId, ipId, refreshToken, space],
@@ -224,10 +231,26 @@ export function GroupImagesScreen({
         const message = error instanceof Error ? error.message : '未知错误';
         return message === '没有找到这个分组。' ? message : `读取分组图片失败：${message}`;
       },
-      initialData: { group: null, ip: null },
+      initialData: { groupCover: null, ipCover: null },
       deferUntilInteractions: true,
     }
   );
+  const ipCover = data?.ipCover ?? null;
+  const groupCover = data?.groupCover ?? null;
+  const resolvedCoverContext = useMemo<IpCoverContext | null>(() => {
+    if (groupCover?.coverThumbnailFileUri && ipCover) {
+      return {
+        ip: ipCover.ip,
+        coverImageAssetId: groupCover.coverImageAssetId,
+        coverThumbnailFileUri: groupCover.coverThumbnailFileUri,
+        coverDominantHex: groupCover.coverDominantHex,
+        coverPaletteJson: groupCover.coverPaletteJson,
+      };
+    }
+    return ipCover;
+  }, [groupCover, ipCover]);
+  const { coverUri: headerCoverUri, coverBlurRadius: headerCoverBlurRadius, theme: backdropTheme } =
+    useIpImmersiveBackdrop(resolvedCoverContext, space);
 
   const drawerScope = useCrossIpFilterScope(space, {
     enabled: shouldLoadDrawerTags,
@@ -345,8 +368,8 @@ export function GroupImagesScreen({
     space,
   });
 
-  const ip = data?.ip ?? null;
-  const group = data?.group ?? null;
+  const ip = ipCover?.ip ?? null;
+  const group = groupCover?.group ?? null;
   const images = media.items;
   const selectableAssets = images;
   const resolvedImageCount = media.imageCount ?? (media.totalCount ?? images.length);
@@ -438,8 +461,15 @@ export function GroupImagesScreen({
   }, [drawerScope.errorMessage, drawerScope.isLoading, drawerScope.tags, shouldLoadDrawerTags]);
 
   const insets = useSafeAreaInsets();
+  const statusBarHeight = Platform.OS === 'android'
+    ? Math.max(StatusBar.currentHeight ?? 0, insets.top)
+    : insets.top;
   const scrollY = useSharedValue(0);
   const scrollOffsetRef = useRef(0);
+  const { compactHeaderStyle, compactAnimatedProps, heroStyle, heroAnimatedProps } = useCompactHeaderAnimation(scrollY, {
+    threshold: [72, 104],
+    translateYRange: [5, 0],
+  });
 
   const selectionListContentContainerStyle = useMemo(
     () => ({
@@ -766,6 +796,7 @@ export function GroupImagesScreen({
         onClearAll={handleClearAllFilters}
         onRemoveChip={handleRemoveFilterChip}
         resultCount={media.totalCount ?? images.length}
+        tone="glass"
       />
     ),
     [activeFilterChips, handleClearAllFilters, handleRemoveFilterChip, images.length, media.totalCount, singleSeedNotice],
@@ -773,24 +804,23 @@ export function GroupImagesScreen({
 
   const toolbarSlot = useMemo(
     () => (
-      <View style={styles.toolbarSpacer}>
-        <GalleryToolbarRow
-          allSelected={multiSelect.allSelected}
-          cardPresentation={cardPresentation}
-          densityState={densityState}
-          isSelectionMode={multiSelect.isSelectionMode}
-          onChangeDensityState={setDensityState}
-          onChangeSortOrder={handleChangeSortOrder}
-          onChangeViewMode={setViewMode}
-          onToggleCardPresentation={toggleCardPresentation}
-          onToggleSelectAll={multiSelect.toggleSelectAll}
-          onToggleSelectionMode={multiSelect.isSelectionMode ? undefined : handleEnterSelection}
-          selectionDisabled={selectableAssets.length === 0}
-          sortOrder={sortOrder}
-          space={space}
-          viewMode={viewMode}
-        />
-      </View>
+      <GalleryToolbarRow
+        allSelected={multiSelect.allSelected}
+        cardPresentation={cardPresentation}
+        densityState={densityState}
+        isSelectionMode={multiSelect.isSelectionMode}
+        onChangeDensityState={setDensityState}
+        onChangeSortOrder={handleChangeSortOrder}
+        onChangeViewMode={setViewMode}
+        onToggleCardPresentation={toggleCardPresentation}
+        onToggleSelectAll={multiSelect.toggleSelectAll}
+        onToggleSelectionMode={multiSelect.isSelectionMode ? undefined : handleEnterSelection}
+        selectionDisabled={selectableAssets.length === 0}
+        sortOrder={sortOrder}
+        space={space}
+        tone="glass"
+        viewMode={viewMode}
+      />
     ),
     [
       cardPresentation,
@@ -812,33 +842,58 @@ export function GroupImagesScreen({
 
   const headerComponent = useMemo(
     () => (
-      <View style={styles.moodboardHeroWrapper}>
-        <CollectionMoodboardHeader
-          coverBlurEnabled={false}
-          coverUris={resolvedCoverUris}
-          editable={canEditMoodboard}
-          filterStripSlot={filterStripSlot}
-          imageCount={resolvedImageCount}
-          onPressCard={handleOpenMoodboardEditor}
-          slotUris={moodboard.resolvedSlotUris}
-          space={space}
-          templateId={moodboard.resolvedTemplateId}
-          title={group ? group.name : '分组图片'}
-          toolbarSlot={toolbarSlot}
-          videoCount={resolvedVideoCount}
-        />
-      </View>
+      <ImmersiveIpHeroHeader
+        animatedProps={heroAnimatedProps}
+        animatedStyle={heroStyle}
+        countText={`${media.totalCount ?? images.length} 张素材`}
+        coverBlurRadius={headerCoverBlurRadius}
+        coverUri={headerCoverUri}
+        footerSlot={filterStripSlot}
+        onBack={onBack}
+        rightActions={
+          <>
+            {canEditMoodboard ? (
+              <ImmersiveGlassIconButton
+                accessibilityLabel={`自定义拼图：${group ? group.name : '分组'}`}
+                onPress={handleOpenMoodboardEditor}
+              >
+                <Ionicons color={glassSurfaceColors.idleIcon} name="grid-outline" size={15} />
+              </ImmersiveGlassIconButton>
+            ) : null}
+            <ImmersiveGlassIconButton
+              accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+              active={hasActiveFilters}
+              onPress={() => setIsFilterDrawerOpen(true)}
+            >
+              <FilterIcon color={hasActiveFilters ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon} />
+            </ImmersiveGlassIconButton>
+            <ImmersiveImportPillButton onPress={onImportImages} />
+          </>
+        }
+        showBackButton={true}
+        space={space}
+        subtitle={ip ? ip.name : undefined}
+        theme={backdropTheme}
+        title={group ? group.name : '分组图片'}
+        toolbarSlot={toolbarSlot}
+      />
     ),
     [
+      backdropTheme,
       canEditMoodboard,
       filterStripSlot,
       group,
       handleOpenMoodboardEditor,
-      moodboard.resolvedSlotUris,
-      moodboard.resolvedTemplateId,
-      resolvedCoverUris,
-      resolvedImageCount,
-      resolvedVideoCount,
+      hasActiveFilters,
+      heroAnimatedProps,
+      heroStyle,
+      images.length,
+      ip,
+      headerCoverBlurRadius,
+      headerCoverUri,
+      media.totalCount,
+      onBack,
+      onImportImages,
       space,
       toolbarSlot,
     ],
@@ -849,6 +904,7 @@ export function GroupImagesScreen({
       return (
         <GallerySkeleton
           columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
+          justifiedTargetHeight={densityState.justified}
           viewMode={viewMode}
           withTopInset={false}
         />
@@ -939,8 +995,14 @@ export function GroupImagesScreen({
 
   return (
     <View style={styles.host} {...swipeFilterDrawerPanResponder.panHandlers}>
+    <ImmersivePageBackdrop
+      coverBlurRadius={headerCoverBlurRadius}
+      coverUri={headerCoverUri}
+      space={space}
+      theme={backdropTheme}
+    />
     <ScreenScaffold
-      backgroundColor={colors.background.surface}
+      backgroundColor="transparent"
       decorativeTitle="Gallery"
       footer={footer}
       footerNaked={true}
@@ -948,53 +1010,51 @@ export function GroupImagesScreen({
       fullScreen={true}
       contentContainerStyle={{ paddingHorizontal: 0, paddingTop: 0, paddingBottom: 0, gap: 0, flex: 1 }}
     >
-      <GalleryCompactHeader
-        title={group ? group.name : '分组图片'}
-        count={undefined}
-        space={space}
-        onBack={onBack}
-        staticMode={true}
-        centerSlot={
-          showFallbackStateHeader ? undefined : (
-            <CollectionStickyHeaderTitle
-              count={media.totalCount ?? images.length}
-              scrollY={scrollY}
-              title={group ? group.name : '分组图片'}
-            />
-          )
-        }
-        rightActions={
-          showFallbackStateHeader ? undefined : multiSelect.isSelectionMode ? (
-            <GallerySelectionModeActions
-              allSelected={multiSelect.allSelected}
-              compact={true}
-              onComplete={multiSelect.clearSelection}
-              onToggleSelectAll={multiSelect.toggleSelectAll}
-              selectAllDisabled={selectableAssets.length === 0}
-            />
-          ) : (
-            <View style={styles.pinnedRightActions}>
-              <SortMenuButton compact onChange={handleChangeSortOrder} orderBy={sortOrder} space={space} />
-              <Pressable
-                accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
-                accessibilityRole="button"
-                accessibilityState={{ expanded: isFilterDrawerOpen }}
-                hitSlop={8}
-                onPress={() => setIsFilterDrawerOpen(true)}
-                style={[galleryHeaderStyles.filterButton, hasActiveFilters && styles.filterHeaderButtonActive]}
-              >
-                <FilterIcon color={hasActiveFilters ? colors.text.inverse : colors.text.secondary} />
-              </Pressable>
-              <Pressable accessibilityLabel="导入素材" accessibilityRole="button" onPress={onImportImages} hitSlop={8} style={styles.importHeaderButton}>
-                <Svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" color={colors.text.inverse}>
-                  <Path d="M12 4.5v15m7.5-7.5h-15" strokeLinecap="round" strokeLinejoin="round" />
-                </Svg>
-                <Text style={styles.importHeaderButtonText}>导入</Text>
-              </Pressable>
-            </View>
-          )
-        }
-      />
+      {showFallbackStateHeader ? (
+        <ImmersiveIpStickyHeader
+          onBack={onBack}
+          rightActions={<ImmersiveImportPillButton compact onPress={onImportImages} />}
+          showBackButton={true}
+          staticFallback
+          theme={backdropTheme}
+          title={group ? group.name : '分组图片'}
+        />
+      ) : (
+        <ImmersiveIpStickyHeader
+          animatedProps={compactAnimatedProps}
+          animatedStyle={compactHeaderStyle}
+          count={media.totalCount ?? images.length}
+          onBack={onBack}
+          rightActions={
+            multiSelect.isSelectionMode ? (
+              <GallerySelectionModeActions
+                allSelected={multiSelect.allSelected}
+                compact={true}
+                onComplete={multiSelect.clearSelection}
+                onToggleSelectAll={multiSelect.toggleSelectAll}
+                selectAllDisabled={selectableAssets.length === 0}
+                tone="glass"
+              />
+            ) : (
+              <>
+                <SortMenuButton compact onChange={handleChangeSortOrder} orderBy={sortOrder} space={space} tone="glass" />
+                <ImmersiveGlassIconButton
+                  accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+                  active={hasActiveFilters}
+                  compact
+                  onPress={() => setIsFilterDrawerOpen(true)}
+                >
+                  <FilterIcon color={hasActiveFilters ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon} />
+                </ImmersiveGlassIconButton>
+                <ImmersiveImportPillButton compact onPress={onImportImages} />
+              </>
+            )
+          }
+          showBackButton={true}
+          theme={backdropTheme}
+          title={group ? group.name : '分组图片'}
+        />
+      )}
 
       <AssetFilterDrawer
         activeFilterCount={activeFilterLabels.length}
@@ -1088,7 +1148,7 @@ export function GroupImagesScreen({
       </AssetFilterDrawer>
 
       <PageStateBlock
-        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} viewMode={viewMode} />}
+        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} viewMode={viewMode} />}
         emptyActionLabel={commonButtonCopy.importImages}
         emptyDescription="导入图片后，可以在这里查看该分组下的素材"
         emptyIconName="images-outline"
@@ -1122,7 +1182,7 @@ export function GroupImagesScreen({
           scrollY={scrollY}
           scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + insets.bottom}
           scrubberSortOrder={sortOrder}
-          scrubberTopInset={spacing[4]}
+          scrubberTopInset={statusBarHeight + 52}
           selectableMediaTypes={SELECTABLE_MEDIA_TYPES}
           selectedIds={multiSelect.selectedImageIds}
           space={space}
@@ -1130,6 +1190,7 @@ export function GroupImagesScreen({
           viewMode={viewMode}
         />
       </PageStateBlock>
+      {!multiSelect.isSelectionMode ? <ImmersiveBottomGlassEdge theme={backdropTheme} /> : null}
     </ScreenScaffold>
     <AssetPeekModal
       image={peekImage}
@@ -1178,36 +1239,6 @@ function hasImageOnlyFilter(filters: GroupResultFilterState): boolean {
 const styles = StyleSheet.create({
   host: {
     flex: 1,
-  },
-  moodboardHeroWrapper: {
-    backgroundColor: colors.background.surface,
-    paddingTop: spacing[2],
-  },
-  toolbarSpacer: {
-    marginTop: spacing[1.5],
-  },
-  pinnedRightActions: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: spacing[1],
-  },
-  filterHeaderButtonActive: {
-    backgroundColor: colors.primary.default,
-  },
-  importHeaderButton: {
-    alignItems: 'center',
-    backgroundColor: colors.primary.default,
-    borderRadius: radius.pill,
-    flexDirection: 'row',
-    gap: spacing[1],
-    height: 28,
-    paddingHorizontal: 10, // Between spacing[2] and spacing[3] to keep header action compact
-  },
-  importHeaderButtonText: {
-    color: colors.text.inverse,
-    fontSize: 11,
-    fontWeight: '600',
-    letterSpacing: 0.4,
   },
   drawerSections: {
     gap: rhythm.cardContentGap,

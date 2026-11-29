@@ -52,6 +52,7 @@ const styles = StyleSheet.create({
   inlineContainer: {
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: spacing[4],
     paddingVertical: 48,
     gap: 8,
   },
@@ -61,6 +62,7 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     fontWeight: '600',
     color: colors.text.title,
+    textAlign: 'center',
   },
   inlineDescription: {
     fontFamily: typography.family.base,

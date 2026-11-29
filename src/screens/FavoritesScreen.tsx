@@ -796,6 +796,7 @@ export function FavoritesScreen({
       return (
         <GallerySkeleton
           columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
+          justifiedTargetHeight={densityState.justified}
           viewMode={viewMode}
           withTopInset={false}
         />
@@ -969,7 +970,7 @@ export function FavoritesScreen({
   const isInitialImagesLoading = !hasActiveFilters && combinedLoading && images.length === 0;
   const imageFavoritesContent = (
     <PageStateBlock
-        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} viewMode={viewMode} />}
+        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} viewMode={viewMode} />}
         emptyActionLabel={undefined}
         emptyDescription="给图片加星标后，这里会展示当前所有收藏图片。"
         emptyIconName="star-outline"

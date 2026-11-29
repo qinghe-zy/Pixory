@@ -3,6 +3,7 @@ import { memo, useCallback } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { colors, radius, rhythm, spacing, typography } from '../design/tokens';
+import { type GallerySurfaceTone, glassSurfaceColors, glassTypographyShadow } from './GlassPillSurface';
 
 export interface ActiveFilterChip<K extends string = string> {
   key: K;
@@ -23,6 +24,7 @@ export interface ActiveFilterStripProps<K extends string = string> {
   onClearAll?: () => void;
   resultCount?: number;
   notice?: ActiveFilterNotice | null;
+  tone?: GallerySurfaceTone;
 }
 
 const CHIP_HIT_SLOP = { top: 8, bottom: 8, left: 2, right: 2 } as const;
@@ -37,7 +39,9 @@ function ActiveFilterStripImpl<K extends string = string>({
   onClearAll,
   resultCount,
   notice,
+  tone = 'default',
 }: ActiveFilterStripProps<K>) {
+  const isGlass = tone === 'glass';
   const handlePressChip = useCallback(
     (key: K) => {
       onRemoveChip(key);
@@ -58,8 +62,8 @@ function ActiveFilterStripImpl<K extends string = string>({
           showsHorizontalScrollIndicator={false}
         >
           {typeof resultCount === 'number' ? (
-            <View style={styles.countBadge}>
-              <Text style={styles.countText}>{resultCount} 项</Text>
+            <View style={[styles.countBadge, isGlass && styles.glassPillIdle]}>
+              <Text style={[styles.countText, isGlass && styles.glassMutedText]}>{resultCount} 项</Text>
             </View>
           ) : null}
 
@@ -74,6 +78,7 @@ function ActiveFilterStripImpl<K extends string = string>({
                 onPress={() => handlePressChip(chip.key)}
                 style={({ pressed }) => [
                   styles.chip,
+                  isGlass && !isRestore && styles.glassPillIdle,
                   isRestore && styles.restoreChip,
                   pressed && styles.chipPressed,
                 ]}
@@ -81,11 +86,24 @@ function ActiveFilterStripImpl<K extends string = string>({
                 {chip.swatchHex ? (
                   <View style={[styles.swatchDot, { backgroundColor: chip.swatchHex }]} />
                 ) : null}
-                <Text numberOfLines={1} style={[styles.chipText, isRestore && styles.restoreChipText]}>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.chipText,
+                    isGlass && !isRestore && styles.glassText,
+                    isRestore && styles.restoreChipText,
+                  ]}
+                >
                   {chip.label}
                 </Text>
                 <Ionicons
-                  color={isRestore ? colors.text.primary : colors.text.secondary}
+                  color={
+                    isRestore
+                      ? colors.text.primary
+                      : isGlass
+                        ? glassSurfaceColors.idleIcon
+                        : colors.text.secondary
+                  }
                   name={isRestore ? 'swap-vertical-outline' : 'close'}
                   size={12}
                 />
@@ -99,17 +117,27 @@ function ActiveFilterStripImpl<K extends string = string>({
               accessibilityRole="button"
               hitSlop={CHIP_HIT_SLOP}
               onPress={onClearAll}
-              style={({ pressed }) => [styles.clearAllButton, pressed && styles.chipPressed]}
+              style={({ pressed }) => [
+                styles.clearAllButton,
+                isGlass && styles.glassPillIdle,
+                pressed && styles.chipPressed,
+              ]}
             >
-              <Text style={styles.clearAllText}>重置全部</Text>
+              <Text style={[styles.clearAllText, isGlass && styles.glassMutedText]}>重置全部</Text>
             </Pressable>
           ) : null}
         </ScrollView>
       ) : null}
       {notice ? (
-        <View style={styles.noticeRow}>
-          <Ionicons color={colors.text.secondary} name="information-circle-outline" size={14} />
-          <Text numberOfLines={2} style={styles.noticeText}>{notice.message}</Text>
+        <View style={[styles.noticeRow, isGlass && styles.glassNoticeRow]}>
+          <Ionicons
+            color={isGlass ? glassSurfaceColors.idleIcon : colors.text.secondary}
+            name="information-circle-outline"
+            size={14}
+          />
+          <Text numberOfLines={2} style={[styles.noticeText, isGlass && styles.glassMutedText]}>
+            {notice.message}
+          </Text>
           {notice.actionLabel && notice.onAction ? (
             <Pressable
               accessibilityLabel={notice.actionLabel}
@@ -234,5 +262,23 @@ const styles = StyleSheet.create({
     ...typography.textStyles.micro,
     color: colors.text.primary,
     fontWeight: '600',
+  },
+  glassPillIdle: {
+    backgroundColor: glassSurfaceColors.idleFill,
+    borderColor: glassSurfaceColors.border,
+    borderWidth: StyleSheet.hairlineWidth * 1.5,
+  },
+  glassText: {
+    color: glassSurfaceColors.idleText,
+    ...glassTypographyShadow,
+  },
+  glassMutedText: {
+    color: glassSurfaceColors.idleIcon,
+    ...glassTypographyShadow,
+  },
+  glassNoticeRow: {
+    backgroundColor: glassSurfaceColors.idleFill,
+    borderColor: glassSurfaceColors.border,
+    borderWidth: StyleSheet.hairlineWidth,
   },
 });
