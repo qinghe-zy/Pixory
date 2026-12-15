@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from 'react';
-import { BackHandler, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { BlurView } from 'expo-blur';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 
 import type { PixorySpace } from '../database';
@@ -9,7 +10,7 @@ import { aiLightColors } from './ai/aiLightTheme';
 import { InWindowModal } from './InWindowModal';
 import { PersonalStealthCurtain } from './PersonalStealthCurtain';
 import { PrimaryButton } from './PrimaryButton';
-import { RootOverlayPortal } from './RootOverlayPortal';
+import { RootOverlayPortal, useRouteFocus } from './RootOverlayPortal';
 
 interface AppDialogProps {
   visible: boolean;
@@ -30,6 +31,7 @@ interface AppDialogProps {
   accent?: 'default' | 'ai';
   dismissible?: boolean;
   appearance?: 'default' | 'opaqueMonochrome';
+  tone?: 'light' | 'dark';
   presentation?: 'modal' | 'portal';
   scrollable?: boolean;
   space?: PixorySpace;
@@ -53,14 +55,17 @@ export function AppDialog({
   accent = 'default',
   dismissible = true,
   appearance = 'opaqueMonochrome',
+  tone = 'light',
   presentation = 'modal',
   scrollable = true,
   space = 'normal',
 }: AppDialogProps) {
   const isPortal = presentation === 'portal';
+  const isRouteFocused = useRouteFocus();
+  const isDark = tone === 'dark';
 
   useEffect(() => {
-    if (!isPortal || !visible) {
+    if (!isPortal || !visible || !isRouteFocused) {
       return;
     }
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -70,7 +75,7 @@ export function AppDialog({
       return true;
     });
     return () => subscription.remove();
-  }, [dismissible, isPortal, onClose, visible]);
+  }, [dismissible, isPortal, isRouteFocused, onClose, visible]);
 
   const isOpaqueMonochrome = appearance === 'opaqueMonochrome';
   const splitSecondaryActions = actionLayout === 'primaryThenSplit' && Boolean(tertiaryLabel && onTertiary);
@@ -82,16 +87,105 @@ export function AppDialog({
     return null;
   }
 
+  const renderActionButton = (opts: {
+    label: string;
+    onPress: () => void;
+    variant: 'solid' | 'outline';
+    disabled?: boolean;
+    isDanger?: boolean;
+    buttonTone: 'default' | 'dark' | 'danger' | 'ai';
+  }) => {
+    if (isDark) {
+      const isSolid = opts.variant === 'solid';
+      return (
+        <Pressable
+          accessibilityRole="button"
+          disabled={opts.disabled}
+          onPress={opts.onPress}
+          style={({ pressed }) => [
+            styles.darkActionBtn,
+            compactActions && styles.darkActionBtnCompact,
+            isSolid
+              ? opts.isDanger
+                ? styles.darkActionSolidDanger
+                : styles.darkActionSolidPrimary
+              : styles.darkActionOutline,
+            opts.disabled && styles.darkActionDisabled,
+            pressed && !opts.disabled && styles.darkActionPressed,
+          ]}
+        >
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.darkActionText,
+              isSolid
+                ? opts.isDanger
+                  ? styles.darkActionTextDangerSolid
+                  : styles.darkActionTextPrimarySolid
+                : styles.darkActionTextOutline,
+            ]}
+          >
+            {opts.label}
+          </Text>
+        </Pressable>
+      );
+    }
+
+    if (opts.variant === 'solid') {
+      return (
+        <PrimaryButton
+          compact={compactActions}
+          disabled={opts.disabled}
+          label={opts.label}
+          onPress={opts.onPress}
+          shape={isOpaqueMonochrome ? 'rectangular' : 'default'}
+          tone={danger ? 'danger' : opts.buttonTone}
+          variant="solid"
+        />
+      );
+    }
+
+    return (
+      <PrimaryButton
+        compact={compactActions}
+        disabled={opts.disabled}
+        label={opts.label}
+        onPress={opts.onPress}
+        shape={isOpaqueMonochrome ? 'rectangular' : 'default'}
+        tone={opts.buttonTone}
+        variant="outline"
+      />
+    );
+  };
+
   const dialogContent = (
     <KeyboardAvoidingView
       behavior="padding"
       style={styles.keyboardAvoiding}
     >
-      <View style={styles.overlay}>
+      <View style={[styles.overlay, isDark && styles.darkOverlay]}>
+        {isDark && Platform.OS === 'ios' ? (
+          <BlurView intensity={26} pointerEvents="none" style={StyleSheet.absoluteFill} tint="dark" />
+        ) : null}
         {dismissible ? <Pressable accessibilityLabel="关闭弹窗" accessibilityRole="button" onPress={onClose} style={StyleSheet.absoluteFill} /> : null}
-        <View style={[styles.panel, accent === 'ai' ? styles.aiPanel : null, isOpaqueMonochrome ? styles.opaqueMonochromePanel : null]}>
+        <View
+          style={[
+            styles.panel,
+            accent === 'ai' ? styles.aiPanel : null,
+            isOpaqueMonochrome && !isDark ? styles.opaqueMonochromePanel : null,
+            isDark ? styles.darkPanel : null,
+          ]}
+        >
           <View style={styles.header}>
-            <Text style={[styles.title, accent === 'ai' ? styles.aiTitle : danger ? styles.dangerTitle : null]}>{title}</Text>
+            <Text
+              style={[
+                styles.title,
+                accent === 'ai' ? styles.aiTitle : danger ? (isDark ? styles.darkDangerTitle : styles.dangerTitle) : null,
+                isDark && !danger ? styles.darkTitle : null,
+              ]}
+            >
+              {title}
+            </Text>
           </View>
           {scrollable ? (
             <ScrollView
@@ -103,12 +197,20 @@ export function AppDialog({
               showsVerticalScrollIndicator={true}
               style={styles.scrollArea}
             >
-              {message ? <Text style={[styles.message, accent === 'ai' ? styles.aiMessage : null]}>{message}</Text> : null}
+              {message ? (
+                <Text style={[styles.message, accent === 'ai' ? styles.aiMessage : null, isDark ? styles.darkMessage : null]}>
+                  {message}
+                </Text>
+              ) : null}
               {children ? <View style={styles.body}>{children}</View> : null}
             </ScrollView>
           ) : (
             <>
-              {message ? <Text style={[styles.message, accent === 'ai' ? styles.aiMessage : null]}>{message}</Text> : null}
+              {message ? (
+                <Text style={[styles.message, accent === 'ai' ? styles.aiMessage : null, isDark ? styles.darkMessage : null]}>
+                  {message}
+                </Text>
+              ) : null}
               {children ? <View style={styles.body}>{children}</View> : null}
             </>
           )}
@@ -117,29 +219,74 @@ export function AppDialog({
               <>
                 {secondaryLabel ? (
                   <View style={styles.secondaryActionItem}>
-                    <PrimaryButton compact={compactActions} label={secondaryLabel} onPress={onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" />
+                    {renderActionButton({
+                      label: secondaryLabel,
+                      onPress: onClose,
+                      variant: 'outline',
+                      buttonTone: isOpaqueMonochrome ? 'dark' : secondaryTone,
+                    })}
                   </View>
                 ) : null}
                 <View style={styles.secondaryActionItem}>
-                    <PrimaryButton compact={compactActions} disabled={primaryDisabled} label={primaryLabel} onPress={onPrimary} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={danger ? 'danger' : isOpaqueMonochrome ? 'dark' : primaryTone} />
+                  {renderActionButton({
+                    label: primaryLabel,
+                    onPress: onPrimary,
+                    variant: 'solid',
+                    disabled: primaryDisabled,
+                    isDanger: danger,
+                    buttonTone: danger ? 'danger' : isOpaqueMonochrome ? 'dark' : primaryTone,
+                  })}
                 </View>
               </>
             ) : (
               <>
-                <PrimaryButton compact={compactActions} disabled={primaryDisabled} label={primaryLabel} onPress={onPrimary} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={danger ? 'danger' : isOpaqueMonochrome ? 'dark' : primaryTone} />
+                {renderActionButton({
+                  label: primaryLabel,
+                  onPress: onPrimary,
+                  variant: 'solid',
+                  disabled: primaryDisabled,
+                  isDanger: danger,
+                  buttonTone: danger ? 'danger' : isOpaqueMonochrome ? 'dark' : primaryTone,
+                })}
                 {splitSecondaryActions ? (
                   <View style={styles.secondaryActionRow}>
                     <View style={styles.secondaryActionItem}>
-                      <PrimaryButton compact={compactActions} label={tertiaryLabel ?? ''} onPress={onTertiary ?? onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" />
+                      {renderActionButton({
+                        label: tertiaryLabel ?? '',
+                        onPress: onTertiary ?? onClose,
+                        variant: 'outline',
+                        buttonTone: isOpaqueMonochrome ? 'dark' : secondaryTone,
+                      })}
                     </View>
                     <View style={styles.secondaryActionItem}>
-                      {secondaryLabel ? <PrimaryButton compact={compactActions} label={secondaryLabel} onPress={onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" /> : null}
+                      {secondaryLabel
+                        ? renderActionButton({
+                            label: secondaryLabel,
+                            onPress: onClose,
+                            variant: 'outline',
+                            buttonTone: isOpaqueMonochrome ? 'dark' : secondaryTone,
+                          })
+                        : null}
                     </View>
                   </View>
                 ) : (
                   <>
-                    {tertiaryLabel && onTertiary ? <PrimaryButton compact={compactActions} label={tertiaryLabel} onPress={onTertiary} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" /> : null}
-                    {secondaryLabel ? <PrimaryButton compact={compactActions} label={secondaryLabel} onPress={onClose} shape={isOpaqueMonochrome ? 'rectangular' : 'default'} tone={isOpaqueMonochrome ? 'dark' : secondaryTone} variant="outline" /> : null}
+                    {tertiaryLabel && onTertiary
+                      ? renderActionButton({
+                          label: tertiaryLabel,
+                          onPress: onTertiary,
+                          variant: 'outline',
+                          buttonTone: isOpaqueMonochrome ? 'dark' : secondaryTone,
+                        })
+                      : null}
+                    {secondaryLabel
+                      ? renderActionButton({
+                          label: secondaryLabel,
+                          onPress: onClose,
+                          variant: 'outline',
+                          buttonTone: isOpaqueMonochrome ? 'dark' : secondaryTone,
+                        })
+                      : null}
                   </>
                 )}
               </>
@@ -153,7 +300,7 @@ export function AppDialog({
 
   if (isPortal) {
     return (
-      <RootOverlayPortal order={60} visible={visible}>
+      <RootOverlayPortal order={70} visible={visible}>
         {dialogContent}
       </RootOverlayPortal>
     );
@@ -163,7 +310,7 @@ export function AppDialog({
     <InWindowModal
       animationType="fade"
       onRequestClose={dismissible ? onClose : undefined}
-      overlayOrder={60}
+      overlayOrder={70}
       statusBarTranslucent
       transparent
       visible={visible}
@@ -255,6 +402,65 @@ const styles = StyleSheet.create({
   },
   body: {
     gap: rhythm.listCardGap,
+  },
+  darkOverlay: {
+    backgroundColor: 'rgba(6, 7, 10, 0.68)',
+  },
+  darkPanel: {
+    backgroundColor: '#18191E',
+    borderColor: 'rgba(255, 255, 255, 0.13)',
+    borderRadius: radius.xl,
+    shadowOpacity: 0,
+  },
+  darkTitle: {
+    color: '#F4F4F2',
+  },
+  darkDangerTitle: {
+    color: '#F06A64',
+  },
+  darkMessage: {
+    color: 'rgba(244, 244, 242, 0.74)',
+  },
+  darkActionBtn: {
+    alignItems: 'center',
+    borderRadius: radius.md,
+    justifyContent: 'center',
+    minHeight: 44,
+    paddingHorizontal: spacing[3],
+  },
+  darkActionBtnCompact: {
+    minHeight: 40,
+  },
+  darkActionSolidPrimary: {
+    backgroundColor: '#F2F2EE',
+  },
+  darkActionSolidDanger: {
+    backgroundColor: '#D64942',
+  },
+  darkActionOutline: {
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  darkActionDisabled: {
+    opacity: 0.42,
+  },
+  darkActionPressed: {
+    opacity: 0.78,
+  },
+  darkActionText: {
+    fontFamily: typography.family.base,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  darkActionTextPrimarySolid: {
+    color: '#121316',
+  },
+  darkActionTextDangerSolid: {
+    color: '#FFFFFF',
+  },
+  darkActionTextOutline: {
+    color: '#E8E8E4',
   },
 });
 

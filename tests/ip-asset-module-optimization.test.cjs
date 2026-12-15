@@ -140,6 +140,7 @@ test('globalViewState isolates lastViewedAssetId between normal and personal spa
     getLastViewedAssetId,
     setLastViewedAssetId,
     clearLastViewedAssetId,
+    useIsLastViewedAsset,
     globalViewState,
   } = loadTsModule('src/services/globalViewState.ts', {
     react: { useSyncExternalStore: (_sub, getSnap) => getSnap() },
@@ -151,10 +152,33 @@ test('globalViewState isolates lastViewedAssetId between normal and personal spa
   assert.equal(getLastViewedAssetId('normal'), 101);
   assert.equal(getLastViewedAssetId('personal'), 202);
   assert.equal(globalViewState.lastViewedImageId, 202);
+  assert.equal(useIsLastViewedAsset('normal', 101), true);
+  assert.equal(useIsLastViewedAsset('normal', 102), false);
+  assert.equal(useIsLastViewedAsset('normal', 202), false);
+  assert.equal(useIsLastViewedAsset('personal', 202), true);
+  assert.equal(useIsLastViewedAsset('personal', 101), false);
 
   clearLastViewedAssetId('personal');
   assert.equal(getLastViewedAssetId('personal'), null);
   assert.equal(getLastViewedAssetId('normal'), 101);
+  assert.equal(useIsLastViewedAsset('personal', 202), false);
+  assert.equal(useIsLastViewedAsset('normal', 101), true);
+
+  for (const screenRelPath of [
+    'src/screens/AllImagesScreen.tsx',
+    'src/screens/GlobalAssetWorkspaceScreen.tsx',
+    'src/screens/GroupImagesScreen.tsx',
+    'src/screens/FavoritesScreen.tsx',
+    'src/screens/RecentViewedScreen.tsx',
+    'src/screens/TagResultScreen.tsx',
+  ]) {
+    const src = readProjectFile(screenRelPath);
+    assert.doesNotMatch(
+      src,
+      /useLastViewedAssetId/,
+      `${screenRelPath} must delegate last-viewed bookmark subscription to leaf components`,
+    );
+  }
 });
 
 test('IP asset module UX, privacy, viewer landscape, organize, and search contracts hold', () => {

@@ -39,15 +39,18 @@ export interface ViewerDismissGestureLayerProps {
   effectiveLandscape: boolean;
   isSheetOpen: boolean;
   isSettingsOpen: boolean;
+  isReferenceLocked?: boolean;
   canFlyBackToHero: boolean;
   cachedReturnRect: SharedValue<HeroSourceRect | null>;
+  heroHiddenAssetIdSV?: SharedValue<number> | null;
   isZoomedShared: SharedValue<boolean>;
   isPinchingShared: SharedValue<boolean>;
+  isLoupeActiveShared?: SharedValue<boolean>;
   atTopBoundary: SharedValue<boolean>;
   atBottomBoundary: SharedValue<boolean>;
   dismissProgress: SharedValue<number>;
   stageScale?: SharedValue<number>;
-  onDismissDragStart: () => void;
+  onDismissDragStart: (shouldHideHeroTile?: boolean) => void;
   onDismissCancelled: () => void;
   onDismissComplete: () => void;
   onOpenSheet: () => void;
@@ -59,6 +62,7 @@ const DISMISS_VELOCITY_THRESHOLD = 720;
 const SHEET_SWIPE_DISTANCE_THRESHOLD = 62;
 const SHEET_SWIPE_VELOCITY_THRESHOLD = 520;
 const DISMISS_SAFETY_TIMEOUT_MS = 480;
+const HERO_ASPECT_DIVERGENCE_THRESHOLD = 1.5;
 
 /**
  * Bidirectional 2D physics dismiss & swipe-up curation sheet orchestrator:
@@ -81,10 +85,13 @@ export const ViewerDismissGestureLayer = memo(
         effectiveLandscape,
         isSheetOpen,
         isSettingsOpen,
+        isReferenceLocked = false,
         canFlyBackToHero,
         cachedReturnRect,
+        heroHiddenAssetIdSV = null,
         isZoomedShared,
         isPinchingShared,
+        isLoupeActiveShared,
         atTopBoundary,
         atBottomBoundary,
         dismissProgress,
@@ -152,13 +159,13 @@ export const ViewerDismissGestureLayer = memo(
       }, [clearSafetyTimer]);
 
       const armDismissJS = useCallback(
-        (shouldNotifyDragStart: boolean) => {
+        (shouldNotifyDragStart: boolean, shouldHideHeroTile: boolean) => {
           if (isDismissingRef.current) {
             return;
           }
           isDismissingRef.current = true;
           if (shouldNotifyDragStart) {
-            onDismissDragStartRef.current();
+            onDismissDragStartRef.current(shouldHideHeroTile);
           }
           clearSafetyTimer();
           dismissSafetyTimerRef.current = setTimeout(() => {
@@ -168,8 +175,8 @@ export const ViewerDismissGestureLayer = memo(
         [clearSafetyTimer, finishDismissJS],
       );
 
-      const notifyDragStartJS = useCallback(() => {
-        onDismissDragStartRef.current();
+      const notifyDragStartJS = useCallback((shouldHideHeroTile: boolean) => {
+        onDismissDragStartRef.current(shouldHideHeroTile);
       }, []);
 
       const notifyCancelledJS = useCallback(() => {
@@ -195,7 +202,6 @@ export const ViewerDismissGestureLayer = memo(
             return;
           }
           isDismissingShared.value = true;
-          runOnJS(armDismissJS)(!fromGesture);
 
           const targetRect = cachedReturnRect.value;
           const safeW = Math.max(1, width);
@@ -203,13 +209,27 @@ export const ViewerDismissGestureLayer = memo(
           const safeBaseW = Math.max(1, activeBaseWidth);
           const safeBaseH = Math.max(1, activeBaseHeight);
 
-          if (
+          const hasValidTargetRect =
+            targetRect !== null &&
+            targetRect.width > 0 &&
+            targetRect.height > 0;
+          const artAspect = safeBaseW / safeBaseH;
+          const tileAspect = hasValidTargetRect
+            ? targetRect.width / targetRect.height
+            : artAspect;
+          const aspectDivergence =
+            artAspect > 0 && tileAspect > 0
+              ? Math.max(artAspect / tileAspect, tileAspect / artAspect)
+              : 1;
+          const canUseHeroSlotFlight =
             !reducedMotion &&
             canFlyBackToHero &&
-            targetRect &&
-            targetRect.width > 0 &&
-            targetRect.height > 0
-          ) {
+            hasValidTargetRect &&
+            aspectDivergence <= HERO_ASPECT_DIVERGENCE_THRESHOLD;
+
+          runOnJS(armDismissJS)(!fromGesture, canUseHeroSlotFlight);
+
+          if (canUseHeroSlotFlight && targetRect) {
             const destCenterX = targetRect.x + targetRect.width / 2;
             const destCenterY = targetRect.y + targetRect.height / 2;
             const destTranslateX = destCenterX - safeW / 2;
@@ -226,13 +246,25 @@ export const ViewerDismissGestureLayer = memo(
 
             const distX = Math.abs(destTranslateX - stageTranslateX.value);
             const distY = Math.abs(destTranslateY - stageTranslateY.value);
-            const completeOnX = distX >= distY;
+            const distScale = Math.abs(destScale - stageScale.value) * Math.min(safeW, safeH) * 0.5;
+            const completeOnScale = distScale >= distX && distScale >= distY;
+            const completeOnX = !completeOnScale && distX >= distY;
+            const completeOnY = !completeOnScale && !completeOnX;
 
             const onArrival = () => {
               'worklet';
-              stageOpacity.value = withTiming(0, { duration: 55 }, () => {
-                runOnJS(finishDismissJS)();
-              });
+              // Reveal the real gallery tile directly on UI thread (0-frame handoff)
+              // before crossfading the dismissed stage out over 40ms.
+              if (heroHiddenAssetIdSV) {
+                heroHiddenAssetIdSV.value = -1;
+              }
+              stageOpacity.value = withTiming(
+                0,
+                { duration: 40, easing: Easing.out(Easing.quad) },
+                () => {
+                  runOnJS(finishDismissJS)();
+                },
+              );
             };
 
             stageTranslateX.value = withSpring(
@@ -243,18 +275,22 @@ export const ViewerDismissGestureLayer = memo(
             stageTranslateY.value = withSpring(
               destTranslateY,
               { damping: 26, stiffness: 310, mass: 0.72, velocity: vy },
-              !completeOnX ? onArrival : undefined,
+              completeOnY ? onArrival : undefined,
             );
-            stageScale.value = withSpring(destScale, {
-              damping: 26,
-              stiffness: 310,
-              mass: 0.72,
-            });
+            stageScale.value = withSpring(
+              destScale,
+              { damping: 26, stiffness: 310, mass: 0.72 },
+              completeOnScale ? onArrival : undefined,
+            );
             return;
           }
 
-          // Clean centered shrink-fade fallback (orientation changed, similar sub-session, or off-page)
-          const duration = reducedMotion ? 90 : 160;
+          // Clean centered shrink-fade fallback (orientation changed, similar sub-session,
+          // off-page target, or cropped tile aspect divergence > 1.5x to avoid neighbor bleed).
+          if (heroHiddenAssetIdSV) {
+            heroHiddenAssetIdSV.value = -1;
+          }
+          const duration = reducedMotion ? 90 : 145;
           dismissProgress.value = withTiming(1, {
             duration,
             easing: Easing.out(Easing.quad),
@@ -280,6 +316,7 @@ export const ViewerDismissGestureLayer = memo(
           dismissProgress,
           finishDismissJS,
           height,
+          heroHiddenAssetIdSV,
           isDismissingShared,
           reducedMotion,
           stageOpacity,
@@ -340,7 +377,8 @@ export const ViewerDismissGestureLayer = memo(
       );
 
       const panGesture = useMemo(() => {
-        const enabled = !isVerticalContinuous && !isSettingsOpen && !isSheetOpen;
+        const enabled =
+          !isVerticalContinuous && !isSettingsOpen && !isSheetOpen && !isReferenceLocked;
 
         return Gesture.Pan()
           .enabled(enabled)
@@ -352,7 +390,8 @@ export const ViewerDismissGestureLayer = memo(
               isDismissingShared.value ||
               e.numberOfTouches !== 1 ||
               isZoomedShared.value ||
-              isPinchingShared.value
+              isPinchingShared.value ||
+              Boolean(isLoupeActiveShared?.value)
             ) {
               state.fail();
               return;
@@ -368,6 +407,11 @@ export const ViewerDismissGestureLayer = memo(
           })
           .onTouchesMove((e, state) => {
             'worklet';
+            if (isLoupeActiveShared?.value) {
+              activeMode.value = 'none';
+              state.fail();
+              return;
+            }
             if (
               e.numberOfTouches !== 1 ||
               isZoomedShared.value ||
@@ -419,7 +463,23 @@ export const ViewerDismissGestureLayer = memo(
               runOnJS(setGestureActiveJS)(true);
             }
             if (activeMode.value === 'dismiss') {
-              runOnJS(notifyDragStartJS)();
+              const targetRect = cachedReturnRect.value;
+              const safeBaseW = Math.max(1, activeBaseWidth);
+              const safeBaseH = Math.max(1, activeBaseHeight);
+              const hasValidRect =
+                targetRect !== null && targetRect.width > 0 && targetRect.height > 0;
+              const artAspect = safeBaseW / safeBaseH;
+              const tileAspect = hasValidRect ? targetRect.width / targetRect.height : artAspect;
+              const divergence =
+                artAspect > 0 && tileAspect > 0
+                  ? Math.max(artAspect / tileAspect, tileAspect / artAspect)
+                  : 1;
+              const shouldHideHeroTile =
+                !reducedMotion &&
+                canFlyBackToHero &&
+                hasValidRect &&
+                divergence <= HERO_ASPECT_DIVERGENCE_THRESHOLD;
+              runOnJS(notifyDragStartJS)(shouldHideHeroTile);
             }
           })
           .onUpdate((e) => {
@@ -465,6 +525,9 @@ export const ViewerDismissGestureLayer = memo(
                 stageScale.value = withSpring(1, { damping: 24, stiffness: 280 });
                 dismissProgress.value = withTiming(0, { duration: 180 }, (finished) => {
                   if (finished) {
+                    if (heroHiddenAssetIdSV) {
+                      heroHiddenAssetIdSV.value = -1;
+                    }
                     runOnJS(notifyCancelledJS)();
                   }
                 });
@@ -492,6 +555,9 @@ export const ViewerDismissGestureLayer = memo(
                 stageScale.value = withSpring(1, { damping: 24, stiffness: 280 });
                 dismissProgress.value = withTiming(0, { duration: 160 }, (finished) => {
                   if (finished) {
+                    if (heroHiddenAssetIdSV) {
+                      heroHiddenAssetIdSV.value = -1;
+                    }
                     runOnJS(notifyCancelledJS)();
                   }
                 });
@@ -503,13 +569,20 @@ export const ViewerDismissGestureLayer = memo(
             }
           });
       }, [
+        activeBaseHeight,
+        activeBaseWidth,
         activeMode,
         atBottomBoundary,
         atTopBoundary,
+        cachedReturnRect,
+        canFlyBackToHero,
         dismissProgress,
         heightShared,
+        heroHiddenAssetIdSV,
         isDismissingShared,
+        isLoupeActiveShared,
         isPinchingShared,
+        isReferenceLocked,
         isSettingsOpen,
         isSheetOpen,
         isVerticalContinuous,
@@ -517,6 +590,7 @@ export const ViewerDismissGestureLayer = memo(
         notifyCancelledJS,
         notifyDragStartJS,
         notifyOpenSheetJS,
+        reducedMotion,
         runDismissFlightWorklet,
         setGestureActiveJS,
         stageScale,

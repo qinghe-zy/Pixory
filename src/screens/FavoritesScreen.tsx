@@ -3,7 +3,6 @@ import {
   FlatList,
   Platform,
   Pressable,
-  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -65,7 +64,7 @@ import {
 } from '../hooks/useGalleryVisualFilters';
 import { useAssetListPreferences } from '../services/assetListPreferences';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
-import { useLastViewedAssetId } from '../services/globalViewState';
+import { useStableBottomInset, useStableTopInset } from '../hooks/useStableTopInset';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
 import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 
@@ -312,7 +311,7 @@ export function FavoritesScreen({
     [selectableAssets, selectedIdSet]
   );
   const insets = useSafeAreaInsets();
-  const statusBarHeight = Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 0, insets.top) : insets.top;
+  const statusBarHeight = useStableTopInset();
   const scrollY = useSharedValue(0);
   const scrollOffsetRef = useRef(0);
   const aiFavoritesRequestIdRef = useRef(0);
@@ -333,13 +332,14 @@ export function FavoritesScreen({
     [multiSelect.clearSelection, multiSelect.isSelectionMode, scrollY],
   );
 
+  const stableBottomInset = useStableBottomInset();
   const selectionListContentContainerStyle = useMemo(
     () => ({
       paddingBottom: multiSelect.isSelectionMode
-        ? insets.bottom + metrics.bottomActionHeight + spacing[5]
-        : insets.bottom + spacing[4],
+        ? stableBottomInset + metrics.bottomActionHeight + spacing[5]
+        : stableBottomInset + spacing[4],
     }),
-    [multiSelect.isSelectionMode, insets.bottom]
+    [multiSelect.isSelectionMode, stableBottomInset]
   );
 
   const handleScroll = useCallback(
@@ -729,7 +729,6 @@ export function FavoritesScreen({
       totalCount={selectableAssets.length}
     />
   ) : undefined;
-  const lastViewedImageId = useLastViewedAssetId(space);
   useEffect(() => {
     if (favoriteMode === 'ai' && !aiFavoritesLoading && aiMessages.length === 0) {
       scrollY.value = 0;
@@ -747,7 +746,6 @@ export function FavoritesScreen({
       viewMode === 'detail' ? (
         <AssetDetailRow
           image={image}
-          isLastViewed={lastViewedImageId === image.id}
           onLongPress={handleTileLongPress}
           onPress={handleTilePress}
           selected={selectedIdSet.has(image.id)}
@@ -765,7 +763,6 @@ export function FavoritesScreen({
           image={image}
           imageHeight={renderCtx?.imageHeight}
           index={index}
-          isLastViewed={lastViewedImageId === image.id}
           isTallOverflow={renderCtx?.isTallOverflow}
           onLongPress={handleTileLongPress}
           onPress={handleTilePress}
@@ -775,7 +772,7 @@ export function FavoritesScreen({
           hideFavoriteBadge={true}
         />
       ),
-    [handleTileLongPress, handleTilePress, lastViewedImageId, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
+    [handleTileLongPress, handleTilePress, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
   );
 
   const singleSeedNotice = useMemo(
@@ -996,13 +993,12 @@ export function FavoritesScreen({
           images={images}
           isLoadingMore={media.isLoadingMore}
           isSelectionMode={multiSelect.isSelectionMode}
-          lastViewedImageId={lastViewedImageId}
           listRef={scrollViewRef}
           onChangeDensityState={setDensityState}
           onChangeSelectedIds={multiSelect.setSelectedImageIds}
           onEndReached={media.loadMore}
           scrollY={scrollY}
-          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + insets.bottom}
+          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + stableBottomInset}
           scrubberSortOrder={sortOrder}
           scrubberTopInset={statusBarHeight + 52}
           selectableMediaTypes={SELECTABLE_MEDIA_TYPES}
@@ -1176,7 +1172,6 @@ export function FavoritesScreen({
             <FilterOptionChip label="瀑布流" selected={viewMode === 'masonry'} onPress={() => setViewMode('masonry')} />
             <FilterOptionChip label="自适应排版" selected={viewMode === 'justified'} onPress={() => setViewMode('justified')} />
             <FilterOptionChip label="宫格展示" selected={viewMode === 'grid'} onPress={() => setViewMode('grid')} />
-            <FilterOptionChip label="详细信息" selected={viewMode === 'detail'} onPress={() => setViewMode('detail')} />
           </View>
         </View>
 

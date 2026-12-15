@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
-import { memo, useEffect, useRef } from 'react';
-import { Animated as RNAnimated, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { memo } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, {
   FadeIn,
   FadeInDown,
@@ -12,7 +12,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { colors, metrics, radius, rhythm, spacing, typography } from '../../design/tokens';
+import { colors, spacing, typography } from '../../design/tokens';
 import type { ImageFitMode, ImageReaderMode } from '../../services/mediaExperiencePreferences';
 
 export interface ViewerSettingsSheetProps {
@@ -21,78 +21,27 @@ export interface ViewerSettingsSheetProps {
   readerMode: ImageReaderMode;
   fitMode: ImageFitMode;
   showFilmstrip: boolean;
+  backlitSlideGlow: boolean;
   tapEdgeToPage: boolean;
   canReverseOrder: boolean;
+  isOrderReversed?: boolean;
+  canStartExhibition?: boolean;
   onChangeOrientation: (landscape: boolean) => void;
   onChangeReaderMode: (mode: ImageReaderMode) => void;
   onChangeFitMode: (mode: ImageFitMode) => void;
   onToggleFilmstrip: (next: boolean) => void;
+  onToggleBacklitSlideGlow: (next: boolean) => void;
   onToggleTapEdgeToPage: (next: boolean) => void;
   onReverseOrder: () => void;
+  onStartExhibition?: () => void;
   onClose: () => void;
 }
 
-function DarkSwitch({
-  value,
-  onValueChange,
-  accessibilityLabel,
-  reducedMotion,
-}: {
-  value: boolean;
-  onValueChange: (next: boolean) => void;
-  accessibilityLabel: string;
-  reducedMotion: boolean;
-}) {
-  const anim = useRef(new RNAnimated.Value(value ? 1 : 0)).current;
-
-  useEffect(() => {
-    if (reducedMotion) {
-      anim.setValue(value ? 1 : 0);
-      return;
-    }
-    RNAnimated.timing(anim, {
-      toValue: value ? 1 : 0,
-      duration: 180,
-      useNativeDriver: false,
-    }).start();
-  }, [anim, reducedMotion, value]);
-
-  const trackColor = anim.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['rgba(255, 255, 255, 0.2)', colors.text.inverse],
-  });
-  const thumbColor = anim.interpolate({
-    inputRange: [0, 1],
-    outputRange: [colors.text.inverse, colors.text.heading],
-  });
-  const thumbX = anim.interpolate({
-    inputRange: [0, 1],
-    outputRange: [2, 22],
-  });
-
-  return (
-    <Pressable
-      accessibilityLabel={accessibilityLabel}
-      accessibilityRole="switch"
-      accessibilityState={{ checked: value }}
-      hitSlop={8}
-      onPress={() => onValueChange(!value)}
-    >
-      <RNAnimated.View style={[styles.switchTrack, { backgroundColor: trackColor }]}>
-        <RNAnimated.View
-          style={[
-            styles.switchThumb,
-            { backgroundColor: thumbColor, transform: [{ translateX: thumbX }] },
-          ]}
-        />
-      </RNAnimated.View>
-    </Pressable>
-  );
-}
-
 /**
- * Bottom Obsidian Settings Drawer (adapts to right side-drawer in landscape):
- * - High-contrast `#FFFFFF / #111827` active pills with >= 44dp touch ergonomics and A11y states.
+ * Compact Floating Darkroom Settings Card (<= 38% screen height, zero scrolling):
+ * - 3 inline segmented rows (label 44dp + 34dp pill rail).
+ * - 2x2 compact state capsule grid (40dp tiles, zero technical subtitles).
+ * - Preserves live preview of the artwork above while toggling backlit glow or fit mode.
  */
 export const ViewerSettingsSheet = memo(function ViewerSettingsSheet({
   visible,
@@ -100,14 +49,19 @@ export const ViewerSettingsSheet = memo(function ViewerSettingsSheet({
   readerMode,
   fitMode,
   showFilmstrip,
+  backlitSlideGlow,
   tapEdgeToPage,
   canReverseOrder,
+  isOrderReversed = false,
+  canStartExhibition = false,
   onChangeOrientation,
   onChangeReaderMode,
   onChangeFitMode,
   onToggleFilmstrip,
+  onToggleBacklitSlideGlow,
   onToggleTapEdgeToPage,
   onReverseOrder,
+  onStartExhibition,
   onClose,
 }: ViewerSettingsSheetProps) {
   const insets = useSafeAreaInsets();
@@ -120,19 +74,19 @@ export const ViewerSettingsSheet = memo(function ViewerSettingsSheet({
   const sheetEntering = reducedMotion
     ? undefined
     : effectiveLandscape
-      ? FadeInRight.duration(180)
-      : FadeInDown.duration(180);
+      ? FadeInRight.duration(170)
+      : FadeInDown.duration(170);
   const sheetExiting = reducedMotion
     ? undefined
     : effectiveLandscape
-      ? FadeOutRight.duration(140)
-      : FadeOutDown.duration(140);
+      ? FadeOutRight.duration(130)
+      : FadeOutDown.duration(130);
 
   return (
     <View style={[styles.overlayRoot, effectiveLandscape && styles.overlayRootLandscape]}>
       <Animated.View
-        entering={reducedMotion ? undefined : FadeIn.duration(140)}
-        exiting={reducedMotion ? undefined : FadeOut.duration(120)}
+        entering={reducedMotion ? undefined : FadeIn.duration(130)}
+        exiting={reducedMotion ? undefined : FadeOut.duration(110)}
         style={styles.backdrop}
       >
         <Pressable
@@ -147,40 +101,60 @@ export const ViewerSettingsSheet = memo(function ViewerSettingsSheet({
         entering={sheetEntering}
         exiting={sheetExiting}
         style={[
-          styles.sheet,
-          effectiveLandscape ? styles.sheetLandscape : styles.sheetPortrait,
-          {
-            paddingBottom: Math.max(insets.bottom + spacing[4], spacing[5]),
-            paddingLeft: effectiveLandscape ? spacing[4] : Math.max(spacing[4], insets.left + spacing[3]),
-            paddingRight: Math.max(spacing[4], insets.right + spacing[3]),
-            paddingTop: effectiveLandscape ? Math.max(spacing[3], insets.top + spacing[2]) : spacing[2],
-          },
+          styles.card,
+          effectiveLandscape
+            ? [
+                styles.cardLandscape,
+                {
+                  marginRight: Math.max(12, insets.right + 10),
+                  marginVertical: Math.max(10, insets.top + 8),
+                },
+              ]
+            : [
+                styles.cardPortrait,
+                {
+                  marginBottom: insets.bottom + 10,
+                },
+              ],
         ]}
       >
-        {!effectiveLandscape ? <View style={styles.handleBar} /> : null}
-
+        {/* Compact Header */}
         <View style={styles.headerRow}>
           <Text style={styles.title}>阅读设置</Text>
-          <Pressable
-            accessibilityLabel="关闭阅读设置"
-            accessibilityRole="button"
-            hitSlop={10}
-            onPress={onClose}
-            style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}
-          >
-            <Ionicons color="rgba(255,255,255,0.82)" name="close" size={18} />
-          </Pressable>
+          <View style={styles.headerRight}>
+            {canStartExhibition && onStartExhibition ? (
+              <Pressable
+                accessibilityLabel="电子画框展映"
+                accessibilityRole="button"
+                hitSlop={6}
+                onPress={() => {
+                  onClose();
+                  onStartExhibition();
+                }}
+                style={({ pressed }) => [styles.exhibitionMiniPill, pressed && styles.pressed]}
+              >
+                <Ionicons color="rgba(244,244,242,0.86)" name="tv-outline" size={13} />
+                <Text style={styles.exhibitionMiniText}>展映</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityLabel="关闭阅读设置"
+              accessibilityRole="button"
+              hitSlop={10}
+              onPress={onClose}
+              style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}
+            >
+              <Ionicons color="rgba(255,255,255,0.72)" name="close" size={17} />
+            </Pressable>
+          </View>
         </View>
 
-        <ScrollView
-          bounces={false}
-          contentContainerStyle={styles.scrollBody}
-          showsVerticalScrollIndicator={false}
-        >
-          {/* Orientation */}
-          <View style={styles.group}>
-            <Text style={styles.label}>屏幕方向</Text>
-            <View style={styles.pillRow}>
+        {/* 3 Inline Segmented Rows (total ~118dp) */}
+        <View style={styles.segmentedStack}>
+          {/* Row 1: 方向 */}
+          <View style={styles.inlineRow}>
+            <Text style={styles.rowLabel}>方向</Text>
+            <View style={styles.pillRail}>
               {[
                 { key: false, label: '竖屏' },
                 { key: true, label: '横屏' },
@@ -189,10 +163,9 @@ export const ViewerSettingsSheet = memo(function ViewerSettingsSheet({
                 return (
                   <Pressable
                     key={option.label}
-                    accessibilityLabel={`屏幕方向：${option.label}`}
+                    accessibilityLabel={`方向：${option.label}`}
                     accessibilityRole="button"
                     accessibilityState={{ selected: active }}
-                    hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                     onPress={() => onChangeOrientation(option.key)}
                     style={({ pressed }) => [
                       styles.pill,
@@ -209,23 +182,22 @@ export const ViewerSettingsSheet = memo(function ViewerSettingsSheet({
             </View>
           </View>
 
-          {/* Reading Mode */}
-          <View style={styles.group}>
-            <Text style={styles.label}>阅读模式</Text>
-            <View style={styles.pillRow}>
+          {/* Row 2: 翻页 */}
+          <View style={styles.inlineRow}>
+            <Text style={styles.rowLabel}>翻页</Text>
+            <View style={styles.pillRail}>
               {[
                 { key: 'horizontal-ltr' as const, label: '横向' },
                 { key: 'horizontal-rtl' as const, label: 'RTL' },
-                { key: 'vertical-continuous' as const, label: '纵向连续' },
+                { key: 'vertical-continuous' as const, label: '纵向' },
               ].map((option) => {
                 const active = readerMode === option.key;
                 return (
                   <Pressable
                     key={option.key}
-                    accessibilityLabel={`阅读模式：${option.label}`}
+                    accessibilityLabel={`翻页：${option.label}`}
                     accessibilityRole="button"
                     accessibilityState={{ selected: active }}
-                    hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                     onPress={() => onChangeReaderMode(option.key)}
                     style={({ pressed }) => [
                       styles.pill,
@@ -242,23 +214,22 @@ export const ViewerSettingsSheet = memo(function ViewerSettingsSheet({
             </View>
           </View>
 
-          {/* Fit Mode */}
-          <View style={styles.group}>
-            <Text style={styles.label}>适配模式</Text>
-            <View style={styles.pillRow}>
+          {/* Row 3: 适配 */}
+          <View style={styles.inlineRow}>
+            <Text style={styles.rowLabel}>适配</Text>
+            <View style={styles.pillRail}>
               {[
                 { key: 'contain' as const, label: '完整' },
                 { key: 'width' as const, label: '填宽' },
-                { key: 'original' as const, label: '原始 1:1' },
+                { key: 'original' as const, label: '1:1' },
               ].map((option) => {
                 const active = fitMode === option.key;
                 return (
                   <Pressable
                     key={option.key}
-                    accessibilityLabel={`适配模式：${option.label}`}
+                    accessibilityLabel={`适配：${option.label}`}
                     accessibilityRole="button"
                     accessibilityState={{ selected: active }}
-                    hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                     onPress={() => onChangeFitMode(option.key)}
                     style={({ pressed }) => [
                       styles.pill,
@@ -274,56 +245,102 @@ export const ViewerSettingsSheet = memo(function ViewerSettingsSheet({
               })}
             </View>
           </View>
+        </View>
 
-          <View style={styles.divider} />
+        <View style={styles.divider} />
 
-          {/* Filmstrip Toggle */}
-          <View style={styles.switchRow}>
-            <View style={styles.switchCopy}>
-              <Text style={styles.switchText}>底部缩略图胶片条</Text>
-              <Text style={styles.switchSub}>呼出控制栏时在底部显示矩形接触印相条</Text>
-            </View>
-            <DarkSwitch
-              accessibilityLabel="底部缩略图胶片条"
-              onValueChange={onToggleFilmstrip}
-              reducedMotion={reducedMotion}
-              value={showFilmstrip}
-            />
-          </View>
-
-          {/* Edge Tap-to-Page Toggle */}
-          <View style={styles.switchRow}>
-            <View style={styles.switchCopy}>
-              <Text style={styles.switchText}>点击左右边缘翻页</Text>
-              <Text style={styles.switchSub}>开启后轻触画面左右 34% 区域快速翻页</Text>
-            </View>
-            <DarkSwitch
-              accessibilityLabel="点击左右边缘翻页"
-              onValueChange={onToggleTapEdgeToPage}
-              reducedMotion={reducedMotion}
-              value={tapEdgeToPage}
-            />
-          </View>
-
-          {/* Reverse Order */}
-          {canReverseOrder ? (
+        {/* 2x2 Compact State-Capsule Grid (88dp total, zero subtitles) */}
+        <View style={styles.toggleGrid}>
+          <View style={styles.toggleGridRow}>
             <Pressable
-              accessibilityLabel="逆序浏览当前序列"
-              accessibilityRole="button"
-              onPress={() => {
-                onReverseOrder();
-                onClose();
-              }}
-              style={({ pressed }) => [styles.actionRow, pressed && styles.pressed]}
+              accessibilityLabel="暗房背光"
+              accessibilityRole="switch"
+              accessibilityState={{ checked: backlitSlideGlow }}
+              onPress={() => onToggleBacklitSlideGlow(!backlitSlideGlow)}
+              style={({ pressed }) => [
+                styles.stateTile,
+                backlitSlideGlow && styles.stateTileActive,
+                pressed && styles.pressed,
+              ]}
             >
-              <View style={styles.actionRowLeft}>
-                <Ionicons color="rgba(255,255,255,0.86)" name="swap-horizontal" size={18} />
-                <Text style={styles.switchText}>逆序当前浏览序列</Text>
-              </View>
-              <Ionicons color="rgba(255,255,255,0.56)" name="chevron-forward" size={16} />
+              <Ionicons
+                color={backlitSlideGlow ? colors.gallery.darkroomInk : colors.gallery.darkroomMuted}
+                name={backlitSlideGlow ? 'sunny' : 'sunny-outline'}
+                size={15}
+              />
+              <Text style={[styles.stateTileText, backlitSlideGlow && styles.stateTileTextActive]}>
+                暗房背光
+              </Text>
             </Pressable>
-          ) : null}
-        </ScrollView>
+
+            <Pressable
+              accessibilityLabel="底部胶片条"
+              accessibilityRole="switch"
+              accessibilityState={{ checked: showFilmstrip }}
+              onPress={() => onToggleFilmstrip(!showFilmstrip)}
+              style={({ pressed }) => [
+                styles.stateTile,
+                showFilmstrip && styles.stateTileActive,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Ionicons
+                color={showFilmstrip ? colors.gallery.darkroomInk : colors.gallery.darkroomMuted}
+                name={showFilmstrip ? 'film' : 'film-outline'}
+                size={15}
+              />
+              <Text style={[styles.stateTileText, showFilmstrip && styles.stateTileTextActive]}>
+                底部胶片条
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.toggleGridRow}>
+            <Pressable
+              accessibilityLabel="边缘翻页"
+              accessibilityRole="switch"
+              accessibilityState={{ checked: tapEdgeToPage }}
+              onPress={() => onToggleTapEdgeToPage(!tapEdgeToPage)}
+              style={({ pressed }) => [
+                styles.stateTile,
+                tapEdgeToPage && styles.stateTileActive,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Ionicons
+                color={tapEdgeToPage ? colors.gallery.darkroomInk : colors.gallery.darkroomMuted}
+                name="hand-left-outline"
+                size={15}
+              />
+              <Text style={[styles.stateTileText, tapEdgeToPage && styles.stateTileTextActive]}>
+                边缘翻页
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityLabel="逆序浏览"
+              accessibilityRole="button"
+              accessibilityState={{ selected: isOrderReversed, disabled: !canReverseOrder }}
+              disabled={!canReverseOrder}
+              onPress={onReverseOrder}
+              style={({ pressed }) => [
+                styles.stateTile,
+                isOrderReversed && styles.stateTileActive,
+                !canReverseOrder && styles.stateTileDisabled,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Ionicons
+                color={isOrderReversed ? colors.gallery.darkroomInk : colors.gallery.darkroomMuted}
+                name="swap-horizontal"
+                size={15}
+              />
+              <Text style={[styles.stateTileText, isOrderReversed && styles.stateTileTextActive]}>
+                {isOrderReversed ? '已逆序' : '逆序浏览'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
       </Animated.View>
     </View>
   );
@@ -341,147 +358,145 @@ const styles = StyleSheet.create({
   },
   backdrop: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(0, 0, 0, 0.48)',
+    backgroundColor: 'rgba(0, 0, 0, 0.24)',
   },
-  sheet: {
-    backgroundColor: 'rgba(18, 20, 26, 0.96)',
-    borderColor: 'rgba(255, 255, 255, 0.14)',
+  card: {
+    backgroundColor: 'rgba(20, 20, 23, 0.94)',
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderRadius: 16,
     borderWidth: StyleSheet.hairlineWidth,
+    elevation: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.42,
+    shadowRadius: 20,
   },
-  sheetPortrait: {
-    borderBottomWidth: 0,
-    borderTopLeftRadius: radius.xl,
-    borderTopRightRadius: radius.xl,
-    maxHeight: '76%',
-    width: '100%',
+  cardPortrait: {
+    marginHorizontal: 12,
   },
-  sheetLandscape: {
-    borderBottomLeftRadius: radius.xl,
-    borderRightWidth: 0,
-    borderTopLeftRadius: radius.xl,
-    maxHeight: '94%',
-    maxWidth: '100%',
-    width: 360,
-  },
-  handleBar: {
-    alignSelf: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.28)',
-    borderRadius: radius.pill,
-    height: 4,
-    marginBottom: spacing[2],
-    width: 38,
+  cardLandscape: {
+    width: 312,
   },
   headerRow: {
     alignItems: 'center',
     flexDirection: 'row',
+    height: 28,
     justifyContent: 'space-between',
-    marginBottom: spacing[3],
+    marginBottom: 10,
   },
   title: {
-    ...typography.textStyles.body,
-    color: colors.text.inverse,
-    fontWeight: '700',
+    ...typography.createControlLabelStyle(13.5),
+    color: colors.gallery.darkroomInk,
+  },
+  headerRight: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 8,
+  },
+  exhibitionMiniPill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 99,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 4,
+    height: 24,
+    justifyContent: 'center',
+    paddingHorizontal: 9,
+  },
+  exhibitionMiniText: {
+    ...typography.createControlLabelStyle(11),
+    color: 'rgba(244, 244, 242, 0.88)',
   },
   closeBtn: {
     alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    borderRadius: radius.pill,
-    height: 32,
+    height: 28,
     justifyContent: 'center',
-    width: 32,
+    marginRight: -4,
+    width: 28,
   },
-  scrollBody: {
-    gap: rhythm.listCardGap,
+  segmentedStack: {
+    gap: 8,
   },
-  group: {
-    gap: spacing[2],
-  },
-  label: {
-    ...typography.textStyles.micro,
-    color: 'rgba(255, 255, 255, 0.68)',
-    fontWeight: '600',
-  },
-  pillRow: {
+  inlineRow: {
+    alignItems: 'center',
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing[2],
+    gap: 8,
+  },
+  rowLabel: {
+    ...typography.createControlLabelStyle(12),
+    color: 'rgba(244, 244, 242, 0.62)',
+    width: 44,
+  },
+  pillRail: {
+    backgroundColor: colors.gallery.sheetDarkWell,
+    borderColor: colors.gallery.sheetDarkHairline,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    flex: 1,
+    flexDirection: 'row',
+    gap: 3,
+    height: 34,
+    padding: 2,
   },
   pill: {
     alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
-    borderColor: 'rgba(255, 255, 255, 0.12)',
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 6,
+    flex: 1,
     justifyContent: 'center',
-    minHeight: 40,
-    minWidth: 74,
-    paddingHorizontal: spacing[4],
-    paddingVertical: spacing[1.5],
+    paddingHorizontal: spacing[1],
   },
   pillActive: {
-    backgroundColor: colors.text.inverse,
-    borderColor: colors.text.inverse,
+    backgroundColor: colors.gallery.sheetDarkActive,
   },
   pillText: {
-    ...typography.textStyles.caption,
-    color: 'rgba(255, 255, 255, 0.84)',
-    fontWeight: '600',
+    ...typography.createControlLabelStyle(12),
+    color: 'rgba(244, 244, 242, 0.72)',
   },
   pillTextActive: {
-    color: colors.text.heading,
-    fontWeight: '700',
+    color: colors.gallery.sheetDarkBg,
   },
   divider: {
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    backgroundColor: colors.gallery.sheetDarkHairline,
     height: StyleSheet.hairlineWidth,
-    marginVertical: spacing[1],
+    marginVertical: 10,
   },
-  switchRow: {
-    alignItems: 'center',
+  toggleGrid: {
+    gap: 8,
+  },
+  toggleGridRow: {
     flexDirection: 'row',
-    gap: spacing[3],
-    justifyContent: 'space-between',
-    minHeight: metrics.minTouchSize,
+    gap: 8,
   },
-  switchCopy: {
-    flex: 1,
-    gap: 2,
-  },
-  switchText: {
-    ...typography.textStyles.caption,
-    color: colors.text.inverse,
-    fontWeight: '500',
-  },
-  switchSub: {
-    ...typography.textStyles.micro,
-    color: 'rgba(255, 255, 255, 0.64)',
-  },
-  switchTrack: {
-    borderRadius: radius.pill,
-    height: 26,
-    justifyContent: 'center',
-    width: 46,
-  },
-  switchThumb: {
-    borderRadius: radius.pill,
-    height: 22,
-    width: 22,
-  },
-  actionRow: {
+  stateTile: {
     alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.06)',
-    borderColor: 'rgba(255, 255, 255, 0.1)',
-    borderRadius: radius.sm,
+    backgroundColor: colors.gallery.sheetDarkWell,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    borderRadius: 10,
     borderWidth: StyleSheet.hairlineWidth,
+    flex: 1,
     flexDirection: 'row',
-    justifyContent: 'space-between',
-    minHeight: metrics.minTouchSize,
-    paddingHorizontal: spacing[3],
+    gap: 6,
+    height: 40,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
   },
-  actionRowLeft: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: spacing[2],
+  stateTileActive: {
+    backgroundColor: 'rgba(244, 244, 242, 0.14)',
+    borderColor: 'rgba(244, 244, 242, 0.44)',
+  },
+  stateTileDisabled: {
+    opacity: 0.36,
+  },
+  stateTileText: {
+    ...typography.createControlLabelStyle(12),
+    color: 'rgba(244, 244, 242, 0.68)',
+  },
+  stateTileTextActive: {
+    color: colors.gallery.darkroomInk,
   },
   pressed: {
     opacity: 0.72,

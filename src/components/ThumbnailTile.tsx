@@ -17,6 +17,7 @@ import { GestureDetector } from 'react-native-gesture-handler';
 import type { ImageListItem, PixorySpace } from '../database';
 import { colors, radius, shadows, spacing, typography } from '../design/tokens';
 import { useGalleryTileLongPress } from '../hooks/useGalleryTileLongPress';
+import { useIsLastViewedAsset } from '../services/globalViewState';
 import { softenHexForPlaceholder } from '../services/imagePaletteService';
 import { formatDuration } from '../utils/formatters';
 import type {
@@ -31,7 +32,12 @@ export interface ThumbnailTileProps {
     ImageListItem,
     'id' | 'thumbnailFileUri' | 'originalFilename' | 'isFavorite' | 'mediaType' | 'durationMs'
   > &
-    Partial<Pick<ImageListItem, 'mimeType' | 'note' | 'width' | 'height' | 'tagNames' | 'ipName' | 'groupName' | 'dominantHex'>> & {
+    Partial<
+      Pick<
+        ImageListItem,
+        'mimeType' | 'note' | 'width' | 'height' | 'tagNames' | 'ipName' | 'groupName' | 'dominantHex' | 'stackId' | 'stackCount'
+      >
+    > & {
       coverThumbnailFileUri?: string | null;
     };
   space?: PixorySpace;
@@ -51,6 +57,8 @@ export interface ThumbnailTileProps {
   cardPresentation?: AssetCardPresentationMode;
   isTallOverflow?: boolean;
   isUltraWide?: boolean;
+  /** Optional placeholder backdrop tone ('dark' prevents stark white edges on darkroom sheets). */
+  placeholderTone?: 'light' | 'dark';
 }
 
 function isLikelyTransparentAsset(
@@ -62,6 +70,19 @@ function isLikelyTransparentAsset(
   }
   return Boolean(filename && /\.(png|webp)$/i.test(filename));
 }
+
+const TileLastViewedBookmark = memo(function TileLastViewedBookmark({
+  assetId,
+  space,
+  suppressed,
+}: {
+  assetId: number;
+  space: PixorySpace;
+  suppressed: boolean;
+}) {
+  const isLastViewed = useIsLastViewedAsset(space, assetId);
+  return <BookmarkRibbon visible={isLastViewed && !suppressed} />;
+});
 
 /**
  * Editorial gallery media tile:
@@ -77,7 +98,7 @@ export const ThumbnailTile = memo(function ThumbnailTile({
   aspectRatio = 1,
   imageHeight,
   selected = false,
-  isLastViewed = false,
+  isLastViewed,
   isSelectionMode = false,
   heroHidden = false,
   onLayout,
@@ -86,6 +107,7 @@ export const ThumbnailTile = memo(function ThumbnailTile({
   densityTokens,
   cardPresentation = 'pure',
   isTallOverflow = false,
+  placeholderTone = 'light',
 }: ThumbnailTileProps) {
   const isVideo = image.mediaType === 'video';
   const previewUri =
@@ -125,6 +147,8 @@ export const ThumbnailTile = memo(function ThumbnailTile({
     cardPresentation === 'annotated' && Boolean(densityTokens?.allowAnnotationFooter);
   const hasNote = Boolean(image.note?.trim());
   const isPngBackdrop = isLikelyTransparentAsset(image.mimeType, image.originalFilename);
+  const stackCount =
+    typeof image.stackCount === 'number' && image.stackCount >= 2 ? image.stackCount : 0;
 
   const { longPressGesture, handlePress } = useGalleryTileLongPress({
     itemId: image.id,
@@ -133,8 +157,13 @@ export const ThumbnailTile = memo(function ThumbnailTile({
   });
 
   const placeholderBackground = useMemo(
-    () => (isPngBackdrop ? '#F4F4F5' : softenHexForPlaceholder(image.dominantHex, '#F1F2F4', 0.24)),
-    [image.dominantHex, isPngBackdrop],
+    () =>
+      placeholderTone === 'dark'
+        ? '#1B1C20'
+        : isPngBackdrop
+          ? '#F4F4F5'
+          : softenHexForPlaceholder(image.dominantHex, '#F1F2F4', 0.24),
+    [image.dominantHex, isPngBackdrop, placeholderTone],
   );
 
   const mediaFrameStyle = useMemo(
@@ -244,6 +273,7 @@ export const ThumbnailTile = memo(function ThumbnailTile({
             recyclingKey={String(image.id)}
             space={space}
             style={styles.image}
+            transition={0}
             uri={previewUri}
           />
         ) : (
@@ -284,6 +314,26 @@ export const ThumbnailTile = memo(function ThumbnailTile({
           </View>
         ) : null}
 
+        {stackCount >= 2 ? (
+          <>
+            {/* Subtle architectural top paper-stack edges indicating stacked versions */}
+            <View pointerEvents="none" style={styles.stackEdgeTopOuter} />
+            <View pointerEvents="none" style={styles.stackEdgeTopInner} />
+            <View
+              pointerEvents="none"
+              style={[
+                styles.stackCountBadge,
+                (isSelectionMode || selected) && styles.stackCountBadgeShifted,
+              ]}
+            >
+              <Ionicons color={colors.gallery.darkroomInk} name="layers-outline" size={10} />
+              <Text style={styles.stackCountText}>
+                {String(stackCount).padStart(2, '0')}
+              </Text>
+            </View>
+          </>
+        ) : null}
+
         {hasNote && showNoteIndicator && !showAnnotationFooter ? (
           <View
             pointerEvents="none"
@@ -311,7 +361,15 @@ export const ThumbnailTile = memo(function ThumbnailTile({
         ) : null}
 
         {selected ? <View pointerEvents="none" style={styles.selectedScrim} /> : null}
-        <BookmarkRibbon visible={isLastViewed && !selected && !isSelectionMode} />
+        {typeof isLastViewed === 'boolean' ? (
+          <BookmarkRibbon visible={isLastViewed && !selected && !isSelectionMode} />
+        ) : (
+          <TileLastViewedBookmark
+            assetId={image.id}
+            space={space}
+            suppressed={selected || isSelectionMode}
+          />
+        )}
         {showInnerHairline ? (
           <View
             pointerEvents="none"
@@ -483,6 +541,46 @@ const styles = StyleSheet.create({
     right: 6,
     top: 6,
     width: 20,
+  },
+  stackEdgeTopOuter: {
+    backgroundColor: 'rgba(255, 255, 255, 0.42)',
+    height: 1.5,
+    left: 10,
+    position: 'absolute',
+    right: 10,
+    top: 0,
+  },
+  stackEdgeTopInner: {
+    backgroundColor: 'rgba(17, 17, 17, 0.28)',
+    height: 1,
+    left: 6,
+    position: 'absolute',
+    right: 6,
+    top: 2,
+  },
+  stackCountBadge: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(10, 10, 12, 0.72)',
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 3,
+    left: 6,
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    position: 'absolute',
+    top: 6,
+  },
+  stackCountBadgeShifted: {
+    left: 32,
+  },
+  stackCountText: {
+    color: colors.gallery.darkroomInk,
+    fontFamily: typography.family.mono,
+    fontSize: 9.5,
+    fontVariant: ['tabular-nums'],
+    letterSpacing: 0.4,
   },
   noteDot: {
     backgroundColor: colors.semantic.favorite,

@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react';
 import { Ionicons } from '@expo/vector-icons';
-import { Platform, Pressable, StatusBar, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
 
 import { colors, componentTokens, layout, shadows, spacing, typography } from '../design/tokens';
+import { useStableTopInset } from '../hooks/useStableTopInset';
 import { BackButton } from './BackButton';
 
 interface HeaderProps {
@@ -43,11 +43,7 @@ export function Header({
   style,
   titleStyle,
 }: HeaderProps) {
-  const insets = useSafeAreaInsets();
-  const statusBarHeight =
-    Platform.OS === 'android'
-      ? Math.max(StatusBar.currentHeight ?? 0, insets.top)
-      : insets.top;
+  const statusBarHeight = useStableTopInset();
 
   return (
     <View

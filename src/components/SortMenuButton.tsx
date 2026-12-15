@@ -1,18 +1,33 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useRef, useState } from 'react';
-import { Platform, Pressable, ScrollView, StatusBar, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import * as Haptics from 'expo-haptics';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+import Animated, {
+  FadeIn,
+  FadeInDown,
+  FadeOut,
+  FadeOutDown,
+  useReducedMotion,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import Svg, { Path } from 'react-native-svg';
 
 import type { ImageSortOrder, PixorySpace } from '../database';
-import { colors, metrics, radius, spacing, typography } from '../design/tokens';
+import { colors, radius, spacing, typography } from '../design/tokens';
 import {
-  GlassPillOverlay,
-  type GallerySurfaceTone,
-  glassPillStyles,
-  glassSurfaceColors,
-  glassTypographyShadow,
-} from './GlassPillSurface';
+  formatSortTriggerParts,
+  GALLERY_SORT_DIMENSIONS,
+  resolveSortDimensionState,
+  selectOrToggleSortDimension,
+  type GallerySortDimensionId,
+} from '../utils/gallerySortMenu';
+import type { GallerySurfaceTone } from './GlassPillSurface';
 import { InWindowModal as Modal } from './InWindowModal';
 import { PersonalStealthCurtain } from './PersonalStealthCurtain';
 
@@ -36,6 +51,13 @@ export function getImageSortLabel(orderBy: ImageSortOrder) {
   return IMAGE_SORT_OPTIONS.find((option) => option.value === orderBy)?.label ?? '最新导入';
 }
 
+/**
+ * Decoupled 7-row matte Bottom Sheet for gallery sorting:
+ * - Collapses 13 redundant ascending/descending pills into 7 hairline rows.
+ * - Selected directional row displays `↑ 升序` / `↓ 降序`; tapping it again flips direction live.
+ * - `色彩光谱` (`chromaAsc`) is non-directional.
+ * - Pure matte surface (#121214 darkroom / #FAFAF8 paper), sans-serif labels + JetBrainsMono arrows.
+ */
 export function SortMenuButton({
   orderBy,
   onChange,
@@ -55,108 +77,127 @@ export function SortMenuButton({
   space?: PixorySpace;
   tone?: GallerySurfaceTone;
 }) {
-  const isGlass = tone === 'glass';
+  const isDarkSheet = tone === 'glass';
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const statusBarTop = Platform.OS === 'android'
-    ? Math.max(StatusBar.currentHeight ?? 0, insets.top)
-    : insets.top;
-  const safeTop = Math.max(24, statusBarTop + 8);
-  const safeBottom = Math.max(24, insets.bottom + 12);
+  const reducedMotion = useReducedMotion();
   const [sortMenuVisible, setSortMenuVisible] = useState(false);
-  const [menuPos, setMenuPos] = useState({ top: 0, left: 0, width: 0 });
-  const buttonRef = useRef<View>(null);
-
-  const maxMenuHeight = Math.min(340, Math.max(180, windowHeight - safeTop - safeBottom - 24));
 
   useEffect(() => {
     setSortMenuVisible(false);
   }, [windowHeight, windowWidth]);
 
-  const handleOpen = () => {
-    if (sortMenuVisible) {
-      setSortMenuVisible(false);
-      return;
-    }
-    buttonRef.current?.measureInWindow((px, py, w, h) => {
-      if (w <= 0 || h <= 0) {
-        return;
+  const resolvedState = useMemo(() => resolveSortDimensionState(orderBy), [orderBy]);
+  const triggerParts = useMemo(() => formatSortTriggerParts(orderBy), [orderBy]);
+
+  const palette = isDarkSheet
+    ? {
+        scrim: 'rgba(0, 0, 0, 0.22)',
+        sheetBg: colors.gallery.sheetDarkBg,
+        hairline: colors.gallery.sheetDarkHairline,
+        titleText: colors.gallery.darkroomInk,
+        mutedText: colors.gallery.darkroomMuted,
+        rowIdleText: 'rgba(244, 244, 242, 0.78)',
+        rowIdleIcon: 'rgba(244, 244, 242, 0.56)',
+        rowActiveText: colors.gallery.darkroomInk,
+        rowActiveIcon: colors.gallery.darkroomInk,
+        badgeBg: colors.gallery.sheetDarkWell,
+        badgeBorder: 'rgba(255, 255, 255, 0.14)',
+        badgeText: colors.gallery.darkroomInk,
+        handle: 'rgba(255, 255, 255, 0.22)',
       }
-      const menuWidth = Math.min(Math.max(w, 136), Math.max(136, windowWidth - 24));
-      const clampedLeft = Math.max(12, Math.min(px, windowWidth - menuWidth - 12));
-      const spaceBelow = windowHeight - safeBottom - (py + h + 4);
-      const estimatedHeight = Math.min(maxMenuHeight, IMAGE_SORT_OPTIONS.length * metrics.minTouchSize + 8);
-      const preferredTop = spaceBelow < Math.min(estimatedHeight, 180) && py - safeTop > spaceBelow
-        ? py - estimatedHeight - 4
-        : py + h + 4;
-      const clampedTop = Math.max(safeTop, Math.min(preferredTop, windowHeight - maxMenuHeight - safeBottom));
-      setMenuPos({ top: clampedTop, left: clampedLeft, width: menuWidth });
-      setSortMenuVisible(true);
-    });
+    : {
+        scrim: 'rgba(17, 17, 17, 0.16)',
+        sheetBg: colors.gallery.sheetLightBg,
+        hairline: colors.gallery.sheetLightHairline,
+        titleText: colors.gallery.inkPrimary,
+        mutedText: colors.gallery.inkSecondary,
+        rowIdleText: colors.gallery.inkSecondary,
+        rowIdleIcon: colors.gallery.inkMuted,
+        rowActiveText: colors.gallery.inkPrimary,
+        rowActiveIcon: colors.gallery.inkPrimary,
+        badgeBg: colors.gallery.sheetLightWell,
+        badgeBorder: colors.gallery.hairlineStrong,
+        badgeText: colors.gallery.inkPrimary,
+        handle: 'rgba(17, 17, 17, 0.16)',
+      };
+
+  const handleSelectDimension = (dimensionId: GallerySortDimensionId) => {
+    void Haptics.selectionAsync().catch(() => undefined);
+    const nextOrder = selectOrToggleSortDimension(orderBy, dimensionId);
+    if (nextOrder !== orderBy) {
+      onChange(nextOrder);
+    }
   };
 
   return (
-    <View collapsable={false} style={styles.wrap} ref={buttonRef}>
+    <View collapsable={false} style={styles.wrap}>
       <View
         style={[
-          styles.pillContainer,
-          isGlass && glassPillStyles.idlePill,
-          compact && { height: 28 },
-          { minWidth: compact ? 84 : 110 },
-          sortMenuVisible && (isGlass ? glassPillStyles.openPill : styles.pillContainerOpen),
+          styles.triggerContainer,
+          isDarkSheet ? styles.triggerDark : styles.triggerLight,
+          compact && styles.triggerCompact,
+          sortMenuVisible && (isDarkSheet ? styles.triggerDarkOpen : styles.triggerLightOpen),
         ]}
       >
-        {isGlass ? <GlassPillOverlay /> : null}
         <Pressable
-          accessibilityLabel="选择素材排序"
+          accessibilityLabel={`选择素材排序（当前：${getImageSortLabel(orderBy)}）`}
           accessibilityRole="button"
+          accessibilityState={{ expanded: sortMenuVisible }}
           hitSlop={8}
-          onPress={handleOpen}
+          onPress={() => {
+            void Haptics.selectionAsync().catch(() => undefined);
+            setSortMenuVisible((v) => !v);
+          }}
           style={({ pressed }) => [
             styles.sortButton,
-            compact && { paddingHorizontal: 8 },
-            sortMenuVisible && !isGlass && styles.buttonActive,
+            compact && styles.sortButtonCompact,
             pressed && styles.pressed,
           ]}
         >
-          <Svg
-            width={compact ? 12 : 14}
-            height={compact ? 12 : 14}
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            color={isGlass ? glassSurfaceColors.idleIcon : colors.text.secondary}
-          >
-            <Path d="M3 4.5h14.25M3 9h9.75M3 13.5h9.75m4.5-4.5v12m0 0-3.75-3.75M17.25 21 21 17.25" strokeLinecap="round" strokeLinejoin="round" />
-          </Svg>
+          <Ionicons
+            color={
+              isDarkSheet
+                ? 'rgba(244, 244, 242, 0.88)'
+                : sortMenuVisible
+                  ? colors.gallery.inkPrimary
+                  : colors.gallery.inkSecondary
+            }
+            name="swap-vertical-outline"
+            size={compact ? 12.5 : 13.5}
+          />
           <Text
             numberOfLines={1}
             style={[
-              styles.text,
-              isGlass && styles.glassText,
-              compact && { fontSize: 11 },
-              sortMenuVisible && !isGlass && styles.textActive,
+              styles.triggerText,
+              isDarkSheet ? styles.triggerTextDark : styles.triggerTextLight,
+              compact && styles.triggerTextCompact,
             ]}
           >
-            {getImageSortLabel(orderBy)}
+            {triggerParts.label}
           </Text>
-          <Svg
-            width={compact ? 10 : 12}
-            height={compact ? 10 : 12}
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.2"
-            color={isGlass ? glassSurfaceColors.idleIcon : colors.text.secondary}
-          >
-            <Path d="m19.5 8.25-7.5 7.5-7.5-7.5" strokeLinecap="round" strokeLinejoin="round" />
-          </Svg>
+          {triggerParts.arrow ? (
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.triggerArrowMono,
+                isDarkSheet ? styles.triggerTextDark : styles.triggerTextLight,
+                compact && styles.triggerTextCompact,
+              ]}
+            >
+              {triggerParts.arrow}
+            </Text>
+          ) : null}
         </Pressable>
 
-        {onFilterPress && (
+        {onFilterPress ? (
           <>
-            <View style={[styles.divider, isGlass && styles.glassDivider]} />
+            <View
+              style={[
+                styles.divider,
+                { backgroundColor: isDarkSheet ? 'rgba(255, 255, 255, 0.16)' : colors.gallery.hairlineStrong },
+              ]}
+            />
             <Pressable
               accessibilityLabel="打开筛选"
               accessibilityRole="button"
@@ -164,59 +205,177 @@ export function SortMenuButton({
               onPress={onFilterPress}
               style={({ pressed }) => [
                 styles.filterButton,
-                compact && { paddingHorizontal: 8 },
-                hasActiveFilters && (isGlass ? styles.glassButtonActive : styles.buttonActive),
+                compact && styles.filterButtonCompact,
+                hasActiveFilters &&
+                  (isDarkSheet ? styles.filterActiveDark : styles.filterActiveLight),
                 pressed && styles.pressed,
               ]}
             >
               <Ionicons
                 color={
                   hasActiveFilters
-                    ? isGlass
-                      ? glassSurfaceColors.activeText
-                      : colors.primary.active
-                    : isGlass
-                      ? glassSurfaceColors.idleIcon
-                      : colors.text.secondary
+                    ? isDarkSheet
+                      ? colors.gallery.sheetDarkBg
+                      : colors.text.inverse
+                    : isDarkSheet
+                      ? 'rgba(244, 244, 242, 0.88)'
+                      : colors.gallery.inkSecondary
                 }
                 name={filterIcon ?? 'funnel-outline'}
-                size={14}
+                size={13.5}
               />
             </Pressable>
           </>
-        )}
+        ) : null}
       </View>
 
       <Modal
-        visible={sortMenuVisible}
-        transparent
-        statusBarTranslucent
-        animationType="fade"
+        animationType="none"
         onRequestClose={() => setSortMenuVisible(false)}
+        overlayOrder={24}
+        statusBarTranslucent
+        transparent
+        visible={sortMenuVisible}
       >
-        <Pressable accessibilityLabel="关闭排序选择" onPress={() => setSortMenuVisible(false)} style={StyleSheet.absoluteFill} />
-        <View style={[styles.menu, { top: menuPos.top, left: menuPos.left, width: menuPos.width, maxHeight: maxMenuHeight }]}>
-          <ScrollView nestedScrollEnabled showsVerticalScrollIndicator={false}>
-            {IMAGE_SORT_OPTIONS.map((option) => {
-              const selected = option.value === orderBy;
-              return (
-                <Pressable
-                  accessibilityRole="button"
-                  key={option.value}
-                  onPress={() => {
-                    onChange(option.value);
-                    setSortMenuVisible(false);
-                  }}
-                  style={({ pressed }) => [styles.menuRow, selected ? styles.menuRowActive : null, pressed && styles.pressed]}
-                >
-                  <Text numberOfLines={1} style={[styles.menuText, selected ? styles.menuTextActive : null]}>{option.label}</Text>
-                  {selected && <Ionicons color="#111827" name="checkmark" size={15} />}
-                </Pressable>
-              );
-            })}
-          </ScrollView>
+        <View style={styles.modalHost}>
+          <Animated.View
+            entering={reducedMotion ? undefined : FadeIn.duration(140)}
+            exiting={reducedMotion ? undefined : FadeOut.duration(110)}
+            style={[StyleSheet.absoluteFill, { backgroundColor: palette.scrim }]}
+          >
+            <Pressable
+              accessibilityLabel="关闭排序抽屉"
+              accessibilityRole="button"
+              onPress={() => setSortMenuVisible(false)}
+              style={StyleSheet.absoluteFill}
+            />
+          </Animated.View>
+
+          <Animated.View
+            entering={reducedMotion ? undefined : FadeInDown.duration(180)}
+            exiting={reducedMotion ? undefined : FadeOutDown.duration(130)}
+            style={[
+              styles.sheet,
+              {
+                backgroundColor: palette.sheetBg,
+                borderTopColor: palette.hairline,
+                maxHeight: Math.round(windowHeight * 0.78),
+                paddingBottom: Math.max(insets.bottom + spacing[3], spacing[4]),
+                paddingLeft: Math.max(spacing[4], insets.left + spacing[3]),
+                paddingRight: Math.max(spacing[4], insets.right + spacing[3]),
+              },
+            ]}
+          >
+            <View style={[styles.handleBar, { backgroundColor: palette.handle }]} />
+
+            {/* Compact Header */}
+            <View style={styles.headerRow}>
+              <View style={styles.headerLeft}>
+                <Text style={[styles.sheetTitle, { color: palette.titleText }]}>排序</Text>
+                <Text style={[styles.headerHint, { color: palette.mutedText }]}>
+                  再点选中项反转方向
+                </Text>
+              </View>
+              <Pressable
+                accessibilityLabel="收起排序抽屉"
+                accessibilityRole="button"
+                hitSlop={10}
+                onPress={() => setSortMenuVisible(false)}
+                style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}
+              >
+                <Ionicons color={palette.mutedText} name="close" size={18} />
+              </Pressable>
+            </View>
+
+            {/* 7-row decoupled single-column hairline list */}
+            <ScrollView
+              bounces={false}
+              showsVerticalScrollIndicator={false}
+              style={styles.listContainer}
+            >
+              {GALLERY_SORT_DIMENSIONS.map((dim, idx) => {
+                const selected = resolvedState.dimension.id === dim.id;
+                const arrow =
+                  selected && dim.directional && resolvedState.direction
+                    ? resolvedState.direction === 'asc'
+                      ? '↑'
+                      : '↓'
+                    : null;
+                const dirText =
+                  selected && dim.directional && resolvedState.direction
+                    ? resolvedState.direction === 'asc'
+                      ? '升序'
+                      : '降序'
+                    : null;
+
+                return (
+                  <Pressable
+                    accessibilityLabel={
+                      selected && dirText
+                        ? `${dim.label}，当前${dirText}，再次点击反转方向`
+                        : `按${dim.label}排序`
+                    }
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    key={dim.id}
+                    onPress={() => handleSelectDimension(dim.id)}
+                    style={({ pressed }) => [
+                      styles.sortRow,
+                      idx > 0 && {
+                        borderTopColor: palette.hairline,
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                      },
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <View style={styles.rowLeft}>
+                      <Ionicons
+                        color={selected ? palette.rowActiveIcon : palette.rowIdleIcon}
+                        name={dim.icon}
+                        size={16}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.rowLabel,
+                          { color: selected ? palette.rowActiveText : palette.rowIdleText },
+                          selected && styles.rowLabelActive,
+                        ]}
+                      >
+                        {dim.label}
+                      </Text>
+                    </View>
+
+                    {selected ? (
+                      dim.directional && arrow && dirText ? (
+                        <View
+                          style={[
+                            styles.directionTag,
+                            {
+                              backgroundColor: palette.badgeBg,
+                              borderColor: palette.badgeBorder,
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.directionArrowMono, { color: palette.badgeText }]}>
+                            {arrow}
+                          </Text>
+                          <Text style={[styles.directionText, { color: palette.badgeText }]}>
+                            {dirText}
+                          </Text>
+                        </View>
+                      ) : (
+                        <Ionicons color={palette.rowActiveIcon} name="checkmark" size={16} />
+                      )
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </Animated.View>
+
+          <PersonalStealthCurtain space={space} />
         </View>
-        <PersonalStealthCurtain space={space} />
       </Modal>
     </View>
   );
@@ -227,97 +386,174 @@ const styles = StyleSheet.create({
     position: 'relative',
     zIndex: 20,
   },
-  pillContainer: {
-    backgroundColor: '#F3F4F6',
-    borderColor: 'rgba(0,0,0,0.06)',
-    borderRadius: radius.pill,
+  triggerContainer: {
+    alignItems: 'center',
+    borderRadius: radius.xs, // 6dp flat crisp toolbar trigger (<= 8dp spec)
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
-    alignItems: 'center',
     height: 32,
     overflow: 'hidden',
+  },
+  triggerCompact: {
+    height: 28,
+  },
+  triggerDark: {
+    backgroundColor: 'rgba(18, 18, 20, 0.56)',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  triggerDarkOpen: {
+    backgroundColor: 'rgba(18, 18, 20, 0.86)',
+    borderColor: 'rgba(255, 255, 255, 0.36)',
+  },
+  triggerLight: {
+    backgroundColor: colors.gallery.sheetLightWell,
+    borderColor: colors.gallery.sheetLightHairline,
+  },
+  triggerLightOpen: {
+    backgroundColor: colors.gallery.sheetLightActive,
+    borderColor: colors.gallery.hairlineStrong,
   },
   sortButton: {
     alignItems: 'center',
     flexDirection: 'row',
-    gap: spacing[1],
+    gap: 5, // Optical spacing between sort glyph, label, and monospace arrow
     height: '100%',
-    paddingHorizontal: spacing[3],
+    paddingHorizontal: 10, // Compact trigger inset between spacing[2]=8 and spacing[3]=12
+  },
+  sortButtonCompact: {
+    paddingHorizontal: spacing[2],
   },
   filterButton: {
     alignItems: 'center',
-    justifyContent: 'center',
     height: '100%',
-    paddingHorizontal: spacing[3],
+    justifyContent: 'center',
+    paddingHorizontal: 10, // Matches sortButton compact horizontal inset
   },
-  divider: {
-    width: StyleSheet.hairlineWidth,
-    height: '40%',
-    backgroundColor: colors.border.subtle,
-  },
-  glassDivider: {
-    backgroundColor: glassSurfaceColors.divider,
-  },
-  buttonActive: {
-    backgroundColor: '#E5E7EB',
-  },
-  glassButtonActive: {
-    backgroundColor: glassSurfaceColors.activeFill,
-  },
-  text: {
-    ...typography.textStyles.micro,
-    color: colors.text.secondary,
-    fontWeight: '700',
-  },
-  glassText: {
-    color: glassSurfaceColors.idleText,
-    ...glassTypographyShadow,
-  },
-  textActive: {
-    color: colors.text.heading,
-  },
-  pillContainerOpen: {
-    // Menu renders in a Modal and positions absolutely — keep pill border intact
-    backgroundColor: '#E5E7EB',
-  },
-  menu: {
-    backgroundColor: '#FFFFFF',
-    borderColor: 'rgba(0,0,0,0.06)',
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: 4,
-    paddingHorizontal: 4,
-    paddingVertical: 4,
-    position: 'absolute',
-    zIndex: 999,
-    elevation: 99,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.1,
-    shadowRadius: 12,
-  },
-  menuRow: {
-    alignItems: 'center',
-    borderRadius: 6,
-    flexDirection: 'row',
-    gap: spacing[2],
-    minHeight: metrics.minTouchSize,
+  filterButtonCompact: {
     paddingHorizontal: spacing[2],
   },
-  menuRowActive: {
-    backgroundColor: '#F3F4F6',
+  filterActiveDark: {
+    backgroundColor: colors.gallery.sheetDarkActive,
   },
-  menuText: {
-    ...typography.textStyles.micro,
-    color: colors.text.secondary,
+  filterActiveLight: {
+    backgroundColor: colors.primary.default,
+  },
+  divider: {
+    height: '44%',
+    width: StyleSheet.hairlineWidth,
+  },
+  triggerText: {
+    fontFamily: typography.family.base,
+    fontSize: 11.5,
+    fontWeight: '600',
+    letterSpacing: 0,
+  },
+  triggerArrowMono: {
+    fontFamily: typography.family.monoBold,
+    fontSize: 11.5,
+    fontVariant: ['tabular-nums'],
+  },
+  triggerTextCompact: {
+    fontSize: 11,
+  },
+  triggerTextDark: {
+    color: colors.gallery.darkroomInk,
+  },
+  triggerTextLight: {
+    color: colors.gallery.inkPrimary,
+  },
+  modalHost: {
     flex: 1,
-    fontWeight: '700',
+    justifyContent: 'flex-end',
+  },
+  sheet: {
+    borderTopLeftRadius: radius.sm, // 12dp restrained matte bottom sheet top edge
+    borderTopRightRadius: radius.sm,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: spacing[2],
+    width: '100%',
+  },
+  handleBar: {
+    alignSelf: 'center',
+    borderRadius: 2,
+    height: 3,
+    marginBottom: spacing[2],
+    width: 32,
+  },
+  headerRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: spacing[1.5],
+  },
+  headerLeft: {
+    alignItems: 'baseline',
+    flexDirection: 'row',
+    gap: spacing[2],
+  },
+  sheetTitle: {
+    fontFamily: typography.family.base,
+    fontSize: 14,
+    fontWeight: '600',
+    letterSpacing: 0,
+  },
+  headerHint: {
+    fontFamily: typography.family.base,
+    fontSize: 11,
+    fontWeight: '400',
+  },
+  closeBtn: {
+    alignItems: 'center',
+    height: 32,
+    justifyContent: 'center',
+    marginRight: -spacing[1.5],
+    width: 32,
+  },
+  listContainer: {
+    width: '100%',
+  },
+  sortRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    minHeight: 46, // Single-hand comfortable touch target across 7 compact hairline rows
+    paddingVertical: spacing[1.5],
+  },
+  rowLeft: {
+    alignItems: 'center',
+    flex: 1,
+    flexDirection: 'row',
+    gap: spacing[3],
     minWidth: 0,
   },
-  menuTextActive: {
-    color: '#111827',
+  rowLabel: {
+    fontFamily: typography.family.base,
+    fontSize: 13.5,
+    fontWeight: '400',
+  },
+  rowLabelActive: {
+    fontWeight: '600',
+  },
+  directionTag: {
+    alignItems: 'center',
+    borderRadius: 6, // Flat compact direction pill (<= 8dp spec)
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 4,
+    paddingHorizontal: spacing[2],
+    paddingVertical: 4,
+  },
+  directionArrowMono: {
+    fontFamily: typography.family.monoBold,
+    fontSize: 11.5,
+    fontVariant: ['tabular-nums'],
+  },
+  directionText: {
+    fontFamily: typography.family.mono,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
   },
   pressed: {
-    opacity: 0.78,
+    opacity: 0.68,
   },
 });

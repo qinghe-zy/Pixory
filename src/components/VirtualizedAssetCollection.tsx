@@ -20,6 +20,7 @@ import {
 } from 'react';
 import {
   ActivityIndicator,
+  Dimensions,
   Platform,
   StyleSheet,
   Text,
@@ -43,13 +44,32 @@ import Animated, {
   withTiming,
   type SharedValue,
 } from 'react-native-reanimated';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { ImageListItem, ImageSortOrder, PixorySpace } from '../database';
 import { colors, layout, radius, shadows, spacing, typography } from '../design/tokens';
 import { useHorizontalSwipeSelect } from '../hooks/useHorizontalSwipeSelect';
 import { usePinchGalleryDensity } from '../hooks/usePinchGalleryDensity';
+import { useStableTopInset } from '../hooks/useStableTopInset';
 import { registerGalleryHeroTarget } from '../navigation/galleryHeroCoordinator';
+
+const JustifiedHeroVisibilityCell = memo(function JustifiedHeroVisibilityCell({
+  assetId,
+  hiddenAssetIdSV,
+  children,
+}: {
+  assetId: number;
+  hiddenAssetIdSV: SharedValue<number>;
+  children: ReactNode;
+}) {
+  const cellAssetIdSV = useSharedValue<number>(assetId);
+  useLayoutEffect(() => {
+    cellAssetIdSV.value = assetId;
+  }, [assetId, cellAssetIdSV]);
+  const animStyle = useAnimatedStyle(() => ({
+    opacity: hiddenAssetIdSV.value > 0 && hiddenAssetIdSV.value === cellAssetIdSV.value ? 0 : 1,
+  }), [cellAssetIdSV, hiddenAssetIdSV]);
+  return <Animated.View style={[styles.justifiedHeroWrap, animStyle]}>{children}</Animated.View>;
+});
 import {
   DEFAULT_GALLERY_DENSITY_STATE,
   getDensityVisualTokens,
@@ -178,6 +198,7 @@ interface GalleryCellTransitionContextValue {
   transitionRef: { current: ActiveLayoutTransition | null };
   activeTransitionId: SharedValue<number>;
   transitionProgress: SharedValue<number>;
+  heroHiddenAssetIdSV: SharedValue<number>;
 }
 
 const GalleryCellTransitionContext = createContext<GalleryCellTransitionContextValue | null>(null);
@@ -204,14 +225,18 @@ const AnimatedGalleryCell = memo(
     const ctx = useContext(GalleryCellTransitionContext);
     const activeTransitionIdShared = ctx?.activeTransitionId;
     const transitionProgressShared = ctx?.transitionProgress;
+    const heroHiddenAssetIdShared = ctx?.heroHiddenAssetIdSV;
     const flatStyle = StyleSheet.flatten(style) as ViewStyle | undefined;
     const left = typeof flatStyle?.left === 'number' ? flatStyle.left : 0;
     const top = typeof flatStyle?.top === 'number' ? flatStyle.top : 0;
     const width = typeof flatStyle?.width === 'number' ? flatStyle.width : 0;
 
     const rawItem = ctx?.listDataRef.current[index];
+    const isJustifiedMode = Boolean(ctx?.isJustifiedRef.current);
+    const cellAssetId =
+      !isJustifiedMode && rawItem && typeof rawItem.id === 'number' ? rawItem.id : -1;
     const cellKey = ctx
-      ? resolveCollectionItemKey(rawItem, index, ctx.isJustifiedRef.current)
+      ? resolveCollectionItemKey(rawItem, index, isJustifiedMode)
       : `idx-${index}`;
     const layoutSignature = ctx?.layoutSignatureRef.current ?? '';
 
@@ -227,6 +252,7 @@ const AnimatedGalleryCell = memo(
     widthRef.current = width;
     const measuredSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
 
+    const cellAssetIdSV = useSharedValue<number>(cellAssetId);
     const cellTransitionId = useSharedValue(0);
     const startDx = useSharedValue(0);
     const startDy = useSharedValue(0);
@@ -235,6 +261,7 @@ const AnimatedGalleryCell = memo(
     const startOpacity = useSharedValue(1);
 
     useLayoutEffect(() => {
+      cellAssetIdSV.value = cellAssetId;
       const currentCtx = ctxRef.current;
       if (!currentCtx) {
         return;
@@ -302,6 +329,8 @@ const AnimatedGalleryCell = memo(
         cellTransitionId.value = active.id;
       }
     }, [
+      cellAssetId,
+      cellAssetIdSV,
       cellKey,
       cellTransitionId,
       layoutSignature,
@@ -338,9 +367,11 @@ const AnimatedGalleryCell = memo(
     );
 
     const animatedStyle = useAnimatedStyle(() => {
+      const hiddenAssetId = heroHiddenAssetIdShared ? heroHiddenAssetIdShared.value : -1;
+      const isHeroHidden = hiddenAssetId > 0 && cellAssetIdSV.value > 0 && hiddenAssetId === cellAssetIdSV.value;
       if (!activeTransitionIdShared || !transitionProgressShared) {
         return {
-          opacity: 1,
+          opacity: isHeroHidden ? 0 : 1,
           transform: [
             { translateX: 0 },
             { translateY: 0 },
@@ -352,7 +383,7 @@ const AnimatedGalleryCell = memo(
       const p = transitionProgressShared.value;
       if (activeTransitionIdShared.value !== cellTransitionId.value || p >= 1) {
         return {
-          opacity: 1,
+          opacity: isHeroHidden ? 0 : 1,
           transform: [
             { translateX: 0 },
             { translateY: 0 },
@@ -363,7 +394,7 @@ const AnimatedGalleryCell = memo(
       }
       const invP = 1 - p;
       return {
-        opacity: startOpacity.value + (1 - startOpacity.value) * p,
+        opacity: isHeroHidden ? 0 : startOpacity.value + (1 - startOpacity.value) * p,
         transform: [
           { translateX: startDx.value * invP },
           { translateY: startDy.value * invP },
@@ -371,7 +402,18 @@ const AnimatedGalleryCell = memo(
           { scaleY: startSy.value + (1 - startSy.value) * p },
         ],
       };
-    });
+    }, [
+      activeTransitionIdShared,
+      cellAssetIdSV,
+      cellTransitionId,
+      heroHiddenAssetIdShared,
+      startDx,
+      startDy,
+      startOpacity,
+      startSx,
+      startSy,
+      transitionProgressShared,
+    ]);
 
     return (
       <View ref={ref} onLayout={handleLayout} style={style} {...rest}>
@@ -418,9 +460,17 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
 }: VirtualizedAssetCollectionProps) {
   const autoScopeId = useId();
   const resolvedHeroScopeKey = heroScopeKey ?? `gallery-collection:${autoScopeId}`;
-  const [heroHiddenAssetId, setHeroHiddenAssetId] = useState<number | null>(null);
+  // UI-thread hero-hide shared value: hiding/restoring the dismiss-target cell NEVER triggers
+  // React state updates or FlashList re-renders (-1 means no asset hidden).
+  const heroHiddenAssetIdSV = useSharedValue<number>(-1);
+  const setHeroHiddenAssetIdOnUi = useCallback(
+    (id: number | null) => {
+      heroHiddenAssetIdSV.value = typeof id === 'number' && id > 0 ? id : -1;
+    },
+    [heroHiddenAssetIdSV],
+  );
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
-  const insets = useSafeAreaInsets();
+  const stableTopInset = useStableTopInset();
   const isMasonry = viewMode === 'masonry';
   const isJustified = viewMode === 'justified';
   const isGrid = viewMode === 'grid';
@@ -581,6 +631,13 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
           resolve(rect);
         };
         const timer = setTimeout(() => finish(null), 120);
+        const screenDims = Dimensions.get('screen');
+        const maxViewportHeight = Math.max(
+          windowHeight,
+          viewportHeightRef.current,
+          screenDims.height,
+        );
+        const maxViewportWidth = Math.max(windowWidth, screenDims.width);
         try {
           view.measureInWindow((x, y, width, height) => {
             const isVisibleInViewport =
@@ -589,9 +646,9 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
               width > 0 &&
               height > 0 &&
               y + height > 0 &&
-              y < windowHeight &&
+              y < maxViewportHeight &&
               x + width > 0 &&
-              x < windowWidth;
+              x < maxViewportWidth;
             if (isVisibleInViewport) {
               finish({
                 x,
@@ -732,9 +789,10 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
       space,
       measureAssetRect,
       scrollToAssetAndMeasure,
-      setHeroHiddenAssetId,
+      setHeroHiddenAssetId: setHeroHiddenAssetIdOnUi,
+      heroHiddenAssetIdSV,
     });
-  }, [measureAssetRect, resolvedHeroScopeKey, scrollToAssetAndMeasure, space]);
+  }, [heroHiddenAssetIdSV, measureAssetRect, resolvedHeroScopeKey, scrollToAssetAndMeasure, setHeroHiddenAssetIdOnUi, space]);
 
   const { pinchGesture, animatedContainerStyle, activeTierLabel } = usePinchGalleryDensity({
     viewMode,
@@ -1180,8 +1238,9 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
       transitionRef,
       activeTransitionId,
       transitionProgress,
+      heroHiddenAssetIdSV,
     }),
-    [activeTransitionId, transitionProgress],
+    [activeTransitionId, heroHiddenAssetIdSV, transitionProgress],
   );
 
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 25 }).current;
@@ -1249,20 +1308,22 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
           collapsable={false}
           style={{ width: cellWidth, height: cellHeight }}
         >
-          {renderAsset(item, itemIndex, true, {
-            aspectRatio: 'auto',
-            imageHeight: cellHeight,
-            isTallOverflow: aspect.isTallOverflow,
-            isUltraWide: aspect.isUltraWide,
-            span: 1,
-            densityTokens,
-            cardPresentation: 'pure',
-            heroHidden: heroHiddenAssetId === item.id,
-          })}
+          <JustifiedHeroVisibilityCell assetId={item.id} hiddenAssetIdSV={heroHiddenAssetIdSV}>
+            {renderAsset(item, itemIndex, true, {
+              aspectRatio: 'auto',
+              imageHeight: cellHeight,
+              isTallOverflow: aspect.isTallOverflow,
+              isUltraWide: aspect.isUltraWide,
+              span: 1,
+              densityTokens,
+              cardPresentation: 'pure',
+              heroHidden: false,
+            })}
+          </JustifiedHeroVisibilityCell>
         </View>
       );
     },
-    [densityTokens, getCellRefCallback, heroHiddenAssetId, renderAsset],
+    [densityTokens, getCellRefCallback, heroHiddenAssetIdSV, renderAsset],
   );
 
   const renderItem = useCallback(
@@ -1305,7 +1366,7 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
               span: 1,
               densityTokens,
               cardPresentation,
-              heroHidden: heroHiddenAssetId === image.id,
+              heroHidden: false,
             })}
           </View>
         );
@@ -1335,7 +1396,7 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
                 span: 1,
                 densityTokens,
                 cardPresentation: 'pure',
-                heroHidden: heroHiddenAssetId === image.id,
+                heroHidden: false,
               })}
             </View>
           </View>
@@ -1380,7 +1441,7 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
               span: aspect.span,
               densityTokens,
               cardPresentation: useAnnotatedCard ? 'annotated' : 'pure',
-              heroHidden: heroHiddenAssetId === image.id,
+              heroHidden: false,
             })}
           </View>
         </View>
@@ -1391,13 +1452,13 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
       densityTokens,
       getCellRefCallback,
       gridCellSize,
-      heroHiddenAssetId,
       isDetail,
       isGrid,
       isJustified,
       masonryColumnWidth,
       renderAsset,
       renderJustifiedCell,
+      useAnnotatedCard,
     ],
   );
 
@@ -1420,15 +1481,11 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
       cardPresentation,
       selectedIds,
       isSelectionMode,
-      lastViewedImageId,
-      heroHiddenAssetId,
     }),
     [
       cardPresentation,
       densityState,
-      heroHiddenAssetId,
       isSelectionMode,
-      lastViewedImageId,
       selectedIds,
       viewMode,
     ],
@@ -1517,7 +1574,7 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
         : null,
     [densityTokens.gap, isGrid, isMasonry],
   );
-  const safeScrubberTopInset = scrubberTopInset ?? Math.max(insets.top + 108, 120);
+  const safeScrubberTopInset = scrubberTopInset ?? Math.max(stableTopInset + 108, 120);
   // Keep header/empty slots full-bleed across 0..windowWidth when FlashList applies masonry horizontalPadding + edgeBleedStyle.
   const outerBleedCompensation =
     isMasonry || isGrid ? densityTokens.horizontalPadding - densityTokens.gap / 2 : 0;
@@ -1676,7 +1733,7 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
         ) : null}
 
         {activeTierLabel ? (
-          <View pointerEvents="none" style={[styles.tierToastWrap, { top: insets.top + 56 }]}>
+          <View pointerEvents="none" style={[styles.tierToastWrap, { top: stableTopInset + 56 }]}>
             <View style={styles.tierToastBlur}>
               <BlurView
                 intensity={Platform.OS === 'ios' ? 48 : 30}
@@ -1694,6 +1751,10 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
 });
 
 const styles = StyleSheet.create({
+  justifiedHeroWrap: {
+    height: '100%',
+    width: '100%',
+  },
   container: {
     flex: 1,
     position: 'relative',

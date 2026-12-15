@@ -61,6 +61,13 @@ test('RootOverlayPortal preserves monotonic stacking and LIFO hardware-back disp
   assert.match(portalSrc, /BackHandler\.addEventListener\('hardwareBackPress'/);
   assert.match(portalSrc, /interceptBackPress/);
   assert.match(portalSrc, /topEntry\.onRequestClose\?\.\(\)/);
+  // Dual Context isolation prevents useLayoutEffect setEntries -> new ctx -> infinite update loop
+  assert.match(portalSrc, /RootOverlayEntriesContext/);
+  assert.match(portalSrc, /RootOverlayActionsContext/);
+  // Separate update and unmount useLayoutEffects so parent re-renders never destroy modal state
+  const layoutEffects = portalSrc.match(/useLayoutEffect\(/g) ?? [];
+  assert.equal(layoutEffects.length, 2, 'RootOverlayPortal must split update and unmount into two useLayoutEffects');
+  assert.match(portalSrc, /actionsCtx\?\.setOverlay\(id, 0, null\);[\s\S]{0,60}\[actionsCtx, id\]/);
 
   assert.match(modalSrc, /export function InWindowModal/);
   assert.match(modalSrc, /<RootOverlayPortal[\s\S]*interceptBackPress[\s\S]*onRequestClose=\{onRequestClose \? handleRequestClose : undefined\}[\s\S]*order=\{overlayOrder\}/);

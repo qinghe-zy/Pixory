@@ -182,6 +182,7 @@ export interface ImageListItem extends ImageAssetRecord {
   groupCount: number;
   tagCount: number;
   tagNames: string[];
+  stackCount?: number;
 }
 
 export interface ImageListItemRow extends ImageAssetRow {
@@ -190,6 +191,7 @@ export interface ImageListItemRow extends ImageAssetRow {
   groupCount: number;
   tagCount: number;
   tagNames: string | null;
+  stackCount?: number | null;
 }
 
 export interface ImageDetailRecord extends ImageAssetRecord {
@@ -274,6 +276,22 @@ export interface ImageAssetRecord {
   visualCldAb?: string | null;
   visualMiniEhd?: string | null;
   visualFeaturesVersion?: number | null;
+  stackId?: number | null;
+  stackOrder?: number;
+}
+
+export interface AssetStackRecord {
+  id: number;
+  ipId: number;
+  title: string | null;
+  coverAssetId: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AssetStackWithMembers {
+  stack: AssetStackRecord;
+  members: ImageListItem[];
 }
 
 export type AssetMediaType = 'image' | 'video';
@@ -453,6 +471,11 @@ export interface ImageListQueryOptions extends ImageAssetQueryOptions {
   ungroupedOnly?: boolean;
   untaggedOnly?: boolean;
   recentlyViewedOnly?: boolean;
+  /**
+   * When true (and no narrow filter/search/group/tag/trash condition is active),
+   * collapses each `asset_stacks` group to its single live cover frame.
+   */
+  collapseStacks?: boolean;
   ipId?: number;
   ipIds?: number[];
   importBatchId?: number;

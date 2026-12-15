@@ -37,7 +37,7 @@ import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
 import { useAssetListPreferences } from '../services/assetListPreferences';
 import { emitAssetPatched, subscribeAssetMutations } from '../services/assetMutationEvents';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
-import { useLastViewedAssetId } from '../services/globalViewState';
+import { useStableBottomInset } from '../hooks/useStableTopInset';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
 
 const SELECTABLE_MEDIA_TYPES = ['image', 'video'] as const;
@@ -313,21 +313,19 @@ export function RecentViewedScreen({
     }
   }
 
+  const stableBottomInset = useStableBottomInset();
   const selectionListContentContainerStyle = useMemo(
     () => ({
-      paddingBottom: (multiSelect.isSelectionMode ? metrics.bottomActionHeight + spacing[8] : spacing[4]) + insets.bottom,
+      paddingBottom: (multiSelect.isSelectionMode ? metrics.bottomActionHeight + spacing[8] : spacing[4]) + stableBottomInset,
     }),
-    [insets.bottom, multiSelect.isSelectionMode],
+    [multiSelect.isSelectionMode, stableBottomInset],
   );
-
-  const lastViewedImageId = useLastViewedAssetId(space);
 
   const renderGalleryAsset = useCallback(
     (image: ImageListItem, index: number, fillCell: boolean, renderCtx?: RenderAssetContext) =>
       viewMode === 'detail' ? (
         <AssetDetailRow
           image={image}
-          isLastViewed={lastViewedImageId === image.id}
           isSelectionMode={multiSelect.isSelectionMode}
           onLongPress={handleTileLongPress}
           onPress={handleTilePress}
@@ -344,7 +342,6 @@ export function RecentViewedScreen({
           image={image}
           imageHeight={renderCtx?.imageHeight}
           index={index}
-          isLastViewed={lastViewedImageId === image.id}
           isSelectionMode={multiSelect.isSelectionMode}
           isTallOverflow={renderCtx?.isTallOverflow}
           onLongPress={handleTileLongPress}
@@ -353,7 +350,7 @@ export function RecentViewedScreen({
           space={space}
         />
       ),
-    [handleTileLongPress, handleTilePress, lastViewedImageId, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
+    [handleTileLongPress, handleTilePress, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
   );
 
   const handleClearSimilarSeed = useCallback(() => {
@@ -545,11 +542,10 @@ export function RecentViewedScreen({
             heroScopeKey={heroScopeKey}
             images={visibleImages}
             isSelectionMode={multiSelect.isSelectionMode}
-            lastViewedImageId={lastViewedImageId}
             onChangeDensityState={setDensityState}
             onChangeSelectedIds={multiSelect.setSelectedImageIds}
             scrollOffsetRef={scrollOffsetRef}
-            scrubberBottomInset={(multiSelect.isSelectionMode ? 96 : 24) + insets.bottom}
+            scrubberBottomInset={(multiSelect.isSelectionMode ? 96 : 24) + stableBottomInset}
             scrubberSortOrder={sortOrder}
             scrubberTopInset={spacing[4]}
             selectableMediaTypes={SELECTABLE_MEDIA_TYPES}

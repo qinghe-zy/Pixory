@@ -26,13 +26,16 @@ import Animated, {
 import * as Haptics from 'expo-haptics';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
-import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { runWithDatabaseSpace, settingsRepository, type PixorySpace } from '../../database';
 import { listRoleCards } from '../../ai/aiRoleCardService';
 import type { AiRoleCardRecord } from '../../ai/types';
 import { AiRoleCardRail, getCachedRoleCards, setCachedRoleCards } from '../../components/ai/AiRoleCardRail';
+import { SoftMistPageBackdrop } from '../../components/SoftMistPageBackdrop';
+import { ARCHITECTURAL_HAIRLINE_WIDTH } from '../../components/EditorialListChrome';
+import { useUserSoftMistBackdrop } from '../../hooks/useSoftMistBackdrop';
 import type { ImThreadListItem } from '../types';
+import { ImHomeActionCapsule } from '../components/ImHomeActionCapsule';
 import { ImThreadList } from '../components/ImThreadList';
 import { ImRoleSecondFloor } from '../components/ImRoleSecondFloor';
 import { WeChatPullDownIndicator } from '../components/WeChatPullDownIndicator';
@@ -215,6 +218,9 @@ export function ImHomeScreen({
   // 消息流统一数据源与乐观调度器
   const combinedRefreshTrigger = (refreshToken ?? 0) + localRefreshTick;
   const feed = useImThreadFeed(space, combinedRefreshTrigger);
+  const { coverUri: backdropCoverUri, theme: backdropTheme } = useUserSoftMistBackdrop(space, {
+    refreshToken,
+  });
 
   useEffect(() => {
     return () => {
@@ -735,7 +741,7 @@ export function ImHomeScreen({
     return {
       flex: 1,
       display: 'flex',
-      backgroundColor: colors.background.surface,
+      backgroundColor: 'transparent',
       opacity: 1.0,
     };
   });
@@ -799,8 +805,7 @@ export function ImHomeScreen({
     };
   });
 
-  // 动画样式：二楼底座紧凑贴底、顶部曲线大圆角、亮暮灰高对比 (#4A4668 + 顶部分界线)
-  // 关键规范：手指拖动时一直保持纯白不带圆角；自动进入二楼时匀速变色；收起时快速变色
+  // 动画样式：一楼态通透融于柔雾画布；二楼底座紧凑贴底、顶部曲线大圆角、亮暮灰高对比 (#4A4668 + 顶部分界线)
   const headerContainerAnimatedStyle = useAnimatedStyle(() => {
     const t = translateY.value;
     const drawerPaddingTop = interpolate(t, [0, expandedHeight], [Math.max(insets.top, 8), 8], Extrapolation.CLAMP);
@@ -808,9 +813,14 @@ export function ImHomeScreen({
     const paddingTop = interpolate(headerTone.value, [0, 1], [drawerPaddingTop, 6]);
     const paddingBottom = interpolate(headerTone.value, [0, 1], [6, 6 + insets.bottom]);
     const borderTopRadius = interpolate(headerTone.value, [0, 1], [0, 18]);
-    const bgColor = interpolateColor(headerTone.value, [0, 1], [colors.background.surface, '#4A4668']);
+    const bgColor = interpolateColor(headerTone.value, [0, 1], ['rgba(74, 70, 104, 0)', '#4A4668']);
     const borderTopColor = interpolateColor(headerTone.value, [0, 1], ['transparent', 'rgba(255, 255, 255, 0.22)']);
     const borderTopWidth = interpolate(headerTone.value, [0, 1], [0, StyleSheet.hairlineWidth]);
+    const borderBottomColor = interpolateColor(
+      headerTone.value,
+      [0, 1],
+      ['rgba(24, 26, 31, 0.10)', 'rgba(24, 26, 31, 0)'],
+    );
 
     return {
       paddingTop,
@@ -820,44 +830,14 @@ export function ImHomeScreen({
       borderTopRightRadius: borderTopRadius,
       borderTopColor,
       borderTopWidth,
+      borderBottomColor,
+      borderBottomWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
     };
   });
 
   const headerTitleAnimatedStyle = useAnimatedStyle(() => {
     return {
-      color: interpolateColor(headerTone.value, [0, 1], [colors.text.primary, '#FFFFFF']),
-    };
-  });
-
-  const actionCapsuleAnimatedStyle = useAnimatedStyle(() => {
-    return {
-      backgroundColor: interpolateColor(headerTone.value, [0, 1], [colors.background.soft, 'rgba(255, 255, 255, 0.16)']),
-      borderColor: interpolateColor(headerTone.value, [0, 1], [colors.border.default, 'rgba(255, 255, 255, 0.22)']),
-      borderWidth: StyleSheet.hairlineWidth,
-    };
-  });
-
-  const capsuleTextAnimatedStyle = useAnimatedStyle(() => {
-    return {
-      color: interpolateColor(headerTone.value, [0, 1], [colors.text.primary, '#FFFFFF']),
-    };
-  });
-
-  const capsuleDividerAnimatedStyle = useAnimatedStyle(() => {
-    return {
-      backgroundColor: interpolateColor(headerTone.value, [0, 1], [colors.border.default, 'rgba(255, 255, 255, 0.20)']),
-    };
-  });
-
-  const iconLightStyle = useAnimatedStyle(() => {
-    return {
-      opacity: headerTone.value,
-    };
-  });
-
-  const iconDarkStyle = useAnimatedStyle(() => {
-    return {
-      opacity: 1 - headerTone.value,
+      color: interpolateColor(headerTone.value, [0, 1], ['#181A1F', '#FFFFFF']),
     };
   });
 
@@ -888,66 +868,13 @@ export function ImHomeScreen({
           <Animated.Text style={[styles.screenTitle, headerTitleAnimatedStyle]}>伴聊</Animated.Text>
         </Pressable>
 
-        {/* 顶部一体化流光操作胶囊群 (Segmented Pill Capsule) */}
-        <Animated.View style={[styles.actionCapsule, actionCapsuleAnimatedStyle]}>
-          <Pressable
-            accessibilityLabel="添加角色"
-            accessibilityRole="button"
-            hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-            onPress={onCreateRole}
-            style={({ pressed }) => [styles.capsuleBtn, pressed && styles.capsuleBtnPressed]}
-          >
-            <View style={styles.capsuleIconBox}>
-              <Animated.View style={[StyleSheet.absoluteFill, iconLightStyle]}>
-                <Ionicons color="rgba(255, 255, 255, 0.90)" name="add" size={14} />
-              </Animated.View>
-              <Animated.View style={[StyleSheet.absoluteFill, iconDarkStyle]}>
-                <Ionicons color={colors.text.primary} name="add" size={14} />
-              </Animated.View>
-            </View>
-            <Animated.Text style={[styles.capsuleBtnText, capsuleTextAnimatedStyle]}>添加</Animated.Text>
-          </Pressable>
-
-          <Animated.View style={[styles.capsuleDivider, capsuleDividerAnimatedStyle]} />
-
-          <Pressable
-            accessibilityLabel="导入角色"
-            accessibilityRole="button"
-            hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-            onPress={onImportRole}
-            style={({ pressed }) => [styles.capsuleBtn, pressed && styles.capsuleBtnPressed]}
-          >
-            <View style={styles.capsuleIconBox}>
-              <Animated.View style={[StyleSheet.absoluteFill, iconLightStyle]}>
-                <Ionicons color="rgba(255, 255, 255, 0.90)" name="download-outline" size={13} />
-              </Animated.View>
-              <Animated.View style={[StyleSheet.absoluteFill, iconDarkStyle]}>
-                <Ionicons color={colors.text.primary} name="download-outline" size={13} />
-              </Animated.View>
-            </View>
-            <Animated.Text style={[styles.capsuleBtnText, capsuleTextAnimatedStyle]}>导入</Animated.Text>
-          </Pressable>
-
-          <Animated.View style={[styles.capsuleDivider, capsuleDividerAnimatedStyle]} />
-
-          <Pressable
-            accessibilityLabel="打开角色库"
-            accessibilityRole="button"
-            hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-            onPress={onOpenRoleLibrary}
-            style={({ pressed }) => [styles.capsuleBtn, pressed && styles.capsuleBtnPressed]}
-          >
-            <View style={styles.capsuleIconBox}>
-              <Animated.View style={[StyleSheet.absoluteFill, iconLightStyle]}>
-                <Ionicons color="rgba(255, 255, 255, 0.90)" name="grid-outline" size={12} />
-              </Animated.View>
-              <Animated.View style={[StyleSheet.absoluteFill, iconDarkStyle]}>
-                <Ionicons color={colors.text.primary} name="grid-outline" size={12} />
-              </Animated.View>
-            </View>
-            <Animated.Text style={[styles.capsuleBtnText, capsuleTextAnimatedStyle]}>角色库</Animated.Text>
-          </Pressable>
-        </Animated.View>
+        {/* 顶部整理页同款烟熏半透玻璃胶囊群 (+ 添加 / 导入 / 角色库) */}
+        <ImHomeActionCapsule
+          headerTone={headerTone}
+          onCreateRole={onCreateRole}
+          onImportRole={onImportRole}
+          onOpenRoleLibrary={onOpenRoleLibrary}
+        />
       </Pressable>
     </Animated.View>
   );
@@ -1055,9 +982,14 @@ export function ImHomeScreen({
         />
       ) : null}
 
-      {/* 3. 主页面（顶栏 + 消息流列表）：实色背景，作为前景幕帘一体化下移 (zIndex: 5) */}
+      {/* 3. 主页面（统一柔雾画布 + 顶栏 + 透明消息流列表）：作为前景幕帘一体化下移 (zIndex: 5) */}
       <GestureDetector gesture={panGesture}>
         <Animated.View style={[styles.mainPage, mainPageAnimatedStyle]}>
+          <SoftMistPageBackdrop
+            coverUri={backdropCoverUri}
+            space={space}
+            theme={backdropTheme}
+          />
           {/* 二楼停靠底座衬底：铺满主页面范围，保证底座下缘绝对实色遮盖，绝不漏出底层卡片 */}
           <Animated.View pointerEvents="none" style={bottomSkirtAnimatedStyle} />
           {renderHeader}
@@ -1065,6 +997,7 @@ export function ImHomeScreen({
             <ImThreadList
               contentContainerStyle={{ paddingBottom: layout.pageBottomOffset + floatingFooterHeight }}
               feed={feed}
+              hairlineColor={backdropTheme.hairlineColor}
               onLongPressThread={(thread, coords) => {
                 setContextMenuState({ thread, anchorX: coords.pageX, anchorY: coords.pageY });
               }}
@@ -1073,6 +1006,8 @@ export function ImHomeScreen({
               onOpenRoleLibrary={onOpenRoleLibrary}
               onScroll={handleScroll}
               refreshTrigger={combinedRefreshTrigger}
+              rowPinnedBg={backdropTheme.rowPinnedBg}
+              rowPressedBg={backdropTheme.rowPressedBg}
               scrollEnabled={!isPullingDrawer && drawerStage === 0}
               space={space}
             />
@@ -1177,7 +1112,7 @@ const styles = StyleSheet.create({
     zIndex: 5,
   },
   headerContainer: {
-    backgroundColor: colors.background.surface,
+    backgroundColor: 'transparent',
     paddingHorizontal: spacing[4],
     paddingBottom: spacing[1],
   },
@@ -1197,44 +1132,5 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: colors.text.primary,
     letterSpacing: -0.2,
-  },
-  actionCapsule: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.background.soft,
-    borderRadius: radius.pill,
-    paddingHorizontal: spacing[1],
-    height: 28,
-  },
-  capsuleBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: spacing[2],
-    height: '100%',
-    borderRadius: radius.pill,
-  },
-  capsuleBtnPressed: {
-    backgroundColor: colors.primary.hover,
-  },
-  capsuleBtnText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.text.primary,
-  },
-  capsuleDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: 10,
-    backgroundColor: colors.border.default,
-  },
-  capsuleIconBox: {
-    width: 14,
-    height: 14,
-    marginRight: 3,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  btnIcon: {
-    marginRight: 2,
   },
 });

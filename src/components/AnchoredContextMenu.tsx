@@ -13,6 +13,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { PixorySpace } from '../database';
 import { colors, metrics, radius, spacing, typography } from '../design/tokens';
+import {
+  GlassMenuOverlay,
+  type GallerySurfaceTone,
+  glassMenuColors,
+  glassMenuStyles,
+} from './GlassPillSurface';
 import { InWindowModal } from './InWindowModal';
 import { PersonalStealthCurtain } from './PersonalStealthCurtain';
 import { RootOverlayPortal } from './RootOverlayPortal';
@@ -39,6 +45,7 @@ export type AnchoredContextMenuProps = {
   presentation?: 'modal' | 'portal';
   space?: PixorySpace;
   timeLabel?: string;
+  tone?: GallerySurfaceTone;
   visible: boolean;
 };
 
@@ -70,8 +77,10 @@ export function AnchoredContextMenu({
   presentation = 'portal',
   space = 'normal',
   timeLabel,
+  tone = 'default',
   visible,
 }: AnchoredContextMenuProps) {
+  const isGlass = tone === 'glass';
   const insets = useSafeAreaInsets();
   const viewport = useWindowDimensions();
   const [menuSize, setMenuSize] = useState<MenuSize>({ height: 0, width: 0 });
@@ -147,18 +156,22 @@ export function AnchoredContextMenu({
         <ScrollView
           bounces={false}
           showsVerticalScrollIndicator={false}
-          style={[styles.actionList, { maxHeight: actionListMaxHeight }]}
+          style={[styles.actionList, isGlass && styles.actionListGlass, { maxHeight: actionListMaxHeight }]}
         >
           {gridRows.map((row, rowIndex) => (
             <View key={`row-${rowIndex}`}>
-              {rowIndex > 0 ? <View style={styles.gridRowDivider} /> : null}
+              {rowIndex > 0 ? <View style={[styles.gridRowDivider, isGlass && styles.gridRowDividerGlass]} /> : null}
               <View style={styles.gridRow}>
                 {row.map((action) => {
                   const iconColor = action.danger
-                    ? colors.semantic.danger
+                    ? isGlass
+                      ? glassMenuColors.danger
+                      : colors.semantic.danger
                     : action.selected
                       ? colors.text.gold
-                      : colors.text.primary;
+                      : isGlass
+                        ? glassMenuColors.itemIcon
+                        : colors.text.primary;
                   return (
                     <Pressable
                       accessibilityLabel={action.label}
@@ -173,7 +186,7 @@ export function AnchoredContextMenu({
                       style={({ pressed }) => [
                         styles.gridItem,
                         action.disabled && styles.disabled,
-                        pressed && !action.disabled && styles.gridItemPressed,
+                        pressed && !action.disabled && (isGlass ? glassMenuStyles.pressedRow : styles.gridItemPressed),
                       ]}
                     >
                       <View style={styles.gridIconSlot}>
@@ -187,8 +200,9 @@ export function AnchoredContextMenu({
                         numberOfLines={1}
                         style={[
                           styles.gridLabel,
+                          isGlass && styles.gridLabelGlass,
                           action.selected && styles.gridLabelSelected,
-                          action.danger && { color: colors.semantic.danger },
+                          action.danger && { color: isGlass ? glassMenuColors.danger : colors.semantic.danger },
                         ]}
                       >
                         {action.label}
@@ -206,7 +220,7 @@ export function AnchoredContextMenu({
     return (
       <ScrollView
         showsVerticalScrollIndicator={false}
-        style={[styles.actionList, { maxHeight: Math.max(0, position.maxHeight - spacing[8]) }]}
+        style={[styles.actionList, isGlass && styles.actionListGlass, { maxHeight: Math.max(0, position.maxHeight - spacing[8]) }]}
       >
         {actions.map((action, index) => (
           <Pressable
@@ -221,23 +235,43 @@ export function AnchoredContextMenu({
             onPress={() => handleActionPress(action)}
             style={({ pressed }) => [
               styles.actionRow,
-              index > 0 && styles.divider,
+              index > 0 && (isGlass ? glassMenuStyles.divider : styles.divider),
               action.disabled && styles.disabled,
-              pressed && !action.disabled && styles.pressed,
+              pressed && !action.disabled && (isGlass ? glassMenuStyles.pressedRow : styles.pressed),
             ]}
           >
             {action.renderIcon ? (
               action.renderIcon({
                 color: action.danger
-                  ? colors.semantic.danger
-                  : (action.selected
-                    ? (action.key === 'favorite' ? '#F59E0B' : colors.primary.active)
-                    : colors.text.secondary),
+                  ? isGlass
+                    ? glassMenuColors.danger
+                    : colors.semantic.danger
+                  : action.selected
+                    ? action.key === 'favorite'
+                      ? '#F59E0B'
+                      : isGlass
+                        ? glassMenuColors.itemIconSelected
+                        : colors.primary.active
+                    : isGlass
+                      ? glassMenuColors.itemIcon
+                      : colors.text.secondary,
                 size: metrics.iconSizeMd,
               })
             ) : action.icon ? (
               <Ionicons
-                color={action.danger ? colors.semantic.danger : (action.selected ? colors.primary.active : colors.text.primary)}
+                color={
+                  action.danger
+                    ? isGlass
+                      ? glassMenuColors.danger
+                      : colors.semantic.danger
+                    : action.selected
+                      ? isGlass
+                        ? glassMenuColors.itemIconSelected
+                        : colors.primary.active
+                      : isGlass
+                        ? glassMenuColors.itemIcon
+                        : colors.text.primary
+                }
                 name={action.icon}
                 size={metrics.iconSizeMd}
               />
@@ -245,8 +279,9 @@ export function AnchoredContextMenu({
             <Text
               style={[
                 styles.actionLabel,
-                action.selected && styles.selectedActionLabel,
-                action.danger && { color: colors.semantic.danger },
+                isGlass && styles.actionLabelGlass,
+                action.selected && (isGlass ? styles.selectedActionLabelGlass : styles.selectedActionLabel),
+                action.danger && { color: isGlass ? glassMenuColors.danger : colors.semantic.danger },
               ]}
             >
               {action.label}
@@ -258,7 +293,12 @@ export function AnchoredContextMenu({
   };
 
   const overlayContent = (
-    <View style={[styles.overlay, isGrid ? styles.gridOverlayScrim : styles.listOverlayScrim]}>
+    <View
+      style={[
+        styles.overlay,
+        isGlass ? glassMenuStyles.scrim : isGrid ? styles.gridOverlayScrim : styles.listOverlayScrim,
+      ]}
+    >
       <Pressable
         accessibilityLabel={dismissAccessibilityLabel}
         accessibilityRole="button"
@@ -276,7 +316,8 @@ export function AnchoredContextMenu({
         }}
         style={[
           styles.menu,
-          isGrid && [styles.gridMenu, { width: gridMenuWidth }],
+          isGlass && glassMenuStyles.menu,
+          isGrid && [styles.gridMenu, isGlass && styles.gridMenuGlass, { width: gridMenuWidth }],
           {
             left: position.left,
             maxHeight: position.maxHeight,
@@ -285,10 +326,11 @@ export function AnchoredContextMenu({
           },
         ]}
       >
+        {isGlass ? <GlassMenuOverlay /> : null}
         {renderMenuBody()}
         {timeLabel ? (
-          <View accessibilityRole="text" style={[styles.timeRow, styles.divider]}>
-            <Text style={styles.timeText}>{timeLabel}</Text>
+          <View accessibilityRole="text" style={[styles.timeRow, isGlass ? glassMenuStyles.divider : styles.divider]}>
+            <Text style={[styles.timeText, isGlass && styles.timeTextGlass]}>{timeLabel}</Text>
           </View>
         ) : null}
       </View>
@@ -363,6 +405,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing[2],
     paddingVertical: spacing[1],
   },
+  gridMenuGlass: {
+    borderColor: glassMenuColors.border,
+  },
   gridRow: {
     flexDirection: 'row',
   },
@@ -370,6 +415,9 @@ const styles = StyleSheet.create({
     backgroundColor: colors.border.subtle,
     height: StyleSheet.hairlineWidth,
     marginHorizontal: spacing[2],
+  },
+  gridRowDividerGlass: {
+    backgroundColor: glassMenuColors.divider,
   },
   gridItem: {
     alignItems: 'center',
@@ -397,6 +445,9 @@ const styles = StyleSheet.create({
     lineHeight: 14,
     textAlign: 'center',
   },
+  gridLabelGlass: {
+    color: glassMenuColors.itemText,
+  },
   gridLabelSelected: {
     color: colors.text.gold,
     fontWeight: '600',
@@ -412,13 +463,23 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background.surface,
     flexShrink: 1,
   },
+  actionListGlass: {
+    backgroundColor: 'transparent',
+  },
   actionLabel: {
     ...typography.textStyles.body,
     color: colors.text.primary,
     flex: 1,
   },
+  actionLabelGlass: {
+    color: glassMenuColors.itemText,
+  },
   selectedActionLabel: {
     color: colors.primary.active,
+  },
+  selectedActionLabelGlass: {
+    color: glassMenuColors.itemTextActive,
+    fontWeight: '600',
   },
   divider: {
     borderTopColor: colors.border.subtle,
@@ -433,6 +494,9 @@ const styles = StyleSheet.create({
   timeText: {
     ...typography.textStyles.micro,
     color: colors.text.secondary,
+  },
+  timeTextGlass: {
+    color: glassMenuColors.sectionTitle,
   },
   disabled: {
     opacity: 0.34,

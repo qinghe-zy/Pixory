@@ -140,8 +140,7 @@ const styles = StyleSheet.create({
     gap: spacing[2],
   },
   label: {
-    ...typography.textStyles.bodyStrong,
-    fontWeight: '500',
+    ...typography.createControlLabelStyle(14),
   },
   solidLabel: {
     color: colors.text.inverse,

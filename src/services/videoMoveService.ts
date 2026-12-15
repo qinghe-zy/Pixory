@@ -1,6 +1,7 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 
 import {
+  assetStackRepository,
   groupRepository,
   imageRepository,
   ipRepository,
@@ -139,6 +140,7 @@ async function moveAssetsToIpInternal({
       }
 
       if (sourceAssetIds.length > 0) {
+        await assetStackRepository.detachAssetsFromStacks(db, sourceAssetIds);
         await imageRepository.softDeleteMany(db, sourceAssetIds);
       }
 

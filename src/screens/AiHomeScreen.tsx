@@ -5,7 +5,6 @@ import { Image, InteractionManager, Platform, Pressable, ScrollView, StyleSheet,
 import { Image as ExpoImage } from 'expo-image';
 
 import Animated, { useAnimatedReaction, useAnimatedStyle, useSharedValue, useAnimatedScrollHandler, interpolate, Extrapolation, runOnJS, withSpring } from 'react-native-reanimated';
-import { BlurView } from 'expo-blur';
 import { ensureFileTransferThread, ensureSystemAssistantThread, listAiHomeThreads, deleteAiThreads, moveAiThreadsBetweenSpaces, renameAiThread, toggleAiThreadPin, type AiHomeThreadItem } from '../ai/aiChatService';
 import { FILE_TRANSFER_THREAD_ID, SYSTEM_ASSISTANT_THREAD_ID } from '../ai/systemAssistant/capabilityProfile';
 import { AppDialog } from '../components/AppDialog';
@@ -20,6 +19,13 @@ import { AiRoleCardRail, buildRoleLibraryShortcuts, setCachedRoleCards, type Rol
 import { AiActiveSpectrum } from '../components/ai/AiActiveSpectrum';
 import { aiLightColors } from '../components/ai/aiLightTheme';
 import { SecureImage } from '../components/SecureImage';
+import { SoftMistPageBackdrop } from '../components/SoftMistPageBackdrop';
+import {
+  ARCHITECTURAL_HAIRLINE_WIDTH,
+  ArchitecturalDivider,
+  EditorialSectionHeader,
+} from '../components/EditorialListChrome';
+import { useUserSoftMistBackdrop } from '../hooks/useSoftMistBackdrop';
 import { LiquidGlassBezel } from '../components/LiquidGlassBezel';
 import { colors, layout, metrics, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
 import type { PixorySpace } from '../database';
@@ -36,6 +42,8 @@ const FILE_TRANSFER_AVATAR = require('../../assets/file_transfer_avatar.png');
 
 const HOME_THREAD_LIMIT = 30;
 const RECENT_CHAT_ROW_HEIGHT = 72;
+// 16dp horizontal padding + 42dp avatar/icon + 8dp inlineGap = 66dp exact text left edge
+const AI_ROW_DIVIDER_INSET_LEFT = 66;
 const homeThreadCache: Partial<Record<PixorySpace, AiHomeThreadItem[]>> = {};
 const homeRoleCardCache: Partial<Record<PixorySpace, AiRoleCardRecord[]>> = {};
 
@@ -124,6 +132,9 @@ export function AiHomeScreen({
 
   const [loadedThreads, setLoadedThreads] = useState<{ space: PixorySpace; threads: AiHomeThreadItem[] }>(() => ({ space, threads: getCachedHomeThreads(space) }));
   const [loadedRoleCards, setLoadedRoleCards] = useState<{ space: PixorySpace; roleCards: AiRoleCardRecord[] }>(() => ({ space, roleCards: getCachedHomeRoleCards(space) }));
+  const { coverUri: backdropCoverUri, theme: backdropTheme } = useUserSoftMistBackdrop(space, {
+    refreshToken,
+  });
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showStickyBlur, setShowStickyBlur] = useState(false);
   const lastSyncedThreadsSignatureRef = useRef<string | null>(null);
@@ -323,13 +334,19 @@ export function AiHomeScreen({
 
   return (
     <View style={{ flex: 1 }}>
+      <SoftMistPageBackdrop
+        coverUri={backdropCoverUri}
+        space={space}
+        theme={backdropTheme}
+      />
       <AiLightScaffold
-        backgroundColor="#f9f9f9"
+        backgroundColor="transparent"
         bodyStyle={styles.homeBody}
         contentContainerStyle={[styles.screenContent, { paddingBottom: 0 }]}
         customTopPadding={0}
         errorMessage={errorMessage}
         headerDividerVisible={false}
+        hideStatusBarShield={true}
         scrollable={false}
         showHeader={false}
         title=""
@@ -386,6 +403,12 @@ export function AiHomeScreen({
                 
               </View>
             </View>
+            <EditorialSectionHeader
+              eyebrowColor={backdropTheme.eyebrowColor}
+              first
+              hairlineColor={backdropTheme.hairlineColor}
+              title="最近对话"
+            />
             <View style={styles.recentChatList}>
               {threads.length ? (
                 threads.map((thread, index) => (
@@ -398,9 +421,20 @@ export function AiHomeScreen({
                       setActionMenuState({ thread, anchorX: e.nativeEvent.pageX, anchorY: e.nativeEvent.pageY });
                     }}
                     onPress={() => { prefetchThreadMessages(space, thread.id); onOpenThread(thread); }}
-                    style={({ pressed }) => [styles.threadRow, thread.isPinned && { backgroundColor: '#f3f3f4' }, pressed && styles.pressed]}
+                    style={({ pressed }) => [
+                      styles.threadRow,
+                      thread.isPinned && { backgroundColor: backdropTheme.rowPinnedBg },
+                      pressed && { backgroundColor: backdropTheme.rowPressedBg },
+                    ]}
                   >
-                    {index > 0 && <View style={{ position: "absolute", top: 0, left: 70, right: 0, height: StyleSheet.hairlineWidth, backgroundColor: aiLightColors.hairline }} />}<ThreadAvatar thread={thread} space={space} />
+                    {index > 0 ? (
+                      <ArchitecturalDivider
+                        color={backdropTheme.hairlineColor}
+                        insetLeft={AI_ROW_DIVIDER_INSET_LEFT}
+                        style={styles.threadTopDivider}
+                      />
+                    ) : null}
+                    <ThreadAvatar thread={thread} space={space} />
                     <View style={styles.threadCopy}>
                       <View style={styles.threadTitleRow}>
                         <View style={styles.threadTitleWrap}>
@@ -598,9 +632,11 @@ export function AiHomeScreen({
           { position: 'absolute', top: 0, left: 0, right: 0, height: insets.top + 48, zIndex: 100, paddingTop: insets.top },
           compactHeaderBgStyle
         ]} pointerEvents="box-none">
-          <BlurView intensity={space === 'personal' ? 60 : 80} style={StyleSheet.absoluteFill} tint={space === 'personal' ? 'dark' : 'light'} />
-          <View style={{ position: 'absolute', top: 0, left: 0, right: 0, height: insets.top, backgroundColor: '#f9f9f9' }} />
-          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', paddingHorizontal: spacing[4], height: 48, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: aiLightColors.hairline }} pointerEvents="box-none">
+          <View
+            pointerEvents="none"
+            style={[StyleSheet.absoluteFill, { backgroundColor: backdropTheme.stickyHeaderBg }]}
+          />
+          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', paddingHorizontal: spacing[4], height: 48, borderBottomWidth: ARCHITECTURAL_HAIRLINE_WIDTH, borderBottomColor: backdropTheme.hairlineColor }} pointerEvents="box-none">
             {/* Left: Search */}
             <Animated.View style={[{ width: 36, height: 36, alignItems: 'flex-start', justifyContent: 'center' }, searchShrunkStyle]} pointerEvents="auto">
               <Pressable
@@ -629,7 +665,19 @@ export function AiHomeScreen({
                 <Pressable
                   accessibilityLabel="角色库"
                   onPress={onOpenRoleLibrary}
-                  style={({ pressed }) => [{ width: 32, height: 32, borderRadius: radius.xs, backgroundColor: '#f3f3f4', alignItems: 'center', justifyContent: 'center' }, pressed && styles.pressed]}
+                  style={({ pressed }) => [
+                    {
+                      width: 32,
+                      height: 32,
+                      borderRadius: radius.xs,
+                      backgroundColor: 'rgba(255, 255, 255, 0.54)',
+                      borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
+                      borderColor: 'rgba(24, 26, 31, 0.10)',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    },
+                    pressed && styles.pressed,
+                  ]}
                 >
                   <Ionicons name="ellipsis-vertical" size={16} color="#111827" />
                 </Pressable>
@@ -757,21 +805,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     height: 36,
-    backgroundColor: '#f3f3f4',
+    backgroundColor: 'rgba(255, 255, 255, 0.48)',
+    borderColor: 'rgba(24, 26, 31, 0.08)',
+    borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
     borderRadius: 8,
     paddingHorizontal: 12,
     gap: 6,
-    shadowColor: '#000',
-    shadowOpacity: 0.05,
-    shadowRadius: 2,
-    shadowOffset: { width: 0, height: 1 },
-    elevation: 1,
   },
   searchInputPlaceholder: {
     flex: 1,
     ...typography.textStyles.body,
     fontSize: 14,
-    color: '#8e8e93',
+    color: 'rgba(24, 26, 31, 0.52)',
   },
   screenContent: {
     gap: rhythm.cardContentGap,
@@ -799,16 +844,16 @@ const styles = StyleSheet.create({
     gap: rhythm.cardContentGap,
   },
   primaryChatCardWrapper: {
-    ...shadows.sm,
-    backgroundColor: aiLightColors.surface,
+    backgroundColor: 'rgba(255, 255, 255, 0.56)',
+    borderColor: 'rgba(255, 255, 255, 0.78)',
     borderRadius: radius.sm,
+    borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
     marginHorizontal: spacing[2],
+    overflow: 'hidden',
   },
   primaryChatCard: {
     alignItems: 'center',
-    borderColor: aiLightColors.hairline,
     borderRadius: radius.sm,
-    borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     gap: rhythm.inlineGap,
     minHeight: 72,
@@ -967,36 +1012,43 @@ const styles = StyleSheet.create({
     color: aiLightColors.muted,
   },
   recentChatList: {
-    backgroundColor: aiLightColors.surface,
-    borderTopColor: aiLightColors.hairline,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: aiLightColors.hairline,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    backgroundColor: 'transparent',
   },
   threadRow: {
-      alignItems: "center",
-      flexDirection: "row",
-      gap: rhythm.inlineGap,
-      minHeight: RECENT_CHAT_ROW_HEIGHT,
-      paddingVertical: spacing[3],
-      paddingHorizontal: spacing[4],
-    },
+    alignItems: 'center',
+    backgroundColor: 'transparent',
+    flexDirection: 'row',
+    gap: rhythm.inlineGap,
+    minHeight: RECENT_CHAT_ROW_HEIGHT,
+    paddingVertical: spacing[3],
+    paddingHorizontal: spacing[4],
+    position: 'relative',
+  },
+  threadTopDivider: {
+    left: 0,
+    position: 'absolute',
+    right: 0,
+    top: 0,
+  },
   emptyRecentRow: {
     alignItems: 'center',
+    backgroundColor: 'transparent',
     flexDirection: 'row',
     gap: rhythm.inlineGap,
     minHeight: 72,
-    paddingHorizontal: spacing[2],
-    paddingVertical: spacing[2],
+    paddingHorizontal: spacing[4],
+    paddingVertical: spacing[3],
   },
   threadDivider: {
     borderTopColor: aiLightColors.hairline,
-    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
   },
   threadIcon: {
     alignItems: 'center',
-    backgroundColor: aiLightColors.canvas,
+    backgroundColor: 'rgba(255, 255, 255, 0.52)',
+    borderColor: 'rgba(24, 26, 31, 0.12)',
     borderRadius: radius.sm,
+    borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
     height: 42,
     justifyContent: 'center',
     width: 42,
@@ -1065,6 +1117,8 @@ const styles = StyleSheet.create({
     ...typography.textStyles.micro,
     color: aiLightColors.mutedSoft,
     flexShrink: 0,
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
   },
   segmentContainer: {
     flexDirection: 'row',

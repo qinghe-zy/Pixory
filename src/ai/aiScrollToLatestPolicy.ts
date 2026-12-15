@@ -7,6 +7,8 @@ export type ScrollToLatestGestureDirection =
   | 'toward_latest'
   | 'away_from_latest';
 
+export type StreamScrollAnchorMode = 'follow_bottom' | 'user_detached';
+
 /**
  * Resolves touch intent in physical screen coordinates for an inverted chat list.
  * - Newest content sits at the bottom (`offsetY = 0`), older history sits above (`offsetY > 0`).
@@ -42,6 +44,50 @@ export function shouldReattachToLatest(input: {
   return input.offsetY <= SCROLL_TO_LATEST_REATTACH_OFFSET;
 }
 
-export function shouldShowScrollToLatest(offsetY: number): boolean {
+/**
+ * Determines whether a scroll-end / momentum-end event must keep the chat detached
+ * instead of snapping back to offset 0.
+ * If the user explicitly dragged away from latest (`away_from_latest`) and moved off 0,
+ * releasing within the near-bottom band (e.g. 10..48dp) MUST stay detached.
+ */
+export function shouldPreserveDetachedOnScrollEnd(input: {
+  explicitDirection: ScrollToLatestGestureDirection;
+  offsetY: number;
+  safeFlushOffset?: number;
+}): boolean {
+  const safeFlush = input.safeFlushOffset ?? 32;
+  if (input.offsetY > safeFlush) {
+    return true;
+  }
+  return input.explicitDirection === 'away_from_latest' && input.offsetY > 2;
+}
+
+/**
+ * Decouples read-buffer freeze from `isStreaming`:
+ * Even after generation settles (`completed` / `stopped` / `failed`), if the user is still
+ * detached reading earlier history, NEVER flush buffered content into index 0 of the inverted list.
+ */
+export function shouldKeepReadBufferFrozenOnSettled(input: {
+  anchorMode?: StreamScrollAnchorMode;
+  bottomLocked: boolean;
+  hasPendingReadBuffer: boolean;
+  offsetY: number;
+  userScrolledAwayFromBottom: boolean;
+}): boolean {
+  if (input.anchorMode === 'user_detached') {
+    return true;
+  }
+  return (
+    input.hasPendingReadBuffer ||
+    !input.bottomLocked ||
+    input.userScrolledAwayFromBottom ||
+    input.offsetY > SCROLL_TO_LATEST_REATTACH_OFFSET
+  );
+}
+
+export function shouldShowScrollToLatest(offsetY: number, hasBufferedUpdates = false): boolean {
+  if (hasBufferedUpdates && offsetY > 12) {
+    return true;
+  }
   return offsetY >= SCROLL_TO_LATEST_SHOW_OFFSET;
 }

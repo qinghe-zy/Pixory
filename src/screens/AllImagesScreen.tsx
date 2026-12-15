@@ -4,7 +4,6 @@ import {
   Platform,
   Pressable,
   ScrollView,
-  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -19,6 +18,8 @@ import { AssetDetailRow } from '../components/AssetDetailRow';
 import { AssetFilterDrawer, FilterOptionChip } from '../components/AssetFilterDrawer';
 import { CrossIpFilterSections } from '../components/taxonomy';
 import { AssetPeekModal } from '../components/AssetPeekModal';
+import { AssetStackFlipbookModal } from '../components/gallery/AssetStackFlipbookModal';
+import { ContactSheetLoupeModal } from '../components/gallery/ContactSheetLoupeModal';
 import { BatchImageOrganizePanel } from '../components/BatchImageOrganizePanel';
 import { ChromaticRibbon } from '../components/ChromaticRibbon';
 import { SimilarModeFilterSection } from '../components/SimilarModeFilterSection';
@@ -54,7 +55,7 @@ import {
 } from '../components/VirtualizedAssetCollection';
 import { commonButtonCopy, commonEmptyStateCopy } from '../constants/copy';
 import { getGroupTypeLabel } from '../constants/groups';
-import { imageRepository, ipRepository, runWithDatabaseSpace, type ImageAspectRatioFilter, type ImageListItem, type IpCoverContext, type PixorySpace, type TagMatchMode } from '../database';
+import { assetStackRepository, imageRepository, ipRepository, runWithDatabaseSpace, type ImageAspectRatioFilter, type ImageListItem, type IpCoverContext, type PixorySpace, type TagMatchMode } from '../database';
 import { colors, componentTokens, metrics, radius, rhythm, spacing, typography } from '../design/tokens';
 import { useCrossIpFilterScope } from '../hooks/taxonomy/useCrossIpFilterScope';
 import { useScreenLoad } from '../hooks/useScreenLoad';
@@ -63,6 +64,7 @@ import { useEdgeFilterDrawerGesture } from '../hooks/useEdgeFilterDrawerGesture'
 import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
 import { useIpImmersiveBackdrop } from '../hooks/useIpImmersiveBackdrop';
 import { useMediaCursorCollection } from '../hooks/useMediaCursorCollection';
+import { useStableBottomInset, useStableTopInset } from '../hooks/useStableTopInset';
 import {
   buildOrderedIdsKey,
   resolveSingleSeedNotice,
@@ -73,7 +75,6 @@ import { useAssetListPreferences } from '../services/assetListPreferences';
 import { emitAssetPatched } from '../services/assetMutationEvents';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
 import type { PaletteSwatch } from '../services/imagePaletteService';
-import { useLastViewedAssetId } from '../services/globalViewState';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
 import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 import type { PaletteToneVariant, VisualSimilarityMode } from '../utils/visualSimilarity';
@@ -191,6 +192,8 @@ export function AllImagesScreen({
   const [isFilterDrawerOpen, setIsFilterDrawerOpen] = useState(false);
   const [peekImage, setPeekImage] = useState<ImageListItem | null>(null);
   const [peekOriginRect, setPeekOriginRect] = useState<HeroSourceRect | null>(null);
+  const [activeFlipbookStackId, setActiveFlipbookStackId] = useState<number | null>(null);
+  const [isContactSheetVisible, setIsContactSheetVisible] = useState(false);
   const {
     viewMode,
     sortOrder,
@@ -319,8 +322,29 @@ export function AllImagesScreen({
     selectedGroupIds: activeFilters.groupIds,
   });
 
+  const hasBaseFilters = Boolean(
+    activeFilters.favorite ||
+      activeFilters.ungrouped ||
+      activeFilters.untagged ||
+      activeFilters.recentViewed ||
+      activeFilters.similarDuplicate ||
+      activeFilters.mimeType ||
+      activeFilters.aspectRatio ||
+      activeFilters.hueBucket ||
+      activeFilters.size ||
+      activeFilters.groupIds.length > 0 ||
+      activeFilters.groupTypes.length > 0 ||
+      activeFilters.tagIds.length > 0 ||
+      toneFilter ||
+      similarSeedImage !== null ||
+      hasRecipeQuery,
+  );
+  // Scheme A: collapse version stacks ONLY in unfiltered AllImagesScreen so no non-cover member ever vanishes.
+  const shouldCollapseStacks = !hasBaseFilters && !hasVisualPresetEntry;
+
   const mediaRequest = {
     aspectRatio: activeFilters.aspectRatio ?? undefined,
+    collapseStacks: shouldCollapseStacks || undefined,
     favoritesOnly: activeFilters.favorite || undefined,
     groupIds: activeFilters.groupIds,
     groupTypes: activeFilters.groupTypes,
@@ -411,7 +435,7 @@ export function AllImagesScreen({
     enabled: isMediaEnabled,
     formatError: (error) => `读取图片库失败：${error instanceof Error ? error.message : '未知错误'}`,
     request: { ...mediaRequest, imageIds: isSimilarityQueryActive ? similarIds ?? [] : undefined },
-    requestKey: JSON.stringify(['AllImagesScreen:media', space, ipId, refreshToken, activeFilters, toneFilter, includeSecondaryPalette, preserveImageIdsOrder, sortOrder, similarityKey]),
+    requestKey: JSON.stringify(['AllImagesScreen:media', space, ipId, refreshToken, activeFilters, toneFilter, includeSecondaryPalette, preserveImageIdsOrder, sortOrder, similarityKey, shouldCollapseStacks]),
     space,
   });
 
@@ -533,16 +557,17 @@ export function AllImagesScreen({
     [selectableAssets, selectedIdSet]
   );
 
+  const stableBottomInset = useStableBottomInset();
   const selectionListContentContainerStyle = useMemo(
     () => ({
       paddingBottom: multiSelect.isSelectionMode
-        ? insets.bottom + metrics.bottomActionHeight + spacing[5]
-        : insets.bottom + spacing[4],
+        ? stableBottomInset + metrics.bottomActionHeight + spacing[5]
+        : stableBottomInset + spacing[4],
     }),
-    [multiSelect.isSelectionMode, insets.bottom]
+    [multiSelect.isSelectionMode, stableBottomInset]
   );
 
-  const statusBarHeight = Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 0, insets.top) : insets.top;
+  const statusBarHeight = useStableTopInset();
 
   const { compactHeaderStyle, compactAnimatedProps, heroStyle, heroAnimatedProps } = useCompactHeaderAnimation(scrollY, {
     threshold: [90, 110],
@@ -573,6 +598,10 @@ export function AllImagesScreen({
       return;
     }
     const asset = images.find((item) => item.id === imageId);
+    if (shouldCollapseStacks && asset?.stackId != null && (asset.stackCount ?? 0) >= 2) {
+      setActiveFlipbookStackId(asset.stackId);
+      return;
+    }
     if (asset?.mediaType === 'video') {
       onOpenImageDetail(imageId);
       return;
@@ -989,6 +1018,7 @@ export function AllImagesScreen({
             onChangeDensityState={setDensityState}
             onChangeSortOrder={handleChangeSortOrder}
             onChangeViewMode={setViewMode}
+            onOpenContactSheet={images.length > 0 ? () => setIsContactSheetVisible(true) : undefined}
             onToggleCardPresentation={toggleCardPresentation}
             onToggleSelectAll={multiSelect.toggleSelectAll}
             onToggleSelectionMode={handleToggleSelectionMode}
@@ -1045,6 +1075,7 @@ export function AllImagesScreen({
         <GallerySkeleton
           columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
           justifiedTargetHeight={densityState.justified}
+          tone="glass"
           viewMode={viewMode}
           withTopInset={false}
         />
@@ -1076,6 +1107,7 @@ export function AllImagesScreen({
         iconName="images-outline"
         onAction={guidance.onAction}
         title={guidance.title}
+        tone="glass"
       />
     );
   }, [
@@ -1098,14 +1130,11 @@ export function AllImagesScreen({
     viewMode,
   ]);
 
-  const lastViewedImageId = useLastViewedAssetId(space);
-
   const renderGalleryAsset = useCallback(
     (image: ImageListItem, index: number, fillCell: boolean, renderCtx?: RenderAssetContext) =>
       viewMode === 'detail' ? (
         <AssetDetailRow
           image={image}
-          isLastViewed={lastViewedImageId === image.id}
           onLongPress={handleTileLongPress}
           onPress={handleTilePress}
           selected={selectedIdSet.has(image.id)}
@@ -1122,7 +1151,6 @@ export function AllImagesScreen({
           image={image}
           imageHeight={renderCtx?.imageHeight}
           index={index}
-          isLastViewed={lastViewedImageId === image.id}
           isTallOverflow={renderCtx?.isTallOverflow}
           onLongPress={handleTileLongPress}
           onPress={handleTilePress}
@@ -1131,7 +1159,7 @@ export function AllImagesScreen({
           space={space}
         />
       ),
-    [handleTileLongPress, handleTilePress, lastViewedImageId, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
+    [handleTileLongPress, handleTilePress, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
   );
 
   const isLibraryEmpty = !hasActiveFilters && !isLoading && images.length === 0;
@@ -1224,7 +1252,6 @@ export function AllImagesScreen({
             <FilterOptionChip label="瀑布流" selected={viewMode === 'masonry'} onPress={() => setViewMode('masonry')} />
             <FilterOptionChip label="自适应排版" selected={viewMode === 'justified'} onPress={() => setViewMode('justified')} />
             <FilterOptionChip label="宫格展示" selected={viewMode === 'grid'} onPress={() => setViewMode('grid')} />
-            <FilterOptionChip label="详细信息" selected={viewMode === 'detail'} onPress={() => setViewMode('detail')} />
           </View>
         </View>
 
@@ -1312,11 +1339,12 @@ export function AllImagesScreen({
       </AssetFilterDrawer>
 
       <PageStateBlock
-        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} viewMode={viewMode} withTopInset={false} />}
+        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} tone="glass" viewMode={viewMode} withTopInset={false} />}
         emptyActionLabel={commonButtonCopy.importImages}
         emptyDescription="上传第一张图片后，就可以在这里按分组和标签进行管理"
         emptyIconName="images-outline"
         emptyTitle="您的个人素材库"
+        emptyTone="glass"
         onEmptyAction={onImportImages}
         onRetry={reload}
         errorMessage={errorMessage}
@@ -1337,14 +1365,13 @@ export function AllImagesScreen({
           images={images}
           isLoadingMore={media.isLoadingMore}
           isSelectionMode={multiSelect.isSelectionMode}
-          lastViewedImageId={lastViewedImageId}
           listRef={scrollViewRef}
           onChangeDensityState={setDensityState}
           onChangeSelectedIds={multiSelect.setSelectedImageIds}
           onEndReached={media.loadMore}
           scrollOffsetRef={scrollOffsetRef}
           scrollY={scrollY}
-          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + insets.bottom}
+          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + stableBottomInset}
           scrubberSortOrder={sortOrder}
           scrubberTopInset={statusBarHeight + 52}
           selectableMediaTypes={SELECTABLE_MEDIA_TYPES}
@@ -1362,9 +1389,23 @@ export function AllImagesScreen({
         setPeekImage(null);
         setPeekOriginRect(null);
       }}
+      onDissolveStack={(targetStackId) => {
+        void runWithDatabaseSpace(space, (db) =>
+          assetStackRepository.dissolveStack(db, targetStackId),
+        )
+          .then(() => {
+            showToast('已解散版本叠栈，所有原图完整保留');
+            reload();
+            onChanged?.();
+          })
+          .catch(() => {
+            showToast('解散叠栈失败');
+          });
+      }}
       onEnterMultiSelect={(item) => multiSelect.enterSelection(item.id)}
       onFindSimilarVisual={handleFindSimilarVisual}
       onOpenDetail={(item) => onOpenImageDetail(item.id)}
+      onOpenStack={(targetStackId) => setActiveFlipbookStackId(targetStackId)}
       onOpenViewer={(item) => openViewerDirect(item.id, item)}
       onSendToAi={onSendToAi ? (item) => onSendToAi([item]) : undefined}
       onToggleFavorite={(item) => {
@@ -1374,6 +1415,41 @@ export function AllImagesScreen({
       showIpChip={false}
       space={space}
       visible={Boolean(peekImage)}
+    />
+    <AssetStackFlipbookModal
+      onChanged={() => {
+        reload();
+        onChanged?.();
+      }}
+      onClose={() => setActiveFlipbookStackId(null)}
+      onOpenViewer={(targetId, memberIds) =>
+        onOpenImage(
+          targetId,
+          { type: 'image-scope', space, imageIds: memberIds },
+          null,
+          heroScopeKey,
+        )
+      }
+      onToast={showToast}
+      space={space}
+      stackId={activeFlipbookStackId}
+      visible={activeFlipbookStackId != null}
+    />
+    <ContactSheetLoupeModal
+      hasMore={media.hasMore}
+      images={images}
+      isLoadingMore={media.isLoadingMore}
+      onChanged={() => {
+        reload();
+        onChanged?.();
+      }}
+      onClose={() => setIsContactSheetVisible(false)}
+      onLoadMore={media.loadMore}
+      onSelectImage={(targetId) => handleOpenImageRef.current(targetId)}
+      onToast={showToast}
+      space={space}
+      title={ip ? `${ip.name} · 35MM 接触表` : '35MM 接触表'}
+      visible={isContactSheetVisible}
     />
     <PersonalStealthCurtain space={space} />
     </View>

@@ -190,7 +190,8 @@ test('Immersive IP chrome, glass pills, dominant color backdrop helper, and cont
 
   const toolbarSrc = readProjectFile('src/components/GalleryToolbarRow.tsx');
   assert.match(toolbarSrc, /tone\s*=\s*'default'/);
-  assert.match(toolbarSrc, /glassPillStyles\.verticalDivider/);
+  assert.match(toolbarSrc, /iconButtonDark/);
+  assert.match(toolbarSrc, /iconButtonLight/);
 
   const menuSrc = readProjectFile('src/components/AnchoredContextMenu.tsx');
   assert.match(menuSrc, /presentation\s*=\s*'portal'/);

@@ -169,6 +169,8 @@ export interface AgentSecretStoreFacade {
   set(space: AgentSpace, pluginId: string, field: string, value: string): Promise<void>;
   delete(space: AgentSpace, pluginId: string, field: string): Promise<void>;
   deleteAllForPlugin(space: AgentSpace, pluginId: string): Promise<void>;
+  has?(space: AgentSpace, pluginId: string, field: string): Promise<boolean>;
+  clearPresenceCache?(space?: AgentSpace): void;
 }
 
 export interface AgentToolExecContext {
@@ -322,6 +324,22 @@ export type AgentRunStatus =
   | 'aborted'
   | 'failed';
 
+export type AgentMessageContentPart =
+  | {
+      kind: 'text';
+      id: string;
+      text: string;
+      stepIndex: number;
+    }
+  | {
+      kind: 'artifact';
+      id: string;
+      artifactId?: string;
+      callId?: string;
+      order: number;
+      stepIndex: number;
+    };
+
 export interface AgentRunSnapshot {
   id: string;
   schemaVersion: 1;
@@ -338,11 +356,13 @@ export interface AgentRunSnapshot {
   steps: AgentStep[];
   citations: AgentCitation[];
   artifacts: AgentArtifactRef[];
+  contentParts?: AgentMessageContentPart[];
   pendingApproval?: AgentApprovalRequest | null;
   pendingQuestion?: AgentQuestionRequest | null;
   todos?: AgentTodoItem[];
   streamingArtifactDraft?: {
     callId: string;
+    partId?: string;
     toolName?: 'artifact_create' | 'artifact_patch';
     artifactId?: string;
     title: string;
@@ -461,7 +481,11 @@ export interface AgentLoopRunInput {
   initialSnapshot?: AgentRunSnapshot;
   onSnapshot?: (snapshot: AgentRunSnapshot) => void | Promise<void>;
   onAnswerDelta?: (text: string) => void;
-  onAnswerResetForTools?: (intermediateText: string, stepIndex: number) => void;
+  onAnswerResetForTools?: (
+    intermediateText: string,
+    stepIndex: number,
+    options?: { preserveVisiblePrefix?: boolean },
+  ) => void;
   onThinkingDelta?: (text: string) => void;
   onThinkingSignature?: (signature: string) => void;
   onToolCallActivity?: () => void;

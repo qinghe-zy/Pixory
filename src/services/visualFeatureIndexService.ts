@@ -8,7 +8,9 @@ import {
   PALETTE_SLOT_COUNT,
   computeRecipePaletteDistance,
   dequantizeOklabAb,
+  evaluateWeightedRecipeMatch,
   type OklabColor,
+  type OklabWeightedTarget,
 } from '../utils/oklabColor';
 import {
   buildSeedScoringContext,
@@ -858,22 +860,33 @@ export async function rankSimilarVisualMatches(
   return finalNeighbors;
 }
 
+export interface RankedRecipePaletteResult {
+  ids: number[];
+  exactCount: number;
+  fallbackCount: number;
+}
+
+const RECIPE_SOFT_FALLBACK_MIN_TARGET = 18;
+
 /**
- * Multi-color recipe lookup over the space-isolated memory index.
- * Evaluates max_i min_j deltaE_OKLab(target_i, cand_j) with cand_j.weight >= 0.08
- * so every picked recipe color must match a non-trivial swatch in the candidate's palette.
+ * Weighted multi-color recipe lookup with Tier-1 exact + Tier-2 high-weight partial soft fallback.
+ * - Full matches always rank first by weighted OKLab distance + area proportion deviation.
+ * - When a 2-3 color recipe yields fewer than 18 full matches (including 0), gracefully appends
+ *   the closest high-weight partial matches so users never hit an abrupt empty screen.
  */
-export async function rankRecipePaletteMatches(
+export async function rankRecipePaletteMatchesDetailed(
   db: SQLiteDatabase,
-  targets: ReadonlyArray<OklabColor>,
+  targets: ReadonlyArray<OklabWeightedTarget>,
   allowedCandidateIds: Set<number> | null,
   limit = 160,
-): Promise<number[]> {
+): Promise<RankedRecipePaletteResult> {
   if (targets.length === 0) {
-    return [];
+    return { ids: [], exactCount: 0, fallbackCount: 0 };
   }
   const index = await getOrBuildSpaceIndex(db);
-  const matches: Array<{ id: number; dist: number }> = [];
+  const exactMatches: Array<{ id: number; score: number }> = [];
+  const partialMatches: Array<{ id: number; matchedWeightSum: number; score: number }> = [];
+  const hasExplicitWeights = targets.some((t) => typeof t.weight === 'number' && Number.isFinite(t.weight));
 
   for (let slot = 0; slot < index.count; slot += 1) {
     if (index.hasPalette[slot] !== 1) continue;
@@ -883,17 +896,74 @@ export async function rankRecipePaletteMatches(
     const candCount = decodePaletteBytesInto(index.paletteData, slot * 20, candPaletteScratch);
     if (candCount <= 0) continue;
 
-    const worstDist = computeRecipePaletteDistance(
-      targets,
-      candPaletteScratch,
-      candCount,
-      RECIPE_MIN_WEIGHT,
-    );
-    if (worstDist <= RECIPE_MAX_DELTA_E) {
-      matches.push({ id, dist: worstDist });
+    if (!hasExplicitWeights && targets.length === 1) {
+      const worstDist = computeRecipePaletteDistance(
+        targets,
+        candPaletteScratch,
+        candCount,
+        RECIPE_MIN_WEIGHT,
+      );
+      if (worstDist <= RECIPE_MAX_DELTA_E) {
+        exactMatches.push({ id, score: worstDist });
+      }
+      continue;
+    }
+
+    const evaluated = evaluateWeightedRecipeMatch(targets, candPaletteScratch, candCount, {
+      maxDeltaE: Math.max(RECIPE_MAX_DELTA_E, 0.16),
+      minCandidateWeight: 0.06,
+    });
+    if (!evaluated) continue;
+
+    if (evaluated.isFullMatch) {
+      exactMatches.push({ id, score: evaluated.score });
+    } else if (targets.length >= 2) {
+      partialMatches.push({
+        id,
+        matchedWeightSum: evaluated.matchedWeightSum,
+        score: evaluated.score,
+      });
     }
   }
 
-  matches.sort((a, b) => a.dist - b.dist || b.id - a.id);
-  return matches.slice(0, Math.max(1, limit)).map((m) => m.id);
+  exactMatches.sort((a, b) => a.score - b.score || b.id - a.id);
+  const safeLimit = Math.max(1, limit);
+
+  if (exactMatches.length >= Math.min(safeLimit, RECIPE_SOFT_FALLBACK_MIN_TARGET) || partialMatches.length === 0) {
+    const sliced = exactMatches.slice(0, safeLimit);
+    return {
+      ids: sliced.map((m) => m.id),
+      exactCount: sliced.length,
+      fallbackCount: 0,
+    };
+  }
+
+  partialMatches.sort(
+    (a, b) => b.matchedWeightSum - a.matchedWeightSum || a.score - b.score || b.id - a.id,
+  );
+  const desiredFallback = Math.min(
+    safeLimit - exactMatches.length,
+    Math.max(24, RECIPE_SOFT_FALLBACK_MIN_TARGET - exactMatches.length),
+  );
+  const chosenPartial = desiredFallback > 0 ? partialMatches.slice(0, desiredFallback) : [];
+
+  return {
+    ids: [...exactMatches.map((m) => m.id), ...chosenPartial.map((m) => m.id)],
+    exactCount: exactMatches.length,
+    fallbackCount: chosenPartial.length,
+  };
+}
+
+/**
+ * Multi-color recipe lookup over the space-isolated memory index.
+ * Backwards-compatible wrapper returning ranked IDs.
+ */
+export async function rankRecipePaletteMatches(
+  db: SQLiteDatabase,
+  targets: ReadonlyArray<OklabWeightedTarget>,
+  allowedCandidateIds: Set<number> | null,
+  limit = 160,
+): Promise<number[]> {
+  const result = await rankRecipePaletteMatchesDetailed(db, targets, allowedCandidateIds, limit);
+  return result.ids;
 }

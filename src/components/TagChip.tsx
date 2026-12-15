@@ -31,14 +31,12 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     gap: spacing[1],
+    height: 30,
     paddingHorizontal: spacing[3],
-    minHeight: 30,
-    paddingVertical: spacing[1],
   },
   label: {
-    ...typography.textStyles.caption,
+    ...typography.createControlLabelStyle(12),
     color: colors.primary.active,
-    fontWeight: '500',
     maxWidth: 148,
   },
   remove: {

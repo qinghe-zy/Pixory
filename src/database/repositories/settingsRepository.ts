@@ -72,6 +72,9 @@ export const AI_STREAMING_PACING_MODE_KEY = 'aiStreamingPacingMode';
 export const AI_SIDEBAR_STYLE_MODE_KEY = 'aiSidebarStyleMode';
 export const AI_SIDEBAR_SPATIAL_PRESET_KEY = 'aiSidebarSpatialPreset';
 export const PROFILE_PAGE_STYLE_MODE_KEY = 'profilePageStyleMode';
+export const HOME_PAGE_STYLE_MODE_KEY = 'homePageStyleMode';
+export const ORGANIZE_PAGE_STYLE_MODE_KEY = 'organizePageStyleMode';
+export const ORGANIZE_GROUP_LAYOUT_KEY = 'organizeGroupLayout';
 export const PROFILE_AVATAR_RADIUS_KEY = 'profileAvatarRadius';
 export const PROFILE_AVATAR_FRAME_ENABLED_KEY = 'profileAvatarFrameEnabled';
 export const CHAT_AVATAR_RADIUS_KEY = 'chatAvatarRadius';
@@ -111,6 +114,9 @@ export type AiStreamingPacingMode = 'continuous' | 'typewriter';
 export type AiSidebarStyleMode = 'classic' | 'push_scale';
 export type AiSidebarSpatialPreset = 'level_1' | 'level_2' | 'level_3' | 'level_4' | 'level_5';
 export type ProfilePageStyleMode = 'minimalist' | 'classic';
+export type HomePageStyleMode = 'gallery' | 'minimalist';
+export type OrganizePageStyleMode = 'immersive' | 'minimalist';
+export type OrganizeGroupLayoutMode = 'poster' | 'wide';
 export type TypographyGear = 'gear_1' | 'gear_2' | 'gear_3' | 'gear_4' | 'gear_5';
 
 const VALID_TYPOGRAPHY_GEARS: TypographyGear[] = [
@@ -632,6 +638,33 @@ export const settingsRepository = {
 
   async setProfilePageStyleMode(db: SQLiteDatabase, mode: ProfilePageStyleMode): Promise<void> {
     await this.setValue(db, PROFILE_PAGE_STYLE_MODE_KEY, mode === 'classic' ? 'classic' : 'minimalist');
+  },
+
+  async getHomePageStyleMode(db: SQLiteDatabase): Promise<HomePageStyleMode> {
+    const value = await this.getValue(db, HOME_PAGE_STYLE_MODE_KEY);
+    return value === 'minimalist' ? 'minimalist' : 'gallery';
+  },
+
+  async setHomePageStyleMode(db: SQLiteDatabase, mode: HomePageStyleMode): Promise<void> {
+    await this.setValue(db, HOME_PAGE_STYLE_MODE_KEY, mode === 'minimalist' ? 'minimalist' : 'gallery');
+  },
+
+  async getOrganizePageStyleMode(db: SQLiteDatabase): Promise<OrganizePageStyleMode> {
+    const value = await this.getValue(db, ORGANIZE_PAGE_STYLE_MODE_KEY);
+    return value === 'minimalist' ? 'minimalist' : 'immersive';
+  },
+
+  async setOrganizePageStyleMode(db: SQLiteDatabase, mode: OrganizePageStyleMode): Promise<void> {
+    await this.setValue(db, ORGANIZE_PAGE_STYLE_MODE_KEY, mode === 'minimalist' ? 'minimalist' : 'immersive');
+  },
+
+  async getOrganizeGroupLayoutMode(db: SQLiteDatabase): Promise<OrganizeGroupLayoutMode> {
+    const value = await this.getValue(db, ORGANIZE_GROUP_LAYOUT_KEY);
+    return value === 'wide' ? 'wide' : 'poster';
+  },
+
+  async setOrganizeGroupLayoutMode(db: SQLiteDatabase, mode: OrganizeGroupLayoutMode): Promise<void> {
+    await this.setValue(db, ORGANIZE_GROUP_LAYOUT_KEY, mode === 'wide' ? 'wide' : 'poster');
   },
 
   async getProfileAvatarRadius(db: SQLiteDatabase): Promise<number> {

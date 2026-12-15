@@ -2,8 +2,14 @@ import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
 import { Keyboard, Pressable, StyleSheet, TextInput, View } from 'react-native';
 
-import { colors, componentTokens, shadows, spacing, typography } from '../design/tokens';
+import { colors, componentTokens, radius, shadows, spacing, typography } from '../design/tokens';
 
+import {
+  GlassPillOverlay,
+  glassPillStyles,
+  glassSurfaceColors,
+  type GallerySurfaceTone,
+} from './GlassPillSurface';
 import { LiquidGlassBezel } from './LiquidGlassBezel';
 import { MagneticLiquidContainer } from './MagneticLiquidContainer';
 
@@ -15,16 +21,33 @@ interface SearchBarProps {
   onSubmitEditing?: () => void;
   placeholder: string;
   withMagnet?: boolean;
+  tone?: GallerySurfaceTone;
 }
 
-export function SearchBar({ value, onChangeText, onFocus, onPress, onSubmitEditing, placeholder, withMagnet = false }: SearchBarProps) {
+export function SearchBar({
+  value,
+  onChangeText,
+  onFocus,
+  onPress,
+  onSubmitEditing,
+  placeholder,
+  withMagnet = false,
+  tone = 'default',
+}: SearchBarProps) {
+  const isGlass = tone === 'glass';
   const content = (
     <>
-      <Ionicons color={colors.overlay.iconMuted} name="search-outline" size={componentTokens.searchBar.iconSize} />
+      <Ionicons
+        color={isGlass ? glassSurfaceColors.idleIcon : colors.overlay.iconMuted}
+        name="search-outline"
+        size={componentTokens.searchBar.iconSize}
+      />
       <TextInput
         accessibilityLabel={placeholder}
         autoCapitalize="none"
         editable={!onPress}
+        multiline={false}
+        numberOfLines={1}
         pointerEvents={onPress ? 'none' : 'auto'}
         onChangeText={onChangeText}
         onFocus={onFocus}
@@ -33,21 +56,46 @@ export function SearchBar({ value, onChangeText, onFocus, onPress, onSubmitEditi
           onSubmitEditing?.();
         }}
         placeholder={placeholder}
-        placeholderTextColor={colors.text.placeholder}
+        placeholderTextColor={isGlass ? 'rgba(255, 255, 255, 0.68)' : colors.text.placeholder}
         returnKeyType="search"
-        selectionColor={colors.primary.default}
-        style={styles.input}
+        selectionColor={isGlass ? glassSurfaceColors.idleText : colors.primary.default}
+        style={[styles.input, isGlass && styles.inputGlass]}
+        textAlignVertical="center"
         value={value}
       />
       {value && !onPress ? (
         <Pressable accessibilityLabel="清空搜索内容" accessibilityRole="button" hitSlop={8} onPress={() => onChangeText('')}>
-          <Ionicons color={colors.text.placeholder} name="close-circle" size={16} />
+          <Ionicons
+            color={isGlass ? 'rgba(255, 255, 255, 0.78)' : colors.text.placeholder}
+            name="close-circle"
+            size={16}
+          />
         </Pressable>
       ) : null}
     </>
   );
 
   const innerStyle = [styles.inner];
+
+  if (isGlass) {
+    const glassInner = onPress ? (
+      <Pressable
+        accessibilityLabel={placeholder}
+        accessibilityRole="button"
+        onPress={onPress}
+        style={({ pressed }) => [styles.glassBase, glassPillStyles.idlePill, pressed && styles.pressed]}
+      >
+        <GlassPillOverlay />
+        <View style={innerStyle}>{content}</View>
+      </Pressable>
+    ) : (
+      <View style={[styles.glassBase, glassPillStyles.idlePill]}>
+        <GlassPillOverlay />
+        <View style={innerStyle}>{content}</View>
+      </View>
+    );
+    return <View style={styles.glassWrapper}>{glassInner}</View>;
+  }
 
   if (onPress) {
     const inner = (
@@ -119,11 +167,23 @@ const styles = StyleSheet.create({
     paddingHorizontal: componentTokens.searchBar.horizontalPadding,
   },
   input: {
-    ...typography.textStyles.body,
+    ...typography.createSingleLineInputStyle(14),
     color: colors.text.body,
     flex: 1,
-    paddingVertical: 0,
+    height: '100%',
     zIndex: 1,
+  },
+  inputGlass: {
+    color: glassSurfaceColors.idleText,
+  },
+  glassWrapper: {
+    width: '100%',
+  },
+  glassBase: {
+    borderRadius: radius.pill,
+    height: 44,
+    justifyContent: 'center',
+    width: '100%',
   },
   pressed: {
     opacity: 0.82,

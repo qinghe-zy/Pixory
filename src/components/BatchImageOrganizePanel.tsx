@@ -1,5 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useMemo, useState } from 'react';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, BackHandler, Pressable, ScrollView, StyleSheet, Text, View, Platform, useWindowDimensions } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import Animated, { FadeInDown, useReducedMotion } from 'react-native-reanimated';
@@ -7,8 +8,9 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Path as SvgPath } from 'react-native-svg';
 
 import { getGroupTypeLabel } from '../constants/groups';
-import { groupRepository, imageRepository, ipRepository, runWithDatabaseSpace, tagRepository, type GroupRecord, type ImageListItem, type ImportTemplateRecord, type IpRecord, type PixorySpace, type TagUsageItem } from '../database';
+import { assetStackRepository, groupRepository, imageRepository, ipRepository, runWithDatabaseSpace, tagRepository, type AssetStackMergeRollbackSnapshot, type GroupRecord, type ImageListItem, type ImportTemplateRecord, type IpRecord, type PixorySpace, type TagUsageItem } from '../database';
 import { colors, radius, spacing, typography } from '../design/tokens';
+import { useStableBottomInset } from '../hooks/useStableTopInset';
 import { emitAssetDeleted, emitAssetPatched } from '../services/assetMutationEvents';
 import { captureBatchUndoSnapshot, restoreBatchUndoSnapshot } from '../services/batchUndoService';
 import { moveAssetsToIp } from '../services/videoMoveService';
@@ -16,6 +18,7 @@ import { emitTaxonomyChanged, removeTagsFromImagesAndNotify } from '../taxonomy'
 import { mergeDelimitedDraftTagNames } from '../utils/tagDrafts';
 import { AppDialog } from './AppDialog';
 import { AlbumSaveDialog } from './AlbumSaveDialog';
+import { LightboxCompareModal } from './viewer/LightboxCompareModal';
 import { LightFormSection } from './LightFormSection';
 import { OptionSelectRow } from './OptionSelectRow';
 import { PrimaryButton } from './PrimaryButton';
@@ -73,12 +76,14 @@ export function BatchImageOrganizePanel({
 }: BatchImageOrganizePanelProps) {
   const { showToast, showUndoSnackbar } = useToast();
   const insets = useSafeAreaInsets();
+  const stableBottomInset = useStableBottomInset();
   const { height: windowHeight } = useWindowDimensions();
   const reducedMotion = useReducedMotion();
-  const displayTotalCount =
+  const resolvedTotalCount =
     totalAvailableCount != null && totalAvailableCount > totalCount
-      ? `${totalCount}/${totalAvailableCount}`
-      : String(totalCount);
+      ? totalAvailableCount
+      : totalCount;
+  const displayTotalCount = String(resolvedTotalCount);
   const [groups, setGroups] = useState<GroupRecord[]>([]);
   const [ips, setIps] = useState<IpRecord[]>([]);
   const [selectedImagesTags, setSelectedImagesTags] = useState<TagUsageItem[]>([]);
@@ -95,15 +100,103 @@ export function BatchImageOrganizePanel({
   const [isDeleteDialogVisible, setIsDeleteDialogVisible] = useState(false);
   const [isCreateGroupDialogVisible, setIsCreateGroupDialogVisible] = useState(false);
   const [isAlbumDialogVisible, setIsAlbumDialogVisible] = useState(false);
+  const [compareSession, setCompareSession] = useState<{
+    a: ImageListItem;
+    b: ImageListItem;
+    candidates: ImageListItem[];
+  } | null>(null);
   const [isSavingToAlbum, setIsSavingToAlbum] = useState(false);
   const [targetIpId, setTargetIpId] = useState<number | null>(null);
+  const [expandedStackMembers, setExpandedStackMembers] = useState<ImageListItem[]>([]);
+  const [isExpandingStacks, setIsExpandingStacks] = useState(false);
+  const stackUndoSnapshotRef = useRef<AssetStackMergeRollbackSnapshot | null>(null);
+  const stackUndoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const selectedImageIds = useMemo(() => selectedImages.map((image) => image.id), [selectedImages]);
-  const selectedCount = selectedImages.length;
-  const selectedIpIds = useMemo(() => [...new Set(selectedImages.map((image) => image.ipId))], [selectedImages]);
+  useEffect(() => {
+    return () => {
+      stackUndoSnapshotRef.current = null;
+      if (stackUndoTimerRef.current) {
+        clearTimeout(stackUndoTimerRef.current);
+        stackUndoTimerRef.current = null;
+      }
+    };
+  }, [space]);
+
+  const selectedStackIds = useMemo(
+    () => [
+      ...new Set(
+        selectedImages
+          .filter((img) => img.stackId != null && (img.stackCount ?? 0) >= 2)
+          .map((img) => img.stackId!),
+      ),
+    ],
+    [selectedImages],
+  );
+  const selectedStackIdsKey = selectedStackIds.join(',');
+
+  useEffect(() => {
+    if (selectedStackIds.length === 0) {
+      setExpandedStackMembers([]);
+      setIsExpandingStacks(false);
+      return undefined;
+    }
+    let isMounted = true;
+    setIsExpandingStacks(true);
+    void runWithDatabaseSpace(space, (db) =>
+      assetStackRepository.findLiveMembersByStackIds(db, selectedStackIds),
+    )
+      .then((members) => {
+        if (isMounted) {
+          setExpandedStackMembers(members);
+        }
+      })
+      .catch(() => {
+        if (isMounted) {
+          setExpandedStackMembers([]);
+        }
+      })
+      .finally(() => {
+        if (isMounted) {
+          setIsExpandingStacks(false);
+        }
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, [selectedStackIdsKey, space]);
+
+  // Whole-stack multi-select semantics: selecting a stacked card acts on ALL live members of that stack.
+  const effectiveImages = useMemo(() => {
+    if (expandedStackMembers.length === 0) {
+      return selectedImages;
+    }
+    const byId = new Map<number, ImageListItem>();
+    for (const img of selectedImages) {
+      byId.set(img.id, img);
+    }
+    for (const member of expandedStackMembers) {
+      if (!byId.has(member.id)) {
+        byId.set(member.id, member);
+      }
+    }
+    return [...byId.values()];
+  }, [expandedStackMembers, selectedImages]);
+
+  const selectedImageIds = useMemo(() => effectiveImages.map((image) => image.id), [effectiveImages]);
+  const selectedCardCount = selectedImages.length;
+  const selectedCount = effectiveImages.length;
+  const selectedStackCount = selectedStackIds.length;
+  const comparablePhotos = useMemo(
+    () => effectiveImages.filter((image) => image.mediaType !== 'video'),
+    [effectiveImages],
+  );
+  const canCompareSelectedPair = comparablePhotos.length >= 2;
+  const selectedIpIds = useMemo(() => [...new Set(effectiveImages.map((image) => image.ipId))], [effectiveImages]);
   const singleIpId = selectedIpIds.length === 1 ? selectedIpIds[0] : null;
+  const canCreateStack = singleIpId != null && selectedCardCount >= 2;
+  const canDissolveStack = selectedStackCount > 0;
   const canUseGroupActions = singleIpId != null;
-  const allFavorite = selectedCount > 0 && selectedImages.every((image) => image.isFavorite);
+  const allFavorite = selectedCount > 0 && effectiveImages.every((image) => image.isFavorite);
   const moveTargetIps = useMemo(() => ips.filter((ip) => !selectedIpIds.includes(ip.id)), [ips, selectedIpIds]);
 
   useEffect(() => {
@@ -427,7 +520,7 @@ export function BatchImageOrganizePanel({
   }
 
   function handleDeleteTrigger() {
-    if (selectedCount === 0 || isSubmitting) {
+    if (selectedCount === 0 || isSubmitting || isExpandingStacks) {
       return;
     }
     if (onRequestDeleteSelected) {
@@ -453,6 +546,80 @@ export function BatchImageOrganizePanel({
       () => {
         onClearSelection();
       }
+    );
+  }
+
+  function handleCreateStack() {
+    let createdCount = 0;
+    let rollbackSnapshot: AssetStackMergeRollbackSnapshot | null = null;
+    void runAction(
+      async () => {
+        if (!canCreateStack) {
+          throw new Error('请选择同 IP 下至少 2 项素材以创建版本叠栈。');
+        }
+        const created = await runWithDatabaseSpace(space, (db) =>
+          assetStackRepository.createOrMergeStack(db, selectedImageIds),
+        );
+        createdCount = created.members.length;
+        rollbackSnapshot = created.rollbackSnapshot;
+        return '';
+      },
+      () => {
+        onClearSelection();
+        if (!rollbackSnapshot) return;
+        stackUndoSnapshotRef.current = rollbackSnapshot;
+        if (stackUndoTimerRef.current) {
+          clearTimeout(stackUndoTimerRef.current);
+        }
+        stackUndoTimerRef.current = setTimeout(() => {
+          stackUndoSnapshotRef.current = null;
+          stackUndoTimerRef.current = null;
+        }, 5400);
+        showUndoSnackbar({
+          message: `已合为版本叠栈（共 ${createdCount} 版）`,
+          undoLabel: '撤销',
+          durationMs: 5200,
+          onUndo: () => {
+            const snapshot = stackUndoSnapshotRef.current;
+            stackUndoSnapshotRef.current = null;
+            if (stackUndoTimerRef.current) {
+              clearTimeout(stackUndoTimerRef.current);
+              stackUndoTimerRef.current = null;
+            }
+            if (!snapshot) return;
+            void runWithDatabaseSpace(space, (db) =>
+              assetStackRepository.restoreMergeRollbackSnapshot(db, snapshot),
+            )
+              .then(() => {
+                onChanged();
+                showToast('已还原叠栈合并');
+              })
+              .catch(() => {
+                showToast('撤销叠栈失败');
+              });
+          },
+        });
+      },
+    );
+  }
+
+  function handleDissolveStacks() {
+    void runAction(
+      async () => {
+        if (!canDissolveStack) {
+          throw new Error('当前未选中任何版本叠栈。');
+        }
+        const count = await runWithDatabaseSpace(space, (db) =>
+          assetStackRepository.dissolveStacks(db, selectedStackIds),
+        );
+        if (count === 0) {
+          throw new Error('没有可解散的叠栈。');
+        }
+        return '已解散版本叠栈，所有原图完整保留';
+      },
+      () => {
+        onClearSelection();
+      },
     );
   }
 
@@ -502,25 +669,35 @@ export function BatchImageOrganizePanel({
     return null;
   }
 
-  const dockDisabled = selectedCount === 0 || isSubmitting;
+  const dockDisabled = selectedCount === 0 || isSubmitting || isExpandingStacks;
 
   const renderDock = () => (
     <View style={styles.dockContainer}>
       {/* Selection counter badge - left side */}
       <View style={styles.dockBadge}>
         <Text style={styles.dockBadgeText} numberOfLines={1}>
-          <Text style={styles.dockBadgeTextBold}>{selectedCount}</Text>/{displayTotalCount}
+          {selectedStackCount > 0 ? (
+            <>
+              <Text style={styles.dockBadgeTextBold}>{selectedStackCount}栈</Text>·共{selectedCount}张
+            </>
+          ) : (
+            <>
+              <Text style={styles.dockBadgeTextBold}>{selectedCardCount}</Text>/{displayTotalCount}
+            </>
+          )}
         </Text>
       </View>
 
       {/* Quick action buttons scrollable on narrow screens + pinned more button */}
-      <ScrollView
-        contentContainerStyle={styles.dockActions}
-        horizontal
-        keyboardShouldPersistTaps="handled"
-        showsHorizontalScrollIndicator={false}
-        style={styles.dockScrollArea}
-      >
+      <View style={styles.dockScrollWrap}>
+        <ScrollView
+          contentContainerStyle={styles.dockActions}
+          horizontal
+          keyboardShouldPersistTaps="handled"
+          nestedScrollEnabled
+          showsHorizontalScrollIndicator={false}
+          style={styles.dockScrollArea}
+        >
         {/* 加入分组 - folder icon from stitch design */}
         <Pressable
           accessibilityLabel="加入分组"
@@ -537,6 +714,52 @@ export function BatchImageOrganizePanel({
         </Pressable>
 
         {/* 添加标签 - tag icon from stitch design */}
+        {canCompareSelectedPair ? (
+          <Pressable
+            accessibilityLabel="双图灯箱对比"
+            accessibilityRole="button"
+            disabled={dockDisabled}
+            onPress={() => {
+              if (!canCompareSelectedPair) return;
+              setCompareSession({
+                a: comparablePhotos[0],
+                b: comparablePhotos[1],
+                candidates: [...comparablePhotos],
+              });
+            }}
+            style={({ pressed }) => [styles.dockButton, dockDisabled && styles.disabled, pressed && styles.pressed]}
+          >
+            <Ionicons name="contrast-outline" size={14} color="#111111" />
+            <Text style={styles.dockButtonText} numberOfLines={1}>灯箱对比</Text>
+          </Pressable>
+        ) : null}
+
+        {canCreateStack ? (
+          <Pressable
+            accessibilityLabel="叠为版本栈"
+            accessibilityRole="button"
+            disabled={dockDisabled}
+            onPress={handleCreateStack}
+            style={({ pressed }) => [styles.dockButton, dockDisabled && styles.disabled, pressed && styles.pressed]}
+          >
+            <Ionicons name="layers-outline" size={14} color="#111111" />
+            <Text style={styles.dockButtonText} numberOfLines={1}>叠为版本栈</Text>
+          </Pressable>
+        ) : null}
+
+        {canDissolveStack ? (
+          <Pressable
+            accessibilityLabel="解散叠栈"
+            accessibilityRole="button"
+            disabled={dockDisabled}
+            onPress={handleDissolveStacks}
+            style={({ pressed }) => [styles.dockButton, dockDisabled && styles.disabled, pressed && styles.pressed]}
+          >
+            <Ionicons name="albums-outline" size={14} color="#111111" />
+            <Text style={styles.dockButtonText} numberOfLines={1}>解散叠栈</Text>
+          </Pressable>
+        ) : null}
+
         <Pressable
           accessibilityLabel="添加标签"
           accessibilityRole="button"
@@ -579,6 +802,14 @@ export function BatchImageOrganizePanel({
           </Pressable>
         )}
       </ScrollView>
+      <LinearGradient
+        colors={['rgba(255,255,255,0)', 'rgba(255,255,255,0.97)']}
+        end={{ x: 1, y: 0.5 }}
+        pointerEvents="none"
+        start={{ x: 0, y: 0.5 }}
+        style={styles.dockScrollRightFade}
+      />
+      </View>
 
       {/* 更多 - black pill pinned right */}
       <Pressable
@@ -605,7 +836,11 @@ export function BatchImageOrganizePanel({
         <View style={styles.sheetHeaderDot} />
         <Text numberOfLines={1} style={styles.sheetHeaderTitle}>批量素材管理</Text>
         <View style={styles.sheetHeaderBadge}>
-          <Text numberOfLines={1} style={styles.sheetHeaderBadgeText}>已选 {selectedCount} / {displayTotalCount} 项</Text>
+          <Text numberOfLines={1} style={styles.sheetHeaderBadgeText}>
+            {selectedStackCount > 0
+              ? `已选 ${selectedStackCount} 栈 · 共 ${selectedCount} 张`
+              : `已选 ${selectedCardCount} / ${displayTotalCount} 项`}
+          </Text>
         </View>
       </View>
       <View style={styles.sheetHeaderRight}>
@@ -639,6 +874,12 @@ export function BatchImageOrganizePanel({
           <SheetActionItem icon="swap-horizontal-outline" label="替换分组" onPress={() => resetMode('replace-group')} disabled={dockDisabled || !canUseGroupActions} />
           <SheetActionItem icon="pricetags-outline" label="添加标签" onPress={() => resetMode('add-tags')} disabled={dockDisabled} />
           <SheetActionItem icon="pricetag-outline" label="移出标签" onPress={() => resetMode('remove-tags')} disabled={dockDisabled} />
+          {canCreateStack ? (
+            <SheetActionItem icon="layers-outline" label="叠为版本栈" onPress={handleCreateStack} disabled={dockDisabled} />
+          ) : null}
+          {canDissolveStack ? (
+            <SheetActionItem icon="albums-outline" label="解散叠栈" onPress={handleDissolveStacks} disabled={dockDisabled} />
+          ) : null}
           {onApplyTemplate ? (
             <SheetActionItem icon="color-wand-outline" label="套用模板" onPress={() => resetMode('apply-template')} disabled={dockDisabled} />
           ) : null}
@@ -665,10 +906,10 @@ export function BatchImageOrganizePanel({
               icon="chatbubble-ellipses-outline"
               iconColor="#111111"
               label="发给 AI"
-              disabled={dockDisabled || !selectedImages.some((item) => item.mediaType === 'image')}
+              disabled={dockDisabled || !effectiveImages.some((item) => item.mediaType === 'image')}
               onPress={() => {
                 setIsExpanded(false);
-                onSendToAi(selectedImages);
+                onSendToAi(effectiveImages);
               }}
             />
           ) : null}
@@ -706,7 +947,7 @@ export function BatchImageOrganizePanel({
       {(!isExpanded && mode === 'idle') ? (
         <Animated.View
           entering={reducedMotion ? undefined : FadeInDown.springify().damping(18).stiffness(220)}
-          style={{ paddingBottom: insets.bottom > 0 ? insets.bottom : 12 }}
+          style={{ paddingBottom: stableBottomInset > 0 ? stableBottomInset : 12 }}
         >
           {renderDock()}
         </Animated.View>
@@ -717,7 +958,7 @@ export function BatchImageOrganizePanel({
               styles.expandedSheet,
               {
                 maxHeight: Math.round(windowHeight * 0.86),
-                paddingBottom: Math.max(insets.bottom, 20),
+                paddingBottom: Math.max(stableBottomInset, 20),
               },
             ]}
           >
@@ -929,7 +1170,11 @@ export function BatchImageOrganizePanel({
       {/* Dialogs */}
       <AppDialog
         danger
-        message={`选中的 ${selectedCount} 个素材会进入回收站，原文件和缩略图仍保留在本地。清空回收站前都可以恢复。`}
+        message={
+          selectedStackCount > 0
+            ? `选中的内容包含 ${selectedStackCount} 个版本叠栈，共 ${selectedCount} 张素材将全部移入回收站（如需删除单张请点进叠栈手翻书操作）。清空回收站前都可以恢复。`
+            : `选中的 ${selectedCount} 个素材会进入回收站，原文件和缩略图仍保留在本地。清空回收站前都可以恢复。`
+        }
         onClose={() => setIsDeleteDialogVisible(false)}
         onPrimary={confirmSoftDelete}
         primaryLabel="删除到回收站"
@@ -949,7 +1194,7 @@ export function BatchImageOrganizePanel({
         visible={isCreateGroupDialogVisible}
       />
       <AlbumSaveDialog
-        imageUris={selectedImages.map((image) => image.originalFileUri)}
+        imageUris={effectiveImages.map((image) => image.originalFileUri)}
         isSavingToAlbum={isSavingToAlbum}
         onClose={() => setIsAlbumDialogVisible(false)}
         onError={(message) => {
@@ -963,6 +1208,19 @@ export function BatchImageOrganizePanel({
         onSavingChange={setIsSavingToAlbum}
         space={space}
         visible={isAlbumDialogVisible}
+      />
+      <LightboxCompareModal
+        candidates={compareSession?.candidates}
+        imageA={compareSession?.a ?? null}
+        imageB={compareSession?.b ?? null}
+        onClose={() => setCompareSession(null)}
+        onMutated={() => {
+          onChanged();
+          onDeleted();
+        }}
+        onToast={showToast}
+        space={space}
+        visible={Boolean(compareSession)}
       />
     </>
   );
@@ -1061,11 +1319,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 8,
-    paddingVertical: 8,
+    paddingVertical: 6,
     marginHorizontal: 8,
     borderColor: 'rgba(0,0,0,0.1)',
     borderWidth: StyleSheet.hairlineWidth,
-    minHeight: 56,
+    minHeight: 48,
     ...Platform.select({
       ios: {
         shadowColor: '#000',
@@ -1080,63 +1338,83 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   dockBadge: {
+    alignItems: 'center',
     backgroundColor: '#F3F4F6',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
     borderRadius: 9999,
-    flexShrink: 1,
+    flexShrink: 0,
+    height: 34,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
   },
   dockBadgeText: {
-    fontSize: 11,
+    fontFamily: typography.family.numeric,
+    fontSize: 11.5,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+    textAlignVertical: 'center',
     color: '#374151',
     fontWeight: '600',
-    flexShrink: 1,
   },
   dockBadgeTextBold: {
-    color: '#000000',
-    fontWeight: 'bold',
-    fontSize: 13,
+    color: '#111827',
+    fontFamily: typography.family.numericBold,
+    fontWeight: '700',
+    fontSize: 12.5,
+    includeFontPadding: false,
+    textAlignVertical: 'center',
+  },
+  dockScrollWrap: {
+    flex: 1,
+    minWidth: 0,
+    position: 'relative',
   },
   dockScrollArea: {
     flex: 1,
   },
+  dockScrollRightFade: {
+    bottom: 0,
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    width: 18,
+  },
   dockActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 2,
-    flexGrow: 1,
-    flexShrink: 1,
-    justifyContent: 'space-between',
+    gap: 6,
+    paddingRight: 18,
   },
   dockButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 8,
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: '#F4F4F5',
+    borderColor: 'rgba(17, 24, 39, 0.08)',
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 34,
+    paddingHorizontal: 11,
     borderRadius: 9999,
-    flexShrink: 1,
+    flexShrink: 0,
   },
   dockButtonText: {
-    fontSize: 11,
-    fontWeight: '500',
-    color: '#374151',
-    flexShrink: 1,
+    ...typography.createControlLabelStyle(12),
+    color: '#18181B',
   },
   dockMoreButton: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 2,
     backgroundColor: '#111111',
+    height: 34,
     paddingHorizontal: 12,
-    paddingVertical: 8,
     borderRadius: 9999,
     flexShrink: 0,
   },
   dockMoreText: {
+    ...typography.createControlLabelStyle(11.5),
     color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '600',
   },
 
   // Expanded Sheet styles

@@ -68,6 +68,7 @@ const styles = StyleSheet.create({
   container: {
     alignItems: 'center',
     backgroundColor: '#F6F7F9',
+    elevation: 999,
     justifyContent: 'center',
     zIndex: 999,
   },

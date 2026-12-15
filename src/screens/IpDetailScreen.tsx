@@ -1,34 +1,70 @@
 import { Ionicons, MaterialIcons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
-import { PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PanResponder, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import Animated, { useAnimatedScrollHandler, useSharedValue } from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppActionSheet } from '../components/AppActionSheet';
 import { AppDialog } from '../components/AppDialog';
 import { AssetPeekModal } from '../components/AssetPeekModal';
-import { GalleryStatusBarShield } from '../components/GalleryHeaders';
+import {
+  GlassPanelSurface,
+  GlassPillOverlay,
+  GlassToggleSwitch,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+} from '../components/GlassPillSurface';
 import { GroupRenameDialog } from '../components/GroupRenameDialog';
-import { IpDetailDrawer } from '../components/IpDetailDrawer';
+import {
+  ImmersiveBottomGlassEdge,
+  ImmersiveGlassIconButton,
+  ImmersiveIpStickyHeader,
+  ImmersivePageBackdrop,
+} from '../components/ImmersiveIpGalleryChrome';
+import { IpDetailDrawer, resolveSmokedProgressFillColor } from '../components/IpDetailDrawer';
+import { ContactSheetLoupeModal } from '../components/gallery/ContactSheetLoupeModal';
+import { DarkroomGalleryWalkModal } from '../components/gallery/DarkroomGalleryWalkModal';
+import { DiptychReaderModal } from '../components/gallery/DiptychReaderModal';
+import { ExhibitionHubSheet } from '../components/gallery/ExhibitionHubSheet';
+import { TabletopScatterModal } from '../components/gallery/TabletopScatterModal';
+import { TactileArtifactModal } from '../components/gallery/TactileArtifactModal';
+import { ZineMonographReaderModal } from '../components/gallery/ZineMonographReaderModal';
+import { AmbientExhibitionModal } from '../components/viewer/AmbientExhibitionModal';
+import { IpChaptersRail } from '../components/gallery/IpChaptersRail';
+import { IpColorSpectrumBar } from '../components/gallery/IpColorSpectrumBar';
+import { IpDetailMonographSkeleton } from '../components/gallery/IpDetailMonographSkeleton';
 import { MediaCountMeta } from '../components/MediaCountMeta';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
-import { ScreenScaffold } from '../components/ScreenScaffold';
-import { SectionHeader } from '../components/SectionHeader';
 import { SecureImage } from '../components/SecureImage';
-import { SwitchSettingRow } from '../components/SwitchSettingRow';
 import { ThumbnailTile } from '../components/ThumbnailTile';
 import { commonButtonCopy, commonEmptyStateCopy } from '../constants/copy';
 import { getGroupTypeLabel, normalizeGroupCategoryValue } from '../constants/groups';
 import { PERSONAL_COVER_BLUR_OPTIONS, resolvePersonalCoverBlurRadius } from '../constants/privacy';
-import { groupRepository, imageRepository, importBatchRepository, ipRepository, runWithDatabaseSpace, type GroupListItem, type ImageListItem, type ImportBatchSummary, type IpDetailRecord, type PixorySpace } from '../database';
+import { groupRepository, imageRepository, importBatchRepository, ipRepository, runWithDatabaseSpace, type GroupListItem, type ImageListItem, type ImportBatchSummary, type IpCoverContext, type IpDetailRecord, type PixorySpace } from '../database';
 import { colors, layout, radius, rhythm, spacing, typography } from '../design/tokens';
+import { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
+import { useMediaCursorCollection } from '../hooks/useMediaCursorCollection';
+import { useIpImmersiveBackdrop } from '../hooks/useIpImmersiveBackdrop';
 import { useScreenLoad } from '../hooks/useScreenLoad';
+import { useStableTopInset } from '../hooks/useStableTopInset';
 import { useToast } from '../components/AppToast';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
 import { emitAssetPatched, subscribeAssetMutations } from '../services/assetMutationEvents';
+import {
+  loadZineExportPreferences,
+  saveZineExportPreferences,
+} from '../services/mediaExperiencePreferences';
 import { emitTaxonomyChanged } from '../taxonomy';
-import { useLastViewedAssetId } from '../services/globalViewState';
+import {
+  resolveInitialTactileImageId,
+  type ExhibitionHubModeId,
+} from '../utils/exhibitionHubRegistry';
 import { formatDateTime, getIpInitials } from '../utils/formatters';
+import type { ImageColorHueBucket } from '../utils/colorSpectrum';
 import type { GalleryDensityTokens } from '../utils/galleryDensityPolicy';
 
 interface IpDetailScreenProps {
@@ -44,6 +80,8 @@ interface IpDetailScreenProps {
   onOpenGroup: (groupId: number) => void;
   onOpenGroupCoverPicker: (groupId: number) => void;
   onOpenAllImages: () => void;
+  onOpenAllImagesByColor?: (hueBucket: ImageColorHueBucket) => void;
+  onOpenDiptych?: () => void;
   onOpenBatchManagement: (imageId?: number) => void;
   onOpenImportBatches: () => void;
   onOpenNeedsOrganizing: () => void;
@@ -60,7 +98,7 @@ const RECENT_GRID_DENSITY_TOKENS: GalleryDensityTokens = {
   gap: 0,
   rowGap: 0,
   horizontalPadding: 0,
-  borderRadius: 0,
+  borderRadius: 4,
   maxHeightRatio: 1,
   showSecondaryBadges: true,
   showNoteIndicator: true,
@@ -68,17 +106,19 @@ const RECENT_GRID_DENSITY_TOKENS: GalleryDensityTokens = {
   allowAnnotationFooter: false,
 };
 
-const QUICK_ACTIONS: ReadonlyArray<{
-  key: 'import' | 'create-group' | 'all-images' | 'batch';
-  label: string;
-  subtitle: string;
-  icon: ComponentProps<typeof MaterialIcons>['name'];
-}> = [
-  { key: 'import', label: '导入素材', subtitle: '本地相册 / 云盘', icon: 'cloud-upload' },
-  { key: 'create-group', label: '新建分组', subtitle: '', icon: 'create-new-folder' },
-  { key: 'all-images', label: '全部素材', subtitle: '', icon: 'collections-bookmark' },
-  { key: 'batch', label: '批量管理', subtitle: '移动 / 导出 / 标签', icon: 'folder-special' },
-];
+function resolveEditorialTileRatio(image: ImageListItem): number {
+  if (image.width > 0 && image.height > 0) {
+    return Math.max(0.68, Math.min(1.5, image.width / image.height));
+  }
+  return 4 / 5;
+}
+
+const BLUR_OPTION_LABELS: Record<number, string> = {
+  3: '轻雾',
+  6: '柔焦',
+  9: '朦胧',
+  12: '隐匿',
+};
 
 export function IpDetailScreen({
   ipId,
@@ -93,6 +133,8 @@ export function IpDetailScreen({
   onOpenGroup,
   onOpenGroupCoverPicker,
   onOpenAllImages,
+  onOpenAllImagesByColor,
+  onOpenDiptych,
   onOpenBatchManagement,
   onOpenImportBatches,
   onOpenNeedsOrganizing,
@@ -102,12 +144,117 @@ export function IpDetailScreen({
   onChanged,
 }: IpDetailScreenProps) {
   const { showToast } = useToast();
-  const lastViewedImageId = useLastViewedAssetId(space);
+  const insets = useSafeAreaInsets();
+  const statusBarHeight = useStableTopInset();
+  const scrollY = useSharedValue(0);
+  const { compactHeaderStyle, compactAnimatedProps } = useCompactHeaderAnimation(scrollY, {
+    threshold: [130, 195],
+    translateYRange: [-12, 0],
+  });
+  const handleScroll = useAnimatedScrollHandler({
+    onScroll: (event) => {
+      'worklet';
+      scrollY.value = event.contentOffset.y;
+    },
+  });
   const [actionGroup, setActionGroup] = useState<GroupListItem | null>(null);
   const [peekImage, setPeekImage] = useState<ImageListItem | null>(null);
   const [deleteGroup, setDeleteGroup] = useState<GroupListItem | null>(null);
   const [renameGroup, setRenameGroup] = useState<GroupListItem | null>(null);
   const [isDrawerVisible, setIsDrawerVisible] = useState(false);
+  const [isHubSheetVisible, setIsHubSheetVisible] = useState(false);
+  const [activeHubMode, setActiveHubMode] = useState<ExhibitionHubModeId | null>(null);
+  const [lastExhibitionMode, setLastExhibitionMode] = useState<ExhibitionHubModeId | null>(null);
+  const [overlayTactileImageId, setOverlayTactileImageId] = useState<number | null>(null);
+  const [hubStaticImages, setHubStaticImages] = useState<ImageListItem[]>([]);
+  const [isLoadingHubStaticImages, setIsLoadingHubStaticImages] = useState(false);
+  const [isZineVisible, setIsZineVisible] = useState(false);
+  const returnToHubOnCloseRef = useRef(false);
+
+  const handleCloseHubStage = useCallback(() => {
+    setActiveHubMode(null);
+    if (returnToHubOnCloseRef.current) {
+      setIsHubSheetVisible(true);
+    }
+  }, []);
+
+  const isContactSheetVisible = activeHubMode === 'contact-sheet';
+  const isDiptychVisible = activeHubMode === 'diptych-reader';
+  const isExhibitionVisible = activeHubMode === 'ambient-frame';
+  const isSpotlightCorridorVisible = activeHubMode === 'spotlight-corridor';
+  const isTactileHubVisible = activeHubMode === 'tactile-artifact';
+  const isTabletopScatterVisible = activeHubMode === 'tabletop-scatter';
+  const needsFullStaticPool =
+    isExhibitionVisible ||
+    isSpotlightCorridorVisible ||
+    isTactileHubVisible ||
+    isTabletopScatterVisible ||
+    overlayTactileImageId != null;
+
+  const contactSheetMedia = useMediaCursorCollection({
+    enabled: isContactSheetVisible,
+    pageSize: 60,
+    request: {
+      ipId,
+      mediaType: 'all',
+      orderBy: 'createdAtDesc',
+    },
+    requestKey: JSON.stringify(['IpDetailScreen:contactSheet', space, ipId, refreshToken]),
+    space,
+  });
+
+  // Load last-used Exhibition Hub mode (normal persisted, personal in-memory only)
+  useEffect(() => {
+    let cancelled = false;
+    void loadZineExportPreferences(space)
+      .then((prefs) => {
+        if (!cancelled) {
+          setLastExhibitionMode(prefs.lastExhibitionMode ?? null);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [space]);
+
+  // Clear stale static image pool when switching IP or privacy space
+  useEffect(() => {
+    setHubStaticImages([]);
+  }, [ipId, space]);
+
+  // WP1 Guardrail #1: Load the COMPLETE SQLite static image set for this IP (never truncated by pagination)
+  useEffect(() => {
+    if (!needsFullStaticPool) {
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingHubStaticImages(true);
+    void runWithDatabaseSpace(space, (db) =>
+      imageRepository.findByIpId(db, ipId, {
+        mediaType: 'image',
+        orderBy: 'createdAtDesc',
+      }),
+    )
+      .then((rows) => {
+        if (!cancelled) {
+          setHubStaticImages(rows.filter((item) => item.mediaType !== 'video'));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setHubStaticImages([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingHubStaticImages(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ipId, needsFullStaticPool, refreshToken, space]);
   const drawerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -131,27 +278,40 @@ export function IpDetailScreen({
   }
   const { data, isLoading, errorMessage, reload, setData } = useScreenLoad<{
     ip: IpDetailRecord;
+    ipCover: IpCoverContext | null;
     groups: GroupListItem[];
     recentImages: ImageListItem[];
     recentImportBatches: ImportBatchSummary[];
     needsOrganizingCount: number;
     organizationProgress: Awaited<ReturnType<typeof imageRepository.getOrganizationProgress>>;
+    paletteHexes: string[];
   }>(
     async () => {
-      const [ip, groups, recentImages, recentImportBatches, needsOrganizingCount, organizationProgress] = await runWithDatabaseSpace(space, (db) => Promise.all([
+      const [ip, ipCover, groups, recentImages, recentImportBatches, needsOrganizingCount, organizationProgress, exhibitionMeta] = await runWithDatabaseSpace(space, (db) => Promise.all([
         ipRepository.findDetailById(db, ipId),
-        groupRepository.findOverviewPreviewByIpId(db, ipId, 4),
+        ipRepository.findCoverContextById(db, ipId),
+        groupRepository.findOverviewPreviewByIpId(db, ipId, 8),
         imageRepository.findRecentByIpId(db, ipId, RECENT_GRID_MAX_ITEMS, { mediaType: 'all' }),
         importBatchRepository.findByIpId(db, ipId, 3),
         imageRepository.countNeedsOrganizing(db, ipId),
         imageRepository.getOrganizationProgress(db, ipId),
+        ipRepository.findExhibitionMetaByIpIds(db, [ipId]),
       ]));
 
       if (!ip) {
         throw new Error('没有找到这个 IP。');
       }
 
-      return { groups, ip, needsOrganizingCount, organizationProgress, recentImages, recentImportBatches };
+      return {
+        groups,
+        ip,
+        ipCover,
+        needsOrganizingCount,
+        organizationProgress,
+        paletteHexes: exhibitionMeta[ipId]?.paletteHexes ?? [],
+        recentImages,
+        recentImportBatches,
+      };
     },
     ['IpDetailScreen', ipId, refreshToken, space],
     {
@@ -199,50 +359,43 @@ export function IpDetailScreen({
   );
 
   const ip = data?.ip;
+  const ipCover = data?.ipCover ?? null;
+  const { coverUri: backdropCoverUri, theme: backdropTheme } = useIpImmersiveBackdrop(ipCover, space);
   const totalMaterialCount = ip ? (ip.imageCount ?? 0) + (ip.videoCount ?? 0) : 0;
   const groups = data?.groups ?? [];
   const recentImages = data?.recentImages ?? [];
   const recentImportBatches = data?.recentImportBatches ?? [];
   const needsOrganizingCount = data?.needsOrganizingCount ?? 0;
   const organizationProgress = data?.organizationProgress;
+  const ipPaletteHexes = data?.paletteHexes ?? [];
   const managementSummary = needsOrganizingCount > 0 || Boolean(organizationProgress) || recentImportBatches.length > 0;
   const activeCoverBlurRadius = resolvePersonalCoverBlurRadius(ip?.coverBlurRadius);
-  const personalCoverBlurRadius = space === 'personal' && (ip?.coverBlurEnabled ?? true) ? activeCoverBlurRadius : undefined;
-  const groupCoverBlurRadius = personalCoverBlurRadius;
   const recentImagesRef = useRef(recentImages);
   recentImagesRef.current = recentImages;
 
-  const recentGridRows = useMemo(() => {
-    const capped = recentImages.slice(0, RECENT_GRID_MAX_ITEMS);
-    const rows: Array<Array<ImageListItem | null>> = [];
-    for (let i = 0; i < capped.length; i += RECENT_GRID_COLUMNS) {
-      const row: Array<ImageListItem | null> = capped.slice(i, i + RECENT_GRID_COLUMNS);
-      while (row.length < RECENT_GRID_COLUMNS) {
-        row.push(null);
+  // Greedy shortest-column 2-column masonry for items after the lead hero,
+  // eliminating mid-grid empty voids when portrait & landscape assets mix.
+  const editorialMasonryColumns = useMemo(() => {
+    const left: Array<{ image: ImageListItem; aspectRatio: number }> = [];
+    const right: Array<{ image: ImageListItem; aspectRatio: number }> = [];
+    let leftHeight = 0;
+    let rightHeight = 0;
+    const gapWeight = 0.06;
+
+    for (let i = 1; i < recentImages.length; i += 1) {
+      const image = recentImages[i];
+      const aspectRatio = resolveEditorialTileRatio(image);
+      const normHeight = 1 / aspectRatio + gapWeight;
+      if (leftHeight <= rightHeight) {
+        left.push({ image, aspectRatio });
+        leftHeight += normHeight;
+      } else {
+        right.push({ image, aspectRatio });
+        rightHeight += normHeight;
       }
-      rows.push(row);
     }
-    return rows;
+    return { left, right };
   }, [recentImages]);
-
-  function handleQuickAction(key: (typeof QUICK_ACTIONS)[number]['key']) {
-    if (key === 'import') {
-      onImportImages();
-      return;
-    }
-
-    if (key === 'create-group') {
-      onCreateGroup();
-      return;
-    }
-
-    if (key === 'all-images') {
-      onOpenAllImages();
-      return;
-    }
-
-    onOpenBatchManagement();
-  }
 
   function confirmDeleteGroup() {
     if (!deleteGroup) {
@@ -344,6 +497,7 @@ export function IpDetailScreen({
   }, [onChanged, setData, showToast, space]);
 
   function handleCoverBlurChange(enabled: boolean) {
+    void Haptics.selectionAsync().catch(() => undefined);
     void (async () => {
       try {
         await runWithDatabaseSpace(space, (db) => ipRepository.setCoverBlurEnabled(db, ipId, enabled));
@@ -356,6 +510,7 @@ export function IpDetailScreen({
   }
 
   function handleCoverBlurRadiusChange(radiusValue: number) {
+    void Haptics.selectionAsync().catch(() => undefined);
     void (async () => {
       try {
         await runWithDatabaseSpace(space, (db) => ipRepository.setCoverBlurRadius(db, ipId, radiusValue));
@@ -367,376 +522,874 @@ export function IpDetailScreen({
     })();
   }
 
+  const isVideoOnlyCover = Boolean(ip && ip.videoCount > 0 && ip.imageCount === 0);
+
   return (
-    <View style={{ flex: 1 }} {...panResponder.panHandlers}>
-    <ScreenScaffold backgroundColor="#f9f9f9" contentContainerStyle={styles.scaffoldContent} scrollable showHeader={false}>
-      {!ip ? (
-        <View style={[styles.fallbackTopBar, styles.pageInset]}>
-          <Pressable
-            accessibilityLabel="返回"
-            accessibilityRole="button"
-            hitSlop={8}
-            onPress={onBack}
-            style={({ pressed }) => [styles.fallbackBackButton, pressed && styles.pressed]}
-          >
-            <Ionicons color={colors.text.heading} name="chevron-back" size={22} />
-          </Pressable>
-        </View>
+    <View style={styles.screenRoot} {...panResponder.panHandlers}>
+      <ImmersivePageBackdrop
+        coverUri={backdropCoverUri ?? ip?.coverThumbnailFileUri ?? null}
+        space={space}
+        theme={backdropTheme}
+      />
+
+      {ip ? (
+        <ImmersiveIpStickyHeader
+          animatedProps={compactAnimatedProps}
+          animatedStyle={compactHeaderStyle}
+          count={totalMaterialCount}
+          onBack={onBack}
+          rightActions={
+            <ImmersiveGlassIconButton
+              accessibilityLabel="更多 IP 选项"
+              compact
+              onPress={() => setIsDrawerVisible(true)}
+            >
+              <MaterialIcons color={glassSurfaceColors.idleIcon} name="more-vert" size={18} />
+            </ImmersiveGlassIconButton>
+          }
+          showBackButton
+          theme={backdropTheme}
+          title={ip.name}
+        />
       ) : null}
-      <PageStateBlock
-        emptyDescription=""
-        emptyTitle=""
-        errorMessage={errorMessage}
-        errorTitle="IP详情不可用"
-        isEmpty={false}
-        loading={isLoading}
-        loadingDescription="本地 IP 详情读取完成后，这里会展示图片、分组和标签概览。"
-        loadingTitle="正在读取 IP 详情"
-        onRetry={reload}
+
+      <Animated.ScrollView
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: Math.max(insets.bottom, spacing[6]) + spacing[6] },
+        ]}
+        onScroll={handleScroll}
+        scrollEventThrottle={16}
+        showsVerticalScrollIndicator={false}
+        style={styles.scrollView}
       >
-        {ip ? (
-          <>
-            <View style={[styles.heroCardWrap, styles.pageInset]}>
-            <View style={styles.heroCard}>
-              <Pressable
-                accessibilityLabel={ip.videoCount > 0 && ip.imageCount === 0 ? `播放 ${ip.name} 封面视频` : `更换 ${ip.name} 封面`}
-                accessibilityRole="button"
-                style={styles.heroImageContainer}
-                onPress={ip.videoCount > 0 && ip.imageCount === 0 ? handleCoverPlayPress : onOpenCoverPicker}
-              >
-                {ip.coverThumbnailFileUri ? (
-                  <SecureImage
-                    blurRadius={personalCoverBlurRadius}
-                    contentFit="cover"
-                    space={space}
-                    style={styles.coverImage}
-                    uri={ip.coverThumbnailFileUri}
-                  />
-                ) : (
-                  <View style={styles.coverFallback}>
-                    <Text style={styles.coverInitials}>{getIpInitials(ip.name)}</Text>
-                  </View>
-                )}
-                
-                {ip.videoCount > 0 && ip.imageCount === 0 ? (
-                  <View pointerEvents="none" style={styles.coverPlayOverlay}>
-                    <Ionicons color="rgba(255, 255, 255, 0.5)" name="play" size={56} />
-                  </View>
-                ) : null}
-
-                <LinearGradient
-                  colors={['rgba(0,0,0,0.34)', 'transparent']}
-                  pointerEvents="none"
-                  style={styles.heroTopScrim}
-                />
-
-                <LinearGradient
-                  colors={['transparent', 'rgba(0,0,0,0.25)', 'rgba(0,0,0,0.8)']}
-                  locations={[0, 0.5, 1]}
-                  style={styles.heroGradient}
-                />
-
-                <View style={styles.heroTopLeftBar}>
-                  <Pressable
-                    accessibilityLabel="返回"
-                    accessibilityRole="button"
-                    hitSlop={8}
-                    onPress={onBack}
-                    style={({ pressed }) => [styles.heroMoreButton, pressed && styles.pressed]}
-                  >
-                    <Ionicons color="#ffffff" name="chevron-back" size={18} />
-                  </Pressable>
-                </View>
-
-                <View style={styles.heroTopBadges}>
-                  {ip.isFavorite ? (
-                    <View style={styles.heroFavoriteBadge}>
-                      <Ionicons color="#fff" name="star" size={14} />
+        {!ip ? (
+          <View
+            pointerEvents="box-none"
+            style={[
+              styles.fallbackTopBar,
+              isLoading && !errorMessage && styles.fallbackTopBarFloating,
+              styles.pageInset,
+              { paddingTop: statusBarHeight + spacing[2] },
+            ]}
+          >
+            <ImmersiveGlassIconButton accessibilityLabel="返回" compact onPress={onBack}>
+              <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={18} />
+            </ImmersiveGlassIconButton>
+          </View>
+        ) : null}
+        <PageStateBlock
+          emptyDescription=""
+          emptyTitle=""
+          errorMessage={errorMessage}
+          errorTitle="IP详情不可用"
+          isEmpty={false}
+          loading={isLoading}
+          loadingComponent={<IpDetailMonographSkeleton heroMinHeight={statusBarHeight + 244} />}
+          loadingDescription="本地 IP 详情读取完成后，这里会展示图片、分组和标签概览。"
+          loadingTitle="正在读取 IP 详情"
+          onRetry={reload}
+        >
+          {ip ? (
+            <>
+              {/* Full-bleed edge-to-edge immersive IP hero cover */}
+              <View style={[styles.heroStage, { minHeight: statusBarHeight + 244 }]}>
+                <Pressable
+                  accessibilityLabel={isVideoOnlyCover ? `播放 ${ip.name} 封面视频` : `更换 ${ip.name} 封面`}
+                  accessibilityRole="button"
+                  onPress={isVideoOnlyCover ? handleCoverPlayPress : onOpenCoverPicker}
+                  style={StyleSheet.absoluteFill}
+                >
+                  {ip.coverThumbnailFileUri ? (
+                    <SecureImage
+                      contentFit="cover"
+                      priority="high"
+                      space={space}
+                      style={StyleSheet.absoluteFill}
+                      uri={ip.coverThumbnailFileUri}
+                    />
+                  ) : (
+                    <View style={styles.coverFallback}>
+                      <Text style={[styles.coverInitials, glassTypographyShadow]}>
+                        {getIpInitials(ip.name)}
+                      </Text>
                     </View>
-                  ) : <View />}
-                  <Pressable
-                    accessibilityLabel="更多 IP 选项"
-                    accessibilityRole="button"
-                    hitSlop={8}
-                    onPress={() => setIsDrawerVisible(true)}
-                    style={({ pressed }) => [styles.heroMoreButton, pressed && styles.pressed]}
-                  >
-                    <MaterialIcons color="#ffffff" name="more-vert" size={18} />
-                  </Pressable>
+                  )}
+
+                  {isVideoOnlyCover ? (
+                    <View pointerEvents="none" style={styles.coverPlayOverlay}>
+                      <View style={[styles.playGlassCircle, glassPillStyles.idlePill]}>
+                        <GlassPillOverlay />
+                        <Ionicons color={glassSurfaceColors.idleIcon} name="play" size={28} />
+                      </View>
+                    </View>
+                  ) : null}
+                </Pressable>
+
+                {/* Top status-bar scrim for crisp white clock/icons */}
+                <LinearGradient
+                  colors={['rgba(12, 16, 24, 0.44)', 'rgba(12, 16, 24, 0.14)', 'rgba(12, 16, 24, 0)']}
+                  locations={[0, 0.52, 1]}
+                  pointerEvents="none"
+                  style={[styles.heroTopScrim, { height: statusBarHeight + 68 }]}
+                />
+
+                {/* Seamless dissolve into dominant-color atmospheric backdrop */}
+                <LinearGradient
+                  colors={backdropTheme.heroFadeColors}
+                  locations={[0, 0.52, 1]}
+                  pointerEvents="none"
+                  style={StyleSheet.absoluteFill}
+                />
+
+                {/* Top navigation controls */}
+                <View pointerEvents="box-none" style={[styles.heroTopRow, { paddingTop: statusBarHeight + spacing[2] }]}>
+                  <ImmersiveGlassIconButton accessibilityLabel="返回" onPress={onBack}>
+                    <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={19} />
+                  </ImmersiveGlassIconButton>
+
+                  <View style={styles.heroTopActions}>
+                    {ip.isFavorite ? (
+                      <View style={[styles.favoriteGlassBadge, glassPillStyles.idlePill]}>
+                        <GlassPillOverlay />
+                        <Ionicons color="#FCD34D" name="star" size={14} />
+                      </View>
+                    ) : null}
+                    <ImmersiveGlassIconButton
+                      accessibilityLabel="更多 IP 选项"
+                      onPress={() => setIsDrawerVisible(true)}
+                    >
+                      <MaterialIcons color={glassSurfaceColors.idleIcon} name="more-vert" size={19} />
+                    </ImmersiveGlassIconButton>
+                  </View>
                 </View>
 
-                <View style={styles.heroBottomContent}>
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end', flex: 1, columnGap: 8, overflow: 'hidden' }}>
-                    <Text adjustsFontSizeToFit minimumFontScale={0.82} numberOfLines={1} style={[styles.heroTitle, { flexShrink: 0, maxWidth: '100%' }]}>
-                      {ip.name}
-                    </Text>
+                {/* Bottom hero title + metadata + cover action pill */}
+                <View pointerEvents="box-none" style={styles.heroBottomBar}>
+                  <View pointerEvents="none" style={styles.heroTitleColumn}>
+                    <View style={styles.heroTitleRow}>
+                      <Text
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.82}
+                        numberOfLines={1}
+                        style={[styles.heroTitle, glassTypographyShadow]}
+                      >
+                        {ip.name}
+                      </Text>
+                      <View style={[styles.heroCountBadge, glassPillStyles.idlePill]}>
+                        <GlassPillOverlay />
+                        <Text style={styles.heroCountBadgeText}>{totalMaterialCount} 项</Text>
+                      </View>
+                    </View>
                     {ip.description ? (
-                      <Text numberOfLines={2} style={[styles.heroDescription, { flexShrink: 1, minWidth: '45%', flexGrow: 1, paddingBottom: 2 }]}>
+                      <Text numberOfLines={2} style={[styles.heroDescription, glassTypographyShadow]}>
                         {ip.description}
                       </Text>
                     ) : null}
+                    <View style={styles.heroMetaChips}>
+                      <Text style={[styles.heroMetaText, glassTypographyShadow]}>
+                        {ip.groupCount} 个分组 · {ip.tagCount} 个标签
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.heroActionRow}>
+                    <Pressable
+                      accessibilityLabel={isVideoOnlyCover ? '播放封面视频' : '更换 IP 封面'}
+                      accessibilityRole="button"
+                      hitSlop={8}
+                      onPress={isVideoOnlyCover ? handleCoverPlayPress : onOpenCoverPicker}
+                      style={({ pressed }) => [
+                        styles.coverActionPill,
+                        glassPillStyles.idlePill,
+                        pressed && styles.pressed,
+                      ]}
+                    >
+                      <GlassPillOverlay />
+                      <Ionicons
+                        color={glassSurfaceColors.idleIcon}
+                        name={isVideoOnlyCover ? 'play' : 'image-outline'}
+                        size={13}
+                      />
+                      <Text style={[styles.coverActionPillText, glassTypographyShadow]}>
+                        {isVideoOnlyCover ? '播放' : '换封面'}
+                      </Text>
+                    </Pressable>
+
+                    {(ip.imageCount ?? 0) > 0 ? (
+                      <Pressable
+                        accessibilityLabel="打开实体画册阅读器"
+                        accessibilityRole="button"
+                        hitSlop={8}
+                        onPress={() => {
+                          void Haptics.selectionAsync().catch(() => undefined);
+                          setIsZineVisible(true);
+                        }}
+                        style={({ pressed }) => [
+                          styles.coverActionPill,
+                          glassPillStyles.idlePill,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <GlassPillOverlay />
+                        <Ionicons color={glassSurfaceColors.idleIcon} name="book-outline" size={13} />
+                        <Text style={[styles.coverActionPillText, glassTypographyShadow]}>画册</Text>
+                      </Pressable>
+                    ) : null}
                   </View>
                 </View>
-              </Pressable>
+              </View>
+
+              <View style={styles.bodyStack}>
+                {/* Personal space unified smoked-glass privacy blur controller */}
+                {space === 'personal' ? (
+                  <View style={styles.pageInset}>
+                    <GlassPanelSurface panelRadius={radius.md} style={styles.privacyBlurPanel}>
+                      <View style={styles.privacyBlurHeader}>
+                        <View style={styles.privacyBlurHeaderLeft}>
+                          <View style={styles.glassIconWell}>
+                            <Ionicons color={glassSurfaceColors.idleIcon} name="shield-checkmark-outline" size={17} />
+                          </View>
+                          <View style={styles.privacyBlurCopy}>
+                            <Text style={[styles.privacyBlurTitle, glassTypographyShadow]}>封面隐私模糊</Text>
+                            <Text numberOfLines={1} style={styles.privacyBlurHint}>
+                              仅模糊外层列表封面，详情页与原图保持清晰
+                            </Text>
+                          </View>
+                        </View>
+                        <GlassToggleSwitch
+                          accessibilityLabel="开关隐私空间封面模糊"
+                          onValueChange={handleCoverBlurChange}
+                          value={ip.coverBlurEnabled ?? true}
+                        />
+                      </View>
+
+                      {(ip.coverBlurEnabled ?? true) ? (
+                        <View style={styles.blurSegmentedTrack}>
+                          {PERSONAL_COVER_BLUR_OPTIONS.map((radiusValue) => {
+                            const selected = activeCoverBlurRadius === radiusValue;
+                            const semanticLabel = BLUR_OPTION_LABELS[radiusValue] ?? '档位';
+                            return (
+                              <Pressable
+                                key={radiusValue}
+                                accessibilityLabel={`封面模糊强度 ${semanticLabel} ${radiusValue}`}
+                                accessibilityRole="radio"
+                                accessibilityState={{ checked: selected }}
+                                onPress={() => handleCoverBlurRadiusChange(radiusValue)}
+                                style={({ pressed }) => [
+                                  styles.blurSegmentBtn,
+                                  selected && styles.blurSegmentBtnActive,
+                                  pressed && styles.pressed,
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.blurSegmentLabel,
+                                    selected ? styles.blurSegmentTextActive : styles.blurSegmentTextIdle,
+                                  ]}
+                                >
+                                  {semanticLabel}
+                                </Text>
+                                <Text
+                                  style={[
+                                    styles.blurSegmentNum,
+                                    selected ? styles.blurSegmentNumActive : styles.blurSegmentNumIdle,
+                                  ]}
+                                >
+                                  {radiusValue}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      ) : null}
+                    </GlassPanelSurface>
+                  </View>
+                ) : null}
+
+                {/* Compact single-row optical action bar (replaces heavy 2x2 utility blocks) */}
+                <View style={[styles.monographActionRow, styles.pageInset]}>
+                  <Pressable
+                    accessibilityLabel="导入素材"
+                    accessibilityRole="button"
+                    onPress={onImportImages}
+                    style={({ pressed }) => [styles.monographActionBtn, glassPillStyles.idlePill, pressed && styles.pressed]}
+                  >
+                    <GlassPillOverlay />
+                    <Ionicons color={glassSurfaceColors.idleIcon} name="add-outline" size={16} />
+                    <Text style={[styles.monographActionText, glassTypographyShadow]}>导入</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityLabel="全部素材"
+                    accessibilityRole="button"
+                    onPress={onOpenAllImages}
+                    style={({ pressed }) => [styles.monographActionBtn, glassPillStyles.idlePill, pressed && styles.pressed]}
+                  >
+                    <GlassPillOverlay />
+                    <Ionicons color={glassSurfaceColors.idleIcon} name="grid-outline" size={14} />
+                    <Text style={[styles.monographActionText, glassTypographyShadow]}>画廊</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityLabel="策展展厅"
+                    accessibilityRole="button"
+                    onPress={() => {
+                      void Haptics.selectionAsync().catch(() => undefined);
+                      if ((ip.imageCount ?? 0) <= 0) {
+                        showToast('当前 IP 暂无可展映的静态图片');
+                        return;
+                      }
+                      setIsHubSheetVisible(true);
+                    }}
+                    style={({ pressed }) => [styles.monographActionBtn, glassPillStyles.idlePill, pressed && styles.pressed]}
+                  >
+                    <GlassPillOverlay />
+                    <Ionicons color={glassSurfaceColors.idleIcon} name="easel-outline" size={14.5} />
+                    <Text style={[styles.monographActionText, glassTypographyShadow]}>展厅</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityLabel="批量管理"
+                    accessibilityRole="button"
+                    onPress={() => onOpenBatchManagement()}
+                    style={({ pressed }) => [styles.monographActionBtn, glassPillStyles.idlePill, pressed && styles.pressed]}
+                  >
+                    <GlassPillOverlay />
+                    <Ionicons color={glassSurfaceColors.idleIcon} name="layers-outline" size={14} />
+                    <Text style={[styles.monographActionText, glassTypographyShadow]}>批量</Text>
+                  </Pressable>
+                </View>
+
+                {/* Interactive IP Color DNA Spectrum Bar */}
+                {ipPaletteHexes.length > 0 ? (
+                  <View style={styles.pageInset}>
+                    <IpColorSpectrumBar
+                      hexes={ipPaletteHexes}
+                      onSelectColor={onOpenAllImagesByColor ? (bucket) => onOpenAllImagesByColor(bucket) : undefined}
+                      tone="darkroom"
+                    />
+                  </View>
+                ) : null}
+
+                {/* Liberated Exhibition Chapters Rail (groups moved onto main monograph canvas) */}
+                <IpChaptersRail
+                  groups={groups}
+                  onCreateGroup={onCreateGroup}
+                  onLongPressGroup={(group) => setActionGroup(group)}
+                  onOpenAllGroups={onOpenGroups}
+                  onOpenGroup={onOpenGroup}
+                  space={space}
+                  totalGroupCount={ip.groupCount}
+                />
+
+                {/* Editorial Highlights stream respecting natural aspect ratios */}
+                <View style={styles.recentSection}>
+                  <View style={[styles.recentSectionHeader, styles.pageInset]}>
+                    <View style={styles.recentSectionHeaderLeft}>
+                      <Text style={[styles.recentSectionTitle, glassTypographyShadow]}>近期作品</Text>
+                      <Text style={[styles.recentSectionSubtitle, glassTypographyShadow]}>
+                        {String(totalMaterialCount).padStart(2, '0')} WORKS
+                      </Text>
+                    </View>
+                    {recentImages.length > 0 ? (
+                      <Pressable
+                        accessibilityLabel="查看全部素材"
+                        accessibilityRole="button"
+                        hitSlop={8}
+                        onPress={onOpenAllImages}
+                        style={({ pressed }) => [
+                          styles.recentSectionActionPill,
+                          glassPillStyles.idlePill,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <GlassPillOverlay />
+                        <Text style={[styles.recentSectionActionText, glassTypographyShadow]}>全部素材</Text>
+                        <MaterialIcons color={glassSurfaceColors.idleIcon} name="chevron-right" size={14} />
+                      </Pressable>
+                    ) : null}
+                  </View>
+
+                  <PageStateBlock
+                    emptyActionLabel={commonButtonCopy.importImages}
+                    emptyDescription="导入第一批素材后，这里会展示最近导入的图片和视频。"
+                    emptyIconName="image-outline"
+                    emptyTitle={commonEmptyStateCopy.noImagesTitle}
+                    emptyTone="glass"
+                    isEmpty={recentImages.length === 0}
+                    loading={false}
+                    onEmptyAction={onImportImages}
+                  >
+                    <View style={styles.editorialHighlightsWrap}>
+                      {/* Lead featured work in natural clamped aspect ratio */}
+                      {recentImages[0] ? (
+                        <View style={styles.pageInset}>
+                          <View style={styles.editorialLeadFrame}>
+                            <ThumbnailTile
+                              aspectRatio={
+                                recentImages[0].width > 0 && recentImages[0].height > 0
+                                  ? Math.max(0.85, Math.min(1.85, recentImages[0].width / recentImages[0].height))
+                                  : 16 / 10
+                              }
+                              cardPresentation="pure"
+                              densityTokens={RECENT_GRID_DENSITY_TOKENS}
+                              image={recentImages[0]}
+                              onLongPress={handleRecentTileLongPress}
+                              onPress={handleOpenRecentImage}
+                              space={space}
+                            />
+                          </View>
+                        </View>
+                      ) : null}
+
+                      {/* Balanced 2-column masonry respecting original aspect ratios with zero mid-grid holes */}
+                      {recentImages.length > 1 ? (
+                        <View style={[styles.editorialMasonryRow, styles.pageInset]}>
+                          <View style={styles.editorialMasonryColumn}>
+                            {editorialMasonryColumns.left.map(({ image, aspectRatio }) => (
+                              <View key={`ed-l-${image.id}`} style={styles.editorialMasonryTile}>
+                                <ThumbnailTile
+                                  aspectRatio={aspectRatio}
+                                  cardPresentation="pure"
+                                  densityTokens={RECENT_GRID_DENSITY_TOKENS}
+                                  image={image}
+                                  onLongPress={handleRecentTileLongPress}
+                                  onPress={handleOpenRecentImage}
+                                  space={space}
+                                />
+                              </View>
+                            ))}
+                          </View>
+                          <View style={styles.editorialMasonryColumn}>
+                            {editorialMasonryColumns.right.map(({ image, aspectRatio }) => (
+                              <View key={`ed-r-${image.id}`} style={styles.editorialMasonryTile}>
+                                <ThumbnailTile
+                                  aspectRatio={aspectRatio}
+                                  cardPresentation="pure"
+                                  densityTokens={RECENT_GRID_DENSITY_TOKENS}
+                                  image={image}
+                                  onLongPress={handleRecentTileLongPress}
+                                  onPress={handleOpenRecentImage}
+                                  space={space}
+                                />
+                              </View>
+                            ))}
+                          </View>
+                        </View>
+                      ) : null}
+
+                      {recentImages.length > 0 ? (
+                        <View style={[styles.recentViewAllDivider, styles.pageInset]}>
+                          <Pressable
+                            accessibilityLabel={`查看全部 ${totalMaterialCount} 项素材`}
+                            accessibilityRole="button"
+                            onPress={onOpenAllImages}
+                            style={({ pressed }) => [
+                              styles.viewAllGlassPill,
+                              glassPillStyles.idlePill,
+                              pressed && styles.pressed,
+                            ]}
+                          >
+                            <GlassPillOverlay />
+                            <Text style={[styles.viewAllPromptText, glassTypographyShadow]}>
+                              进入完整画廊 · {totalMaterialCount} 项
+                            </Text>
+                            <MaterialIcons color={glassSurfaceColors.idleIcon} name="arrow-forward" size={15} />
+                          </Pressable>
+                        </View>
+                      ) : null}
+                    </View>
+                  </PageStateBlock>
+                </View>
+              </View>
+            </>
+          ) : null}
+        </PageStateBlock>
+      </Animated.ScrollView>
+
+      <ImmersiveBottomGlassEdge theme={backdropTheme} />
+
+      <ExhibitionHubSheet
+        ipName={ip?.name}
+        lastUsedMode={lastExhibitionMode}
+        onClose={() => {
+          returnToHubOnCloseRef.current = false;
+          setIsHubSheetVisible(false);
+        }}
+        onSelectMode={(mode) => {
+          setLastExhibitionMode(mode);
+          void saveZineExportPreferences(space, { lastExhibitionMode: mode }).catch(() => undefined);
+          if (mode === 'diptych-reader' && onOpenDiptych) {
+            returnToHubOnCloseRef.current = false;
+            setIsHubSheetVisible(false);
+            onOpenDiptych();
+            return;
+          }
+          returnToHubOnCloseRef.current = true;
+          setIsHubSheetVisible(false);
+          setActiveHubMode(mode);
+        }}
+        staticImageCount={ip?.imageCount ?? 0}
+        visible={isHubSheetVisible}
+      />
+
+      <DarkroomGalleryWalkModal
+        images={hubStaticImages}
+        ipName={ip?.name}
+        onClose={handleCloseHubStage}
+        onOpenTactile={(img) => setOverlayTactileImageId(img.id)}
+        onOpenViewer={(img) =>
+          onOpenImage(img.id, {
+            type: 'ip-all',
+            ipId,
+            filter: { type: 'all' },
+            orderBy: 'createdAtDesc',
+            space,
+          })
+        }
+        space={space}
+        visible={isSpotlightCorridorVisible}
+      />
+
+      <TabletopScatterModal
+        images={hubStaticImages}
+        ipName={ip?.name}
+        onClose={handleCloseHubStage}
+        onOpenTactile={(img) => setOverlayTactileImageId(img.id)}
+        onOpenViewer={(img) =>
+          onOpenImage(img.id, {
+            type: 'ip-all',
+            ipId,
+            filter: { type: 'all' },
+            orderBy: 'createdAtDesc',
+            space,
+          })
+        }
+        space={space}
+        visible={isTabletopScatterVisible}
+      />
+
+      <TactileArtifactModal
+        images={hubStaticImages}
+        initialImageId={
+          overlayTactileImageId ??
+          resolveInitialTactileImageId(hubStaticImages, ip?.coverImageAssetId ?? null)
+        }
+        ipName={ip?.name}
+        onClose={() => {
+          if (overlayTactileImageId != null) {
+            setOverlayTactileImageId(null);
+          } else {
+            handleCloseHubStage();
+          }
+        }}
+        onNoteUpdated={(imageId, nextNote) => {
+          setHubStaticImages((prev) =>
+            prev.map((it) => (it.id === imageId ? { ...it, note: nextNote } : it)),
+          );
+          emitAssetPatched(space, imageId, { note: nextNote });
+        }}
+        onOpenViewer={(img) =>
+          onOpenImage(img.id, {
+            type: 'ip-all',
+            ipId,
+            filter: { type: 'all' },
+            orderBy: 'createdAtDesc',
+            space,
+          })
+        }
+        onToast={showToast}
+        space={space}
+        visible={isTactileHubVisible || overlayTactileImageId != null}
+      />
+
+      <DiptychReaderModal
+        ipId={ipId}
+        onClose={handleCloseHubStage}
+        onMutated={() => {
+          reload();
+          onChanged();
+        }}
+        onOpenImage={(img) =>
+          onOpenImage(img.id, {
+            type: 'ip-all',
+            ipId,
+            filter: { type: 'all' },
+            orderBy: 'createdAtDesc',
+            space,
+          })
+        }
+        onToast={showToast}
+        space={space}
+        visible={isDiptychVisible}
+      />
+
+      <ContactSheetLoupeModal
+        hasMore={contactSheetMedia.hasMore}
+        images={contactSheetMedia.items}
+        isLoadingMore={contactSheetMedia.isLoadingMore}
+        onChanged={() => {
+          reload();
+          onChanged();
+        }}
+        onClose={handleCloseHubStage}
+        onLoadMore={contactSheetMedia.loadMore}
+        onSelectImage={(targetId) =>
+          onOpenImage(targetId, {
+            type: 'ip-all',
+            ipId,
+            filter: { type: 'all' },
+            orderBy: 'createdAtDesc',
+            space,
+          })
+        }
+        onToast={showToast}
+        space={space}
+        title={ip ? `${ip.name} · 35MM 接触表` : '35MM 接触表'}
+        visible={isContactSheetVisible}
+      />
+
+      <AmbientExhibitionModal
+        images={hubStaticImages}
+        isLoading={isLoadingHubStaticImages}
+        onClose={handleCloseHubStage}
+        space={space}
+        title={ip?.name}
+        visible={isExhibitionVisible}
+      />
+
+      <ZineMonographReaderModal
+        coverImageId={ip?.coverImageAssetId ?? null}
+        ipId={ipId}
+        ipName={ip?.name ?? 'IP 画册'}
+        onClose={() => setIsZineVisible(false)}
+        onMutated={() => {
+          reload();
+          onChanged();
+        }}
+        onOpenImage={(img) =>
+          onOpenImage(img.id, {
+            type: 'ip-all',
+            ipId,
+            filter: { type: 'all' },
+            orderBy: 'createdAtDesc',
+            space,
+          })
+        }
+        onToast={showToast}
+        space={space}
+        visible={isZineVisible}
+      />
+
+      <IpDetailDrawer
+        headerInitials={ip ? getIpInitials(ip.name) : undefined}
+        headerThumbUri={ip?.coverThumbnailFileUri ?? null}
+        onClose={() => setIsDrawerVisible(false)}
+        space={space}
+        subtitle={ip ? `${totalMaterialCount} 项素材 · ${ip.groupCount} 个分组` : undefined}
+        theme={backdropTheme}
+        title={ip?.name ?? 'IP 概览'}
+        tone="glass"
+        visible={isDrawerVisible}
+      >
+        {ip ? (
+          <>
+            {/* Compact 3-column smoked-glass metrics strip */}
+            <View style={styles.statsStrip}>
+              <StatBlock label="素材" value={String(totalMaterialCount)} />
+              <View style={styles.statDivider} />
+              <StatBlock label="分组" value={String(ip.groupCount)} />
+              <View style={styles.statDivider} />
+              <StatBlock label="标签" value={String(ip.tagCount)} />
             </View>
+
+            {/* Primary edit & needs-organizing shortcuts */}
+            <View style={styles.drawerSection}>
+              <Text style={styles.drawerSectionLabel}>快捷管理</Text>
+              <View style={styles.drawerSoftGroup}>
+                <Pressable
+                  onPress={() => runAfterDrawerClose(onEdit)}
+                  style={({ pressed }) => [styles.drawerActionRow, pressed && styles.pressed]}
+                >
+                  <View style={styles.drawerActionIcon}>
+                    <Ionicons color="#ECECE8" name="create-outline" size={17} />
+                  </View>
+                  <Text style={styles.drawerActionLabel}>编辑 IP 基础信息</Text>
+                  <Ionicons color="rgba(244, 244, 242, 0.4)" name="chevron-forward" size={15} />
+                </Pressable>
+
+                {needsOrganizingCount > 0 ? (
+                  <>
+                    <View style={styles.drawerRowDivider} />
+                    <Pressable
+                      onPress={() => runAfterDrawerClose(onOpenNeedsOrganizing)}
+                      style={({ pressed }) => [styles.drawerActionRow, pressed && styles.pressed]}
+                    >
+                      <View style={styles.drawerActionIcon}>
+                        <Ionicons color="#ECECE8" name="albums-outline" size={17} />
+                      </View>
+                      <Text style={styles.drawerActionLabel}>待整理素材</Text>
+                      <View style={styles.drawerCountPill}>
+                        <Text style={styles.drawerCountPillText}>{needsOrganizingCount} 项</Text>
+                      </View>
+                      <Ionicons color="rgba(244, 244, 242, 0.4)" name="chevron-forward" size={15} />
+                    </Pressable>
+                  </>
+                ) : null}
+              </View>
             </View>
-            {space === 'personal' ? (
-              <View style={[styles.pageInset, styles.personalBlurWrap]}>
-              <SwitchSettingRow
-                hint="只模糊隐私空间中的 IP 封面预览，不修改原图。"
-                label="封面模糊"
-                onValueChange={handleCoverBlurChange}
-                value={ip.coverBlurEnabled ?? true}
-              />
-              {(ip.coverBlurEnabled ?? true) ? (
-                <View style={styles.blurOptions}>
-                  <Text style={styles.blurOptionsLabel}>模糊强度</Text>
-                  <View style={styles.blurOptionRow}>
-                    {PERSONAL_COVER_BLUR_OPTIONS.map((radiusValue) => {
-                      const selected = activeCoverBlurRadius === radiusValue;
+
+            {/* Clean organization progress & recent import batches */}
+            {managementSummary ? (
+              <View style={styles.drawerSection}>
+                <View style={styles.drawerSectionHeaderRow}>
+                  <Text style={styles.drawerSectionLabel}>整理进度</Text>
+                  {recentImportBatches.length > 0 ? (
+                    <Pressable
+                      hitSlop={8}
+                      onPress={() => runAfterDrawerClose(onOpenImportBatches)}
+                      style={({ pressed }) => [pressed && styles.pressed]}
+                    >
+                      <Text style={styles.drawerSectionAction}>全部批次</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {organizationProgress ? (
+                  <Pressable
+                    onPress={() => runAfterDrawerClose(onOpenNeedsOrganizing)}
+                    style={({ pressed }) => [styles.progressPanel, pressed && styles.pressed]}
+                  >
+                    <View style={styles.progressHeader}>
+                      <Text style={styles.progressTitle}>
+                        整理度 {organizationProgress.organizationPercent}%
+                      </Text>
+                      <Text style={styles.progressMeta}>
+                        {organizationProgress.organizedCount}/{organizationProgress.totalCount}
+                      </Text>
+                    </View>
+                    <View style={styles.progressTrack}>
+                      <View
+                        style={[
+                          styles.progressFill,
+                          {
+                            backgroundColor: resolveSmokedProgressFillColor(backdropTheme.accentColor),
+                            width: `${organizationProgress.organizationPercent}%`,
+                          },
+                        ]}
+                      />
+                    </View>
+                    <View style={styles.progressFacts}>
+                      <View style={styles.progressFactChip}>
+                        <Text numberOfLines={1} style={styles.progressFact}>
+                          无标签 {organizationProgress.untaggedCount}
+                        </Text>
+                      </View>
+                      <View style={styles.progressFactChip}>
+                        <Text numberOfLines={1} style={styles.progressFact}>
+                          未分组 {organizationProgress.ungroupedCount}
+                        </Text>
+                      </View>
+                      <View style={styles.progressFactChip}>
+                        <Text numberOfLines={1} style={styles.progressFact}>
+                          近期未整 {organizationProgress.recentImportUnorganizedCount}
+                        </Text>
+                      </View>
+                    </View>
+                  </Pressable>
+                ) : null}
+
+                {recentImportBatches.length > 0 ? (
+                  <View style={styles.drawerSoftGroup}>
+                    {recentImportBatches.slice(0, 2).map((batch, index) => {
+                      const percent = batch.activeCount > 0 ? Math.round((batch.organizedCount / batch.activeCount) * 100) : 100;
                       return (
-                        <Pressable
-                          key={radiusValue}
-                          onPress={() => handleCoverBlurRadiusChange(radiusValue)}
-                          style={({ pressed }) => [
-                            styles.blurOption,
-                            selected && styles.blurOptionSelected,
-                            pressed && styles.pressed,
-                          ]}
-                        >
-                          <Text style={[styles.blurOptionText, selected && styles.blurOptionTextSelected]}>{radiusValue}</Text>
-                        </Pressable>
+                        <View key={batch.id}>
+                          {index > 0 ? <View style={styles.drawerRowDivider} /> : null}
+                          <Pressable
+                            onPress={() => runAfterDrawerClose(onOpenImportBatches)}
+                            style={({ pressed }) => [styles.batchRow, pressed && styles.pressed]}
+                          >
+                            <View style={styles.batchCopy}>
+                              <Text numberOfLines={1} style={styles.batchTitle}>{batch.name}</Text>
+                              <Text numberOfLines={1} style={styles.batchMeta}>
+                                {formatDateTime(batch.createdAt)} · {batch.activeCount} 项 · {percent}%
+                              </Text>
+                            </View>
+                            <Ionicons color="rgba(244, 244, 242, 0.4)" name="chevron-forward" size={15} />
+                          </Pressable>
+                        </View>
                       );
                     })}
                   </View>
-                </View>
-              ) : null}
-              </View>
-            ) : null}
-            <View style={[styles.quickGrid, styles.pageInset]}>
-              {QUICK_ACTIONS.map((action) => {
-                let subtitle: string = action.subtitle;
-                if (action.key === 'create-group') subtitle = `${ip.groupCount} 个现有分组`;
-                if (action.key === 'all-images') subtitle = `${totalMaterialCount} 个项目归档`;
-                
-                return (
-                  <Pressable
-                    key={action.key}
-                    accessibilityLabel={`${action.label}，${subtitle}`}
-                    accessibilityRole="button"
-                    onPress={() => handleQuickAction(action.key)}
-                    style={({ pressed }) => [styles.quickCard, pressed && styles.pressed]}
-                  >
-                    <View style={styles.quickIcon}>
-                      <MaterialIcons color="#1a1c1c" name={action.icon} size={18} />
-                    </View>
-                    <View style={styles.quickTextContainer}>
-                      <Text numberOfLines={1} style={styles.quickLabel}>{action.label}</Text>
-                      <Text numberOfLines={1} style={styles.quickSubtitle}>{subtitle}</Text>
-                    </View>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            <View style={styles.recentSection}>
-              <View style={[styles.recentSectionHeader, styles.pageInset]}>
-                <View style={styles.recentSectionHeaderLeft}>
-                  <Text style={styles.recentSectionTitle}>最近素材</Text>
-                  <Text style={styles.recentSectionSubtitle}>RECENTLY SYNCED</Text>
-                </View>
-                {recentImages.length > 0 ? (
-                  <Pressable
-                    accessibilityLabel="查看全部素材"
-                    accessibilityRole="button"
-                    hitSlop={8}
-                    onPress={onOpenAllImages}
-                    style={({ pressed }) => [styles.recentSectionAction, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.recentSectionActionText}>全部素材</Text>
-                    <MaterialIcons color="#767676" name="chevron-right" size={14} />
-                  </Pressable>
                 ) : null}
               </View>
+            ) : null}
 
-              <PageStateBlock
-                emptyActionLabel={commonButtonCopy.importImages}
-                emptyDescription="导入第一批素材后，这里会显示最近导入的图片和视频。"
-                emptyIconName="image-outline"
-                emptyTitle={commonEmptyStateCopy.noImagesTitle}
-                isEmpty={recentImages.length === 0}
-                loading={false}
-                onEmptyAction={onImportImages}
-              >
-                <View style={{ gap: rhythm.cardContentGap }}>
-                  <View style={styles.recentGrid}>
-                    {recentGridRows.map((row, rowIdx) => (
-                      <View key={`recent-row-${rowIdx}`} style={styles.recentGridRow}>
-                        {row.map((image, colIdx) => (
-                          <View
-                            key={image ? image.id : `recent-empty-${rowIdx}-${colIdx}`}
-                            style={styles.recentGridCell}
-                          >
-                            {image ? (
-                              <ThumbnailTile
-                                aspectRatio={1}
-                                cardPresentation="pure"
-                                densityTokens={RECENT_GRID_DENSITY_TOKENS}
-                                image={image}
-                                isLastViewed={lastViewedImageId === image.id}
-                                onLongPress={handleRecentTileLongPress}
-                                onPress={handleOpenRecentImage}
-                                space={space}
-                              />
-                            ) : null}
-                          </View>
-                        ))}
+            {/* Enlarged wide-cover group entries */}
+            <View style={styles.drawerSection}>
+              <View style={styles.drawerSectionHeaderRow}>
+                <Text style={styles.drawerSectionLabel}>分组入口</Text>
+                <Pressable
+                  hitSlop={8}
+                  onPress={() => runAfterDrawerClose(onOpenGroups)}
+                  style={({ pressed }) => [pressed && styles.pressed]}
+                >
+                  <Text style={styles.drawerSectionAction}>{commonButtonCopy.viewAll}</Text>
+                </Pressable>
+              </View>
+
+              {groups.length > 0 ? (
+                <View style={styles.groupEntryList}>
+                  {groups.map((group) => (
+                    <Pressable
+                      key={group.id}
+                      onLongPress={() => runAfterDrawerClose(() => setActionGroup(group))}
+                      onPress={() => runAfterDrawerClose(() => onOpenGroup(group.id))}
+                      style={({ pressed }) => [styles.groupEntry, pressed && styles.pressed]}
+                    >
+                      <View style={styles.groupEntryCover}>
+                        {group.coverThumbnailFileUri ? (
+                          <SecureImage
+                            contentFit="cover"
+                            space={space}
+                            style={styles.groupEntryCoverImage}
+                            uri={group.coverThumbnailFileUri}
+                          />
+                        ) : (
+                          <Ionicons color="rgba(244, 244, 242, 0.45)" name="images-outline" size={20} />
+                        )}
                       </View>
-                    ))}
-                  </View>
-                  {recentImages.length > 0 ? (
-                    <View style={[styles.recentViewAllDivider, styles.pageInset]}>
-                      <Pressable
-                        accessibilityLabel={`查看全部 ${totalMaterialCount} 项素材`}
-                        accessibilityRole="button"
-                        onPress={onOpenAllImages}
-                        style={({ pressed }) => [styles.viewAllPrompt, pressed && styles.pressed]}
-                      >
-                        <Text style={styles.viewAllPromptText}>查看全部 {totalMaterialCount} 项素材</Text>
-                        <MaterialIcons color="#1a1c1c" name="arrow-forward" size={15} />
-                      </Pressable>
-                    </View>
-                  ) : null}
+                      <View style={styles.groupEntryCopy}>
+                        <Text numberOfLines={1} style={styles.groupEntryTitle}>{group.name}</Text>
+                        <View style={styles.groupEntryMetaRow}>
+                          <Text style={styles.groupEntryMeta}>{getGroupTypeLabel(group.type)}</Text>
+                          <MediaCountMeta
+                            color="rgba(244, 244, 242, 0.6)"
+                            groupGap={spacing[2]}
+                            iconSize={12}
+                            imageCount={group.imageCount}
+                            itemGap={spacing[1]}
+                            textStyle={styles.groupEntryMeta}
+                            videoCount={group.videoCount}
+                          />
+                        </View>
+                      </View>
+                      <Ionicons color="rgba(244, 244, 242, 0.4)" name="chevron-forward" size={15} />
+                    </Pressable>
+                  ))}
                 </View>
-              </PageStateBlock>
+              ) : (
+                <Pressable
+                  onPress={() => runAfterDrawerClose(onCreateGroup)}
+                  style={({ pressed }) => [styles.emptyGroupEntry, pressed && styles.pressed]}
+                >
+                  <Ionicons color="#ECECE8" name="folder-open-outline" size={18} />
+                  <Text style={styles.emptyGroupText}>还没有分组，点击新建</Text>
+                </Pressable>
+              )}
             </View>
           </>
         ) : null}
-      </PageStateBlock>
-    </ScreenScaffold>
-    <GalleryStatusBarShield />
-    <IpDetailDrawer onClose={() => setIsDrawerVisible(false)} space={space} visible={isDrawerVisible}>
-      {ip ? (
-        <>
-          <SectionHeader title="基础操作" />
-          <Pressable onPress={() => runAfterDrawerClose(onEdit)} style={({ pressed }) => [styles.drawerActionBtn, pressed && styles.pressed]}>
-            <View style={styles.drawerActionIcon}>
-              <Ionicons color={colors.primary.active} name="create-outline" size={20} />
-            </View>
-            <Text style={styles.drawerActionLabel}>编辑 IP 基础信息</Text>
-            <Ionicons color={colors.text.secondary} name="chevron-forward" size={16} />
-          </Pressable>
-
-          <View style={[styles.managementSummary, { marginTop: 0 }]}>
-            <View style={styles.statsStrip}>
-              <StatBlock label="素材数量" value={String(totalMaterialCount)} />
-              <StatBlock label="分组数量" value={String(ip.groupCount)} />
-              <StatBlock label="标签数量" value={String(ip.tagCount)} />
-            </View>
-            {managementSummary ? (
-              <>
-              <SectionHeader actionLabel={recentImportBatches.length > 0 ? '全部批次' : undefined} onActionPress={recentImportBatches.length > 0 ? () => runAfterDrawerClose(onOpenImportBatches) : undefined} title="管理摘要" />
-              {needsOrganizingCount > 0 ? (
-                <Pressable onPress={() => runAfterDrawerClose(onOpenNeedsOrganizing)} style={({ pressed }) => [styles.needsPanel, pressed && styles.pressed]}>
-                  <View style={styles.needsCopy}>
-                    <Text style={styles.needsTitle}>待整理 {needsOrganizingCount} 项</Text>
-                  </View>
-                  <Ionicons color={colors.text.secondary} name="chevron-forward" size={16} />
-                </Pressable>
-              ) : null}
-
-              {organizationProgress ? (
-                <Pressable onPress={() => runAfterDrawerClose(onOpenNeedsOrganizing)} style={({ pressed }) => [styles.progressPanel, pressed && styles.pressed]}>
-                  <View style={styles.progressHeader}>
-                    <Text style={styles.progressTitle}>当前 IP 整理度 {organizationProgress.organizationPercent}%</Text>
-                    <Text style={styles.progressMeta}>{organizationProgress.organizedCount}/{organizationProgress.totalCount}</Text>
-                  </View>
-                  <View style={styles.progressTrack}>
-                    <View style={[styles.progressFill, { width: `${organizationProgress.organizationPercent}%` }]} />
-                  </View>
-                  <View style={styles.progressFacts}>
-                    <Text style={styles.progressFact}>无标签 {organizationProgress.untaggedCount} 项</Text>
-                    <Text style={styles.progressFact}>未分组 {organizationProgress.ungroupedCount} 项</Text>
-                    <Text style={styles.progressFact}>最近导入未整理 {organizationProgress.recentImportUnorganizedCount} 项</Text>
-                  </View>
-                </Pressable>
-              ) : null}
-
-              {recentImportBatches.length > 0 ? (
-                <View style={styles.batchList}>
-                  {recentImportBatches.slice(0, 2).map((batch) => {
-                    const percent = batch.activeCount > 0 ? Math.round((batch.organizedCount / batch.activeCount) * 100) : 100;
-                    return (
-                      <Pressable key={batch.id} onPress={() => runAfterDrawerClose(onOpenImportBatches)} style={({ pressed }) => [styles.batchRow, pressed && styles.pressed]}>
-                        <View style={styles.batchCopy}>
-                          <Text numberOfLines={1} style={styles.batchTitle}>{batch.name}</Text>
-                          <Text numberOfLines={1} style={styles.batchMeta}>
-                            {formatDateTime(batch.createdAt)} · {batch.activeCount} 项 · 整理度 {percent}%
-                          </Text>
-                        </View>
-                        <Ionicons color={colors.text.secondary} name="chevron-forward" size={16} />
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              ) : null}
-              </>
-            ) : null}
-          </View>
-
-          <View style={styles.groupSection}>
-            <SectionHeader actionLabel={commonButtonCopy.viewAll} onActionPress={() => runAfterDrawerClose(onOpenGroups)} title="分组入口" />
-            {groups.length > 0 ? (
-              <View style={styles.groupEntryList}>
-                {groups.map((group) => (
-                  <Pressable
-                    key={group.id}
-                    onLongPress={() => runAfterDrawerClose(() => setActionGroup(group))}
-                    onPress={() => runAfterDrawerClose(() => onOpenGroup(group.id))}
-                    style={({ pressed }) => [styles.groupEntry, pressed && styles.pressed]}
-                  >
-                    <View style={styles.groupEntryCover}>
-                      {group.coverThumbnailFileUri ? (
-                        <SecureImage
-                          blurRadius={groupCoverBlurRadius}
-                          contentFit="cover"
-                          space={space}
-                          style={styles.groupEntryCoverImage}
-                          uri={group.coverThumbnailFileUri}
-                        />
-                      ) : (
-                        <Ionicons color={colors.primary.default} name="images-outline" size={18} />
-                      )}
-                    </View>
-                    <View style={styles.groupEntryCopy}>
-                      <Text numberOfLines={1} style={styles.groupEntryTitle}>{group.name}</Text>
-                      <View style={styles.groupEntryMetaRow}>
-                        <Text style={styles.groupEntryMeta}>{getGroupTypeLabel(group.type)}</Text>
-                        <MediaCountMeta
-                          color={colors.text.secondary}
-                          groupGap={spacing[2]}
-                          iconSize={12}
-                          imageCount={group.imageCount}
-                          itemGap={spacing[1]}
-                          textStyle={styles.groupEntryMeta}
-                          videoCount={group.videoCount}
-                        />
-                      </View>
-                    </View>
-                    <Ionicons color={colors.text.secondary} name="chevron-forward" size={16} />
-                  </Pressable>
-                ))}
-              </View>
-            ) : (
-              <Pressable onPress={() => runAfterDrawerClose(onCreateGroup)} style={({ pressed }) => [styles.emptyGroupEntry, pressed && styles.pressed]}>
-                <Ionicons color={colors.primary.default} name="folder-open-outline" size={18} />
-                <Text style={styles.emptyGroupText}>还没有分组，点击新建</Text>
-              </Pressable>
-            )}
-          </View>
-        </>
-      ) : null}
-    </IpDetailDrawer>
+      </IpDetailDrawer>
     <AppActionSheet
       items={actionGroup ? [
         { key: 'view', label: '查看素材', icon: 'images-outline', onPress: () => onOpenGroup(actionGroup.id) },
@@ -780,6 +1433,7 @@ export function IpDetailScreen({
       onClose={() => setActionGroup(null)}
       space={space}
       title={actionGroup?.name ?? '分组操作'}
+      tone="glass"
       visible={Boolean(actionGroup)}
     />
     <GroupRenameDialog
@@ -834,216 +1488,452 @@ function StatBlock({ label, value }: { label: string; value: string }) {
 }
 
 const styles = StyleSheet.create({
-  pressed: {
-    opacity: 0.8,
+  screenRoot: {
+    flex: 1,
+    position: 'relative',
   },
-  scaffoldContent: {
-    paddingHorizontal: 0,
+  scrollView: {
+    flex: 1,
+  },
+  scrollContent: {
+    flexGrow: 1,
+  },
+  pressed: {
+    opacity: 0.78,
   },
   pageInset: {
     paddingHorizontal: layout.pagePaddingHorizontal,
   },
-  heroCardWrap: {
-    width: '100%',
+  fallbackTopBar: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    paddingBottom: spacing[2],
   },
-  personalBlurWrap: {
-    gap: rhythm.listCardGap,
+  fallbackTopBarFloating: {
+    left: 0,
+    paddingBottom: 0,
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    zIndex: 10,
   },
-  heroCard: {
-    width: '100%',
-    borderRadius: 16,
-    backgroundColor: '#ffffff',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.04,
-    shadowRadius: 16,
-    elevation: 2,
-    borderWidth: 1,
-    borderColor: 'rgba(0,0,0,0.05)',
+  heroStage: {
+    justifyContent: 'space-between',
     overflow: 'hidden',
-  },
-  heroImageContainer: {
-    width: '100%',
-    aspectRatio: 16 / 9,
-    backgroundColor: '#f3f3f4',
     position: 'relative',
-    overflow: 'hidden',
-  },
-  coverImage: {
     width: '100%',
-    height: '100%',
   },
   coverFallback: {
-    flex: 1,
+    ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
+    backgroundColor: 'rgba(18, 22, 30, 0.28)',
     justifyContent: 'center',
-    backgroundColor: '#f3f3f4',
   },
   coverInitials: {
-    ...typography.textStyles.heroTitle,
-    color: '#1a1c1c',
+    ...typography.textStyles.brandLogo,
+    color: glassSurfaceColors.idleText,
+    opacity: 0.85,
   },
   coverPlayOverlay: {
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
-    zIndex: 10,
+    zIndex: 3,
+  },
+  playGlassCircle: {
+    alignItems: 'center',
+    height: 58,
+    justifyContent: 'center',
+    paddingLeft: 3, // Optical centering for play triangle glyph
+    width: 58,
   },
   heroTopScrim: {
-    position: 'absolute',
-    top: 0,
     left: 0,
+    position: 'absolute',
     right: 0,
-    height: 48,
+    top: 0,
   },
-  heroGradient: {
-    ...StyleSheet.absoluteFillObject,
-  },
-  heroTopLeftBar: {
-    position: 'absolute',
-    top: 12,
-    left: 12,
-  },
-  fallbackTopBar: {
+  heroTopRow: {
+    alignItems: 'center',
     flexDirection: 'row',
-    alignItems: 'center',
-    paddingBottom: spacing[1],
-  },
-  fallbackBackButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: colors.background.surface,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border.subtle,
-  },
-  recentFullBleed: {
-    marginHorizontal: -layout.pagePaddingHorizontal,
-  },
-  heroTopBadges: {
-    position: 'absolute',
-    top: 12,
-    right: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  heroFavoriteBadge: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: 'rgba(0,0,0,0.4)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  heroMoreButton: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: 'rgba(0,0,0,0.4)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.15)',
-  },
-  heroBottomContent: {
-    position: 'absolute',
-    bottom: 12,
-    left: 14,
-    right: 14,
-    flexDirection: 'row',
-    alignItems: 'flex-end',
     justifyContent: 'space-between',
+    paddingHorizontal: layout.pagePaddingHorizontal,
+    zIndex: 5,
   },
-  heroTitle: {
-    fontFamily: typography.family.base,
-    fontSize: 22,
-    fontWeight: '600',
-    letterSpacing: -0.22,
-    color: '#ffffff',
-    textShadowColor: 'rgba(0,0,0,0.3)',
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 2,
-  },
-  heroDescription: {
-    fontSize: 12,
-    color: 'rgba(255, 255, 255, 0.7)',
-    fontFamily: typography.family.base,
-    textShadowColor: 'rgba(0,0,0,0.3)',
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 2,
-  },
-  blurOptions: {
-    backgroundColor: colors.background.surface,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: spacing[3],
-    padding: spacing[3],
-  },
-  blurOptionsLabel: {
-    ...typography.textStyles.caption,
-    color: colors.text.secondary,
-    fontWeight: '700',
-  },
-  blurOptionRow: {
+  heroTopActions: {
+    alignItems: 'center',
     flexDirection: 'row',
     gap: spacing[2],
   },
-  blurOption: {
+  favoriteGlassBadge: {
     alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    height: 34,
+    height: 32,
     justifyContent: 'center',
-    width: 54,
+    width: 32,
   },
-  blurOptionSelected: {
-    backgroundColor: colors.primary.active,
-    borderColor: colors.primary.active,
-  },
-  blurOptionText: {
-    ...typography.textStyles.caption,
-    color: colors.text.body,
-    fontWeight: '700',
-  },
-  blurOptionTextSelected: {
-    color: colors.text.inverse,
-  },
-  statsStrip: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingBottom: spacing[4],
-  },
-  needsPanel: {
-    alignItems: 'center',
-    backgroundColor: colors.background.surface,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
+  heroBottomBar: {
+    alignItems: 'flex-end',
     flexDirection: 'row',
     gap: spacing[3],
     justifyContent: 'space-between',
+    paddingBottom: spacing[4],
+    paddingHorizontal: layout.pagePaddingHorizontal,
+    paddingTop: spacing[6],
+    zIndex: 5,
+  },
+  heroTitleColumn: {
+    flex: 1,
+    gap: 4,
+    minWidth: 0,
+  },
+  heroTitleRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+    minWidth: 0,
+  },
+  heroTitle: {
+    color: glassSurfaceColors.idleText,
+    flexShrink: 1,
+    fontFamily: typography.family.sansMedium,
+    fontSize: 25,
+    letterSpacing: -0.4,
+    lineHeight: 31,
+  },
+  heroCountBadge: {
+    flexShrink: 0,
+    paddingHorizontal: spacing[2],
+    paddingVertical: 2,
+  },
+  heroCountBadgeText: {
+    color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.numericBold,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  heroDescription: {
+    color: 'rgba(255, 255, 255, 0.86)',
+    fontFamily: typography.family.sans,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  heroMetaChips: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    marginTop: 2,
+  },
+  heroMetaText: {
+    color: 'rgba(255, 255, 255, 0.78)',
+    fontFamily: typography.family.sans,
+    fontSize: 11.5,
+  },
+  heroActionRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    flexShrink: 0,
+    gap: spacing[1.5],
+  },
+  coverActionPill: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    flexShrink: 0,
+    gap: 5,
+    height: 30,
+    paddingHorizontal: spacing[3],
+  },
+  coverActionPillText: {
+    ...typography.createControlLabelStyle(11.5),
+    color: glassSurfaceColors.idleText,
+  },
+  bodyStack: {
+    gap: spacing[4],
+    paddingTop: spacing[2],
+  },
+  privacyBlurPanel: {
+    gap: spacing[3],
+    padding: spacing[3],
+  },
+  privacyBlurHeader: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[3],
+    justifyContent: 'space-between',
+  },
+  privacyBlurHeaderLeft: {
+    alignItems: 'center',
+    flex: 1,
+    flexDirection: 'row',
+    gap: spacing[2],
+    minWidth: 0,
+  },
+  glassIconWell: {
+    alignItems: 'center',
+    backgroundColor: glassSurfaceColors.iconWellFill,
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 36,
+    justifyContent: 'center',
+    width: 36,
+  },
+  privacyBlurCopy: {
+    flex: 1,
+    gap: 2,
+    minWidth: 0,
+  },
+  privacyBlurTitle: {
+    color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.sansMedium,
+    fontSize: 14,
+  },
+  privacyBlurHint: {
+    color: glassSurfaceColors.idleSubtext,
+    fontFamily: typography.family.sans,
+    fontSize: 11,
+  },
+  blurSegmentedTrack: {
+    backgroundColor: 'rgba(12, 16, 24, 0.28)',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 4,
+    padding: 3, // Optical inset inside segmented glass track
+  },
+  blurSegmentBtn: {
+    alignItems: 'center',
+    borderRadius: radius.pill,
+    flex: 1,
+    flexDirection: 'row',
+    gap: 4,
+    height: 32,
+    justifyContent: 'center',
+    paddingHorizontal: spacing[1.5],
+  },
+  blurSegmentBtnActive: {
+    backgroundColor: glassSurfaceColors.activeFill,
+  },
+  blurSegmentLabel: {
+    ...typography.createControlLabelStyle(11.5),
+  },
+  blurSegmentTextActive: {
+    color: glassSurfaceColors.activeText,
+  },
+  blurSegmentTextIdle: {
+    color: 'rgba(255, 255, 255, 0.88)',
+  },
+  blurSegmentNum: {
+    fontFamily: typography.family.numericBold,
+    fontSize: 10,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+    textAlignVertical: 'center',
+  },
+  blurSegmentNumActive: {
+    color: 'rgba(17, 24, 39, 0.56)',
+  },
+  blurSegmentNumIdle: {
+    color: 'rgba(255, 255, 255, 0.52)',
+  },
+  monographActionRow: {
+    flexDirection: 'row',
+    gap: spacing[2],
+  },
+  monographActionBtn: {
+    alignItems: 'center',
+    borderRadius: radius.pill,
+    flex: 1,
+    flexDirection: 'row',
+    gap: 5,
+    height: 36,
+    justifyContent: 'center',
+    overflow: 'hidden',
+    paddingHorizontal: spacing[2],
+  },
+  monographActionText: {
+    ...typography.createControlLabelStyle(12.5),
+    color: glassSurfaceColors.idleText,
+  },
+  editorialHighlightsWrap: {
+    gap: spacing[2],
+  },
+  editorialLeadFrame: {
+    borderRadius: 4,
+    overflow: 'hidden',
+  },
+  editorialMasonryRow: {
+    alignItems: 'flex-start',
+    flexDirection: 'row',
+    gap: spacing[2],
+  },
+  editorialMasonryColumn: {
+    flex: 1,
+    gap: spacing[2],
+  },
+  editorialMasonryTile: {
+    borderRadius: 4,
+    overflow: 'hidden',
+    width: '100%',
+  },
+  recentSection: {
+    gap: rhythm.listCardGap,
+  },
+  recentSectionHeader: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingTop: spacing[1],
+  },
+  recentSectionHeaderLeft: {
+    alignItems: 'baseline',
+    flexDirection: 'row',
+    gap: 10,
+  },
+  recentSectionTitle: {
+    color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.sansMedium,
+    fontSize: 17,
+    letterSpacing: -0.2,
+  },
+  recentSectionSubtitle: {
+    color: 'rgba(255, 255, 255, 0.68)',
+    fontFamily: typography.family.numeric,
+    fontSize: 9.5,
+    letterSpacing: 0.8,
+    textTransform: 'uppercase',
+  },
+  recentSectionActionPill: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 2,
+    height: 28,
+    paddingLeft: spacing[3],
+    paddingRight: spacing[2],
+  },
+  recentSectionActionText: {
+    ...typography.createControlLabelStyle(11.5),
+    color: glassSurfaceColors.idleText,
+  },
+  recentViewAllDivider: {
+    alignItems: 'center',
+  },
+  viewAllGlassPill: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[1.5],
+    height: 40,
+    justifyContent: 'center',
+    paddingHorizontal: spacing[5],
+  },
+  viewAllPromptText: {
+    ...typography.createControlLabelStyle(13),
+    color: glassSurfaceColors.idleText,
+    letterSpacing: -0.06,
+  },
+  // ── Smoked-Glass Drawer Inner Styles ──
+  statsStrip: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    borderColor: 'rgba(255, 255, 255, 0.11)',
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    paddingVertical: spacing[3],
+  },
+  statItem: {
+    alignItems: 'center',
+    flex: 1,
+    gap: 2,
+  },
+  statDivider: {
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    height: 24,
+    width: StyleSheet.hairlineWidth,
+  },
+  statValue: {
+    color: '#F4F4F2',
+    fontFamily: typography.family.numericBold,
+    fontSize: 17,
+    fontVariant: ['tabular-nums'],
+    textAlign: 'center',
+  },
+  statLabel: {
+    ...typography.textStyles.micro,
+    color: 'rgba(244, 244, 242, 0.58)',
+    textAlign: 'center',
+  },
+  drawerSection: {
+    gap: spacing[2],
+  },
+  drawerSectionHeaderRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  drawerSectionLabel: {
+    ...typography.textStyles.micro,
+    color: 'rgba(244, 244, 242, 0.56)',
+    fontFamily: typography.family.sansMedium,
+    letterSpacing: 0.4,
+  },
+  drawerSectionAction: {
+    ...typography.textStyles.micro,
+    color: '#ECECE8',
+    fontFamily: typography.family.sansMedium,
+  },
+  drawerSoftGroup: {
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    borderColor: 'rgba(255, 255, 255, 0.11)',
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  drawerActionRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+    minHeight: 46,
     paddingHorizontal: spacing[3],
     paddingVertical: spacing[2],
   },
-  needsCopy: {
-    flex: 1,
-    gap: spacing[1],
-    minWidth: 0,
+  drawerRowDivider: {
+    backgroundColor: 'rgba(255, 255, 255, 0.09)',
+    height: StyleSheet.hairlineWidth,
+    marginLeft: spacing[3],
   },
-  needsTitle: {
-    ...typography.textStyles.bodyStrong,
-    color: colors.text.title,
+  drawerActionIcon: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 28,
+    justifyContent: 'center',
+    width: 28,
+  },
+  drawerActionLabel: {
+    ...typography.textStyles.caption,
+    color: '#F4F4F2',
+    flex: 1,
+    fontFamily: typography.family.sansMedium,
+    fontSize: 13.5,
+  },
+  drawerCountPill: {
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    borderRadius: radius.pill,
+    paddingHorizontal: spacing[2],
+    paddingVertical: 2,
+  },
+  drawerCountPillText: {
+    color: '#F4F4F2',
+    fontFamily: typography.family.numericBold,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
   },
   progressPanel: {
-    backgroundColor: colors.background.surface,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.lg,
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    borderColor: 'rgba(255, 255, 255, 0.11)',
+    borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
     gap: spacing[2],
     padding: spacing[3],
@@ -1054,57 +1944,54 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   progressTitle: {
-    ...typography.textStyles.bodyStrong,
-    color: colors.text.title,
+    ...typography.textStyles.caption,
+    color: '#F4F4F2',
     flex: 1,
+    fontFamily: typography.family.sansMedium,
+    fontSize: 13.5,
   },
   progressMeta: {
-    ...typography.textStyles.caption,
-    color: colors.text.secondary,
+    color: 'rgba(244, 244, 242, 0.62)',
+    fontFamily: typography.family.numeric,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
   },
   progressTrack: {
-    backgroundColor: colors.background.input,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
     borderRadius: radius.pill,
-    height: 7,
+    height: 6,
     overflow: 'hidden',
   },
   progressFill: {
-    backgroundColor: colors.primary.default,
+    backgroundColor: '#E8E8E4',
     borderRadius: radius.pill,
     height: '100%',
   },
   progressFacts: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing[2],
+    gap: spacing[1.5],
+  },
+  progressFactChip: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.09)',
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    flex: 1,
+    justifyContent: 'center',
+    minHeight: 24,
+    paddingHorizontal: spacing[1.5],
+    paddingVertical: 3,
   },
   progressFact: {
-    ...typography.textStyles.micro,
-    backgroundColor: colors.background.tag,
-    borderRadius: radius.pill,
-    color: colors.text.secondary,
-    paddingHorizontal: spacing[2],
-    paddingVertical: spacing[1],
-  },
-  managementSummary: {
-    backgroundColor: colors.background.surface,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: rhythm.listCardGap,
-    marginTop: rhythm.entryCardGap,
-    paddingHorizontal: spacing[3],
-    paddingVertical: spacing[4],
-  },
-  batchList: {
-    gap: rhythm.listCardGap,
+    color: 'rgba(244, 244, 242, 0.78)',
+    fontFamily: typography.family.mono,
+    fontSize: 10.5,
+    fontVariant: ['tabular-nums'],
+    textAlign: 'center',
   },
   batchRow: {
     alignItems: 'center',
-    backgroundColor: colors.background.surface,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     gap: spacing[2],
     paddingHorizontal: spacing[3],
@@ -1112,105 +1999,42 @@ const styles = StyleSheet.create({
   },
   batchCopy: {
     flex: 1,
-    gap: spacing[1],
+    gap: 2,
     minWidth: 0,
   },
   batchTitle: {
     ...typography.textStyles.caption,
-    color: colors.text.title,
-    fontWeight: '700',
+    color: '#F4F4F2',
+    fontFamily: typography.family.sansMedium,
   },
   batchMeta: {
-    ...typography.textStyles.micro,
-    color: colors.text.secondary,
-  },
-  statItem: {
-    alignItems: 'center',
-    gap: spacing[1],
-    width: '33.33%',
-  },
-  statValue: {
-    ...typography.textStyles.statNumber,
-    textAlign: 'center',
-  },
-  statLabel: {
-    ...typography.textStyles.statLabel,
-    textAlign: 'center',
-  },
-  quickGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    rowGap: 10,
-  },
-  quickCard: {
-    backgroundColor: '#ffffff',
-    borderColor: 'rgba(0,0,0,0.05)',
-    borderWidth: 1,
-    borderRadius: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    padding: 12,
-    width: '48.5%',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.02,
-    shadowRadius: 4,
-    elevation: 1,
-  },
-  quickIcon: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#f3f3f4',
-    borderRadius: 8,
-    width: 36,
-    height: 36,
-  },
-  quickTextContainer: {
-    flex: 1,
-    justifyContent: 'center',
-  },
-  quickLabel: {
-    fontFamily: typography.family.base,
-    fontSize: 13.5,
-    fontWeight: '500',
-    color: '#1a1c1c',
-    letterSpacing: -0.07,
-  },
-  quickSubtitle: {
-    fontFamily: typography.family.base,
+    color: 'rgba(244, 244, 242, 0.56)',
+    fontFamily: typography.family.numeric,
     fontSize: 10.5,
-    color: '#767676',
-    marginTop: 2,
-  },
-  groupSection: {
-    gap: rhythm.listCardGap,
+    fontVariant: ['tabular-nums'],
   },
   groupEntryList: {
-    gap: rhythm.listCardGap,
+    gap: spacing[2],
   },
   groupEntry: {
     alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    borderColor: 'rgba(255, 255, 255, 0.11)',
     borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
-    gap: spacing[2],
-    justifyContent: 'space-between',
-    minHeight: 54,
-    paddingHorizontal: spacing[3],
-    paddingVertical: spacing[2],
+    gap: spacing[3],
+    padding: spacing[2],
+    paddingRight: spacing[3],
   },
   groupEntryCover: {
     alignItems: 'center',
-    backgroundColor: colors.background.empty,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
     borderRadius: radius.sm,
-    height: 42,
+    height: 54,
     justifyContent: 'center',
     overflow: 'hidden',
-    width: 58,
+    width: 84,
   },
   groupEntryCoverImage: {
     height: '100%',
@@ -1222,139 +2046,37 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   groupEntryTitle: {
-    ...typography.textStyles.bodyStrong,
-    color: colors.text.title,
+    ...typography.textStyles.caption,
+    color: '#F4F4F2',
+    fontFamily: typography.family.sansMedium,
+    fontSize: 13.5,
   },
   groupEntryMetaRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
     alignItems: 'center',
     columnGap: spacing[2],
+    flexDirection: 'row',
+    flexWrap: 'wrap',
     rowGap: 2,
   },
   groupEntryMeta: {
     ...typography.textStyles.micro,
+    color: 'rgba(244, 244, 242, 0.6)',
     lineHeight: 14,
-    color: colors.text.secondary,
   },
   emptyGroupEntry: {
     alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.default,
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    borderColor: 'rgba(255, 255, 255, 0.11)',
     borderRadius: radius.md,
-    borderStyle: 'dashed',
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     gap: spacing[2],
-    minHeight: 52,
+    minHeight: 48,
     paddingHorizontal: spacing[3],
   },
   emptyGroupText: {
     ...typography.textStyles.caption,
-    color: colors.primary.active,
-  },
-  recentSection: {
-    gap: rhythm.listCardGap,
-  },
-  recentSectionHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingTop: 4,
-    paddingBottom: 2,
-  },
-  recentSectionHeaderLeft: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    gap: 10,
-  },
-  recentSectionTitle: {
-    fontFamily: typography.family.base,
-    fontSize: 18,
-    fontWeight: '600',
-    color: '#1a1c1c',
-    letterSpacing: -0.18,
-  },
-  recentSectionSubtitle: {
-    fontFamily: typography.family.base,
-    fontSize: 10,
-    fontWeight: '500',
-    color: 'rgba(118, 118, 118, 0.8)',
-    textTransform: 'uppercase',
-    letterSpacing: 0.8,
-  },
-  recentSectionAction: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-  },
-  recentSectionActionText: {
-    fontFamily: typography.family.base,
-    fontSize: 12,
-    color: '#767676',
-  },
-  recentGrid: {
-    flexDirection: 'column',
-    width: '100%',
-  },
-  recentGridRow: {
-    flexDirection: 'row',
-    width: '100%',
-  },
-  recentGridCell: {
-    aspectRatio: 1,
-    flex: 1,
-    minWidth: 0,
-  },
-  recentViewAllDivider: {
-    alignItems: 'center',
-  },
-  viewAllPrompt: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    width: '100%',
-    paddingVertical: 12,
-    backgroundColor: '#ffffff',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(0,0,0,0.05)',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.02,
-    shadowRadius: 4,
-    elevation: 1,
-  },
-  viewAllPromptText: {
-    fontFamily: typography.family.base,
-    fontSize: 13,
-    fontWeight: '500',
-    color: '#1a1c1c',
-    letterSpacing: -0.065,
-  },
-  drawerActionBtn: {
-    alignItems: 'center',
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: spacing[3],
-    minHeight: 56,
-    paddingHorizontal: spacing[3],
-    paddingVertical: spacing[2],
-  },
-  drawerActionIcon: {
-    alignItems: 'center',
-    backgroundColor: colors.primary.weak,
-    borderRadius: radius.sm,
-    height: 34,
-    justifyContent: 'center',
-    width: 34,
-  },
-  drawerActionLabel: {
-    ...typography.textStyles.bodyStrong,
-    flex: 1,
+    color: '#F4F4F2',
+    fontFamily: typography.family.sansMedium,
   },
 });

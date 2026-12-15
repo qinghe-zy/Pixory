@@ -49,13 +49,15 @@ export function useAssetListPreferences(space: PixorySpace = 'normal', fallbackS
       if (!isMounted) {
         return;
       }
+      const resolvedViewMode: AssetListViewMode =
+        storedViewMode === 'detail' ? 'masonry' : storedViewMode;
       spacePreferencesCache.set(space, {
-        viewMode: storedViewMode,
+        viewMode: resolvedViewMode,
         sortOrder: storedSortOrder,
         densityState: storedDensity,
         cardPresentation: storedPresentation,
       });
-      setViewModeState(storedViewMode);
+      setViewModeState(resolvedViewMode);
       setSortOrderState(storedSortOrder);
       setDensityStateState(storedDensity);
       setCardPresentationState(storedPresentation);

@@ -1,7 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
+import { BlurView } from 'expo-blur';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -212,10 +214,13 @@ export function FilterTagSearchList({
         <View style={styles.tagSearchBox}>
           <Ionicons color={colors.text.secondary} name="search" size={14} />
           <TextInput
+            multiline={false}
+            numberOfLines={1}
             onChangeText={setQuery}
             placeholder="搜索标签..."
             placeholderTextColor={colors.text.secondary}
             style={styles.tagSearchInput}
+            textAlignVertical="center"
             value={query}
           />
           {query ? (
@@ -297,6 +302,9 @@ export function AssetFilterDrawer({
           exiting={reducedMotion ? undefined : FadeOut.duration(200)}
           style={StyleSheet.absoluteFill}
         >
+          {Platform.OS === 'ios' ? (
+            <BlurView intensity={22} pointerEvents="none" style={StyleSheet.absoluteFill} tint="dark" />
+          ) : null}
           <Pressable accessibilityLabel="关闭筛选抽屉" onPress={onClose} style={styles.backdrop} />
         </Animated.View>
 
@@ -384,7 +392,7 @@ const styles = StyleSheet.create({
   },
   backdrop: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(15, 17, 21, 0.32)',
+    backgroundColor: Platform.OS === 'ios' ? 'rgba(12, 16, 22, 0.28)' : 'rgba(10, 12, 16, 0.44)',
   },
   drawerKeyboardAvoid: {
     height: '100%',
@@ -516,14 +524,14 @@ const styles = StyleSheet.create({
     borderRadius: radius.sm,
     flexDirection: 'row',
     gap: spacing[2],
+    height: 36,
     paddingHorizontal: spacing[3],
-    paddingVertical: 7,
   },
   tagSearchInput: {
-    ...typography.textStyles.caption,
+    ...typography.createSingleLineInputStyle(12),
     color: colors.text.primary,
     flex: 1,
-    padding: 0,
+    height: '100%',
   },
   tagChipsGrid: {
     flexDirection: 'row',

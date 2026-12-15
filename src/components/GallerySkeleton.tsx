@@ -1,20 +1,26 @@
 import { useEffect, useRef } from 'react';
-import { Animated, Platform, StatusBar, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Animated, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { useReducedMotion } from 'react-native-reanimated';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, layout, radius, rhythm, spacing } from '../design/tokens';
+import { useStableTopInset } from '../hooks/useStableTopInset';
 import {
   getDensityVisualTokens,
   type AssetListViewMode,
   type JustifiedDensityTier,
   type MasonryDensityTier,
 } from '../utils/galleryDensityPolicy';
+import {
+  GlassPillOverlay,
+  glassSkeletonColors,
+  type GallerySurfaceTone,
+} from './GlassPillSurface';
 
 export interface GallerySkeletonProps {
   viewMode?: AssetListViewMode;
   columns?: number;
   justifiedTargetHeight?: JustifiedDensityTier;
+  tone?: GallerySurfaceTone;
   withTopInset?: boolean;
 }
 
@@ -40,12 +46,14 @@ function ShimmerBlock({
   aspectRatio,
   blockRadius,
   borderWidth = StyleSheet.hairlineWidth,
+  isGlass = false,
   opacity,
   height,
 }: {
   aspectRatio?: number;
   blockRadius: number;
   borderWidth?: number;
+  isGlass?: boolean;
   opacity: Animated.Value;
   height?: number;
 }) {
@@ -53,6 +61,7 @@ function ShimmerBlock({
     <Animated.View
       style={[
         styles.skeletonCard,
+        isGlass && styles.skeletonCardGlass,
         {
           opacity,
           borderRadius: blockRadius,
@@ -60,7 +69,9 @@ function ShimmerBlock({
           ...(height ? { height } : { aspectRatio: aspectRatio ?? 1 }),
         },
       ]}
-    />
+    >
+      {isGlass ? <GlassPillOverlay pillRadius={blockRadius} /> : null}
+    </Animated.View>
   );
 }
 
@@ -73,15 +84,16 @@ export function GallerySkeleton({
   viewMode = 'masonry',
   columns = 2,
   justifiedTargetHeight = 150,
+  tone = 'default',
   withTopInset = false,
 }: GallerySkeletonProps) {
+  const isGlass = tone === 'glass';
   const reducedMotion = useReducedMotion();
-  const pulse = useRef(new Animated.Value(reducedMotion ? 0.65 : 0.45)).current;
+  const minPulse = isGlass ? 0.48 : 0.45;
+  const maxPulse = isGlass ? 0.88 : 0.9;
+  const pulse = useRef(new Animated.Value(reducedMotion ? 0.65 : minPulse)).current;
   const { width: windowWidth } = useWindowDimensions();
-  const insets = useSafeAreaInsets();
-  const statusBarTop = Platform.OS === 'android'
-    ? Math.max(StatusBar.currentHeight ?? 0, insets.top)
-    : insets.top;
+  const statusBarTop = useStableTopInset();
   const topOffset = withTopInset ? statusBarTop + spacing[3] : 0;
 
   useEffect(() => {
@@ -91,23 +103,27 @@ export function GallerySkeleton({
     }
     const animation = Animated.loop(
       Animated.sequence([
-        Animated.timing(pulse, { toValue: 0.9, duration: 760, useNativeDriver: true }),
-        Animated.timing(pulse, { toValue: 0.45, duration: 760, useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: maxPulse, duration: 780, useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: minPulse, duration: 780, useNativeDriver: true }),
       ]),
     );
     animation.start();
     return () => animation.stop();
-  }, [pulse, reducedMotion]);
+  }, [maxPulse, minPulse, pulse, reducedMotion]);
 
   if (viewMode === 'detail') {
     return (
       <View style={[styles.detailContainer, topOffset > 0 ? { paddingTop: topOffset } : null]}>
         {Array.from({ length: 6 }).map((_, idx) => (
-          <Animated.View key={`detail-skel-${idx}`} style={[styles.detailRow, { opacity: pulse }]}>
-            <View style={styles.detailThumb} />
+          <Animated.View
+            key={`detail-skel-${idx}`}
+            style={[styles.detailRow, isGlass && styles.detailRowGlass, { opacity: pulse }]}
+          >
+            {isGlass ? <GlassPillOverlay pillRadius={radius.md} /> : null}
+            <View style={[styles.detailThumb, isGlass && styles.detailInnerGlass]} />
             <View style={styles.detailLines}>
-              <View style={styles.detailLineWide} />
-              <View style={styles.detailLineNarrow} />
+              <View style={[styles.detailLineWide, isGlass && styles.detailInnerGlass]} />
+              <View style={[styles.detailLineNarrow, isGlass && styles.detailInnerSubtleGlass]} />
             </View>
           </Animated.View>
         ))}
@@ -152,6 +168,7 @@ export function GallerySkeleton({
                 key={`j-cell-${rowIdx}-${cellIdx}`}
                 style={[
                   styles.justifiedCell,
+                  isGlass && styles.skeletonCardGlass,
                   {
                     borderRadius: justifiedTokens.borderRadius,
                     borderWidth: justifiedTokens.borderWidth ?? 0,
@@ -159,7 +176,9 @@ export function GallerySkeleton({
                     opacity: pulse,
                   },
                 ]}
-              />
+              >
+                {isGlass ? <GlassPillOverlay pillRadius={justifiedTokens.borderRadius} /> : null}
+              </Animated.View>
             ))}
           </View>
         ))}
@@ -178,6 +197,7 @@ export function GallerySkeleton({
             key={`grid-skel-${idx}`}
             style={[
               styles.skeletonCard,
+              isGlass && styles.skeletonGridCellGlass,
               {
                 opacity: pulse,
                 width: idx % safeCols === safeCols - 1
@@ -187,7 +207,9 @@ export function GallerySkeleton({
                 borderRadius: 0,
               },
             ]}
-          />
+          >
+            {isGlass ? <GlassPillOverlay pillRadius={0} /> : null}
+          </Animated.View>
         ))}
       </View>
     );
@@ -223,6 +245,7 @@ export function GallerySkeleton({
               aspectRatio={ratio}
               blockRadius={masonryTokens.borderRadius}
               borderWidth={masonryTokens.borderWidth ?? 0}
+              isGlass={isGlass}
               opacity={pulse}
             />
           ))}
@@ -247,7 +270,17 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background.soft,
     borderColor: 'rgba(255, 255, 255, 0.5)',
     borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
     width: '100%',
+  },
+  skeletonCardGlass: {
+    backgroundColor: glassSkeletonColors.cardFill,
+    borderColor: glassSkeletonColors.cardBorder,
+  },
+  skeletonGridCellGlass: {
+    backgroundColor: glassSkeletonColors.cardFill,
+    borderColor: glassSkeletonColors.tileBorder,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   justifiedContainer: {
     gap: 0,
@@ -265,6 +298,7 @@ const styles = StyleSheet.create({
     borderRadius: 0,
     borderWidth: StyleSheet.hairlineWidth,
     height: '100%',
+    overflow: 'hidden',
   },
   gridContainer: {
     flexDirection: 'row',
@@ -284,7 +318,13 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     flexDirection: 'row',
     gap: spacing[3],
+    overflow: 'hidden',
     padding: spacing[3],
+  },
+  detailRowGlass: {
+    backgroundColor: glassSkeletonColors.cardFill,
+    borderColor: glassSkeletonColors.cardBorder,
+    borderWidth: StyleSheet.hairlineWidth * 1.5,
   },
   detailThumb: {
     backgroundColor: colors.background.soft,
@@ -307,5 +347,11 @@ const styles = StyleSheet.create({
     borderRadius: radius.xs,
     height: 10,
     width: '42%',
+  },
+  detailInnerGlass: {
+    backgroundColor: glassSkeletonColors.innerBlock,
+  },
+  detailInnerSubtleGlass: {
+    backgroundColor: glassSkeletonColors.innerSubtle,
   },
 });

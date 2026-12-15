@@ -10,10 +10,10 @@ import {
   type TextStyle,
   type ViewStyle,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { PageBackgroundVariant } from '../design/backgrounds';
 import { colors, typography } from '../design/tokens';
+import { useStableTopInset } from '../hooks/useStableTopInset';
 import { AppScreen } from './AppScreen';
 import { Header } from './Header';
 
@@ -70,7 +70,7 @@ export function ScreenScaffold({
   headerStyle,
   titleStyle,
 }: ScreenScaffoldProps) {
-  const insets = useSafeAreaInsets();
+  const stableTopInset = useStableTopInset();
 
   return (
     <AppScreen
@@ -98,7 +98,7 @@ export function ScreenScaffold({
           titleVariant={titleVariant}
         />
       ) : fullScreen ? null : (
-        <View style={{ height: insets.top }} />
+        <View style={{ height: stableTopInset }} />
       )}
       {errorMessage ? <Text style={styles.errorText}>{errorMessage}</Text> : null}
       <View pointerEvents={loading ? 'none' : 'auto'} style={[loading && styles.loadingContent, { flex: 1 }]}>

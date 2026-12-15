@@ -10,6 +10,10 @@ import {
   type QuantizedPaletteSwatch,
 } from '../utils/oklabColor';
 import {
+  computeSaliencyAnchorFromRgba,
+  type SaliencyAnchor,
+} from '../utils/zineVisualSaliency';
+import {
   extractSpatialDescriptorsFromRgba32,
   poolRgba64To32,
 } from '../utils/visualSimilarity';
@@ -577,4 +581,47 @@ export async function extractVisualFeaturesJs(
   }
   const features = extractVisualFeaturesFromPngBytes(sampled.bytes, includeStructural);
   return features ? { status: 'ok', features } : { status: 'corrupt' };
+}
+
+let saliencyQueueTail: Promise<void> = Promise.resolve();
+
+/**
+ * Extracts a 32x32 visual saliency focal point ("visual eye") for Detail Study spreads.
+ * Serialized through a single-in-flight queue so rapid Zine swiping never piles up
+ * concurrent native ImageManipulator decodes, and temp PNG files are always cleaned up.
+ * Callers MUST skip this function in `personal` space (fall back to deterministic anchor).
+ */
+export async function extractSaliencyAnchorJs(
+  sourceUri: string,
+  isCancelled?: () => boolean,
+): Promise<SaliencyAnchor | null> {
+  if (!sourceUri || isCancelled?.()) {
+    return null;
+  }
+
+  let releaseTurn!: () => void;
+  const prevTurn = saliencyQueueTail;
+  saliencyQueueTail = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
+  });
+
+  try {
+    await prevTurn;
+    if (isCancelled?.()) {
+      return null;
+    }
+    const sampled = await sampleSmallPngBytesWithOutcome(sourceUri, 32);
+    if (sampled.status !== 'ok' || isCancelled?.()) {
+      return null;
+    }
+    const decoded = decodePngPixels(sampled.bytes);
+    if (!decoded || isCancelled?.()) {
+      return null;
+    }
+    return computeSaliencyAnchorFromRgba(decoded.rgba, decoded.width, decoded.height);
+  } catch {
+    return null;
+  } finally {
+    releaseTurn();
+  }
 }

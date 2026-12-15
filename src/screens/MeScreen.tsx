@@ -22,7 +22,12 @@ import Reanimated, {
 } from "react-native-reanimated";
 
 import { ContentCard } from "../components/ContentCard";
+import {
+  ARCHITECTURAL_HAIRLINE_WIDTH,
+  EditorialSectionHeader,
+} from "../components/EditorialListChrome";
 import { ScreenScaffold } from "../components/ScreenScaffold";
+import { SoftMistPageBackdrop } from "../components/SoftMistPageBackdrop";
 import {
   imageRepository,
   ipRepository,
@@ -39,8 +44,13 @@ import {
   typography,
 } from "../design/tokens";
 import { useScreenLoad } from "../hooks/useScreenLoad";
+import { useUserSoftMistBackdrop } from "../hooks/useSoftMistBackdrop";
 import { useToast } from "../components/AppToast";
 import { copyProfileAvatarToAppStorage } from "../services/fileStorageService";
+import {
+  notifyProfileAvatarChanged,
+  subscribeProfileAvatarChanged,
+} from "../services/profileAvatarEvents";
 import { formatPersonalLockCountdown } from "../services/personalSystemService";
 import { formatFileSize } from "../utils/formatters";
 import { UidService } from "../services/uidService";
@@ -252,6 +262,7 @@ export function MeScreen({
   const [avatarOverrideUri, setAvatarOverrideUri] = useState<string | null>(
     null,
   );
+  const isSelfAvatarNotifyRef = useRef(false);
   const [isRenameDialogVisible, setIsRenameDialogVisible] = useState(false);
   const [storageTotalBytes, setStorageTotalBytes] = useState<number | null>(
     () => getLatestStorageTotalBytes(space) ?? null,
@@ -456,6 +467,12 @@ export function MeScreen({
         settingsRepository.setProfileAvatarUri(db, avatarUri),
       );
       setAvatarOverrideUri(avatarUri);
+      isSelfAvatarNotifyRef.current = true;
+      try {
+        notifyProfileAvatarChanged(space);
+      } finally {
+        isSelfAvatarNotifyRef.current = false;
+      }
       reload();
     } catch (error) {
       const message = error instanceof Error ? error.message : "未知错误";
@@ -466,6 +483,21 @@ export function MeScreen({
   const imageBytes = data?.imageOriginalBytes ?? 0;
   const videoBytes = data?.videoOriginalBytes ?? 0;
   const avatarUri = avatarOverrideUri ?? data?.profileAvatarUri ?? null;
+  const { coverUri: backdropCoverUri, theme: backdropTheme } = useUserSoftMistBackdrop(space, {
+    overrideUri: avatarUri,
+    refreshToken,
+  });
+
+  useEffect(() => {
+    setAvatarOverrideUri(null);
+    return subscribeProfileAvatarChanged(space, () => {
+      if (isSelfAvatarNotifyRef.current) {
+        return;
+      }
+      setAvatarOverrideUri(null);
+      reload();
+    });
+  }, [reload, space]);
   const lockOpenOpacity = lockTransition.interpolate({
     inputRange: [0, 1],
     outputRange: [1, 0],
@@ -502,86 +534,101 @@ export function MeScreen({
   }, [isPersonalMode, lockPulse, lockTransition]);
 
   return (
-    <ScreenScaffold
-      backgroundColor={profileStyleMode === "minimalist" ? "#F6F6F7" : "#f9f9f9"}
-      contentContainerStyle={profileStyleMode === 'minimalist' ? styles.minimalistScrollContent : undefined}
-      errorMessage={errorMessage}
-      footer={footer}
-      scrollable
-      showHeader={false}
-    >
+    <View style={styles.screenRoot}>
+      <SoftMistPageBackdrop
+        coverUri={backdropCoverUri}
+        space={space}
+        theme={backdropTheme}
+      />
+      <ScreenScaffold
+        backgroundColor="transparent"
+        contentContainerStyle={profileStyleMode === 'minimalist' ? styles.minimalistScrollContent : undefined}
+        errorMessage={errorMessage}
+        footer={footer}
+        scrollable
+        showHeader={false}
+      >
       {profileStyleMode === 'minimalist' ? (
         <View style={styles.minimalistContainer}>
-          {/* Group 1: 个人资料与空间入口 */}
-          <View style={styles.minimalistGroup}>
-            <Pressable
-              accessibilityLabel="个人信息"
-              accessibilityRole="button"
-              onPress={() => {
-                if (onOpenProfileInfo) {
-                  onOpenProfileInfo();
-                } else {
-                  setIsRenameDialogVisible(true);
-                }
-              }}
-              style={({ pressed }) => [
-                styles.minimalistProfileRow,
-                pressed && styles.minimalistRowPressed,
-              ]}
-            >
-              <View style={styles.minimalistAvatarWrap}>
-                <View
-                  style={[
-                    styles.minimalistAvatar,
-                    { borderRadius: profileAvatarRadius },
-                  ]}
-                >
-                  {avatarUri ? (
-                    <Image
-                      resizeMode="cover"
-                      source={{ uri: avatarUri }}
-                      style={[
-                        styles.minimalistAvatarImage,
-                        { borderRadius: profileAvatarRadius },
-                      ]}
-                    />
-                  ) : (
-                    <Ionicons
-                      color={colors.primary.active}
-                      name="person"
-                      size={28}
-                    />
-                  )}
-                </View>
-                {profileAvatarFrameEnabled ? (
-                  <OrbitalSpectralRing
-                    avatarSize={52}
-                    isActive={false}
-                    padding={2}
+          {/* 顶部通透个人身份行 */}
+          <Pressable
+            accessibilityLabel="个人信息"
+            accessibilityRole="button"
+            onPress={() => {
+              if (onOpenProfileInfo) {
+                onOpenProfileInfo();
+              } else {
+                setIsRenameDialogVisible(true);
+              }
+            }}
+            style={({ pressed }) => [
+              styles.minimalistProfileRow,
+              pressed && { backgroundColor: backdropTheme.rowPressedBg },
+            ]}
+          >
+            <View style={styles.minimalistAvatarWrap}>
+              <View
+                style={[
+                  styles.minimalistAvatar,
+                  { borderRadius: profileAvatarRadius },
+                ]}
+              >
+                {avatarUri ? (
+                  <Image
+                    resizeMode="cover"
+                    source={{ uri: avatarUri }}
+                    style={[
+                      styles.minimalistAvatarImage,
+                      { borderRadius: profileAvatarRadius },
+                    ]}
                   />
-                ) : null}
+                ) : (
+                  <Ionicons
+                    color="#1A1C1C"
+                    name="person-outline"
+                    size={24}
+                  />
+                )}
               </View>
+              {profileAvatarFrameEnabled ? (
+                <OrbitalSpectralRing
+                  avatarSize={52}
+                  isActive={false}
+                  padding={2}
+                />
+              ) : null}
+            </View>
 
-              <View style={styles.minimalistProfileInfo}>
-                <Text numberOfLines={1} style={styles.minimalistNickname}>
-                  {data?.profileNickname || "本地空间"}
+            <View style={styles.minimalistProfileInfo}>
+              <Text numberOfLines={1} style={styles.minimalistNickname}>
+                {data?.profileNickname || "本地空间"}
+              </Text>
+              {data?.uid ? (
+                <Text numberOfLines={1} style={styles.minimalistUid}>
+                  UID: {data.uid}
                 </Text>
-                {data?.uid ? (
-                  <Text numberOfLines={1} style={styles.minimalistUid}>
-                    UID: {data.uid}
-                  </Text>
-                ) : null}
-              </View>
+              ) : null}
+            </View>
 
-              <View style={styles.minimalistProfileRight}>
-                <Ionicons color="#C4C7C7" name="chevron-forward" size={17} />
-              </View>
-            </Pressable>
+            <View style={styles.minimalistProfileRight}>
+              <Ionicons color="rgba(24, 26, 31, 0.32)" name="chevron-forward" size={17} />
+            </View>
+          </Pressable>
 
+          {/* 空间与隐私 */}
+          <EditorialSectionHeader
+            eyebrowColor={backdropTheme.eyebrowColor}
+            first
+            hairlineColor={backdropTheme.hairlineColor}
+            title="空间与隐私"
+          />
+          <View style={styles.minimalistGroup}>
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon={isPersonalMode ? "lock-open-outline" : "lock-closed-outline"}
-              iconColor={isPersonalMode ? colors.primary.active : lockRemainingMs > 0 ? colors.semantic.danger : colors.text.title}
+              iconColor={isPersonalMode ? colors.primary.active : lockRemainingMs > 0 ? colors.semantic.danger : "#1A1C1C"}
               onPress={handlePersonalToggle}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder={false}
               title={isPersonalMode ? "隐私空间 (已解锁)" : "隐私空间"}
               valueText={
@@ -594,85 +641,119 @@ export function MeScreen({
             />
           </View>
 
-          <View style={styles.minimalistGap} />
-
-          {/* Group 2: 收藏与偏好 */}
+          {/* 收藏与体验 */}
+          <EditorialSectionHeader
+            eyebrowColor={backdropTheme.eyebrowColor}
+            hairlineColor={backdropTheme.hairlineColor}
+            title="收藏与体验"
+          />
           <View style={styles.minimalistGroup}>
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="heart-outline"
+              monoValue
               onPress={() => handleEntryPress("favorites")}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder
               title="收藏图片"
               valueText={String(data?.favoriteImageCount ?? 0)}
             />
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="time-outline"
+              monoValue
               onPress={() => handleEntryPress("recent")}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder
               title="最近查看"
               valueText={String(data?.recentViewedCount ?? 0)}
             />
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="chatbubble-ellipses-outline"
               onPress={() => {
                 if (onOpenChatAppearance) onOpenChatAppearance();
               }}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder={false}
               title="聊天视觉与排版定制"
             />
           </View>
 
-          <View style={styles.minimalistGap} />
-
-          {/* Group 3: 常用工具与数据管理 */}
+          {/* 资产与维护 */}
+          <EditorialSectionHeader
+            eyebrowColor={backdropTheme.eyebrowColor}
+            hairlineColor={backdropTheme.hairlineColor}
+            title="资产与维护"
+          />
           <View style={styles.minimalistGroup}>
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="pie-chart-outline"
+              monoValue={storageTotalBytes !== null}
               onPress={() => handleEntryPress("storage-usage")}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder
               title="存储占用"
               valueText={storageTotalBytes !== null ? formatFileSize(storageTotalBytes) : "点击统计"}
             />
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="archive-outline"
               onPress={() => handleEntryPress("backup")}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder
               title="备份导出"
             />
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="copy-outline"
               onPress={() => handleEntryPress("duplicate-review")}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder
               title="重复检测"
             />
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="trash-outline"
+              monoValue={Boolean(data?.deletedImageCount)}
               onPress={() => handleEntryPress("trash")}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder={false}
               title="回收站"
               valueText={data?.deletedImageCount ? String(data.deletedImageCount) : undefined}
             />
           </View>
 
-          <View style={styles.minimalistGap} />
-
-          {/* Group 4: 系统设置与关于 */}
+          {/* 设置与成就 */}
+          <EditorialSectionHeader
+            eyebrowColor={backdropTheme.eyebrowColor}
+            hairlineColor={backdropTheme.hairlineColor}
+            title="设置与成就"
+          />
           <View style={styles.minimalistGroup}>
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="settings-outline"
               onPress={() => handleEntryPress("settings")}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder
               title="设置"
             />
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="information-circle-outline"
               onPress={() => handleEntryPress("about")}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder
               title="关于"
             />
             <MinimalistRow
+              hairlineColor={backdropTheme.hairlineColor}
               icon="cloud-download-outline"
+              monoValue
               onPress={() => handleEntryPress("check-updates")}
+              pressedBg={backdropTheme.rowPressedBg}
               showBorder={false}
               title="检查更新"
               valueText={`v${version}`}
@@ -771,9 +852,9 @@ export function MeScreen({
                     />
                   ) : (
                     <Ionicons
-                      color={colors.primary.active}
-                      name="person"
-                      size={34}
+                      color="#1A1C1C"
+                      name="person-outline"
+                      size={32}
                     />
                   )}
                 </View>
@@ -1198,7 +1279,8 @@ export function MeScreen({
         space={space}
         visible={isRenameDialogVisible}
       />
-    </ScreenScaffold>
+      </ScreenScaffold>
+    </View>
   );
 }
 
@@ -1311,6 +1393,9 @@ function StorageUsageGlyph() {
 }
 
 const styles = StyleSheet.create({
+  screenRoot: {
+    flex: 1,
+  },
   heroCard: {
     backgroundColor: "#FFFFFF",
     gap: spacing[6],
@@ -1853,34 +1938,26 @@ const styles = StyleSheet.create({
     color: colors.primary.default,
     textAlign: "center",
   },
-  // ── 简约模式视觉样式 ──
+  // ── 统一柔雾建筑感全通栏排布 ──
   minimalistScrollContent: {
     paddingHorizontal: 0,
     paddingVertical: 0,
     gap: 0,
   },
   minimalistContainer: {
-    backgroundColor: '#F6F6F7',
+    backgroundColor: 'transparent',
     paddingBottom: 28,
   },
-  minimalistGap: {
-    height: 12,
-  },
   minimalistGroup: {
-    backgroundColor: '#FFFFFF',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderColor: '#E8E8EC',
+    backgroundColor: 'transparent',
   },
   minimalistProfileRow: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 16,
-    paddingVertical: 16,
-    minHeight: 84,
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#E2E8F0',
+    paddingVertical: 18,
+    minHeight: 88,
+    backgroundColor: 'transparent',
   },
   minimalistAvatarWrap: {
     width: 56,
@@ -1893,7 +1970,9 @@ const styles = StyleSheet.create({
   minimalistAvatar: {
     width: 52,
     height: 52,
-    backgroundColor: '#F1F5F9',
+    backgroundColor: 'rgba(255, 255, 255, 0.52)',
+    borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
+    borderColor: 'rgba(24, 26, 31, 0.14)',
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
@@ -1907,14 +1986,15 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   minimalistNickname: {
-    fontSize: 16,
+    fontSize: 17,
     fontWeight: '700',
     color: '#1A1C1C',
   },
   minimalistUid: {
     fontSize: 12,
-    color: '#8E8E93',
-    fontFamily: typography.family.brand,
+    color: 'rgba(24, 26, 31, 0.52)',
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
   },
   minimalistProfileRight: {
     flexDirection: 'row',
@@ -1925,11 +2005,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingLeft: 16,
-    minHeight: 64,
-    backgroundColor: '#FFFFFF',
-  },
-  minimalistRowPressed: {
-    backgroundColor: '#F4F4F6',
+    minHeight: 60,
+    backgroundColor: 'transparent',
   },
   minimalistRowIcon: {
     width: 28,
@@ -1943,11 +2020,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingRight: 16,
     paddingVertical: 16,
-    minHeight: 64,
-  },
-  minimalistRowContentBorder: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#E2E8F0',
+    minHeight: 60,
   },
   minimalistRowTitle: {
     fontSize: 15,
@@ -1961,7 +2034,12 @@ const styles = StyleSheet.create({
   },
   minimalistRowValue: {
     fontSize: 13,
-    color: '#8E8E93',
+    color: 'rgba(24, 26, 31, 0.52)',
+  },
+  minimalistRowValueMono: {
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
+    fontSize: 12.5,
   },
 });
 
@@ -1970,6 +2048,9 @@ function MinimalistRow({
   iconColor,
   title,
   valueText,
+  monoValue = false,
+  hairlineColor = 'rgba(24, 26, 31, 0.10)',
+  pressedBg = 'rgba(24, 26, 31, 0.048)',
   onPress,
   showBorder = true,
 }: {
@@ -1977,6 +2058,9 @@ function MinimalistRow({
   iconColor?: string;
   title: string;
   valueText?: string;
+  monoValue?: boolean;
+  hairlineColor?: string;
+  pressedBg?: string;
   onPress: () => void;
   showBorder?: boolean;
 }) {
@@ -1986,7 +2070,7 @@ function MinimalistRow({
       accessibilityRole="button"
       style={({ pressed }) => [
         styles.minimalistRow,
-        pressed && styles.minimalistRowPressed,
+        pressed && { backgroundColor: pressedBg },
       ]}
       onPress={onPress}
     >
@@ -2000,15 +2084,26 @@ function MinimalistRow({
       <View
         style={[
           styles.minimalistRowContent,
-          showBorder && styles.minimalistRowContentBorder,
+          showBorder && {
+            borderBottomWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
+            borderBottomColor: hairlineColor,
+          },
         ]}
       >
         <Text style={styles.minimalistRowTitle}>{title}</Text>
         <View style={styles.minimalistRowRight}>
           {valueText ? (
-            <Text numberOfLines={1} style={styles.minimalistRowValue}>{valueText}</Text>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.minimalistRowValue,
+                monoValue && styles.minimalistRowValueMono,
+              ]}
+            >
+              {valueText}
+            </Text>
           ) : null}
-          <Ionicons color="#C4C7C7" name="chevron-forward" size={17} />
+          <Ionicons color="rgba(24, 26, 31, 0.32)" name="chevron-forward" size={17} />
         </View>
       </View>
     </Pressable>

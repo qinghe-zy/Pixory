@@ -17,7 +17,14 @@ import Animated, {
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { MaterialIcons } from '@expo/vector-icons';
 
-import { typography } from '../design/tokens';
+import { radius, typography } from '../design/tokens';
+import {
+  GlassPillOverlay,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+  type GallerySurfaceTone,
+} from './GlassPillSurface';
 import { protoColors } from './OrganizeShared';
 import { getIpRailOrdersSync, loadIpRailOrders, saveIpRailOrder, sortIpsByOrder } from '../utils/ipRailOrderStore';
 
@@ -39,6 +46,7 @@ interface IpRailProps {
   contentContainerStyle?: StyleProp<ViewStyle>;
   railId?: string;
   sortable?: boolean;
+  tone?: GallerySurfaceTone;
   onTouchInteractionChange?: (active: boolean) => void;
 }
 
@@ -50,11 +58,14 @@ function IpPillPressable({
   ip,
   isSelected,
   onSelectIp,
+  tone = 'default',
 }: {
   ip: IpRailItem;
   isSelected: boolean;
   onSelectIp: (id: number | null) => void;
+  tone?: GallerySurfaceTone;
 }) {
+  const isGlass = tone === 'glass';
   return (
     <Pressable
       accessibilityLabel={ip.groupCount !== undefined ? `${ip.name}，${ip.groupCount} 个分组` : ip.name}
@@ -62,13 +73,59 @@ function IpPillPressable({
       accessibilityState={{ selected: isSelected }}
       hitSlop={6}
       onPress={() => onSelectIp(ip.id)}
-      style={[styles.ipPill, isSelected ? styles.ipPillActive : styles.ipPillInactive]}
+      style={[
+        styles.ipPill,
+        isGlass
+          ? [styles.ipPillGlass, isSelected ? glassPillStyles.activePill : glassPillStyles.idlePill]
+          : isSelected
+            ? styles.ipPillActive
+            : styles.ipPillInactive,
+      ]}
     >
-      {!isSelected && <View style={styles.ipPillDot} />}
-      <Text style={[styles.ipPillText, isSelected ? styles.ipPillTextActive : styles.ipPillTextInactive]}>{ip.name}</Text>
+      {isGlass ? <GlassPillOverlay active={isSelected} /> : null}
+      {!isSelected && (
+        <View style={[styles.ipPillDot, isGlass && styles.ipPillDotGlass]} />
+      )}
+      <Text
+        style={[
+          styles.ipPillText,
+          isGlass
+            ? isSelected
+              ? styles.ipPillTextGlassActive
+              : [styles.ipPillTextGlassInactive, glassTypographyShadow]
+            : isSelected
+              ? styles.ipPillTextActive
+              : styles.ipPillTextInactive,
+        ]}
+      >
+        {ip.name}
+      </Text>
       {ip.groupCount !== undefined && (
-        <View style={isSelected ? styles.ipPillBadgeActive : styles.ipPillBadgeInactive}>
-          <Text style={[styles.ipPillBadgeText, isSelected ? styles.ipPillBadgeTextActive : styles.ipPillBadgeTextInactive]}>{ip.groupCount}</Text>
+        <View
+          style={
+            isGlass
+              ? isSelected
+                ? styles.ipPillBadgeGlassActive
+                : styles.ipPillBadgeGlassInactive
+              : isSelected
+                ? styles.ipPillBadgeActive
+                : styles.ipPillBadgeInactive
+          }
+        >
+          <Text
+            style={[
+              styles.ipPillBadgeText,
+              isGlass
+                ? isSelected
+                  ? styles.ipPillBadgeTextGlassActive
+                  : styles.ipPillBadgeTextGlassInactive
+                : isSelected
+                  ? styles.ipPillBadgeTextActive
+                  : styles.ipPillBadgeTextInactive,
+            ]}
+          >
+            {ip.groupCount}
+          </Text>
         </View>
       )}
     </Pressable>
@@ -88,6 +145,7 @@ function SortableIpPill({
   scrollX,
   railWidth,
   contentWidth,
+  tone = 'default',
 }: {
   ip: IpRailItem;
   isSelected: boolean;
@@ -101,6 +159,7 @@ function SortableIpPill({
   scrollX: SharedValue<number>;
   railWidth: SharedValue<number>;
   contentWidth: SharedValue<number>;
+  tone?: GallerySurfaceTone;
 }) {
   const isDragging = useSharedValue(false);
   const translateX = useSharedValue(0); // For resting and dodging
@@ -326,7 +385,7 @@ function SortableIpPill({
         }}
       >
         <Animated.View style={styles.pressableContainer}>
-          <IpPillPressable ip={ip} isSelected={isSelected} onSelectIp={onSelectIp} />
+          <IpPillPressable ip={ip} isSelected={isSelected} onSelectIp={onSelectIp} tone={tone} />
         </Animated.View>
       </Animated.View>
     </GestureDetector>
@@ -345,8 +404,10 @@ export const IpRail = memo(function IpRail({
   contentContainerStyle,
   railId,
   sortable = true,
+  tone = 'default',
   onTouchInteractionChange,
 }: IpRailProps) {
+  const isGlass = tone === 'glass';
   const initialOrders = railId ? getIpRailOrdersSync() : {};
   const latestOrderRef = useRef<number[]>(railId && initialOrders[railId] ? initialOrders[railId] : []);
   const hasSyncReadyOrders = !sortable || !railId || Boolean(initialOrders[railId]);
@@ -466,12 +527,56 @@ export const IpRail = memo(function IpRail({
       {showAllOption && (
         <Pressable
           onPress={() => onSelectIp(null)}
-          style={[styles.ipPill, selectedIpId === null ? styles.ipPillActive : styles.ipPillInactive]}
+          style={[
+            styles.ipPill,
+            isGlass
+              ? [styles.ipPillGlass, selectedIpId === null ? glassPillStyles.activePill : glassPillStyles.idlePill]
+              : selectedIpId === null
+                ? styles.ipPillActive
+                : styles.ipPillInactive,
+          ]}
         >
-          <Text style={[styles.ipPillText, selectedIpId === null ? styles.ipPillTextActive : styles.ipPillTextInactive]}>{allOptionLabel}</Text>
+          {isGlass ? <GlassPillOverlay active={selectedIpId === null} /> : null}
+          <Text
+            style={[
+              styles.ipPillText,
+              isGlass
+                ? selectedIpId === null
+                  ? styles.ipPillTextGlassActive
+                  : [styles.ipPillTextGlassInactive, glassTypographyShadow]
+                : selectedIpId === null
+                  ? styles.ipPillTextActive
+                  : styles.ipPillTextInactive,
+            ]}
+          >
+            {allOptionLabel}
+          </Text>
           {allOptionBadgeCount !== undefined && (
-            <View style={selectedIpId === null ? styles.ipPillBadgeActive : styles.ipPillBadgeInactive}>
-              <Text style={[styles.ipPillBadgeText, selectedIpId === null ? styles.ipPillBadgeTextActive : styles.ipPillBadgeTextInactive]}>{allOptionBadgeCount}</Text>
+            <View
+              style={
+                isGlass
+                  ? selectedIpId === null
+                    ? styles.ipPillBadgeGlassActive
+                    : styles.ipPillBadgeGlassInactive
+                  : selectedIpId === null
+                    ? styles.ipPillBadgeActive
+                    : styles.ipPillBadgeInactive
+              }
+            >
+              <Text
+                style={[
+                  styles.ipPillBadgeText,
+                  isGlass
+                    ? selectedIpId === null
+                      ? styles.ipPillBadgeTextGlassActive
+                      : styles.ipPillBadgeTextGlassInactive
+                    : selectedIpId === null
+                      ? styles.ipPillBadgeTextActive
+                      : styles.ipPillBadgeTextInactive,
+                ]}
+              >
+                {allOptionBadgeCount}
+              </Text>
             </View>
           )}
         </Pressable>
@@ -492,6 +597,7 @@ export const IpRail = memo(function IpRail({
           scrollX={scrollX}
           railWidth={railWidth}
           contentWidth={contentWidth}
+          tone={tone}
         />
       ) : (
         <IpPillPressable
@@ -499,13 +605,18 @@ export const IpRail = memo(function IpRail({
           ip={ip}
           isSelected={selectedIpId === ip.id}
           onSelectIp={onSelectIp}
+          tone={tone}
         />
       ))}
 
       {onCreateIp && (
-        <Pressable onPress={onCreateIp} style={styles.createBtn}>
-          <MaterialIcons name="add" size={16} color={protoColors.onSurface} />
-          <Text style={styles.createBtnText}>新建 IP</Text>
+        <Pressable
+          onPress={onCreateIp}
+          style={[styles.createBtn, isGlass && [styles.createBtnGlass, glassPillStyles.idlePill]]}
+        >
+          {isGlass ? <GlassPillOverlay /> : null}
+          <MaterialIcons name="add" size={16} color={isGlass ? glassSurfaceColors.idleIcon : protoColors.onSurface} />
+          <Text style={[styles.createBtnText, isGlass && styles.createBtnTextGlass]}>新建 IP</Text>
         </Pressable>
       )}
     </Animated.ScrollView>
@@ -530,6 +641,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
   },
+  ipPillGlass: {
+    borderRadius: radius.pill,
+  },
   ipPillActive: {
     backgroundColor: protoColors.primary,
   },
@@ -544,6 +658,9 @@ const styles = StyleSheet.create({
     borderRadius: 3,
     backgroundColor: protoColors.primary,
   },
+  ipPillDotGlass: {
+    backgroundColor: 'rgba(255, 255, 255, 0.72)',
+  },
   ipPillText: {
     fontFamily: typography.family.base,
     fontSize: 11,
@@ -557,6 +674,12 @@ const styles = StyleSheet.create({
   ipPillTextInactive: {
     color: protoColors.onSurface,
   },
+  ipPillTextGlassActive: {
+    color: glassSurfaceColors.activeText,
+  },
+  ipPillTextGlassInactive: {
+    color: glassSurfaceColors.idleText,
+  },
   ipPillBadgeActive: {
     backgroundColor: 'rgba(255,255,255,0.2)',
     paddingHorizontal: 4,
@@ -568,6 +691,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
     paddingVertical: 1,
     borderRadius: 4,
+  },
+  ipPillBadgeGlassActive: {
+    backgroundColor: 'rgba(17, 24, 39, 0.10)',
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: radius.pill,
+  },
+  ipPillBadgeGlassInactive: {
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: radius.pill,
   },
   ipPillBadgeText: {
     fontFamily: typography.family.mono,
@@ -582,6 +717,12 @@ const styles = StyleSheet.create({
   ipPillBadgeTextInactive: {
     color: protoColors.secondary,
   },
+  ipPillBadgeTextGlassActive: {
+    color: glassSurfaceColors.activeText,
+  },
+  ipPillBadgeTextGlassInactive: {
+    color: glassSurfaceColors.idleText,
+  },
   createBtn: {
     height: 28,
     paddingLeft: 8,
@@ -595,6 +736,10 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderStyle: 'dashed',
   },
+  createBtnGlass: {
+    borderRadius: radius.pill,
+    borderStyle: 'solid',
+  },
   createBtnText: {
     fontFamily: typography.family.base,
     fontSize: 11,
@@ -602,5 +747,8 @@ const styles = StyleSheet.create({
     letterSpacing: 0.66,
     fontWeight: '600',
     color: protoColors.onSurface,
+  },
+  createBtnTextGlass: {
+    color: glassSurfaceColors.idleText,
   },
 });

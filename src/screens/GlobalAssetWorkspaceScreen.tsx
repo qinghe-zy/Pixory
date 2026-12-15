@@ -5,7 +5,6 @@ import {
   Platform,
   Pressable,
   ScrollView,
-  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -25,6 +24,9 @@ import { AssetDetailRow } from '../components/AssetDetailRow';
 import { AssetFilterDrawer, FilterOptionChip } from '../components/AssetFilterDrawer';
 import { AssetPeekModal } from '../components/AssetPeekModal';
 import { BatchImageOrganizePanel } from '../components/BatchImageOrganizePanel';
+import { ChromaticConstellationModal } from '../components/gallery/ChromaticConstellationModal';
+import { SwissColorSlabMixerSheet } from '../components/gallery/SwissColorSlabMixerSheet';
+import { useRouteFocus } from '../components/RootOverlayPortal';
 import { ChromaticRibbon } from '../components/ChromaticRibbon';
 import { SimilarModeFilterSection } from '../components/SimilarModeFilterSection';
 import { EmptyState } from '../components/EmptyState';
@@ -36,6 +38,18 @@ import {
 import { GallerySelectionModeActions } from '../components/GallerySelectionActions';
 import { GallerySkeleton } from '../components/GallerySkeleton';
 import { GalleryToolbarRow } from '../components/GalleryToolbarRow';
+import {
+  GlassPillOverlay,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+  type GallerySurfaceTone,
+} from '../components/GlassPillSurface';
+import {
+  ImmersiveBottomGlassEdge,
+  ImmersiveGlassIconButton,
+  ImmersivePageBackdrop,
+} from '../components/ImmersiveIpGalleryChrome';
 import {
   OrganizeSegmentedControl,
   protoColors,
@@ -69,6 +83,7 @@ import { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
 import { useEdgeFilterDrawerGesture } from '../hooks/useEdgeFilterDrawerGesture';
 import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
 import { useMediaCursorCollection } from '../hooks/useMediaCursorCollection';
+import { useOrganizeBackdrop } from '../hooks/useOrganizeBackdrop';
 import {
   buildOrderedIdsKey,
   resolveSingleSeedNotice,
@@ -76,12 +91,13 @@ import {
   useGalleryVisualFilters,
 } from '../hooks/useGalleryVisualFilters';
 import { useScreenLoad } from '../hooks/useScreenLoad';
+import { useStableBottomInset, useStableTopInset } from '../hooks/useStableTopInset';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { useOrganizePageStylePreference } from '../services/aiChatPreferences';
 import { useAssetListPreferences } from '../services/assetListPreferences';
 import { emitAssetPatched } from '../services/assetMutationEvents';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
 import type { PaletteSwatch } from '../services/imagePaletteService';
-import { useLastViewedAssetId } from '../services/globalViewState';
 import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 import type { PaletteToneVariant, VisualSimilarityMode } from '../utils/visualSimilarity';
 
@@ -187,6 +203,9 @@ export function GlobalAssetWorkspaceScreen({
   const floatingFooterHeight = useContext(FloatingFooterContext);
   const heroScopeKey = `global-assets:${space}:${useId()}`;
   const isEmbeddedOrganizeTab = Boolean(mode && onSelectMode);
+  const [organizeStyleMode] = useOrganizePageStylePreference(space);
+  const isImmersive = !isEmbeddedOrganizeTab || organizeStyleMode === 'immersive';
+  const surfaceTone: GallerySurfaceTone = isImmersive ? 'glass' : 'default';
 
   const [activeFilters, setActiveFilters] = useState<GlobalAssetFilterState>(() => ({
     ...EMPTY_WORKSPACE_FILTERS,
@@ -195,6 +214,13 @@ export function GlobalAssetWorkspaceScreen({
     tagIds: initialTagIds ?? [],
   }));
   const [isFilterDrawerOpen, setIsFilterDrawerOpen] = useState(false);
+  const [isColorSlabMixerOpen, setIsColorSlabMixerOpen] = useState(false);
+  const [isConstellationOpen, setIsConstellationOpen] = useState(false);
+  const [recipeMatchMeta, setRecipeMatchMeta] = useState<{ exactCount: number; fallbackCount: number }>({
+    exactCount: 0,
+    fallbackCount: 0,
+  });
+  const recipeRequestSeqRef = useRef(0);
   const [peekImage, setPeekImage] = useState<ImageListItem | null>(null);
   const [peekOriginRect, setPeekOriginRect] = useState<HeroSourceRect | null>(null);
   const [hasActivated, setHasActivated] = useState(isActive);
@@ -264,7 +290,10 @@ export function GlobalAssetWorkspaceScreen({
     setSimilarityMode,
     paletteToneVariant,
     setPaletteToneVariant,
+    recipeSwatches,
     setRecipeSwatches,
+    applyRecipeSwatches,
+    clearRecipeSwatches,
     recipeTargets,
     recipeKey,
     hasRecipeQuery,
@@ -284,11 +313,17 @@ export function GlobalAssetWorkspaceScreen({
       isMountedRef.current = false;
     };
   }, []);
+
+  // Invalidate any in-flight weighted recipe query & reset match meta whenever recipe clears
+  useEffect(() => {
+    if (!hasRecipeQuery) {
+      recipeRequestSeqRef.current += 1;
+      setRecipeMatchMeta({ exactCount: 0, fallbackCount: 0 });
+    }
+  }, [hasRecipeQuery]);
   const scrollY = useSharedValue(0);
   const scrollOffsetRef = useRef(0);
-  const lastViewedImageId = useLastViewedAssetId(space);
-  const statusBarHeight =
-    Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 0, insets.top) : insets.top;
+  const statusBarHeight = useStableTopInset();
 
   // Reset transient state strictly when space or initial filter seed changes (skip initial mount overwrite)
   useEffect(() => {
@@ -333,6 +368,20 @@ export function GlobalAssetWorkspaceScreen({
     refreshToken,
     selectedGroupIds: activeFilters.groupIds,
     selectedIpIds: activeFilters.ipIds,
+  });
+
+  const singleSelectedIpId = activeFilters.ipIds.length === 1 ? activeFilters.ipIds[0] : null;
+  const fallbackBackdropIpId = drawerScope.ips[0]?.id ?? null;
+  const {
+    coverUri: backdropCoverUri,
+    coverBlurRadius: backdropCoverBlurRadius,
+    theme: backdropTheme,
+  } = useOrganizeBackdrop({
+    enabled: isImmersive && hasActivated,
+    fallbackIpId: fallbackBackdropIpId,
+    refreshToken,
+    selectedIpId: singleSelectedIpId,
+    space,
   });
 
   const mediaRequest = {
@@ -395,16 +444,23 @@ export function GlobalAssetWorkspaceScreen({
           return visualIds;
         }
         if (hasRecipeQuery) {
-          const recipeIds = await imageRepository.findRecipeMatchedImageIds(
+          const reqSeq = ++recipeRequestSeqRef.current;
+          const detailed = await imageRepository.findRecipeMatchedImageIdsDetailed(
             db,
             recipeTargets,
             mediaRequest,
           );
+          if (reqSeq === recipeRequestSeqRef.current && isMountedRef.current) {
+            setRecipeMatchMeta({
+              exactCount: detailed.exactCount,
+              fallbackCount: detailed.fallbackCount,
+            });
+          }
           if (duplicateIds) {
             const dupSet = new Set(duplicateIds);
-            return recipeIds.filter((id) => dupSet.has(id));
+            return detailed.ids.filter((id) => dupSet.has(id));
           }
-          return recipeIds;
+          return detailed.ids;
         }
         return duplicateIds;
       });
@@ -582,15 +638,20 @@ export function GlobalAssetWorkspaceScreen({
     clearMultiSelection();
   }, [clearMultiSelection, space]);
 
-  // Release transient overlays and BackHandler listeners when switching away from this tab
+  const isRouteFocused = useRouteFocus();
+
+  // Release transient overlays and BackHandler listeners ONLY when switching to another root tab
+  // (never when a child screen like ImageViewerScreen is pushed above this tab via RouteFocusContext)
   useEffect(() => {
-    if (!isActive) {
+    if (!isActive && isRouteFocused) {
       setIsFilterDrawerOpen(false);
+      setIsColorSlabMixerOpen(false);
+      setIsConstellationOpen(false);
       setPeekImage(null);
       setPeekOriginRect(null);
       clearMultiSelection();
     }
-  }, [clearMultiSelection, isActive]);
+  }, [clearMultiSelection, isActive, isRouteFocused]);
 
   // Notify parent OrganizeScreen/App when embedded multi-select dock should replace FloatingRootFooter
   useEffect(() => {
@@ -642,13 +703,14 @@ export function GlobalAssetWorkspaceScreen({
     [selectableAssets, selectedIdSet],
   );
 
+  const stableBottomInset = useStableBottomInset();
   const selectionListContentContainerStyle = useMemo(
     () => ({
       paddingBottom: multiSelect.isSelectionMode
-        ? Math.max(floatingFooterHeight, insets.bottom) + metrics.bottomActionHeight + spacing[5]
-        : Math.max(isEmbeddedOrganizeTab ? floatingFooterHeight : 0, insets.bottom) + spacing[4],
+        ? Math.max(floatingFooterHeight, stableBottomInset) + metrics.bottomActionHeight + spacing[5]
+        : Math.max(isEmbeddedOrganizeTab ? floatingFooterHeight : 0, stableBottomInset) + spacing[4],
     }),
-    [floatingFooterHeight, insets.bottom, isEmbeddedOrganizeTab, multiSelect.isSelectionMode],
+    [floatingFooterHeight, isEmbeddedOrganizeTab, multiSelect.isSelectionMode, stableBottomInset],
   );
 
   const handleClearAllFilters = useCallback(() => {
@@ -886,6 +948,29 @@ export function GlobalAssetWorkspaceScreen({
     }));
   }
 
+  const handleCloseConstellation = useCallback(() => {
+    setIsConstellationOpen(false);
+  }, []);
+
+  const handleOpenConstellationImage = useCallback(
+    (point: { id: number; ipId: number }) => {
+      // Preserve constellation modal via RouteFocusContext (never call onClose here)
+      onOpenImage(
+        point.id,
+        {
+          type: 'ip-all',
+          ipId: point.ipId,
+          filter: { type: 'all' },
+          orderBy: 'createdAtDesc',
+          space,
+        },
+        null,
+        heroScopeKey,
+      );
+    },
+    [heroScopeKey, onOpenImage, space],
+  );
+
   const handleToggleSelectionMode = useCallback(() => {
     if (multiSelect.isSelectionMode) {
       multiSelect.clearSelection();
@@ -897,32 +982,95 @@ export function GlobalAssetWorkspaceScreen({
   const rightHeaderActions = useMemo(
     () => (
       <View style={styles.headerActions}>
-        <Pressable
-          accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
-          accessibilityRole="button"
-          accessibilityState={{ expanded: isFilterDrawerOpen }}
-          hitSlop={8}
-          onPress={() => setIsFilterDrawerOpen(true)}
-          style={[
-            galleryHeaderStyles.filterButton,
-            hasActiveFilters && styles.filterBtnActive,
-          ]}
-        >
-          <FilterIcon color={hasActiveFilters ? colors.text.inverse : colors.text.secondary} />
-        </Pressable>
+        {!isEmbeddedOrganizeTab ? (
+          isImmersive ? (
+            <ImmersiveGlassIconButton
+              accessibilityLabel="打开瑞士色片比例台"
+              active={hasRecipeQuery}
+              compact
+              onPress={() => setIsColorSlabMixerOpen(true)}
+            >
+              <Ionicons
+                color={hasRecipeQuery ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon}
+                name="color-palette-outline"
+                size={16}
+              />
+            </ImmersiveGlassIconButton>
+          ) : (
+            <Pressable
+              accessibilityLabel="打开瑞士色片比例台"
+              accessibilityRole="button"
+              hitSlop={8}
+              onPress={() => setIsColorSlabMixerOpen(true)}
+              style={[
+                galleryHeaderStyles.filterButton,
+                hasRecipeQuery && styles.filterBtnActive,
+              ]}
+            >
+              <Ionicons
+                color={hasRecipeQuery ? colors.text.inverse : colors.text.secondary}
+                name="color-palette-outline"
+                size={16}
+              />
+            </Pressable>
+          )
+        ) : isImmersive ? (
+          <ImmersiveGlassIconButton
+            accessibilityLabel="打开色彩星盘"
+            compact
+            onPress={() => setIsConstellationOpen(true)}
+          >
+            <Ionicons color={glassSurfaceColors.idleIcon} name="planet-outline" size={16} />
+          </ImmersiveGlassIconButton>
+        ) : (
+          <Pressable
+            accessibilityLabel="打开色彩星盘"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => setIsConstellationOpen(true)}
+            style={galleryHeaderStyles.filterButton}
+          >
+            <Ionicons color={colors.text.secondary} name="planet-outline" size={16} />
+          </Pressable>
+        )}
+
+        {isImmersive ? (
+          <ImmersiveGlassIconButton
+            accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+            active={hasActiveFilters}
+            compact
+            onPress={() => setIsFilterDrawerOpen(true)}
+          >
+            <FilterIcon color={hasActiveFilters ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon} />
+          </ImmersiveGlassIconButton>
+        ) : (
+          <Pressable
+            accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+            accessibilityRole="button"
+            accessibilityState={{ expanded: isFilterDrawerOpen }}
+            hitSlop={8}
+            onPress={() => setIsFilterDrawerOpen(true)}
+            style={[
+              galleryHeaderStyles.filterButton,
+              hasActiveFilters && styles.filterBtnActive,
+            ]}
+          >
+            <FilterIcon color={hasActiveFilters ? colors.text.inverse : colors.text.secondary} />
+          </Pressable>
+        )}
       </View>
     ),
-    [hasActiveFilters, isFilterDrawerOpen],
+    [hasActiveFilters, hasRecipeQuery, isEmbeddedOrganizeTab, isFilterDrawerOpen, isImmersive],
   );
 
   const headerComponent = useMemo(
     () => (
-      <View style={styles.headerSurface}>
+      <View style={[styles.headerSurface, isImmersive && styles.headerSurfaceGlass]}>
         <Animated.View
           animatedProps={heroAnimatedProps}
           style={[
             styles.topSection,
-            { paddingTop: isEmbeddedOrganizeTab ? statusBarHeight + 2 : statusBarHeight + 8 },
+            { paddingTop: isEmbeddedOrganizeTab ? statusBarHeight + (isImmersive ? spacing[2] : 2) : statusBarHeight + spacing[2] },
             expandedHeaderStyle,
           ]}
         >
@@ -931,26 +1079,48 @@ export function GlobalAssetWorkspaceScreen({
               mode={mode}
               onSelect={onSelectMode}
               rightAction={rightHeaderActions}
+              tone={surfaceTone}
             />
           ) : (
             <View style={styles.standaloneHeaderRow}>
               <View style={styles.standaloneLeft}>
                 {onBack ? (
-                  <Pressable
-                    accessibilityLabel="返回"
-                    accessibilityRole="button"
-                    hitSlop={10}
-                    onPress={onBack}
-                    style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}
-                  >
-                    <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
-                  </Pressable>
+                  isImmersive ? (
+                    <ImmersiveGlassIconButton accessibilityLabel="返回" compact onPress={onBack}>
+                      <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={18} />
+                    </ImmersiveGlassIconButton>
+                  ) : (
+                    <Pressable
+                      accessibilityLabel="返回"
+                      accessibilityRole="button"
+                      hitSlop={10}
+                      onPress={onBack}
+                      style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}
+                    >
+                      <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
+                    </Pressable>
+                  )
                 ) : null}
                 <View style={styles.standaloneTitleBlock}>
-                  <Text numberOfLines={1} style={styles.standaloneTitle}>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.standaloneTitle,
+                      isImmersive && [styles.standaloneTitleGlass, glassTypographyShadow],
+                    ]}
+                  >
                     全部素材
                   </Text>
-                  <Text style={styles.standaloneCount}>{media.totalCount ?? images.length} 项</Text>
+                  {isImmersive ? (
+                    <View style={[styles.standaloneCountGlassPill, glassPillStyles.idlePill]}>
+                      <GlassPillOverlay />
+                      <Text style={styles.standaloneCountGlassText}>
+                        {media.totalCount ?? images.length} 项
+                      </Text>
+                    </View>
+                  ) : (
+                    <Text style={styles.standaloneCount}>{media.totalCount ?? images.length} 项</Text>
+                  )}
                 </View>
               </View>
               {rightHeaderActions}
@@ -968,9 +1138,26 @@ export function GlobalAssetWorkspaceScreen({
               accessibilityLabel="查看全部素材"
               accessibilityRole="button"
               onPress={handleClearAllFilters}
-              style={[styles.quickChip, !hasActiveFilters && styles.quickChipActive]}
+              style={[
+                styles.quickChip,
+                isImmersive
+                  ? !hasActiveFilters
+                    ? glassPillStyles.activePill
+                    : glassPillStyles.idlePill
+                  : !hasActiveFilters && styles.quickChipActive,
+              ]}
             >
-              <Text style={[styles.quickChipText, !hasActiveFilters && styles.quickChipTextActive]}>
+              {isImmersive ? <GlassPillOverlay active={!hasActiveFilters} /> : null}
+              <Text
+                style={[
+                  styles.quickChipText,
+                  isImmersive
+                    ? !hasActiveFilters
+                      ? styles.quickChipTextGlassActive
+                      : [styles.quickChipTextGlassIdle, glassTypographyShadow]
+                    : !hasActiveFilters && styles.quickChipTextActive,
+                ]}
+              >
                 全部
               </Text>
             </Pressable>
@@ -978,12 +1165,24 @@ export function GlobalAssetWorkspaceScreen({
               accessibilityLabel="筛选收藏"
               accessibilityRole="button"
               onPress={() => toggleBooleanFilter('favorite')}
-              style={[styles.quickChip, activeFilters.favorite && styles.quickChipActive]}
+              style={[
+                styles.quickChip,
+                isImmersive
+                  ? activeFilters.favorite
+                    ? glassPillStyles.activePill
+                    : glassPillStyles.idlePill
+                  : activeFilters.favorite && styles.quickChipActive,
+              ]}
             >
+              {isImmersive ? <GlassPillOverlay active={activeFilters.favorite} /> : null}
               <Text
                 style={[
                   styles.quickChipText,
-                  activeFilters.favorite && styles.quickChipTextActive,
+                  isImmersive
+                    ? activeFilters.favorite
+                      ? styles.quickChipTextGlassActive
+                      : [styles.quickChipTextGlassIdle, glassTypographyShadow]
+                    : activeFilters.favorite && styles.quickChipTextActive,
                 ]}
               >
                 收藏
@@ -993,12 +1192,24 @@ export function GlobalAssetWorkspaceScreen({
               accessibilityLabel="筛选未分组"
               accessibilityRole="button"
               onPress={() => toggleBooleanFilter('ungrouped')}
-              style={[styles.quickChip, activeFilters.ungrouped && styles.quickChipActive]}
+              style={[
+                styles.quickChip,
+                isImmersive
+                  ? activeFilters.ungrouped
+                    ? glassPillStyles.activePill
+                    : glassPillStyles.idlePill
+                  : activeFilters.ungrouped && styles.quickChipActive,
+              ]}
             >
+              {isImmersive ? <GlassPillOverlay active={activeFilters.ungrouped} /> : null}
               <Text
                 style={[
                   styles.quickChipText,
-                  activeFilters.ungrouped && styles.quickChipTextActive,
+                  isImmersive
+                    ? activeFilters.ungrouped
+                      ? styles.quickChipTextGlassActive
+                      : [styles.quickChipTextGlassIdle, glassTypographyShadow]
+                    : activeFilters.ungrouped && styles.quickChipTextActive,
                 ]}
               >
                 未分组
@@ -1008,12 +1219,24 @@ export function GlobalAssetWorkspaceScreen({
               accessibilityLabel="筛选无标签"
               accessibilityRole="button"
               onPress={() => toggleBooleanFilter('untagged')}
-              style={[styles.quickChip, activeFilters.untagged && styles.quickChipActive]}
+              style={[
+                styles.quickChip,
+                isImmersive
+                  ? activeFilters.untagged
+                    ? glassPillStyles.activePill
+                    : glassPillStyles.idlePill
+                  : activeFilters.untagged && styles.quickChipActive,
+              ]}
             >
+              {isImmersive ? <GlassPillOverlay active={activeFilters.untagged} /> : null}
               <Text
                 style={[
                   styles.quickChipText,
-                  activeFilters.untagged && styles.quickChipTextActive,
+                  isImmersive
+                    ? activeFilters.untagged
+                      ? styles.quickChipTextGlassActive
+                      : [styles.quickChipTextGlassIdle, glassTypographyShadow]
+                    : activeFilters.untagged && styles.quickChipTextActive,
                 ]}
               >
                 无标签
@@ -1027,11 +1250,26 @@ export function GlobalAssetWorkspaceScreen({
                   accessibilityLabel={`按 IP 筛选：${ip.name}`}
                   accessibilityRole="button"
                   onPress={() => toggleIpFilter(ip.id)}
-                  style={[styles.quickChip, selected && styles.quickChipActive]}
+                  style={[
+                    styles.quickChip,
+                    isImmersive
+                      ? selected
+                        ? glassPillStyles.activePill
+                        : glassPillStyles.idlePill
+                      : selected && styles.quickChipActive,
+                  ]}
                 >
+                  {isImmersive ? <GlassPillOverlay active={selected} /> : null}
                   <Text
                     numberOfLines={1}
-                    style={[styles.quickChipText, selected && styles.quickChipTextActive]}
+                    style={[
+                      styles.quickChipText,
+                      isImmersive
+                        ? selected
+                          ? styles.quickChipTextGlassActive
+                          : [styles.quickChipTextGlassIdle, glassTypographyShadow]
+                        : selected && styles.quickChipTextActive,
+                    ]}
                   >
                     {ip.name}
                   </Text>
@@ -1041,7 +1279,7 @@ export function GlobalAssetWorkspaceScreen({
           </ScrollView>
         </View>
 
-        <View style={styles.toolbarWrap}>
+        <View style={[styles.toolbarWrap, isImmersive && styles.toolbarWrapGlass]}>
           <GalleryToolbarRow
             allSelected={multiSelect.allSelected}
             cardPresentation={cardPresentation}
@@ -1056,6 +1294,7 @@ export function GlobalAssetWorkspaceScreen({
             selectionDisabled={selectableAssets.length === 0}
             sortOrder={sortOrder}
             space={space}
+            tone={surfaceTone}
             viewMode={viewMode}
           />
           <ActiveFilterStrip
@@ -1064,7 +1303,54 @@ export function GlobalAssetWorkspaceScreen({
             onClearAll={handleClearAllFilters}
             onRemoveChip={handleRemoveFilterChip}
             resultCount={media.totalCount ?? images.length}
+            tone={surfaceTone}
           />
+          {!isEmbeddedOrganizeTab && recipeSwatches && recipeSwatches.length > 0 ? (
+            <Pressable
+              accessibilityLabel="调整瑞士色片比例配方"
+              onPress={() => setIsColorSlabMixerOpen(true)}
+              style={({ pressed }) => [
+                styles.activeSlabBanner,
+                isImmersive && styles.activeSlabBannerGlass,
+                pressed && styles.pressed,
+              ]}
+            >
+              <View style={styles.activeSlabBar}>
+                {recipeSwatches.map((sw, idx) => (
+                  <View
+                    key={`${sw.hex}-${idx}`}
+                    style={[
+                      styles.activeSlabSegment,
+                      {
+                        backgroundColor: sw.hex,
+                        flex: Math.max(0.1, sw.weight || 1 / recipeSwatches.length),
+                      },
+                    ]}
+                  />
+                ))}
+              </View>
+              <Text style={[styles.activeSlabMeta, isImmersive && styles.activeSlabMetaGlass]}>
+                {recipeMatchMeta.exactCount > 0
+                  ? `${recipeMatchMeta.exactCount} 精准`
+                  : `${recipeMatchMeta.fallbackCount} 近似`}
+              </Text>
+              <Pressable
+                accessibilityLabel="清除色片配方"
+                hitSlop={8}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  clearRecipeSwatches();
+                  setRecipeMatchMeta({ exactCount: 0, fallbackCount: 0 });
+                }}
+              >
+                <Ionicons
+                  color={isImmersive ? 'rgba(255,255,255,0.72)' : colors.text.secondary}
+                  name="close-circle"
+                  size={15}
+                />
+              </Pressable>
+            </Pressable>
+          ) : null}
         </View>
       </View>
     ),
@@ -1075,6 +1361,7 @@ export function GlobalAssetWorkspaceScreen({
       activeFilters.ungrouped,
       activeFilters.untagged,
       cardPresentation,
+      clearRecipeSwatches,
       densityState,
       drawerScope.ips,
       expandedHeaderStyle,
@@ -1086,6 +1373,7 @@ export function GlobalAssetWorkspaceScreen({
       heroAnimatedProps,
       images.length,
       isEmbeddedOrganizeTab,
+      isImmersive,
       media.totalCount,
       mode,
       multiSelect.allSelected,
@@ -1093,6 +1381,8 @@ export function GlobalAssetWorkspaceScreen({
       multiSelect.toggleSelectAll,
       onBack,
       onSelectMode,
+      recipeMatchMeta,
+      recipeSwatches,
       rightHeaderActions,
       selectableAssets.length,
       setDensityState,
@@ -1101,6 +1391,7 @@ export function GlobalAssetWorkspaceScreen({
       sortOrder,
       space,
       statusBarHeight,
+      surfaceTone,
       toggleCardPresentation,
       viewMode,
     ],
@@ -1111,27 +1402,43 @@ export function GlobalAssetWorkspaceScreen({
       animatedProps={compactAnimatedProps}
       style={[
         styles.compactHeaderContainer,
+        isImmersive && {
+          backgroundColor: backdropTheme.stickyHeaderBg,
+          borderBottomColor: backdropTheme.stickyBorderColor,
+        },
         { paddingTop: statusBarHeight },
         compactHeaderStyle,
       ]}
     >
       <View pointerEvents="box-none" style={styles.compactHeaderInner}>
         {isEmbeddedOrganizeTab && mode && onSelectMode ? (
-          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} collapsed={true} />
+          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} collapsed={true} scrollY={scrollY} tone={surfaceTone} />
         ) : (
           <View style={styles.standaloneLeft}>
             {onBack ? (
-              <Pressable
-                accessibilityLabel="返回"
-                accessibilityRole="button"
-                hitSlop={10}
-                onPress={onBack}
-                style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}
-              >
-                <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
-              </Pressable>
+              isImmersive ? (
+                <ImmersiveGlassIconButton accessibilityLabel="返回" compact onPress={onBack}>
+                  <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={18} />
+                </ImmersiveGlassIconButton>
+              ) : (
+                <Pressable
+                  accessibilityLabel="返回"
+                  accessibilityRole="button"
+                  hitSlop={10}
+                  onPress={onBack}
+                  style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}
+                >
+                  <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
+                </Pressable>
+              )
             ) : null}
-            <Text numberOfLines={1} style={styles.compactTitle}>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.compactTitle,
+                isImmersive && [styles.standaloneTitleGlass, glassTypographyShadow],
+              ]}
+            >
               全部素材
             </Text>
           </View>
@@ -1144,25 +1451,43 @@ export function GlobalAssetWorkspaceScreen({
               onComplete={multiSelect.clearSelection}
               onToggleSelectAll={multiSelect.toggleSelectAll}
               selectAllDisabled={selectableAssets.length === 0}
+              tone={surfaceTone}
             />
           ) : (
             <>
               {!isEmbeddedOrganizeTab ? (
-                <SortMenuButton compact={true} onChange={handleChangeSortOrder} orderBy={sortOrder} space={space} />
+                <SortMenuButton
+                  compact={true}
+                  onChange={handleChangeSortOrder}
+                  orderBy={sortOrder}
+                  space={space}
+                  tone={surfaceTone}
+                />
               ) : null}
-              <Pressable
-                accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
-                accessibilityRole="button"
-                accessibilityState={{ expanded: isFilterDrawerOpen }}
-                hitSlop={8}
-                onPress={() => setIsFilterDrawerOpen(true)}
-                style={[
-                  galleryHeaderStyles.filterButton,
-                  hasActiveFilters && styles.filterBtnActive,
-                ]}
-              >
-                <FilterIcon color={hasActiveFilters ? colors.text.inverse : colors.text.secondary} />
-              </Pressable>
+              {isImmersive ? (
+                <ImmersiveGlassIconButton
+                  accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+                  active={hasActiveFilters}
+                  compact
+                  onPress={() => setIsFilterDrawerOpen(true)}
+                >
+                  <FilterIcon color={hasActiveFilters ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon} />
+                </ImmersiveGlassIconButton>
+              ) : (
+                <Pressable
+                  accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: isFilterDrawerOpen }}
+                  hitSlop={8}
+                  onPress={() => setIsFilterDrawerOpen(true)}
+                  style={[
+                    galleryHeaderStyles.filterButton,
+                    hasActiveFilters && styles.filterBtnActive,
+                  ]}
+                >
+                  <FilterIcon color={hasActiveFilters ? colors.text.inverse : colors.text.secondary} />
+                </Pressable>
+              )}
             </>
           )}
         </View>
@@ -1181,7 +1506,6 @@ export function GlobalAssetWorkspaceScreen({
         <AssetDetailRow
           heroHidden={renderCtx?.heroHidden}
           image={image}
-          isLastViewed={lastViewedImageId === image.id}
           isSelectionMode={multiSelect.isSelectionMode}
           onLongPress={handleTileLongPress}
           onPress={handleTilePress}
@@ -1200,7 +1524,6 @@ export function GlobalAssetWorkspaceScreen({
           image={image}
           imageHeight={renderCtx?.imageHeight}
           index={index}
-          isLastViewed={lastViewedImageId === image.id}
           isSelectionMode={multiSelect.isSelectionMode}
           isTallOverflow={renderCtx?.isTallOverflow}
           onLongPress={handleTileLongPress}
@@ -1212,7 +1535,6 @@ export function GlobalAssetWorkspaceScreen({
     [
       handleTileLongPress,
       handleTilePress,
-      lastViewedImageId,
       multiSelect.isSelectionMode,
       selectedIdSet,
       space,
@@ -1226,6 +1548,7 @@ export function GlobalAssetWorkspaceScreen({
         <GallerySkeleton
           columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
           justifiedTargetHeight={densityState.justified}
+          tone={surfaceTone}
           viewMode={viewMode}
           withTopInset={false}
         />
@@ -1272,6 +1595,7 @@ export function GlobalAssetWorkspaceScreen({
           iconName="filter-outline"
           onAction={guidance.onAction}
           title={guidance.title}
+          tone={surfaceTone}
         />
       );
     }
@@ -1282,6 +1606,7 @@ export function GlobalAssetWorkspaceScreen({
         iconName="images-outline"
         onAction={onBack}
         title="还没有素材"
+        tone={surfaceTone}
       />
     );
   }, [
@@ -1289,6 +1614,7 @@ export function GlobalAssetWorkspaceScreen({
     combinedError,
     combinedLoading,
     densityState.grid,
+    densityState.justified,
     densityState.masonry,
     handleClearAllFilters,
     hasActiveFilters,
@@ -1303,6 +1629,7 @@ export function GlobalAssetWorkspaceScreen({
     setToneFilter,
     similarSeedImage,
     similarityMode,
+    surfaceTone,
     toneFilter,
     viewMode,
   ]);
@@ -1329,8 +1656,16 @@ export function GlobalAssetWorkspaceScreen({
 
   return (
     <View style={styles.host} {...swipeFilterDrawerPanResponder.panHandlers}>
+      {isImmersive ? (
+        <ImmersivePageBackdrop
+          coverBlurRadius={backdropCoverBlurRadius}
+          coverUri={backdropCoverUri}
+          space={space}
+          theme={backdropTheme}
+        />
+      ) : null}
       <ScreenScaffold
-        backgroundColor={isEmbeddedOrganizeTab ? protoColors.surface : colors.background.page}
+        backgroundColor={isImmersive ? 'transparent' : (isEmbeddedOrganizeTab ? protoColors.surface : colors.background.page)}
         contentContainerStyle={styles.scaffoldContent}
         footer={batchFooter}
         footerNaked={multiSelect.isSelectionMode}
@@ -1338,7 +1673,7 @@ export function GlobalAssetWorkspaceScreen({
         scrollable={false}
         showHeader={false}
       >
-        <GalleryStatusBarShield />
+        {!isImmersive ? <GalleryStatusBarShield /> : null}
         {compactHeader}
 
         <AssetFilterDrawer
@@ -1356,7 +1691,6 @@ export function GlobalAssetWorkspaceScreen({
               <FilterOptionChip label="瀑布流" selected={viewMode === 'masonry'} onPress={() => setViewMode('masonry')} />
               <FilterOptionChip label="自适应排版" selected={viewMode === 'justified'} onPress={() => setViewMode('justified')} />
               <FilterOptionChip label="宫格展示" selected={viewMode === 'grid'} onPress={() => setViewMode('grid')} />
-              <FilterOptionChip label="详细信息" selected={viewMode === 'detail'} onPress={() => setViewMode('detail')} />
             </View>
           </View>
 
@@ -1456,7 +1790,6 @@ export function GlobalAssetWorkspaceScreen({
           images={images}
           isLoadingMore={media.isLoadingMore}
           isSelectionMode={multiSelect.isSelectionMode}
-          lastViewedImageId={lastViewedImageId}
           listRef={scrollViewRef}
           onChangeDensityState={setDensityState}
           onChangeSelectedIds={multiSelect.setSelectedImageIds}
@@ -1464,7 +1797,7 @@ export function GlobalAssetWorkspaceScreen({
           renderAsset={renderGalleryAsset}
           scrollOffsetRef={scrollOffsetRef}
           scrollY={scrollY}
-          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + insets.bottom}
+          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + stableBottomInset}
           scrubberSortOrder={sortOrder}
           scrubberTopInset={statusBarHeight + 52}
           selectableMediaTypes={SELECTABLE_MEDIA_TYPES}
@@ -1473,6 +1806,9 @@ export function GlobalAssetWorkspaceScreen({
           viewMode={viewMode}
         />
       </ScreenScaffold>
+      {isImmersive && !multiSelect.isSelectionMode && !externalFooter ? (
+        <ImmersiveBottomGlassEdge theme={backdropTheme} />
+      ) : null}
 
       <AssetPeekModal
         image={peekImage}
@@ -1493,6 +1829,34 @@ export function GlobalAssetWorkspaceScreen({
         space={space}
         visible={Boolean(peekImage)}
       />
+
+      {!isEmbeddedOrganizeTab ? (
+        <SwissColorSlabMixerSheet
+          exactCount={recipeMatchMeta.exactCount}
+          fallbackCount={recipeMatchMeta.fallbackCount}
+          isSearching={hasRecipeQuery && isSimilarityLoading}
+          onClose={() => setIsColorSlabMixerOpen(false)}
+          onCommitSwatches={(next) => {
+            if (!next || next.length === 0) {
+              setRecipeMatchMeta({ exactCount: 0, fallbackCount: 0 });
+            }
+            applyRecipeSwatches(next);
+          }}
+          swatches={recipeSwatches}
+          tone={isImmersive ? 'dark' : 'light'}
+          visible={isColorSlabMixerOpen}
+        />
+      ) : null}
+
+      {isEmbeddedOrganizeTab ? (
+        <ChromaticConstellationModal
+          onClose={handleCloseConstellation}
+          onOpenImage={handleOpenConstellationImage}
+          onToast={showToast}
+          space={space}
+          visible={isConstellationOpen}
+        />
+      ) : null}
       <PersonalStealthCurtain space={space} />
     </View>
   );
@@ -1521,6 +1885,34 @@ const styles = StyleSheet.create({
     backgroundColor: protoColors.surface,
     borderBottomColor: colors.border.divider,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  headerSurfaceGlass: {
+    backgroundColor: 'transparent',
+    borderBottomColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  standaloneTitleGlass: {
+    color: glassSurfaceColors.idleText,
+  },
+  standaloneCountGlassPill: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing[2],
+    paddingVertical: 2,
+  },
+  standaloneCountGlassText: {
+    color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.numericBold,
+    fontSize: 10.5,
+    fontVariant: ['tabular-nums'],
+  },
+  quickChipTextGlassIdle: {
+    color: glassSurfaceColors.idleText,
+  },
+  quickChipTextGlassActive: {
+    color: glassSurfaceColors.activeText,
+  },
+  toolbarWrapGlass: {
+    borderTopColor: 'rgba(255, 255, 255, 0.16)',
   },
   topSection: {
     paddingBottom: spacing[2],
@@ -1618,7 +2010,43 @@ const styles = StyleSheet.create({
   quickChipText: {
     ...typography.textStyles.micro,
     color: colors.text.secondary,
-    fontWeight: '600',
+    fontFamily: typography.family.sansMedium,
+  },
+  activeSlabBanner: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(20, 20, 18, 0.04)',
+    borderColor: colors.border.divider,
+    borderRadius: radius.xs,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: spacing[2],
+    marginBottom: spacing[2],
+    marginHorizontal: spacing[4],
+    paddingHorizontal: spacing[2],
+    paddingVertical: 5,
+  },
+  activeSlabBannerGlass: {
+    backgroundColor: 'rgba(18, 18, 20, 0.56)',
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  activeSlabBar: {
+    borderRadius: 2,
+    flex: 1,
+    flexDirection: 'row',
+    height: 10,
+    overflow: 'hidden',
+  },
+  activeSlabSegment: {
+    height: '100%',
+  },
+  activeSlabMeta: {
+    color: colors.text.secondary,
+    fontFamily: typography.family.numeric,
+    fontSize: 10.5,
+    fontVariant: ['tabular-nums'],
+  },
+  activeSlabMetaGlass: {
+    color: 'rgba(244, 244, 242, 0.82)',
   },
   quickChipTextActive: {
     color: colors.text.inverse,

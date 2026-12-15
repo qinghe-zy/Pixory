@@ -65,6 +65,8 @@ interface AiChatComposerProps {
   onRemoveAttachment?: (id: string) => void;
   onFocus?: () => void;
   onBlur?: () => void;
+  /** 用户在空白输入框输入首字时触发，用于提前预热当前会话模型连接池 */
+  onTypingStart?: () => void;
   /** 当输入框处于手势触摸或文本选中时触发（用于外层按需抑制侧边栏误开） */
   onInputGestureActiveChange?: (active: boolean) => void;
   onComposerHeightChange?: () => void;
@@ -104,6 +106,7 @@ export function AiChatComposer({
   onChangeText,
   onFocus,
   onBlur,
+  onTypingStart,
   onInputGestureActiveChange,
   onComposerHeightChange,
   onComposerShellHeightChange,
@@ -223,6 +226,9 @@ export function AiChatComposer({
     prevClearSignalRef.current = clearSignal;
 
     if (value.length !== 0) {
+      if (previousLength === 0) {
+        onTypingStart?.();
+      }
       return;
     }
 

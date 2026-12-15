@@ -22,6 +22,11 @@ export { DATABASE_NAME, PERSONAL_DATABASE_NAME, DATABASE_VERSION } from './schem
 export { seedDevelopmentData } from './seed';
 export { groupRepository, type GroupCoverContext } from './repositories/groupRepository';
 export { assetRepository } from './repositories/assetRepository';
+export {
+  assetStackRepository,
+  type AssetStackMergeResult,
+  type AssetStackMergeRollbackSnapshot,
+} from './repositories/assetStackRepository';
 export { imageRepository } from './repositories/imageRepository';
 export { importBatchRepository } from './repositories/importBatchRepository';
 export { backgroundTaskRepository } from './repositories/backgroundTaskRepository';
@@ -30,13 +35,16 @@ export { aiRoleCardRepository } from './repositories/aiRoleCardRepository';
 export { aiThreadRepository } from './repositories/aiThreadRepository';
 export { aiKnowledgeRepository } from './repositories/aiKnowledgeRepository';
 export { importTemplateRepository } from './repositories/importTemplateRepository';
-export { ipRepository, type IpCoverContext } from './repositories/ipRepository';
+export { ipRepository, type IpCoverContext, type IpExhibitionMeta } from './repositories/ipRepository';
 export {
   settingsRepository,
   AI_SIDEBAR_SPATIAL_PRESET_KEY,
   type AiSidebarSpatialPreset,
   type AiSidebarStyleMode,
   type AiStreamingPacingMode,
+  type HomePageStyleMode,
+  type OrganizeGroupLayoutMode,
+  type OrganizePageStyleMode,
   type ProfilePageStyleMode,
   type TypographyGear,
 } from './repositories/settingsRepository';

@@ -96,6 +96,8 @@ export function mapImageAssetRow(row: ImageAssetRow): ImageAssetRecord {
     visualCldAb: row.visualCldAb ?? null,
     visualMiniEhd: row.visualMiniEhd ?? null,
     visualFeaturesVersion: row.visualFeaturesVersion ?? null,
+    stackId: row.stackId ?? null,
+    stackOrder: typeof row.stackOrder === 'number' && Number.isFinite(row.stackOrder) ? row.stackOrder : 0,
   };
 }
 
@@ -115,6 +117,7 @@ export function mapImageListItemRow(row: ImageListItemRow): ImageListItem {
     groupCount: row.groupCount ?? 0,
     tagCount: row.tagCount ?? 0,
     tagNames: parseListTagNames(row.tagNames),
+    stackCount: typeof row.stackCount === 'number' && Number.isFinite(row.stackCount) ? row.stackCount : 0,
   };
 }
 

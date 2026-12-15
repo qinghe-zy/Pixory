@@ -19,7 +19,160 @@ export interface ViewerPanBounds {
 export const VIEWER_MAX_DECODE_PIXELS = 5_500_000;
 export const VIEWER_MAX_DECODE_EDGE = 4096;
 export const VIEWER_MAX_VISUAL_EDGE_DP = 8192;
+export const VIEWER_PAGE_GAP = 16;
 const CONTAIN_DECODE_ZOOM_HEADROOM = 1.5;
+
+export interface ViewerImageRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  initialOffsetY: number;
+}
+
+export interface ViewerPagerStrideMetrics {
+  pageWidth: number;
+  pageGap: number;
+  stride: number;
+}
+
+/**
+ * Single integer source of truth for horizontal viewer paging so large indices (e.g. 30/45)
+ * never accumulate sub-pixel float drift or expose neighboring pages.
+ */
+export function resolveViewerPagerStride(
+  stageWidth: number,
+  pageGap = VIEWER_PAGE_GAP,
+): ViewerPagerStrideMetrics {
+  const pageWidth = Math.max(1, Math.round(Number.isFinite(stageWidth) ? stageWidth : 1));
+  const safeGap = Math.max(0, Math.round(pageGap));
+  return {
+    pageWidth,
+    pageGap: safeGap,
+    stride: pageWidth + safeGap,
+  };
+}
+
+/**
+ * Shared pure geometry solver consumed by BOTH `SharedAssetHeroOverlay` (`destRect`)
+ * and `ZoomableImageCanvas` (`computeCanvasBaseDimensions`), guaranteeing 0px handoff alignment.
+ */
+export function computeViewerImageRect(
+  stageWidth: number,
+  stageHeight: number,
+  imgW: number | null | undefined,
+  imgH: number | null | undefined,
+  fitMode: ViewerFitMode = 'contain',
+  topOffset = 0,
+): ViewerImageRect {
+  const safeW = Math.max(1, Math.round(Number.isFinite(stageWidth) ? stageWidth : 1));
+  const safeH = Math.max(1, Math.round(Number.isFinite(stageHeight) ? stageHeight : 1));
+  const hasValidDims =
+    typeof imgW === 'number' &&
+    typeof imgH === 'number' &&
+    Number.isFinite(imgW) &&
+    Number.isFinite(imgH) &&
+    imgW > 0 &&
+    imgH > 0;
+  const resolvedW = hasValidDims ? imgW : safeW;
+  const resolvedH = hasValidDims ? imgH : safeH;
+  const aspect = resolvedW / resolvedH;
+
+  if (fitMode === 'original') {
+    const rawW = Math.max(safeW * 0.6, Math.min(resolvedW, safeW * 3));
+    const rawH = rawW / aspect;
+    const bounded = clampViewerBoxToBudget(rawW, rawH, VIEWER_MAX_VISUAL_EDGE_DP, 0);
+    return {
+      x: (safeW - bounded.width) / 2,
+      y: topOffset + (safeH - bounded.height) / 2,
+      width: bounded.width,
+      height: bounded.height,
+      initialOffsetY: 0,
+    };
+  }
+
+  if (fitMode === 'width') {
+    const rawW = safeW;
+    const rawH = rawW / aspect;
+    const bounded = clampViewerBoxToBudget(rawW, rawH, VIEWER_MAX_VISUAL_EDGE_DP, 0);
+    const initialOffsetY = bounded.height > safeH ? (bounded.height - safeH) / 2 : 0;
+    return {
+      x: (safeW - bounded.width) / 2,
+      y: topOffset + (safeH - bounded.height) / 2,
+      width: bounded.width,
+      height: bounded.height,
+      initialOffsetY,
+    };
+  }
+
+  // 'contain'
+  let width = safeW;
+  let height = width / aspect;
+  if (height > safeH) {
+    height = safeH;
+    width = height * aspect;
+  }
+  return {
+    x: (safeW - width) / 2,
+    y: topOffset + (safeH - height) / 2,
+    width,
+    height,
+    initialOffsetY: 0,
+  };
+}
+
+/**
+ * Returns valid indices inside the 3-slot virtual horizontal window `[activeIndex - 1 .. activeIndex + 1]`.
+ */
+export function resolveViewerVirtualSlotIndices(activeIndex: number, totalCount: number): number[] {
+  if (totalCount <= 0) return [];
+  const clamped = Math.max(0, Math.min(totalCount - 1, Math.round(activeIndex)));
+  const result: number[] = [];
+  for (const delta of [-1, 0, 1]) {
+    const idx = clamped + delta;
+    if (idx >= 0 && idx < totalCount) {
+      result.push(idx);
+    }
+  }
+  return result;
+}
+
+/**
+ * UI-thread worklet computing exact integer-stride horizontal translation for a virtual pager slot.
+ */
+export function computeViewerSlotOffsetX(
+  slotIndex: number,
+  scrollProgress: number,
+  stride: number,
+  isRtl: boolean,
+): number {
+  'worklet';
+  return (slotIndex - scrollProgress) * stride * (isRtl ? -1 : 1) + 0;
+}
+
+/**
+ * Directional boundary guard so zoomed-in panning toward an interior edge is NEVER stolen
+ * by the outer horizontal pager (works identically in LTR and RTL).
+ */
+export function canPagerClaimHorizontalDrag(params: {
+  dx: number;
+  isRtl: boolean;
+  atLeftBoundary: boolean;
+  atRightBoundary: boolean;
+  totalCount: number;
+}): boolean {
+  'worklet';
+  if (params.totalCount <= 1 || params.dx === 0) {
+    return false;
+  }
+  const draggingRight = params.dx > 0;
+  // In LTR, dragging right pulls the left edge inward (needs atLeftBoundary); dragging left needs atRightBoundary.
+  // Note: visual image edges are always physical left/right regardless of RTL reading order, so physical
+  // `dx > 0` ALWAYS requires `atLeftBoundary` and `dx < 0` ALWAYS requires `atRightBoundary`.
+  // `isRtl` only determines whether physical right-drag moves to `index + 1` vs `index - 1`.
+  void params.isRtl;
+  return draggingRight ? params.atLeftBoundary : params.atRightBoundary;
+}
 
 export function clampViewerValue(value: number, min: number, max: number): number {
   'worklet';

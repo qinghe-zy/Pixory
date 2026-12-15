@@ -2,14 +2,18 @@ import { Ionicons } from '@expo/vector-icons';
 import { VolumeManager } from 'react-native-volume-manager';
 import * as Haptics from 'expo-haptics';
 import { Image as ExpoImage } from 'expo-image';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import * as ScreenOrientation from 'expo-screen-orientation';
 import { StatusBar as ExpoStatusBar } from 'expo-status-bar';
-import { forwardRef, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   ActivityIndicator,
   Animated,
   BackHandler,
+  Dimensions,
   FlatList,
+  InteractionManager,
   PixelRatio,
   Platform,
   Pressable,
@@ -19,34 +23,42 @@ import {
   View,
   type LayoutChangeEvent,
   type ListRenderItemInfo,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
-  type ScrollViewProps,
   type ViewToken,
 } from 'react-native';
-import { ScrollView as GestureScrollView } from 'react-native-gesture-handler';
 import { useReducedMotion, useSharedValue } from 'react-native-reanimated';
 
-import { AppActionSheet } from '../components/AppActionSheet';
 import { AppDialog } from '../components/AppDialog';
 import { useToast } from '../components/AppToast';
 import {
   SharedAssetHeroOverlay,
   type HeroSourceRect,
 } from '../components/SharedAssetHeroOverlay';
+import { ViewerActionPopover } from '../components/viewer/ViewerActionPopover';
 import { ViewerAmbientBackdrop } from '../components/viewer/ViewerAmbientBackdrop';
 import { ViewerCurationSheet } from '../components/viewer/ViewerCurationSheet';
 import {
   ViewerDismissGestureLayer,
   type ViewerDismissGestureHandle,
 } from '../components/viewer/ViewerDismissGestureLayer';
+import {
+  ViewerHorizontalPager,
+  type ViewerHorizontalPagerHandle,
+  type ViewerHorizontalPagerProps,
+} from '../components/viewer/ViewerHorizontalPager';
 import { ViewerHudOverlay } from '../components/viewer/ViewerHudOverlay';
+import {
+  DarkroomOpticalToolbar,
+  ReferenceLockPill,
+} from '../components/viewer/DarkroomOpticalToolbar';
+import { TactileArtifactModal } from '../components/gallery/TactileArtifactModal';
+import { AmbientExhibitionModal } from '../components/viewer/AmbientExhibitionModal';
+import { LightboxCompareModal } from '../components/viewer/LightboxCompareModal';
+import { ViewerMuseumFrameOverlay } from '../components/viewer/ViewerMuseumFrameOverlay';
 import { ViewerSettingsSheet } from '../components/viewer/ViewerSettingsSheet';
 import {
   computeCanvasBaseDimensions,
   READER_ZONE_EDGE_RATIO,
   ZoomableImageCanvas,
-  type ExternalBlockingGestureTarget,
 } from '../components/viewer/ZoomableImageCanvas';
 import {
   imageRepository,
@@ -61,9 +73,12 @@ import { type MediaMemoryPressure } from '../media/mediaPrefetchPolicy';
 import { addNativeMemoryPressureListener } from '../native/pixoryMediaModule';
 import {
   clearGalleryHeroHiddenAsset,
+  getGalleryHeroHiddenSharedValue,
+  getViewerShellOrigin,
   prepareGalleryHeroReturnTarget,
   refreshGalleryHeroReturnTargetFast,
   setGalleryHeroHiddenAsset,
+  setViewerShellOrigin,
 } from '../navigation/galleryHeroCoordinator';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
 import { emitAssetDeleted, emitAssetPatched } from '../services/assetMutationEvents';
@@ -80,41 +95,23 @@ import {
 import { saveImageToSystemAlbum } from '../services/mediaLibraryService';
 import {
   clampViewerBoxToBudget,
+  resolveViewerPagerStride,
   VIEWER_MAX_DECODE_EDGE,
   VIEWER_MAX_DECODE_PIXELS,
 } from '../utils/imageViewerMath';
+import {
+  cycleSpiralOrientation,
+  cycleValueCheckMode,
+  DEFAULT_DARKROOM_OPTICAL_STATE,
+  hasActiveOpticalTools,
+  type CompositionGridMode,
+  type DarkroomOpticalState,
+} from '../utils/opticalInspector';
 
 const RETURN_TARGET_PREPARE_DEBOUNCE_MS = 160;
 const RESIZE_UNLOCK_FALLBACK_MS = 240;
 const HERO_ENTRY_FAILSAFE_MS = 450;
 const VOLUME_DELTA_THRESHOLD = 0.02;
-
-interface PagerScrollViewProps extends ScrollViewProps {
-  pagerGestureRef: MutableRefObject<GestureScrollView | null>;
-}
-
-const PagerScrollView = forwardRef<GestureScrollView, PagerScrollViewProps>(
-  function PagerScrollView({ pagerGestureRef, ...scrollProps }, forwardedRef) {
-    const handleRef = useCallback(
-      (node: GestureScrollView | null) => {
-        pagerGestureRef.current = node;
-        if (typeof forwardedRef === 'function') {
-          forwardedRef(node);
-        } else if (forwardedRef) {
-          forwardedRef.current = node;
-        }
-      },
-      [forwardedRef, pagerGestureRef],
-    );
-    return (
-      <GestureScrollView
-        {...scrollProps}
-        disallowInterruption={false}
-        ref={handleRef}
-      />
-    );
-  },
-);
 
 interface ImageViewerScreenProps {
   imageId: number;
@@ -167,9 +164,40 @@ export function ImageViewerScreen({
   onRefreshed,
 }: ImageViewerScreenProps) {
   const { showToast, showUndoSnackbar } = useToast();
-  const { width, height } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const [shellMetrics, setShellMetrics] = useState<{
+    width: number;
+    height: number;
+    originX: number;
+    originY: number;
+  }>(() => {
+    const cachedOrigin = getViewerShellOrigin();
+    return {
+      width: Math.max(1, Math.round(windowWidth)),
+      height: Math.max(1, Math.round(windowHeight)),
+      originX: cachedOrigin.x,
+      originY: cachedOrigin.y,
+    };
+  });
+  const shellViewRef = useRef<View | null>(null);
+  const shellOriginRef = useRef({ x: shellMetrics.originX, y: shellMetrics.originY });
+  shellOriginRef.current = { x: shellMetrics.originX, y: shellMetrics.originY };
+  const width = shellMetrics.width;
+  const height = shellMetrics.height;
+  const toShellLocalRect = useCallback((rect: HeroSourceRect | null | undefined): HeroSourceRect | null => {
+    if (!rect) return null;
+    const ox = shellOriginRef.current.x;
+    const oy = shellOriginRef.current.y;
+    if (ox === 0 && oy === 0) return rect;
+    return {
+      ...rect,
+      x: rect.x - ox,
+      y: rect.y - oy,
+    };
+  }, []);
   const reducedMotion = useReducedMotion();
-  const listRef = useRef<FlatList<number>>(null);
+  const horizontalPagerRef = useRef<ViewerHorizontalPagerHandle>(null);
   const verticalListRef = useRef<FlatList<number>>(null);
   const dismissLayerRef = useRef<ViewerDismissGestureHandle>(null);
 
@@ -183,12 +211,31 @@ export function ImageViewerScreen({
   const [readerMode, setReaderMode] = useState<ImageReaderMode>('horizontal-ltr');
   const [fitMode, setFitMode] = useState<ImageFitMode>('contain');
   const [showFilmstrip, setShowFilmstrip] = useState(false);
+  const [backlitSlideGlow, setBacklitSlideGlow] = useState(true);
   const [tapEdgeToPage, setTapEdgeToPage] = useState(true);
+  const [isOrderReversed, setIsOrderReversed] = useState(false);
+  const [measuredBottomBarHeight, setMeasuredBottomBarHeight] = useState(0);
   const [readerSettingsVisible, setReaderSettingsVisible] = useState(false);
   const [curationSheetVisible, setCurationSheetVisible] = useState(false);
+  const [museumFrameVisible, setMuseumFrameVisible] = useState(false);
+  const [exhibitionVisible, setExhibitionVisible] = useState(false);
+  const [tactileArtifactImageId, setTactileArtifactImageId] = useState<number | null>(null);
+  const [comparePair, setComparePair] = useState<{
+    a: ImageListItem;
+    b: ImageListItem;
+    candidates?: ImageListItem[];
+  } | null>(null);
+  const [opticalToolbarVisible, setOpticalToolbarVisible] = useState(false);
+  const [opticalState, setOpticalState] = useState<DarkroomOpticalState>(
+    DEFAULT_DARKROOM_OPTICAL_STATE,
+  );
+  const lastLockedBackPressAtRef = useRef(0);
+  const referenceLockedRef = useRef(false);
+  referenceLockedRef.current = opticalState.referenceLocked;
   const [showImmersiveHint, setShowImmersiveHint] = useState(false);
   const [isZoomed, setIsZoomed] = useState(false);
   const [isPinching, setIsPinching] = useState(false);
+  const [isLoupeActive, setIsLoupeActive] = useState(false);
   const [memoryPressure, setMemoryPressure] = useState<MediaMemoryPressure>('normal');
 
   const hasEntryHero = Boolean(
@@ -198,8 +245,20 @@ export function ImageViewerScreen({
       heroOriginRect.thumbnailUri &&
       !reducedMotion,
   );
+  const [entryHeroArrived, setEntryHeroArrived] = useState(!hasEntryHero);
   const [entryHeroComplete, setEntryHeroComplete] = useState(!hasEntryHero);
+  const [entryFirstFramePainted, setEntryFirstFramePainted] = useState(!hasEntryHero);
+  const heroEntryProgressSV = useSharedValue(hasEntryHero ? 0 : 1);
   const [showDelayedLoading, setShowDelayedLoading] = useState(false);
+
+  const handleEntryFirstFramePainted = useCallback(
+    (paintedId: number) => {
+      if (paintedId === imageId) {
+        setEntryFirstFramePainted(true);
+      }
+    },
+    [imageId],
+  );
 
   const controlsOpacity = useRef(new Animated.Value(0)).current;
   // Derive layout orientation strictly from real physical viewport dimensions
@@ -212,30 +271,28 @@ export function ImageViewerScreen({
   isFocusedRef.current = isFocused;
   const hasDeletedInSessionRef = useRef(false);
   const isMountedRef = useRef(true);
-  const pageSize = Math.max(1, width);
-  const pageHeight = Math.max(1, height);
+  const isExitingRef = useRef(false);
+  const portraitWaitCancelRef = useRef<(() => void) | null>(null);
+  const heroHiddenAssetIdSV = useMemo(
+    () => getGalleryHeroHiddenSharedValue(heroScopeKey, context.space),
+    [context.space, heroScopeKey],
+  );
+  const { pageWidth: pageSize } = useMemo(() => resolveViewerPagerStride(width), [width]);
+  const pageHeight = Math.max(1, Math.round(height));
   const pageMetricsRef = useRef({ pageSize, pageHeight });
   pageMetricsRef.current = { pageSize, pageHeight };
 
-  // UI-thread shared values bridging ZoomableImageCanvas <-> ViewerDismissGestureLayer <-> ViewerAmbientBackdrop
+  // UI-thread shared values bridging ZoomableImageCanvas <-> ViewerHorizontalPager <-> ViewerDismissGestureLayer <-> ViewerAmbientBackdrop
   const isZoomedShared = useSharedValue(false);
   const isPinchingShared = useSharedValue(false);
+  const isLoupeActiveShared = useSharedValue(false);
   const atTopBoundary = useSharedValue(true);
   const atBottomBoundary = useSharedValue(true);
+  const atLeftBoundary = useSharedValue(true);
+  const atRightBoundary = useSharedValue(true);
   const dismissProgress = useSharedValue(0);
   const stageScaleShared = useSharedValue(1);
-  const cachedReturnRect = useSharedValue<HeroSourceRect | null>(heroOriginRect ?? null);
-
-  // Sole NativeViewGestureHandler ref from RNGH GestureScrollView (carries native handlerTag for blocksExternalGesture)
-  const pagerGestureRef = useRef<GestureScrollView | null>(null);
-  const pagerNativeGesture = pagerGestureRef as unknown as ExternalBlockingGestureTarget;
-
-  const renderHorizontalScrollComponent = useCallback(
-    (scrollProps: ScrollViewProps) => (
-      <PagerScrollView {...scrollProps} pagerGestureRef={pagerGestureRef} />
-    ),
-    [],
-  );
+  const cachedReturnRect = useSharedValue<HeroSourceRect | null>(toShellLocalRect(heroOriginRect));
 
   // Rotation & Resize Mutex Refs (P0 Android realignment contract)
   const isResizingRef = useRef(false);
@@ -270,27 +327,87 @@ export function ImageViewerScreen({
       return undefined;
     }
     const timer = setTimeout(() => {
+      heroEntryProgressSV.value = 1;
+      setEntryHeroArrived(true);
       setEntryHeroComplete(true);
     }, HERO_ENTRY_FAILSAFE_MS);
     return () => clearTimeout(timer);
-  }, [entryHeroComplete]);
+  }, [entryHeroComplete, heroEntryProgressSV]);
 
   const restorePortraitOrientation = useCallback(() => {
     void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
   }, []);
 
+  const waitForPortraitDimensions = useCallback((timeoutMs = 280): Promise<void> => {
+    const currentWindow = Dimensions.get('window');
+    if (currentWindow.height > currentWindow.width) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let subscription: { remove?: () => void } | null = null;
+      const finish = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        subscription?.remove?.();
+        if (portraitWaitCancelRef.current === finish) {
+          portraitWaitCancelRef.current = null;
+        }
+        resolve();
+      };
+      portraitWaitCancelRef.current = finish;
+      const timer = setTimeout(finish, timeoutMs);
+      subscription = Dimensions.addEventListener('change', ({ window }) => {
+        if (window.height > window.width) {
+          finish();
+        }
+      });
+    });
+  }, []);
+
   const finishBackImmediate = useCallback(() => {
+    if (isExitingRef.current) {
+      return;
+    }
+    isExitingRef.current = true;
+    const latestHiddenSV = getGalleryHeroHiddenSharedValue(heroScopeKey, context.space);
+    if (latestHiddenSV) {
+      latestHiddenSV.value = -1;
+    }
     clearGalleryHeroHiddenAsset(heroScopeKey, context.space);
+    // Avoid snapping an underlying landscape primary viewer back to portrait when popping a similar sub-session
+    const shouldRestorePortrait =
+      sessionMode !== 'similar' || !entryOrientationIsLandscapeRef.current;
+    if (shouldRestorePortrait && effectiveLandscapeRef.current) {
+      void (async () => {
+        try {
+          await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
+        } catch {
+          // Ignore orientation lock failures on unsupported platforms
+        }
+        await waitForPortraitDimensions(280);
+        if (hasDeletedInSessionRef.current) {
+          hasDeletedInSessionRef.current = false;
+          onRefreshed();
+        }
+        if (isMountedRef.current) {
+          onBack();
+        }
+      })();
+      return;
+    }
     if (hasDeletedInSessionRef.current) {
       hasDeletedInSessionRef.current = false;
       onRefreshed();
     }
-    // Avoid snapping an underlying landscape primary viewer back to portrait when popping a similar sub-session
-    if (sessionMode !== 'similar' || !entryOrientationIsLandscapeRef.current) {
+    if (shouldRestorePortrait) {
       restorePortraitOrientation();
     }
     onBack();
-  }, [context.space, heroScopeKey, onBack, onRefreshed, restorePortraitOrientation, sessionMode]);
+  }, [context.space, heroScopeKey, onBack, onRefreshed, restorePortraitOrientation, sessionMode, waitForPortraitDimensions]);
 
   // Never pop an underlying buried viewer route when its remaining images become empty;
   // also cancel pending close if undo/restore repopulates items before viewer regains focus.
@@ -380,10 +497,7 @@ export function ImageViewerScreen({
             animated: false,
           });
         } else {
-          listRef.current?.scrollToOffset({
-            offset: clamped * pageSize,
-            animated: false,
-          });
+          horizontalPagerRef.current?.scrollToIndex(clamped, false);
         }
       });
     }
@@ -489,9 +603,15 @@ export function ImageViewerScreen({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      portraitWaitCancelRef.current?.();
+      portraitWaitCancelRef.current = null;
       const latest = unmountCleanupRef.current;
       void latest.lastViewedQueue.flush().catch(() => {});
       latest.prefetchCoordinator.dispose();
+      const hiddenSV = getGalleryHeroHiddenSharedValue(latest.heroScopeKey, latest.space);
+      if (hiddenSV) {
+        hiddenSV.value = -1;
+      }
       clearGalleryHeroHiddenAsset(latest.heroScopeKey, latest.space);
       if (resizeUnlockTimerRef.current) {
         clearTimeout(resizeUnlockTimerRef.current);
@@ -533,6 +653,7 @@ export function ImageViewerScreen({
       setReaderMode(prefs.readerMode);
       setFitMode(prefs.fitMode);
       setShowFilmstrip(prefs.showFilmstrip);
+      setBacklitSlideGlow(prefs.backlitSlideGlow !== false);
       setTapEdgeToPage(Boolean(prefs.tapEdgeToPage));
 
       const seenCount = prefs.immersiveHintSeenCount ?? 0;
@@ -568,14 +689,22 @@ export function ImageViewerScreen({
     }).start();
   }, [controlsOpacity, controlsVisible, reducedMotion]);
 
-  // Track last-viewed asset ID for BookmarkRibbon sync
+  // Track last-viewed asset ID for BookmarkRibbon sync — deferred past entry transition so
+  // underlying gallery screens do not re-render mid-entry animation.
   useEffect(() => {
     if (activeImageId == null) return;
     lastViewedQueue.enqueue(activeImageId);
-    setLastViewedAssetId(context.space, activeImageId);
+    const task = InteractionManager.runAfterInteractions(() => {
+      if (isMountedRef.current) {
+        setLastViewedAssetId(context.space, activeImageId);
+      }
+    });
+    return () => {
+      task.cancel();
+    };
   }, [activeImageId, context.space, lastViewedQueue]);
 
-  // Feed hydrated nearby items into the prefetch coordinator
+  // Feed hydrated nearby items into the prefetch coordinator after entry transition settles
   useEffect(() => {
     if (orderedIds.length === 0) return;
     const windowStart = Math.max(0, clampedActiveIndex - 6);
@@ -592,14 +721,20 @@ export function ImageViewerScreen({
       }
     }
     if (hydratedSlice.length === 0) return;
-    prefetchCoordinator.updateTarget({
-      items: hydratedSlice,
-      index: mappedActiveIndex,
-      direction: lastScrollSampleRef.current.direction,
-      memoryPressure,
-      velocity: lastScrollSampleRef.current.velocity,
-      space: context.space,
+    const task = InteractionManager.runAfterInteractions(() => {
+      if (!isMountedRef.current) return;
+      prefetchCoordinator.updateTarget({
+        items: hydratedSlice,
+        index: mappedActiveIndex,
+        direction: lastScrollSampleRef.current.direction,
+        memoryPressure,
+        velocity: lastScrollSampleRef.current.velocity,
+        space: context.space,
+      });
     });
+    return () => {
+      task.cancel();
+    };
   }, [clampedActiveIndex, context.space, itemsById, memoryPressure, orderedIds, prefetchCoordinator]);
 
   // Background pre-alignment of return Hero coordinates (immediately invalidate stale rect on page switch!)
@@ -611,6 +746,11 @@ export function ImageViewerScreen({
     }
     if (activeImageId !== imageId) {
       hasSwitchedAssetRef.current = true;
+    }
+    // Synchronize underlying hidden Hero tile across page swipes so swiping A -> B never leaves A hidden.
+    const latestHiddenSV = getGalleryHeroHiddenSharedValue(heroScopeKey, context.space);
+    if (latestHiddenSV && latestHiddenSV.value > 0 && latestHiddenSV.value !== activeImageId) {
+      latestHiddenSV.value = isDismissingRef.current ? activeImageId : -1;
     }
     if (hasSwitchedAssetRef.current) {
       cachedReturnRect.value = null;
@@ -624,11 +764,23 @@ export function ImageViewerScreen({
       return undefined;
     }
 
+    if (!hasSwitchedAssetRef.current && activeImageId === imageId) {
+      let cancelled = false;
+      void refreshGalleryHeroReturnTargetFast(heroScopeKey, activeImageId, context.space).then((rect) => {
+        if (!cancelled && activeImageIdRef.current === activeImageId) {
+          cachedReturnRect.value = toShellLocalRect(rect) ?? toShellLocalRect(heroOriginRect);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
     let cancelled = false;
     const timer = setTimeout(() => {
       void prepareGalleryHeroReturnTarget(heroScopeKey, activeImageId, context.space).then((rect) => {
         if (!cancelled && activeImageIdRef.current === activeImageId) {
-          cachedReturnRect.value = rect;
+          cachedReturnRect.value = toShellLocalRect(rect);
         }
       });
     }, RETURN_TARGET_PREPARE_DEBOUNCE_MS);
@@ -637,7 +789,7 @@ export function ImageViewerScreen({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [activeImageId, cachedReturnRect, context.space, effectiveLandscape, heroScopeKey, imageId, sessionMode]);
+  }, [activeImageId, cachedReturnRect, context.space, effectiveLandscape, heroOriginRect, heroScopeKey, imageId, sessionMode, toShellLocalRect]);
 
   // Orientation lock & P0 Android resize mutex realignment (onLayout -> 1 rAF -> unlock, 240ms extreme fallback)
   const releaseResizeLock = useCallback(() => {
@@ -692,10 +844,7 @@ export function ImageViewerScreen({
             });
           }
         } else {
-          listRef.current?.scrollToOffset({
-            offset: targetIndex * Math.max(1, targetWidth),
-            animated: false,
-          });
+          horizontalPagerRef.current?.scrollToIndex(targetIndex, false);
         }
         releaseResizeLock();
       });
@@ -734,6 +883,36 @@ export function ImageViewerScreen({
 
     return undefined;
   }, [height, performResizeRealign, width]);
+
+  const handleShellLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const nextW = Math.max(1, Math.round(event.nativeEvent.layout.width));
+      const nextH = Math.max(1, Math.round(event.nativeEvent.layout.height));
+      setShellMetrics((prev) =>
+        prev.width === nextW && prev.height === nextH
+          ? prev
+          : { ...prev, width: nextW, height: nextH },
+      );
+      shellViewRef.current?.measureInWindow((wx, wy) => {
+        if (!isMountedRef.current) {
+          return;
+        }
+        const originX = Number.isFinite(wx) ? wx : 0;
+        const originY = Number.isFinite(wy) ? wy : 0;
+        setViewerShellOrigin(originX, originY);
+        shellOriginRef.current = { x: originX, y: originY };
+        setShellMetrics((prev) =>
+          prev.width === nextW &&
+          prev.height === nextH &&
+          Math.abs(prev.originX - originX) < 0.5 &&
+          Math.abs(prev.originY - originY) < 0.5
+            ? prev
+            : { width: nextW, height: nextH, originX, originY },
+        );
+      });
+    },
+    [],
+  );
 
   const handlePagerContainerLayout = useCallback(
     (event: LayoutChangeEvent) => {
@@ -805,15 +984,18 @@ export function ImageViewerScreen({
       setCurationSheetVisible(false);
       return;
     }
-    if (isDismissingRef.current) {
+    if (isDismissingRef.current || isExitingRef.current) {
       return;
     }
-    if (orderedIdsLengthRef.current === 0 || !dismissLayerRef.current) {
+    const needsLandscapeRestore =
+      effectiveLandscapeRef.current &&
+      (sessionMode !== 'similar' || !entryOrientationIsLandscapeRef.current);
+    if (needsLandscapeRestore || orderedIdsLengthRef.current === 0 || !dismissLayerRef.current) {
       finishBackImmediate();
       return;
     }
     dismissLayerRef.current.triggerAnimatedDismiss();
-  }, [curationSheetVisible, finishBackImmediate, readerSettingsVisible]);
+  }, [curationSheetVisible, finishBackImmediate, readerSettingsVisible, sessionMode]);
 
   // Unified Android hardware Back — strictly gated on isFocused so buried viewers never steal Back presses!
   useEffect(() => {
@@ -823,6 +1005,18 @@ export function ImageViewerScreen({
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (!isFocusedRef.current) {
         return false;
+      }
+      if (opticalState.referenceLocked) {
+        const now = Date.now();
+        if (now - lastLockedBackPressAtRef.current <= 1500) {
+          lastLockedBackPressAtRef.current = 0;
+          setOpticalState((prev) => ({ ...prev, referenceLocked: false }));
+          handleRequestDismiss();
+          return true;
+        }
+        lastLockedBackPressAtRef.current = now;
+        showToast('临摹专注锁已开启，长按右上角解锁，或再按一次返回退出');
+        return true;
       }
       if (pendingDeleteImage) {
         setPendingDeleteImage(null);
@@ -840,14 +1034,45 @@ export function ImageViewerScreen({
         setCurationSheetVisible(false);
         return true;
       }
-      if (isDismissingRef.current) {
+      if (isDismissingRef.current || isExitingRef.current) {
         return true;
       }
       handleRequestDismiss();
       return true;
     });
     return () => sub.remove();
-  }, [actionImage, curationSheetVisible, handleRequestDismiss, pendingDeleteImage, readerSettingsVisible]);
+  }, [
+    actionImage,
+    curationSheetVisible,
+    handleRequestDismiss,
+    opticalState.referenceLocked,
+    pendingDeleteImage,
+    readerSettingsVisible,
+    showToast,
+  ]);
+
+  // Keep screen awake strictly while Reference Focus Lock is active and screen is focused
+  useEffect(() => {
+    const KEEP_AWAKE_TAG = 'pixory-reference-lock';
+    if (opticalState.referenceLocked && isFocused) {
+      void activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => {});
+    } else {
+      void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => {});
+    }
+    return () => {
+      void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => {});
+    };
+  }, [isFocused, opticalState.referenceLocked]);
+
+  // Auto-release Reference Focus Lock and active loupe HUD fade when entering vertical continuous flow
+  useEffect(() => {
+    if (isVerticalContinuous) {
+      setIsLoupeActive(false);
+    }
+    if (isVerticalContinuous && opticalState.referenceLocked) {
+      setOpticalState((prev) => ({ ...prev, referenceLocked: false }));
+    }
+  }, [isVerticalContinuous, opticalState.referenceLocked]);
 
   // Outbound navigation wrappers: always clear hero hidden state and restore portrait before pushing portrait screens
   const prepareOutboundNavigation = useCallback(() => {
@@ -975,7 +1200,7 @@ export function ImageViewerScreen({
           });
         }
       } else {
-        listRef.current?.scrollToOffset({ animated, offset: clamped * pageSize });
+        horizontalPagerRef.current?.scrollToIndex(clamped, animated);
       }
     },
     [ensureRangeLoaded, isVerticalContinuous, pageHeight, pageSize],
@@ -1042,7 +1267,15 @@ export function ImageViewerScreen({
       .catch(() => {});
 
     const listener = VolumeManager.addVolumeListener((res) => {
-      if (!active || !volumeReady || isResetting || !isFocusedRef.current) return;
+      if (
+        !active ||
+        !volumeReady ||
+        isResetting ||
+        !isFocusedRef.current ||
+        referenceLockedRef.current
+      ) {
+        return;
+      }
       const diff = res.volume - initialVolume;
       if (Math.abs(diff) > VOLUME_DELTA_THRESHOLD) {
         goToRelativeImageRef.current(diff < 0 ? 1 : -1);
@@ -1146,11 +1379,20 @@ export function ImageViewerScreen({
     setIsPinching(pinching);
   }, []);
 
-  const renderHorizontalItem = useCallback(
-    ({ item: id, index }: ListRenderItemInfo<number>) => (
+  const renderHorizontalPage = useCallback(
+    (
+      id: number,
+      index: number,
+      isActiveSlot: boolean,
+      pagerGesture: Parameters<ViewerHorizontalPagerProps['renderPage']>[3],
+    ) => (
       <ZoomableImageCanvas
         atBottomBoundary={atBottomBoundary}
+        atLeftBoundary={atLeftBoundary}
+        atRightBoundary={atRightBoundary}
         atTopBoundary={atTopBoundary}
+        backlitGlowEnabled={backlitSlideGlow}
+        compositionGrid={opticalState.compositionGrid}
         dismissProgress={dismissProgress}
         fallbackDominantHex={
           id === imageId && !hasSwitchedAssetRef.current
@@ -1159,46 +1401,79 @@ export function ImageViewerScreen({
         }
         fitMode={fitMode}
         height={pageHeight}
+        heroPlaceholderUri={id === imageId ? (heroOriginRect?.thumbnailUri ?? null) : null}
         image={itemsById.get(id)}
-        isActive={index === clampedActiveIndex}
+        isActive={isActiveSlot}
+        isLoupeActiveShared={isLoupeActiveShared}
         isPinchingShared={isPinchingShared}
+        isReferenceLocked={opticalState.referenceLocked}
         isZoomedShared={isZoomedShared}
+        mirrorX={opticalState.mirrorX}
         onDoubleTapFavorite={handleDoubleTapFavorite}
+        onFirstFramePainted={id === imageId ? handleEntryFirstFramePainted : undefined}
         onLongPress={handleImageLongPress}
+        onLoupeActiveChange={setIsLoupeActive}
         onPinchStateChange={handlePinchStateChange}
         onSingleTap={handleSingleTap}
         onZoomStateChange={handleZoomStateChange}
-        pagerNativeGesture={pagerNativeGesture}
+        pagerNativeGesture={pagerGesture}
+        safeLeftInset={insets.left}
+        safeRightInset={insets.right}
+        safeTopInset={insets.top}
         space={context.space}
+        spiralOrientation={opticalState.spiralOrientation}
         stageScaleShared={stageScaleShared}
         tapEdgeToPage={tapEdgeToPage && hasMultipleImages}
+        valueCheckMode={opticalState.valueCheckMode}
         width={pageSize}
       />
     ),
     [
       atBottomBoundary,
+      atLeftBoundary,
+      atRightBoundary,
       atTopBoundary,
-      clampedActiveIndex,
+      backlitSlideGlow,
       context.space,
       dismissProgress,
       fitMode,
       handleDoubleTapFavorite,
+      handleEntryFirstFramePainted,
       handleImageLongPress,
       handlePinchStateChange,
       handleSingleTap,
       handleZoomStateChange,
       hasMultipleImages,
       heroOriginRect?.dominantHex,
+      heroOriginRect?.thumbnailUri,
       imageId,
+      insets.left,
+      insets.right,
+      insets.top,
+      isLoupeActiveShared,
       isPinchingShared,
       isZoomedShared,
       itemsById,
+      opticalState.compositionGrid,
+      opticalState.mirrorX,
+      opticalState.referenceLocked,
+      opticalState.spiralOrientation,
+      opticalState.valueCheckMode,
       pageHeight,
       pageSize,
-      pagerNativeGesture,
       stageScaleShared,
       tapEdgeToPage,
     ],
+  );
+
+  const handleHorizontalActiveIndexChange = useCallback(
+    (nextIndex: number, direction: -1 | 1, velocity: number) => {
+      if (isResizingRef.current) return;
+      lastScrollSampleRef.current = { direction, velocity };
+      setOverrideScrollIndex(null);
+      setActiveIndex(nextIndex);
+    },
+    [],
   );
 
   const renderVerticalItem = useCallback(
@@ -1206,37 +1481,52 @@ export function ImageViewerScreen({
       <ZoomableImageCanvas
         atBottomBoundary={atBottomBoundary}
         atTopBoundary={atTopBoundary}
+        backlitGlowEnabled={backlitSlideGlow}
+        compositionGrid={opticalState.compositionGrid}
         fitMode={fitMode}
         height={pageHeight}
+        heroPlaceholderUri={id === imageId ? (heroOriginRect?.thumbnailUri ?? null) : null}
         image={itemsById.get(id)}
         isActive={index === clampedActiveIndex}
         isPinchingShared={isPinchingShared}
         isVerticalFlow
         isZoomedShared={isZoomedShared}
+        mirrorX={opticalState.mirrorX}
         onDoubleTapFavorite={handleDoubleTapFavorite}
+        onFirstFramePainted={id === imageId ? handleEntryFirstFramePainted : undefined}
         onLongPress={handleImageLongPress}
         onPinchStateChange={handlePinchStateChange}
         onSingleTap={handleSingleTap}
         onZoomStateChange={handleZoomStateChange}
         space={context.space}
+        spiralOrientation={opticalState.spiralOrientation}
         tapEdgeToPage={false}
+        valueCheckMode={opticalState.valueCheckMode}
         width={pageSize}
       />
     ),
     [
       atBottomBoundary,
       atTopBoundary,
+      backlitSlideGlow,
       clampedActiveIndex,
       context.space,
       fitMode,
       handleDoubleTapFavorite,
+      handleEntryFirstFramePainted,
       handleImageLongPress,
       handlePinchStateChange,
       handleSingleTap,
       handleZoomStateChange,
+      heroOriginRect?.thumbnailUri,
+      imageId,
       isPinchingShared,
       isZoomedShared,
       itemsById,
+      opticalState.compositionGrid,
+      opticalState.mirrorX,
+      opticalState.spiralOrientation,
+      opticalState.valueCheckMode,
       pageHeight,
       pageSize,
     ],
@@ -1260,25 +1550,6 @@ export function ImageViewerScreen({
       }
     },
   ).current;
-
-  const handleMomentumScrollEnd = useCallback(
-    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-      if (isResizingRef.current || Date.now() < suppressViewableUntilRef.current) {
-        return;
-      }
-      const nextIndex = Math.round(event.nativeEvent.contentOffset.x / pageSize);
-      if (nextIndex >= 0 && nextIndex < orderedIdsLengthRef.current) {
-        const indexDelta = nextIndex - activeIndexRef.current;
-        lastScrollSampleRef.current = {
-          direction: indexDelta < 0 ? -1 : 1,
-          velocity: Math.abs(event.nativeEvent.velocity?.x ?? indexDelta),
-        };
-        setOverrideScrollIndex(null);
-        setActiveIndex(nextIndex);
-      }
-    },
-    [pageSize],
-  );
 
   const handleVerticalScrollToIndexFailed = useCallback(
     ({ index, averageItemLength }: { index: number; averageItemLength: number }) => {
@@ -1319,8 +1590,9 @@ export function ImageViewerScreen({
     const nextIndex = reverseOrder(activeIndexRef.current);
     setActiveIndex(nextIndex);
     setOverrideScrollIndex(nextIndex);
+    setIsOrderReversed((prev) => !prev);
     void Haptics.selectionAsync().catch(() => {});
-    showToast('已逆序当前浏览序列');
+    showToast('已切换浏览顺序');
     requestAnimationFrame(() => {
       if (isVerticalContinuous) {
         verticalRetryCountRef.current = 0;
@@ -1333,7 +1605,7 @@ export function ImageViewerScreen({
           });
         }
       } else {
-        listRef.current?.scrollToOffset({ animated: false, offset: nextIndex * pageSize });
+        horizontalPagerRef.current?.scrollToIndex(nextIndex, false);
       }
     });
   }, [isVerticalContinuous, pageHeight, pageSize, reverseOrder, showToast]);
@@ -1438,6 +1710,7 @@ export function ImageViewerScreen({
       readerMode: ImageReaderMode;
       fitMode: ImageFitMode;
       showFilmstrip: boolean;
+      backlitSlideGlow: boolean;
       tapEdgeToPage: boolean;
     }>) => {
       void saveImageViewerPreferences(next);
@@ -1467,7 +1740,7 @@ export function ImageViewerScreen({
             });
           }
         } else {
-          listRef.current?.scrollToOffset({ animated: false, offset: anchor * pageSize });
+          horizontalPagerRef.current?.scrollToIndex(anchor, false);
         }
       });
     },
@@ -1490,6 +1763,51 @@ export function ImageViewerScreen({
     [persistPreferences],
   );
 
+  const toggleBacklitSlideGlow = useCallback(
+    (next: boolean) => {
+      setBacklitSlideGlow(next);
+      persistPreferences({ backlitSlideGlow: next });
+    },
+    [persistPreferences],
+  );
+
+  const preExhibitionLandscapeRef = useRef(false);
+
+  const handleStartExhibition = useCallback(() => {
+    preExhibitionLandscapeRef.current = effectiveLandscapeRef.current;
+    setControlsVisible(false);
+    setReaderSettingsVisible(false);
+    setCurationSheetVisible(false);
+    setOpticalToolbarVisible(false);
+    setMuseumFrameVisible(false);
+    setOpticalState((prev) => (prev.referenceLocked ? { ...prev, referenceLocked: false } : prev));
+    if (orderedIdsRef.current.length > 0) {
+      ensureRangeLoaded(0, Math.min(orderedIdsRef.current.length - 1, 120));
+    }
+    setExhibitionVisible(true);
+  }, [ensureRangeLoaded]);
+
+  const handleRestoreOrientationAfterExhibition = useCallback(() => {
+    const targetLock = preExhibitionLandscapeRef.current
+      ? ScreenOrientation.OrientationLock.LANDSCAPE
+      : ScreenOrientation.OrientationLock.PORTRAIT_UP;
+    void ScreenOrientation.lockAsync(targetLock).catch(() => undefined);
+  }, []);
+
+  const exhibitionImages = useMemo(() => {
+    if (!exhibitionVisible && tactileArtifactImageId == null) {
+      return [] as ImageListItem[];
+    }
+    const list: ImageListItem[] = [];
+    for (const id of orderedIds) {
+      const item = itemsById.get(id);
+      if (item && item.mediaType !== 'video') {
+        list.push(item);
+      }
+    }
+    return list;
+  }, [exhibitionVisible, itemsById, orderedIds, tactileArtifactImageId]);
+
   const toggleTapEdgeToPage = useCallback(
     (next: boolean) => {
       setTapEdgeToPage(next);
@@ -1504,22 +1822,29 @@ export function ImageViewerScreen({
     sessionMode !== 'similar' &&
     effectiveLandscape === entryOrientationIsLandscapeRef.current;
 
-  const handleDismissDragStart = useCallback(() => {
-    setControlsVisible(false);
-    setReaderSettingsVisible(false);
-    setCurationSheetVisible(false);
-    setShowImmersiveHint(false);
-    if (!canFlyBackToHero || activeImageIdRef.current == null) {
-      return;
-    }
-    const targetId = activeImageIdRef.current;
-    setGalleryHeroHiddenAsset(heroScopeKey, targetId, context.space);
-    void refreshGalleryHeroReturnTargetFast(heroScopeKey, targetId, context.space).then((fresh) => {
-      if (fresh && activeImageIdRef.current === targetId) {
-        cachedReturnRect.value = fresh;
+  const handleDismissDragStart = useCallback(
+    (shouldHideHeroTile = true) => {
+      setControlsVisible(false);
+      setReaderSettingsVisible(false);
+      setCurationSheetVisible(false);
+      setShowImmersiveHint(false);
+      if (!canFlyBackToHero || activeImageIdRef.current == null) {
+        return;
       }
-    });
-  }, [cachedReturnRect, canFlyBackToHero, context.space, heroScopeKey]);
+      const targetId = activeImageIdRef.current;
+      if (shouldHideHeroTile) {
+        setGalleryHeroHiddenAsset(heroScopeKey, targetId, context.space);
+      } else {
+        clearGalleryHeroHiddenAsset(heroScopeKey, context.space);
+      }
+      void refreshGalleryHeroReturnTargetFast(heroScopeKey, targetId, context.space).then((fresh) => {
+        if (fresh && activeImageIdRef.current === targetId) {
+          cachedReturnRect.value = toShellLocalRect(fresh);
+        }
+      });
+    },
+    [cachedReturnRect, canFlyBackToHero, context.space, heroScopeKey, toShellLocalRect],
+  );
 
   const handleDismissCancelled = useCallback(() => {
     clearGalleryHeroHiddenAsset(heroScopeKey, context.space);
@@ -1575,27 +1900,18 @@ export function ImageViewerScreen({
     [ensureRangeLoaded],
   );
 
+  const handleEntryHeroArrived = useCallback(() => {
+    setEntryHeroArrived(true);
+  }, []);
+
   const handleEntryHeroComplete = useCallback(() => {
+    setEntryHeroArrived(true);
     setEntryHeroComplete(true);
   }, []);
 
-  const horizontalExtraData = useMemo(
-    () => ({ itemsById, clampedActiveIndex, fitMode, tapEdgeToPage }),
-    [clampedActiveIndex, fitMode, itemsById, tapEdgeToPage],
-  );
-
   const verticalExtraData = useMemo(
-    () => ({ itemsById, clampedActiveIndex, fitMode }),
-    [clampedActiveIndex, fitMode, itemsById],
-  );
-
-  const getHorizontalItemLayout = useCallback(
-    (_: unknown, index: number) => ({
-      index,
-      length: pageSize,
-      offset: pageSize * index,
-    }),
-    [pageSize],
+    () => ({ itemsById, clampedActiveIndex, fitMode, opticalState }),
+    [clampedActiveIndex, fitMode, itemsById, opticalState],
   );
 
   const keyExtractor = useCallback((id: number) => String(id), []);
@@ -1607,19 +1923,20 @@ export function ImageViewerScreen({
       : 0;
 
   return (
-    <View style={styles.shell}>
+    <View collapsable={false} onLayout={handleShellLayout} ref={shellViewRef} style={styles.shell}>
       {isFocused ? (
         <ExpoStatusBar
           animated
-          hidden={effectiveLandscape || !controlsVisible}
+          hidden={effectiveLandscape || (Platform.OS !== 'android' && !controlsVisible)}
           style="light"
           translucent
         />
       ) : null}
 
-      {/* Layer 1: GPU-safe Museum Darkroom Ambient Backdrop (fades to reveal live waterfall during drag) */}
+      {/* Layer 1: GPU-safe Museum Darkroom Ambient Backdrop (fades in with Hero lift & out on dismiss) */}
       <ViewerAmbientBackdrop
         dismissProgress={dismissProgress}
+        entryProgress={heroEntryProgressSV}
         fallbackDominantHex={
           activeImageId === imageId && !hasSwitchedAssetRef.current
             ? (heroOriginRect?.dominantHex ?? null)
@@ -1628,17 +1945,22 @@ export function ImageViewerScreen({
         image={activeImage}
       />
 
-      {/* Layer 2: Entry Hero Overlay (smoothly scales from gallery card on open) */}
+      {/* Layer 2: Entry Hero Overlay (smoothly scales from gallery card, waits for canvas first frame before fading) */}
       {hasEntryHero && heroOriginRect ? (
         <SharedAssetHeroOverlay
+          entryProgressSV={heroEntryProgressSV}
           imageHeight={activeImage?.height ?? heroOriginRect.assetHeight}
           imageWidth={activeImage?.width ?? heroOriginRect.assetWidth}
           onAnimationComplete={handleEntryHeroComplete}
+          onFlightArrived={handleEntryHeroArrived}
+          originOffsetX={shellMetrics.originX}
+          originOffsetY={shellMetrics.originY}
           originRect={heroOriginRect}
           space={context.space}
           targetHeight={pageHeight}
           targetWidth={pageSize}
-          uri={activeImage?.thumbnailFileUri?.trim() || heroOriginRect.thumbnailUri}
+          underlyingReady={entryFirstFramePainted && hasCompletedInitialLoad && activeImageId === imageId}
+          uri={heroOriginRect.thumbnailUri}
         />
       ) : null}
 
@@ -1653,7 +1975,10 @@ export function ImageViewerScreen({
         dismissProgress={dismissProgress}
         effectiveLandscape={effectiveLandscape}
         height={pageHeight}
+        heroHiddenAssetIdSV={heroHiddenAssetIdSV}
+        isLoupeActiveShared={isLoupeActiveShared}
         isPinchingShared={isPinchingShared}
+        isReferenceLocked={opticalState.referenceLocked}
         isSettingsOpen={readerSettingsVisible}
         isSheetOpen={curationSheetVisible}
         isVerticalContinuous={isVerticalContinuous}
@@ -1669,7 +1994,7 @@ export function ImageViewerScreen({
       >
         <View
           onLayout={handlePagerContainerLayout}
-          style={[styles.pagerContainer, !entryHeroComplete && styles.stageHiddenDuringHero]}
+          style={[styles.pagerContainer, !entryHeroArrived && styles.stageHiddenDuringHero]}
         >
           {errorMessage ? (
             <View style={styles.stateWrap}>
@@ -1734,34 +2059,27 @@ export function ImageViewerScreen({
               windowSize={5}
             />
           ) : (
-            <FlatList
-              data={orderedIds}
-              extraData={horizontalExtraData}
-              getItemLayout={getHorizontalItemLayout}
-              horizontal
-              initialNumToRender={3}
-              initialScrollIndex={safeInitialScrollIndex}
-              inverted={readerMode === 'horizontal-rtl'}
-              key={readerMode}
-              keyExtractor={keyExtractor}
-              maxToRenderPerBatch={3}
-              onMomentumScrollEnd={handleMomentumScrollEnd}
-              onViewableItemsChanged={handleViewerViewableItemsChanged}
-              pagingEnabled
-              ref={listRef}
-              removeClippedSubviews={false}
-              renderItem={renderHorizontalItem}
-              renderScrollComponent={renderHorizontalScrollComponent}
-              scrollEnabled={!isZoomed && !isPinching}
-              showsHorizontalScrollIndicator={false}
-              viewabilityConfig={viewerViewabilityConfig}
-              windowSize={3}
+            <ViewerHorizontalPager
+              activeIndex={clampedActiveIndex}
+              atLeftBoundary={atLeftBoundary}
+              atRightBoundary={atRightBoundary}
+              enabled={!opticalState.referenceLocked}
+              isLoupeActiveShared={isLoupeActiveShared}
+              isPinchingShared={isPinchingShared}
+              isRtl={readerMode === 'horizontal-rtl'}
+              onActiveIndexChange={handleHorizontalActiveIndexChange}
+              orderedIds={orderedIds}
+              pageHeight={pageHeight}
+              pageWidth={pageSize}
+              ref={horizontalPagerRef}
+              renderPage={renderHorizontalPage}
             />
           )}
         </View>
       </ViewerDismissGestureLayer>
 
-      {/* Layer 4: Full-Immersion HUD Overlay */}
+      {/* Layer 4: Full-Immersion HUD Overlay (deferred until Hero flight finishes to keep entry 60fps) */}
+      {entryHeroArrived ? (
       <ViewerHudOverlay
         activeImage={activeImage}
         activeIndex={clampedActiveIndex}
@@ -1773,21 +2091,102 @@ export function ImageViewerScreen({
         isRtl={readerMode === 'horizontal-rtl'}
         isVerticalContinuous={isVerticalContinuous}
         itemsById={itemsById}
+        loupeActive={isLoupeActive}
         onBack={handleRequestDismiss}
+        onBottomBarHeightChange={setMeasuredBottomBarHeight}
         onFilmstripVisibleRangeChange={handleFilmstripVisibleRangeChange}
         onJumpToIndex={jumpToImageIndex}
+        onOpenMoreActions={(img) => {
+          void Haptics.selectionAsync().catch(() => {});
+          setActionImage(img);
+        }}
         onSendToAi={handleSendToAiSafe}
         onToggleFavorite={handleHudToggleFavorite}
+        onToggleOpticalInspector={() => {
+          setReaderSettingsVisible(false);
+          setCurationSheetVisible(false);
+          setMuseumFrameVisible(false);
+          setOpticalToolbarVisible((v) => !v);
+        }}
+        opticalInspectorActive={opticalToolbarVisible || hasActiveOpticalTools(opticalState)}
+        opticalToolsLatched={!opticalToolbarVisible && hasActiveOpticalTools(opticalState)}
+        referenceLocked={opticalState.referenceLocked}
+        onToggleMuseumFrame={() => {
+          setReaderSettingsVisible(false);
+          setCurationSheetVisible(false);
+          setOpticalToolbarVisible(false);
+          setOpticalState((prev) => (prev.referenceLocked ? { ...prev, referenceLocked: false } : prev));
+          setMuseumFrameVisible((v) => !v);
+        }}
+        museumFrameVisible={museumFrameVisible}
+        onStartExhibition={handleStartExhibition}
         onToggleOrientation={toggleOrientation}
         onToggleSettings={handleToggleSettings}
         orderedIds={orderedIds}
         readerSettingsVisible={readerSettingsVisible}
+        reducedMotion={reducedMotion}
         sessionLabel={sessionLabel}
         sessionMode={sessionMode}
         showFilmstrip={showFilmstrip}
         showImmersiveHint={showImmersiveHint}
         space={context.space}
         tapEdgeToPage={tapEdgeToPage}
+      />
+      ) : null}
+
+      {/* Layer 4b: Darkroom Optical Inspector Toolbar & Reference Focus Lock Unlock Pill */}
+      <DarkroomOpticalToolbar
+        bottomOffset={
+          controlsVisible
+            ? insets.bottom + (showFilmstrip ? 148 : 88)
+            : Math.max(insets.bottom + spacing[4], spacing[6])
+        }
+        isVerticalContinuous={isVerticalContinuous}
+        onChangeGrid={(mode: CompositionGridMode) =>
+          setOpticalState((prev) => ({ ...prev, compositionGrid: mode }))
+        }
+        onCycleSpiralOrientation={() =>
+          setOpticalState((prev) => ({
+            ...prev,
+            spiralOrientation: cycleSpiralOrientation(prev.spiralOrientation),
+          }))
+        }
+        onCycleValueCheck={() =>
+          setOpticalState((prev) => ({
+            ...prev,
+            valueCheckMode: cycleValueCheckMode(prev.valueCheckMode),
+          }))
+        }
+        onEnableReferenceLock={() => {
+          setControlsVisible(false);
+          setOpticalToolbarVisible(false);
+          setReaderSettingsVisible(false);
+          setCurationSheetVisible(false);
+          setOpticalState((prev) => ({ ...prev, referenceLocked: true }));
+          showToast('已开启临摹专注锁（屏幕常亮 · 长按右上角解锁）');
+        }}
+        onResetAll={() => {
+          setOpticalState(DEFAULT_DARKROOM_OPTICAL_STATE);
+        }}
+        onToggleMirrorX={() =>
+          setOpticalState((prev) => ({ ...prev, mirrorX: !prev.mirrorX }))
+        }
+        state={opticalState}
+        visible={
+          opticalToolbarVisible &&
+          !curationSheetVisible &&
+          !readerSettingsVisible &&
+          !museumFrameVisible &&
+          !comparePair
+        }
+      />
+
+      <ReferenceLockPill
+        onUnlock={() => {
+          setOpticalState((prev) => ({ ...prev, referenceLocked: false }));
+          showToast('已解除临摹专注锁');
+        }}
+        visible={opticalState.referenceLocked}
       />
 
       {/* Layer 5: Swipe-Up Deep Curation Sheet (5-color palette + space-isolated similar strip) */}
@@ -1797,6 +2196,7 @@ export function ImageViewerScreen({
         isRouteFocused={isFocused}
         isSavingToAlbum={isSavingToAlbum}
         onClose={handleCloseCurationSheet}
+        onCompareImages={(imageA, imageB) => setComparePair({ a: imageA, b: imageB })}
         onExploreColorInGallery={handleExploreColorSafe}
         onExploreRecipeInGallery={handleExploreRecipeSafe}
         onExploreSimilarInGallery={handleExploreSimilarSafe}
@@ -1812,16 +2212,67 @@ export function ImageViewerScreen({
         visible={curationSheetVisible}
       />
 
-      {/* Layer 6: Bottom Obsidian Settings Drawer */}
+      {/* Layer 5b: Physical Optical Museum Frame & Archival Placard */}
+      <ViewerMuseumFrameOverlay
+        image={activeImage}
+        onClose={() => setMuseumFrameVisible(false)}
+        onExploreColor={handleExploreColorSafe}
+        onToast={showToast}
+        space={context.space}
+        visible={museumFrameVisible}
+      />
+
+      {/* Layer 5c: Dual-Image Lightbox Cull & Align Studio */}
+      <LightboxCompareModal
+        candidates={comparePair?.candidates}
+        imageA={comparePair?.a ?? null}
+        imageB={comparePair?.b ?? null}
+        onClose={() => setComparePair(null)}
+        onMutated={onRefreshed}
+        onToast={showToast}
+        space={context.space}
+        visible={Boolean(comparePair)}
+      />
+
+      {/* Layer 5d: Ambient Exhibition Mode (Desktop Electronic Art Frame) */}
+      <AmbientExhibitionModal
+        images={exhibitionImages}
+        initialImageId={activeImageId}
+        onClose={() => setExhibitionVisible(false)}
+        onRestoreOrientation={handleRestoreOrientationAfterExhibition}
+        restoreStatusBarOnClose={false}
+        space={context.space}
+        title={sessionLabel}
+        visible={exhibitionVisible}
+      />
+
+      {/* Layer 5e: Tactile Artifact Stage (Acrylic Block / Foil Specimen Card) */}
+      <TactileArtifactModal
+        images={exhibitionImages}
+        initialImageId={tactileArtifactImageId}
+        ipName={sessionLabel}
+        onClose={() => setTactileArtifactImageId(null)}
+        onToast={showToast}
+        preserveStatusBar
+        space={context.space}
+        visible={tactileArtifactImageId != null}
+      />
+
+      {/* Layer 6: Compact Floating Darkroom Settings Card */}
       <ViewerSettingsSheet
+        backlitSlideGlow={backlitSlideGlow}
         canReverseOrder={orderedIds.length > 1}
+        canStartExhibition={orderedIds.length > 0}
         effectiveLandscape={effectiveLandscape}
         fitMode={fitMode}
+        isOrderReversed={isOrderReversed}
         onChangeFitMode={updateFitMode}
         onChangeOrientation={handleChangeOrientationFromSettings}
         onChangeReaderMode={updateReaderMode}
         onClose={handleCloseSettings}
         onReverseOrder={handleReverseOrder}
+        onStartExhibition={handleStartExhibition}
+        onToggleBacklitSlideGlow={toggleBacklitSlideGlow}
         onToggleFilmstrip={toggleFilmstrip}
         onToggleTapEdgeToPage={toggleTapEdgeToPage}
         readerMode={readerMode}
@@ -1830,92 +2281,67 @@ export function ImageViewerScreen({
         visible={readerSettingsVisible}
       />
 
-      {/* Layer 7: Long-Press Action Sheet */}
-      <AppActionSheet
-        space={context.space}
-        items={
-          actionImage
-            ? [
-                {
-                  key: 'curation',
-                  label: '色板与找同频',
-                  icon: 'color-palette-outline',
-                  meta: '提取 5 色主色并探索相似作品',
-                  onPress: () => {
-                    if (!isMountedRef.current) return;
-                    handleOpenCurationSheet();
-                  },
-                },
-                {
-                  key: 'save-album',
-                  label: isSavingToAlbum ? '保存中…' : '保存到系统相册',
-                  icon: 'download-outline',
-                  meta: '将当前原图写入系统相册',
-                  disabled: isSavingToAlbum,
-                  onPress: () => {
-                    if (!isMountedRef.current) return;
-                    const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
-                    void handleSaveToAlbum(target);
-                  },
-                },
-                {
-                  key: 'favorite',
-                  label: actionImage.isFavorite ? '取消收藏' : '加入收藏',
-                  icon: actionImage.isFavorite ? 'star' : 'star-outline',
-                  onPress: () => {
-                    if (!isMountedRef.current) return;
-                    const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
-                    void toggleFavoriteForImage(target, true);
-                  },
-                },
-                ...(handleSendToAiSafe
-                  ? [
-                      {
-                        key: 'send-ai',
-                        label: '发送给 AI',
-                        icon: 'chatbubble-ellipses-outline' as const,
-                        meta: '作为附件带入 AI 对话',
-                        onPress: () => {
-                          if (!isMountedRef.current) return;
-                          const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
-                          handleSendToAiSafe(target);
-                        },
-                      },
-                    ]
-                  : []),
-                {
-                  key: 'detail',
-                  label: '查看详情',
-                  icon: 'information-circle-outline',
-                  meta: '查看尺寸、大小、分组、标签和备注',
-                  onPress: () => {
-                    if (!isMountedRef.current) return;
-                    handleOpenDetailSafe(actionImage.id);
-                  },
-                },
-                ...(!isViewingDeletedOnly
-                  ? [
-                      {
-                        key: 'delete',
-                        label: '删除到回收站',
-                        icon: 'trash-outline' as const,
-                        meta: '移入回收站，可在回收站恢复',
-                        danger: true,
-                        disabled: isDeletingImage,
-                        onPress: () => {
-                          if (!isMountedRef.current) return;
-                          const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
-                          setPendingDeleteImage(target);
-                        },
-                      },
-                    ]
-                  : []),
-              ]
-            : []
-        }
-        message={actionImage?.originalFilename}
+      {/* Layer 7: Compact Bottom-Right Anchored Darkroom Action Popover */}
+      <ViewerActionPopover
+        canDelete={!isViewingDeletedOnly}
+        canLightboxCompare={Boolean(actionImage && orderedIds.length >= 2 && actionImage.mediaType !== 'video')}
+        canSendToAi={Boolean(handleSendToAiSafe)}
+        canTactileInspect={Boolean(actionImage && actionImage.mediaType !== 'video')}
+        isDeletingImage={isDeletingImage}
+        isSavingToAlbum={isSavingToAlbum}
+        measuredBottomBarHeight={measuredBottomBarHeight}
         onClose={() => setActionImage(null)}
-        title="图片操作"
+        onOpenCurationSheet={() => {
+          if (!isMountedRef.current) return;
+          handleOpenCurationSheet();
+        }}
+        onOpenDetail={() => {
+          if (!isMountedRef.current || !actionImage) return;
+          handleOpenDetailSafe(actionImage.id);
+        }}
+        onOpenTactileArtifact={() => {
+          if (!isMountedRef.current || !actionImage) return;
+          setTactileArtifactImageId(actionImage.id);
+        }}
+        onOpenLightboxCompare={() => {
+          if (!isMountedRef.current || !actionImage) return;
+          const loadedPhotos = orderedIds
+            .map((id) => itemsByIdRef.current.get(id))
+            .filter(
+              (item): item is ImageListItem =>
+                item != null && item.mediaType !== 'video',
+            );
+          const current = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+          const curIdx = loadedPhotos.findIndex((p) => p.id === current.id);
+          const partner =
+            curIdx >= 0
+              ? (loadedPhotos[curIdx + 1] ?? loadedPhotos[curIdx - 1])
+              : loadedPhotos.find((p) => p.id !== current.id);
+          if (!partner) {
+            showToast('当前至少需要 2 张静态图片才可进入灯箱对比');
+            return;
+          }
+          setComparePair({ a: current, b: partner, candidates: loadedPhotos });
+        }}
+        onRequestDelete={() => {
+          if (!isMountedRef.current || !actionImage) return;
+          const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+          setPendingDeleteImage(target);
+        }}
+        onSaveToAlbum={() => {
+          if (!isMountedRef.current || !actionImage) return;
+          const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+          void handleSaveToAlbum(target);
+        }}
+        onSendToAi={
+          handleSendToAiSafe
+            ? () => {
+                if (!isMountedRef.current || !actionImage) return;
+                const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+                handleSendToAiSafe(target);
+              }
+            : undefined
+        }
         visible={Boolean(actionImage)}
       />
 
@@ -1931,6 +2357,7 @@ export function ImageViewerScreen({
         primaryLabel={isDeletingImage ? '删除中…' : '确认删除'}
         space={context.space}
         title="确认删除到回收站"
+        tone="dark"
         visible={Boolean(pendingDeleteImage)}
       />
     </View>
@@ -1958,7 +2385,8 @@ const styles = StyleSheet.create({
   stateTitle: {
     ...typography.textStyles.body,
     color: colors.text.inverse,
-    fontWeight: '700',
+    fontFamily: typography.family.base,
+    fontWeight: '600',
   },
   errorText: {
     ...typography.textStyles.caption,

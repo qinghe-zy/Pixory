@@ -93,6 +93,7 @@ import {
   MIGRATION_STATEMENTS_V80,
   MIGRATION_STATEMENTS_V81,
   MIGRATION_STATEMENTS_V82,
+  MIGRATION_STATEMENTS_V83,
   PERSONAL_DATABASE_NAME,
 } from './schema';
 export { rebuildAiMemoryFtsIndex } from './aiMemoryFts';
@@ -305,6 +306,38 @@ async function ensureMediaColorSchema(db: SQLiteDatabase): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_image_palettes_bucket_weight
       ON image_palettes(hueBucket, weight DESC, imageAssetId);
+  `);
+}
+
+async function ensureAssetStackSchema(db: SQLiteDatabase): Promise<void> {
+  if (!(await hasTable(db, 'image_assets'))) {
+    return;
+  }
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS asset_stacks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ipId INTEGER NOT NULL,
+      title TEXT,
+      coverAssetId INTEGER,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      FOREIGN KEY (ipId) REFERENCES ips(id) ON DELETE CASCADE,
+      FOREIGN KEY (coverAssetId) REFERENCES image_assets(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_asset_stacks_ip
+      ON asset_stacks(ipId, updatedAt DESC);
+  `);
+  if (!(await hasColumn(db, 'image_assets', 'stackId'))) {
+    await db.execAsync(
+      'ALTER TABLE image_assets ADD COLUMN stackId INTEGER REFERENCES asset_stacks(id) ON DELETE SET NULL;'
+    );
+  }
+  if (!(await hasColumn(db, 'image_assets', 'stackOrder'))) {
+    await db.execAsync('ALTER TABLE image_assets ADD COLUMN stackOrder INTEGER NOT NULL DEFAULT 0;');
+  }
+  await db.execAsync(`
+    CREATE INDEX IF NOT EXISTS idx_image_assets_stack
+      ON image_assets(stackId, deletedAt, stackOrder ASC, id ASC);
   `);
 }
 
@@ -1063,6 +1096,15 @@ export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'n
       }
     }
 
+    if (currentVersion < 83) {
+      try {
+        await database.execAsync(MIGRATION_STATEMENTS_V83);
+      } catch (e: unknown) {
+        const msg = String((e as { message?: unknown })?.message || '').toLowerCase();
+        if (!msg.includes('duplicate column')) throw e;
+      }
+    }
+
     await ensureIpsSchema(database);
     await ensureImportTemplatesSchema(database);
     await ensureAiBranchSchema(database);
@@ -1071,6 +1113,7 @@ export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'n
     await ensureAiPerformanceIndexes(database);
     await ensureMediaPerformanceIndexes(database);
     await ensureMediaColorSchema(database);
+    await ensureAssetStackSchema(database);
     await ensureMemoryAggregateSchema(database);
     await ensureMemoryScopeGovernance(database);
     await ensureAiCompanionMemorySchema(database);

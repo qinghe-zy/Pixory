@@ -14,6 +14,11 @@ export function fastSafeSlice(text: string, count: number): string {
   return text.slice(0, count);
 }
 
+export function hasStreamingWatermark(watermarkKey?: string): boolean {
+  if (!watermarkKey) return false;
+  return streamingWatermarkByKey.has(watermarkKey);
+}
+
 export function getStreamingWatermark(watermarkKey?: string): number {
   if (!watermarkKey) return 0;
   return streamingWatermarkByKey.get(watermarkKey) ?? 0;

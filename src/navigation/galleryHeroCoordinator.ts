@@ -1,3 +1,5 @@
+import type { SharedValue } from 'react-native-reanimated';
+
 import type { HeroSourceRect } from '../components/SharedAssetHeroOverlay';
 import type { PixorySpace } from '../database';
 
@@ -7,9 +9,25 @@ export interface GalleryHeroRegistration {
   measureAssetRect: (imageId: number) => Promise<HeroSourceRect | null>;
   scrollToAssetAndMeasure: (imageId: number) => Promise<HeroSourceRect | null>;
   setHeroHiddenAssetId: (imageId: number | null) => void;
+  heroHiddenAssetIdSV?: SharedValue<number>;
 }
 
 const registrationsByScope = new Map<string, GalleryHeroRegistration>();
+let cachedViewerShellOrigin: { x: number; y: number } = { x: 0, y: 0 };
+
+/**
+ * Caches the root window origin measured on cold start so SharedAssetHeroOverlay
+ * aligns 0px on the very first gallery-to-viewer open without waiting for async onLayout.
+ */
+export function setViewerShellOrigin(x: number, y: number): void {
+  const safeX = Number.isFinite(x) ? x : 0;
+  const safeY = Number.isFinite(y) ? y : 0;
+  cachedViewerShellOrigin = { x: safeX, y: safeY };
+}
+
+export function getViewerShellOrigin(): { x: number; y: number } {
+  return cachedViewerShellOrigin;
+}
 
 /**
  * Registers a mounted gallery instance under its own unique `scopeKey`.
@@ -94,6 +112,16 @@ export function clearGalleryHeroHiddenAsset(
   setGalleryHeroHiddenAsset(scopeKey, null, space);
 }
 
+export function getGalleryHeroHiddenSharedValue(
+  scopeKey: string | null | undefined,
+  space?: PixorySpace,
+): SharedValue<number> | null {
+  if (!scopeKey) return null;
+  const target = registrationsByScope.get(scopeKey);
+  if (!target || (space && target.space !== space)) return null;
+  return target.heroHiddenAssetIdSV ?? null;
+}
+
 export function clearGalleryHeroTargetsBySpace(space: PixorySpace): void {
   for (const [key, reg] of [...registrationsByScope.entries()]) {
     if (reg.space === space) {
@@ -110,4 +138,5 @@ export function clearGalleryHeroTargetsBySpace(space: PixorySpace): void {
 /** @internal Exposed for unit tests. */
 export function __resetGalleryHeroCoordinatorForTests(): void {
   registrationsByScope.clear();
+  cachedViewerShellOrigin = { x: 0, y: 0 };
 }

@@ -84,6 +84,14 @@ export function useSmoothStreamingText(
       setDisplayedText(rawText);
     }
 
+    // First-token direct paint: render initial burst immediately on arrival instead of waiting an extra rAF frame
+    if (visibleLengthRef.current === 0 && rawText.length > 0) {
+      const initialBurst = Math.min(rawText.length, 4);
+      visibleLengthRef.current = initialBurst;
+      advanceStreamingWatermark(watermarkKey, initialBurst);
+      setDisplayedText(fastSafeSlice(rawText, initialBurst));
+    }
+
     // If there is incoming backlog to animate
     if (visibleLengthRef.current < rawText.length && rafIdRef.current == null) {
       const tick = () => {

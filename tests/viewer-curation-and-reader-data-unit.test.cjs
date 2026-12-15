@@ -188,10 +188,11 @@ test('image viewer real-device bugfix regressions remain enforced', () => {
   assert.match(viewer, /showUndoSnackbar/);
   assert.match(viewer, /title="确认删除到回收站"/);
 
-  // 7. Synchronized per-page ambient background with zero delayed thumbnail blur or palette flash
-  assert.match(canvas, /buildAmbientGradientColors\(effectiveHex\)/);
-  assert.match(canvas, /pageBackdropStyle/);
+  // 7. Pure #050505 darkroom obsidian backdrop + pixel-locked 1px BacklitSlideGlow (zero full-screen blur or palette flash)
+  assert.match(canvas, /<BacklitSlideGlow/);
+  assert.match(canvas, /backlitGlowStyle/);
   assert.match(canvas, /stageScaleShared/);
+  assert.match(backdrop, /darkroomObsidian/);
   assert.doesNotMatch(backdrop, /AMBIENT_THUMB_DEBOUNCE_MS/);
   assert.doesNotMatch(backdrop, /blurRadius/);
   assert.doesNotMatch(viewer, /setActivePalette/);

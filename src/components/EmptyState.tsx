@@ -1,7 +1,14 @@
 import { Ionicons } from '@expo/vector-icons';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { colors, componentTokens, rhythm, shadows, spacing, typography } from '../design/tokens';
+import { colors, componentTokens, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
+import {
+  GlassPanelSurface,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+  type GallerySurfaceTone,
+} from './GlassPillSurface';
 import { PrimaryButton } from './PrimaryButton';
 
 interface EmptyStateProps {
@@ -11,6 +18,7 @@ interface EmptyStateProps {
   onAction?: () => void;
   iconName?: keyof typeof Ionicons.glyphMap;
   variant?: 'card' | 'inline';
+  tone?: GallerySurfaceTone;
 }
 
 export function EmptyState({
@@ -20,7 +28,29 @@ export function EmptyState({
   onAction,
   iconName = 'archive-outline',
   variant = 'inline',
+  tone = 'default',
 }: EmptyStateProps) {
+  if (tone === 'glass') {
+    return (
+      <View style={styles.glassWrap}>
+        <GlassPanelSurface panelRadius={radius.lg} style={styles.glassPanel}>
+          {iconName ? <Ionicons color={glassSurfaceColors.idleIcon} name={iconName} size={32} /> : null}
+          <Text style={[styles.glassTitle, glassTypographyShadow]}>{title}</Text>
+          <Text style={styles.glassDescription}>{description}</Text>
+          {actionLabel && onAction ? (
+            <Pressable
+              accessibilityLabel={actionLabel}
+              accessibilityRole="button"
+              onPress={onAction}
+              style={({ pressed }) => [styles.glassActionBtn, glassPillStyles.activePill, pressed && styles.pressed]}
+            >
+              <Text style={styles.glassActionText}>{actionLabel}</Text>
+            </Pressable>
+          ) : null}
+        </GlassPanelSurface>
+      </View>
+    );
+  }
   if (variant === 'inline') {
     return (
       <View style={styles.inlineContainer}>
@@ -101,5 +131,45 @@ const styles = StyleSheet.create({
     marginBottom: componentTokens.emptyState.descriptionGap,
     marginTop: rhythm.cardContentGap,
     textAlign: 'center',
+  },
+  glassWrap: {
+    paddingHorizontal: spacing[4],
+    paddingVertical: spacing[6],
+    width: '100%',
+  },
+  glassPanel: {
+    alignItems: 'center',
+    gap: spacing[2],
+    paddingHorizontal: spacing[5],
+    paddingVertical: spacing[7],
+    width: '100%',
+  },
+  glassTitle: {
+    color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.base,
+    fontSize: 15,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  glassDescription: {
+    color: glassSurfaceColors.idleSubtext,
+    fontFamily: typography.family.base,
+    fontSize: 12.5,
+    lineHeight: 19,
+    textAlign: 'center',
+  },
+  glassActionBtn: {
+    alignItems: 'center',
+    height: 38,
+    justifyContent: 'center',
+    marginTop: spacing[2],
+    paddingHorizontal: spacing[5],
+  },
+  glassActionText: {
+    ...typography.createControlLabelStyle(13),
+    color: glassSurfaceColors.activeText,
+  },
+  pressed: {
+    opacity: 0.78,
   },
 });

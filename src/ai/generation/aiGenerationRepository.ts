@@ -169,10 +169,10 @@ export async function transitionGenerationJob(db: SQLiteDatabase, input: {
 }): Promise<AiGenerationJobRecord | null> {
   const current = await findGenerationJobByGenerationId(db, input.generationId);
   if (!current) return null;
+  if (isTerminalGenerationState(current.state)) return current;
   if (!canTransitionGeneration(current.state, input.state)) {
     throw new Error(`Illegal generation transition: ${current.state} -> ${input.state}`);
   }
-  if (isTerminalGenerationState(current.state)) return current;
   await db.runAsync(
     `UPDATE ai_generation_jobs SET state = ?, providerId = COALESCE(?, providerId),
        modelId = COALESCE(?, modelId), protocol = COALESCE(?, protocol),

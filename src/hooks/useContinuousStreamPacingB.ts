@@ -160,9 +160,16 @@ export function useContinuousStreamPacingB(
       setDisplayedText(rawText);
     }
 
-    // When new text arrives from the initial chunk, inject First-Burst initial impulse
-    if (visibleLengthRef.current === 0 && rawText.length > 0 && velocityRef.current < 4.5) {
-      velocityRef.current = 4.5;
+    // When new text arrives from the initial chunk, paint initial burst synchronously and inject First-Burst impulse
+    if (visibleLengthRef.current === 0 && rawText.length > 0) {
+      const initialBurst = Math.min(rawText.length, 4);
+      visibleLengthRef.current = initialBurst;
+      floatLengthRef.current = initialBurst;
+      if (velocityRef.current < 4.5) {
+        velocityRef.current = 4.5;
+      }
+      advanceStreamingWatermark(watermarkKey, initialBurst);
+      setDisplayedText(fastSafeSlice(rawText, initialBurst));
     }
 
     // Run kinetic animation loop if there is backlog or cruising velocity

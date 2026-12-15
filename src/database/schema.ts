@@ -1,6 +1,6 @@
 export const DATABASE_NAME = 'pixory.sqlite';
 export const PERSONAL_DATABASE_NAME = 'pixory_personal.sqlite';
-export const DATABASE_VERSION = 82;
+export const DATABASE_VERSION = 83;
 
 export const MIGRATION_STATEMENTS_V1 = `
 CREATE TABLE IF NOT EXISTS ips (
@@ -2775,4 +2775,21 @@ CREATE TABLE IF NOT EXISTS image_palettes (
 );
 CREATE INDEX IF NOT EXISTS idx_image_palettes_bucket_weight ON image_palettes(hueBucket, weight DESC, imageAssetId);
 CREATE INDEX IF NOT EXISTS idx_image_assets_visual_features_version ON image_assets(visualFeaturesVersion);
+`;
+
+export const MIGRATION_STATEMENTS_V83 = `
+CREATE TABLE IF NOT EXISTS asset_stacks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ipId INTEGER NOT NULL,
+  title TEXT,
+  coverAssetId INTEGER,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL,
+  FOREIGN KEY (ipId) REFERENCES ips(id) ON DELETE CASCADE,
+  FOREIGN KEY (coverAssetId) REFERENCES image_assets(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asset_stacks_ip ON asset_stacks(ipId, updatedAt DESC);
+ALTER TABLE image_assets ADD COLUMN stackId INTEGER REFERENCES asset_stacks(id) ON DELETE SET NULL;
+ALTER TABLE image_assets ADD COLUMN stackOrder INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_image_assets_stack ON image_assets(stackId, deletedAt, stackOrder ASC, id ASC);
 `;

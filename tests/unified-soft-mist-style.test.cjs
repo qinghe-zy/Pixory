@@ -1,0 +1,176 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { loadTsModule } = require('./helpers/loadTsModule.cjs');
+
+const rootDir = path.resolve(__dirname, '..');
+const readProjectFile = (rel) => fs.readFileSync(path.join(rootDir, rel), 'utf8');
+
+function hexToHslLightnessAndSat(hex) {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex);
+  assert.ok(m, `expected 6-digit hex color, got ${hex}`);
+  const r = parseInt(m[1].slice(0, 2), 16) / 255;
+  const g = parseInt(m[1].slice(2, 4), 16) / 255;
+  const b = parseInt(m[1].slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+  return { l, s };
+}
+
+test('buildSoftMistBackdropTheme produces low-saturation light-key mist gradients with unified mist-blue fallback', () => {
+  const { buildSoftMistBackdropTheme } = loadTsModule('src/services/imagePaletteService.ts', {
+    './jsDominantColorFallback': {
+      extractImagePaletteDetailedJs: async () => ({ status: 'empty', swatches: [] }),
+      extractImagePaletteJs: async () => [],
+    },
+  });
+
+  const fallback = buildSoftMistBackdropTheme(null, null);
+  assert.equal(fallback.baseSolidColor, '#CFD9E7');
+  assert.equal(fallback.bottomMistColor, '#F7F8FB');
+  assert.equal(fallback.pageGradientColors.length, 4);
+  assert.equal(fallback.hairlineColor, 'rgba(24, 26, 31, 0.10)');
+
+  for (const hex of ['#FF2200', '#0A0B0D', '#00D26A', '#FFF9F0', '#5A6783']) {
+    const theme = buildSoftMistBackdropTheme(hex, [
+      { hex, hue: 0, weight: 0.7, l: 0.5, s: 0.8 },
+      { hex: '#3B82F6', hue: 220, weight: 0.3, l: 0.5, s: 0.8 },
+    ]);
+    const topHsl = hexToHslLightnessAndSat(theme.baseSolidColor);
+    const bottomHsl = hexToHslLightnessAndSat(theme.bottomMistColor);
+    assert.ok(topHsl.l >= 0.80 && topHsl.l <= 0.90, `top lightness out of range for ${hex}: ${topHsl.l}`);
+    assert.ok(topHsl.s <= 0.25, `top saturation too high for ${hex}: ${topHsl.s}`);
+    assert.ok(bottomHsl.l > topHsl.l && bottomHsl.l >= 0.96, `bottom must be brighter airy mist for ${hex}: ${bottomHsl.l}`);
+  }
+});
+
+test('getUriPaletteDetailed caches normal space via LRU and strictly never caches personal space globally', async () => {
+  let calls = 0;
+  const paletteMod = loadTsModule('src/services/imagePaletteService.ts', {
+    './jsDominantColorFallback': {
+      extractImagePaletteDetailedJs: async (uri) => {
+        calls += 1;
+        return {
+          status: 'ok',
+          swatches: [{ hex: uri.includes('warm') ? '#D96B43' : '#4A6FA5', hue: 20, weight: 1, l: 0.5, s: 0.5 }],
+        };
+      },
+      extractImagePaletteJs: async () => [],
+    },
+  });
+
+  paletteMod.clearAllImagePaletteCache();
+
+  // Normal space caches after first extraction
+  const n1 = await paletteMod.getUriPaletteDetailed({ uri: 'file:///warm.jpg', space: 'normal' });
+  const n2 = await paletteMod.getUriPaletteDetailed({ uri: 'file:///warm.jpg', space: 'normal' });
+  assert.equal(n1.status, 'ok');
+  assert.equal(n2.status, 'ok');
+  assert.equal(calls, 1);
+  assert.ok(paletteMod.getCachedUriPalette('normal', 'file:///warm.jpg'));
+
+  // Personal space NEVER caches globally
+  const p1 = await paletteMod.getUriPaletteDetailed({ uri: 'file:///secret.jpg', space: 'personal' });
+  const p2 = await paletteMod.getUriPaletteDetailed({ uri: 'file:///secret.jpg', space: 'personal' });
+  assert.equal(p1.status, 'ok');
+  assert.equal(p2.status, 'ok');
+  assert.equal(calls, 3);
+  assert.equal(paletteMod.getCachedUriPalette('personal', 'file:///secret.jpg'), null);
+});
+
+test('profileAvatarEvents isolates normal and personal spaces without persisting URIs', () => {
+  const events = loadTsModule('src/services/profileAvatarEvents.ts');
+  let normalHits = 0;
+  let personalHits = 0;
+  const unsubN = events.subscribeProfileAvatarChanged('normal', () => {
+    normalHits += 1;
+  });
+  const unsubP = events.subscribeProfileAvatarChanged('personal', () => {
+    personalHits += 1;
+  });
+
+  events.notifyProfileAvatarChanged('normal');
+  assert.equal(normalHits, 1);
+  assert.equal(personalHits, 0);
+
+  events.notifyProfileAvatarChanged('personal');
+  assert.equal(normalHits, 1);
+  assert.equal(personalHits, 1);
+
+  unsubN();
+  unsubP();
+});
+
+test('Unified soft-mist architecture contracts hold across Companion, Long Chat, Me, Settings, and transparent BottomTabBar', () => {
+  const backdropSrc = readProjectFile('src/components/SoftMistPageBackdrop.tsx');
+  assert.match(backdropSrc, /blurRadius=\{56\}/);
+  assert.match(backdropSrc, /width:\s*96,\s*height:\s*96/);
+  assert.match(backdropSrc, /decodeTargetSize=/);
+
+  // Companion Chat: high-contrast smoked glass capsule + soft-mist backdrop + transparent rows + 72dp 0.5px divider + monochrome folder & mono time
+  const capsuleSrc = readProjectFile('src/im/components/ImHomeActionCapsule.tsx');
+  assert.match(capsuleSrc, /rgba\(20, 24, 34, 0\.68\)/);
+  assert.match(capsuleSrc, /rgba\(255, 255, 255, 0\.16\)/);
+  assert.match(capsuleSrc, /GlassPillOverlay/);
+
+  const imHomeSrc = readProjectFile('src/im/screens/ImHomeScreen.tsx');
+  assert.match(imHomeSrc, /useUserSoftMistBackdrop/);
+  assert.match(imHomeSrc, /<SoftMistPageBackdrop/);
+  assert.match(imHomeSrc, /<ImHomeActionCapsule/);
+
+  const imListSrc = readProjectFile('src/im/components/ImThreadList.tsx');
+  assert.match(imListSrc, /IM_ROW_DIVIDER_INSET_LEFT = 72/);
+  assert.match(imListSrc, /name="folder-outline"/);
+  assert.doesNotMatch(imListSrc, /#EAB308/);
+  assert.match(imListSrc, /fontFamily:\s*typography\.family\.mono/);
+  assert.match(imListSrc, /fontVariant:\s*\['tabular-nums'\]/);
+
+  // Long Chat: unified user avatar mist backdrop + transparent rows + 66dp 0.5px divider + mono time
+  const aiHomeSrc = readProjectFile('src/screens/AiHomeScreen.tsx');
+  assert.match(aiHomeSrc, /useUserSoftMistBackdrop/);
+  assert.match(aiHomeSrc, /<SoftMistPageBackdrop/);
+  assert.match(aiHomeSrc, /backgroundColor="transparent"/);
+  assert.match(aiHomeSrc, /hideStatusBarShield=\{true\}/);
+  assert.match(aiHomeSrc, /AI_ROW_DIVIDER_INSET_LEFT = 66/);
+  assert.match(aiHomeSrc, /fontFamily:\s*typography\.family\.mono/);
+
+  // Me & Settings: zero thick gray bands, eyebrow + 0.5px hairlines, unified person-outline, avatar hot-refresh
+  const meSrc = readProjectFile('src/screens/MeScreen.tsx');
+  assert.match(meSrc, /useUserSoftMistBackdrop/);
+  assert.match(meSrc, /subscribeProfileAvatarChanged/);
+  assert.match(meSrc, /notifyProfileAvatarChanged/);
+  assert.match(meSrc, /isSelfAvatarNotifyRef/);
+  assert.match(meSrc, /<EditorialSectionHeader/);
+  assert.doesNotMatch(meSrc, /minimalistGap/);
+  assert.doesNotMatch(meSrc, /name="person"/);
+  assert.match(meSrc, /name="person-outline"/);
+  assert.match(meSrc, /typography\.family\.mono/);
+
+  const settingsSrc = readProjectFile('src/screens/SettingsScreen.tsx');
+  assert.match(settingsSrc, /useUserSoftMistBackdrop/);
+  assert.match(settingsSrc, /<SoftMistPageBackdrop/);
+  assert.match(settingsSrc, /backgroundColor="transparent"/);
+  assert.match(settingsSrc, /<EditorialSectionHeader/);
+  assert.match(settingsSrc, /icon:\s*'person-outline'/);
+  assert.doesNotMatch(settingsSrc, /person-circle-outline/);
+  assert.doesNotMatch(settingsSrc, /#F6F6F7/);
+
+  const profileInfoSrc = readProjectFile('src/screens/ProfileInfoScreen.tsx');
+  assert.match(profileInfoSrc, /notifyProfileAvatarChanged\(space\)/);
+  assert.match(profileInfoSrc, /name="person-outline"/);
+
+  // Unified transparent BottomTabBar with 0% -> 92% anti-collision vertical fade mask in positive bounds
+  const tabBarSrc = readProjectFile('src/components/BottomTabBar.tsx');
+  assert.match(tabBarSrc, /fadeMaskColor\?:\s*string/);
+  assert.match(tabBarSrc, /hexToRgba\(fadeMaskColor, 0\.92\)/);
+  assert.match(tabBarSrc, /paddingTop:\s*28/);
+  assert.match(tabBarSrc, /pointerEvents="box-none"/);
+
+  const appSrc = readProjectFile('App.tsx');
+  assert.match(appSrc, /const bottomBarSurfaceTone = 'transparent'/);
+  assert.match(appSrc, /fadeMaskColor=\{bottomBarFadeMaskColor\}/);
+});

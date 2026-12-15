@@ -14,15 +14,19 @@ import { IPCard } from '../components/IPCard';
 import { IPCardSkeleton } from '../components/IPCardSkeleton';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { HomeEmptyState } from '../components/HomeEmptyState';
+import { DiptychReaderModal } from '../components/gallery/DiptychReaderModal';
+import { HomeGallerySpreadView } from '../components/gallery/HomeGallerySpreadView';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { FloatingFooterContext } from '../components/AppScreen';
 import { useContext } from 'react';
 import { ParallaxLightSweep } from '../components/ParallaxLightSweep';
 import { commonButtonCopy, commonEmptyStateCopy, commonErrorCopy } from '../constants/copy';
-import { imageRepository, ipRepository, runWithDatabaseSpace, type IpLibraryFilter, type IpListItem, type PixorySpace } from '../database';
+import { imageRepository, ipRepository, runWithDatabaseSpace, type ImageListItem, type IpExhibitionMeta, type IpLibraryFilter, type IpListItem, type PixorySpace } from '../database';
+import type { ImageViewerContext } from '../navigation/imageViewerContext';
 import { IpSortMenuButton } from '../components/IpSortMenuButton';
 import { colors, radius, rhythm, spacing, typography } from '../design/tokens';
 import { usePagedScreenLoad } from '../hooks/usePagedScreenLoad';
+import { useHomePageStylePreference } from '../services/aiChatPreferences';
 import { useIpListPreferences } from '../services/ipListPreferences';
 import { useToast } from '../components/AppToast';
 import { permanentlyDeleteIp, softDeleteIpToTrash } from '../services/ipDeletionService';
@@ -56,6 +60,8 @@ interface HomeLibraryScreenProps {
   onImportIp?: (ipId: number) => void;
   onEditIp?: (ipId: number) => void;
   onStartChatWithIp?: (ipId: number, ipName: string) => void;
+  onOpenImage?: (imageId: number, context: ImageViewerContext) => void;
+  onOpenDiptych?: () => void;
 }
 
 type LayoutItem = 
@@ -77,8 +83,11 @@ export function HomeLibraryScreen({
   onImportIp,
   onEditIp,
   onStartChatWithIp,
+  onOpenImage,
+  onOpenDiptych,
 }: HomeLibraryScreenProps) {
   const { showToast } = useToast();
+  const [homeStyleMode] = useHomePageStylePreference(space);
   const insets = useSafeAreaInsets();
   const floatingFooterHeight = useContext(FloatingFooterContext);
   const scrollY = useRef(new Animated.Value(0)).current;
@@ -132,6 +141,8 @@ export function HomeLibraryScreen({
   const [dismissedThreshold, setDismissedThreshold] = useState<number>(-1);
   const [needsOrganizingCount, setNeedsOrganizingCount] = useState(0);
   const [totalIpCount, setTotalIpCount] = useState(0);
+  const [exhibitionMetaById, setExhibitionMetaById] = useState<Record<number, IpExhibitionMeta>>({});
+  const [isDiptychVisible, setIsDiptychVisible] = useState(false);
 
   useEffect(() => {
     void (async () => {
@@ -162,6 +173,8 @@ export function HomeLibraryScreen({
   useEffect(() => {
     setNeedsOrganizingCount(0);
     setTotalIpCount(0);
+    setExhibitionMetaById({});
+    setIsDiptychVisible(false);
     setActionMenuState(null);
     setHasActivated(isActiveRef.current);
     setHasCompletedInitialLoad(false);
@@ -271,6 +284,29 @@ export function HomeLibraryScreen({
       if (delayTimer !== null) clearTimeout(delayTimer);
     };
   }, [hasCompletedInitialLoad, space, refreshKey]);
+
+  const itemIdsKey = useMemo(() => items.map((item) => item.id).join(','), [items]);
+  useEffect(() => {
+    if (homeStyleMode !== 'gallery' || items.length === 0) {
+      return;
+    }
+    let isMounted = true;
+    const targetIds = items.map((item) => item.id);
+    const requestSpace = space;
+    const interaction = InteractionManager.runAfterInteractions(() => {
+      void runWithDatabaseSpace(requestSpace, (db) => ipRepository.findExhibitionMetaByIpIds(db, targetIds))
+        .then((meta) => {
+          if (isMounted) {
+            setExhibitionMetaById(meta);
+          }
+        })
+        .catch(() => undefined);
+    });
+    return () => {
+      isMounted = false;
+      interaction.cancel();
+    };
+  }, [homeStyleMode, itemIdsKey, refreshKey, space]);
 
   useEffect(() => {
     setActiveFilter(initialFilter);
@@ -589,6 +625,45 @@ export function HomeLibraryScreen({
 
   return (
     <>
+    {homeStyleMode === 'gallery' ? (
+      <HomeGallerySpreadView
+        activeFilter={activeFilter}
+        activeSortOrder={activeSortOrder}
+        errorMessage={errorMessage}
+        exhibitionMetaById={exhibitionMetaById}
+        floatingFooterHeight={floatingFooterHeight}
+        footer={footer}
+        isActive={isActive}
+        isLoading={isLoading}
+        isLoadingMore={isLoadingMore}
+        isNeedsPanelVisible={isNeedsPanelVisible}
+        items={items}
+        needsOrganizingCount={needsOrganizingCount}
+        onChangeFilter={setActiveFilter}
+        onChangeSortOrder={setActiveSortOrder}
+        onCreateIp={onCreateIp}
+        onDismissNeedsPanel={() => {
+          setDismissedThreshold(needsOrganizingCount);
+          void persistDismissThreshold(needsOrganizingCount);
+        }}
+        onLoadMore={loadMore}
+        onOpenDiptych={() => {
+          if (onOpenDiptych) {
+            onOpenDiptych();
+          } else {
+            setIsDiptychVisible(true);
+          }
+        }}
+        onOpenGlobalAssets={onOpenGlobalAssets}
+        onOpenGlobalSearch={onOpenGlobalSearch}
+        onOpenIp={onOpenIp}
+        onOpenNeedsOrganizing={onOpenNeedsOrganizing}
+        onOptionsPress={handleOptionsPress}
+        onReload={reload}
+        space={space}
+        totalIpCount={totalIpCount}
+      />
+    ) : (
     <ScreenScaffold
       backgroundColor="#f9f9f9"
       footer={footer}
@@ -701,6 +776,7 @@ export function HomeLibraryScreen({
         </View>
       </View>
     </ScreenScaffold>
+    )}
     <AppDialog
       danger
       message={trashIp ? `将「${trashIp.name}」移入回收站，并软删除该 IP 下全部图片。原图和缩略图仍保留在 Pixory 本地私有存储。` : ''}
@@ -776,6 +852,12 @@ export function HomeLibraryScreen({
       presentation="portal"
       space={space}
       actions={actionMenuState ? [
+        ...(homeStyleMode === 'gallery' && onImportIp ? [{
+          key: 'import',
+          label: '导入素材',
+          icon: 'add-circle-outline' as const,
+          onPress: () => onImportIp(actionMenuState.ip.id),
+        }] : []),
         {
           key: 'edit',
           label: '编辑',
@@ -841,6 +923,25 @@ export function HomeLibraryScreen({
       visible={Boolean(actionMenuState)}
     />
       <ParallaxLightSweep active={isActive && showSweep} fadeOutDuration={750} opacity={0.35} visible={isActive && showSweep} />
+      <DiptychReaderModal
+        onClose={() => setIsDiptychVisible(false)}
+        onMutated={() => void reload()}
+        onOpenImage={
+          onOpenImage
+            ? (img: ImageListItem) =>
+                onOpenImage(img.id, {
+                  type: 'ip-all',
+                  ipId: img.ipId,
+                  filter: { type: 'all' },
+                  orderBy: 'createdAtDesc',
+                  space,
+                })
+            : undefined
+        }
+        onToast={showToast}
+        space={space}
+        visible={isDiptychVisible}
+      />
     </>
   );
 }

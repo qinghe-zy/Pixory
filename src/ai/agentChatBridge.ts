@@ -420,7 +420,11 @@ export interface AgentChatTurnInput {
   resumeFromRun?: AgentRunSnapshot;
   onToolCallActivity?: () => void;
   onAnswerDelta?: (text: string) => void;
-  onAnswerResetForTools?: () => void;
+  onAnswerResetForTools?: (
+    intermediateText?: string,
+    stepIndex?: number,
+    options?: { preserveVisiblePrefix?: boolean },
+  ) => void;
   onThinkingDelta?: (text: string) => void;
   onThinkingSignature?: (signature: string) => void;
 }
@@ -559,10 +563,14 @@ export async function runAgentTurnWithContainer(
     if (!webSearchEnabled || !hasBuiltinModelSearch) return false;
     const secretSvc = kernel.getService('agent.secrets');
     if (!secretSvc) return false;
+    const checkPresent = (field: string) =>
+      secretSvc.has
+        ? secretSvc.has(input.space, 'web-search', field).catch(() => false)
+        : secretSvc.get(input.space, 'web-search', field).then(Boolean).catch(() => false);
     const checks = await Promise.all([
-      secretSvc.get(input.space, 'web-search', 'tavily_api_key').catch(() => null),
-      secretSvc.get(input.space, 'web-search', 'bocha_api_key').catch(() => null),
-      secretSvc.get(input.space, 'web-search', 'exa_api_key').catch(() => null),
+      checkPresent('tavily_api_key'),
+      checkPresent('bocha_api_key'),
+      checkPresent('exa_api_key'),
     ]);
     return checks.some(Boolean);
   })();
@@ -1017,6 +1025,13 @@ export async function suspendAgentSpace(space: AgentSpace): Promise<void> {
   invalidateAiPostReplySpace(space);
   clearAgentRunSpace(space);
   clearAgentQueueSpace(space);
+  try {
+    if (sharedContainer && sharedContainer.registry.hasKernel(space)) {
+      sharedContainer.registry.getKernel(space).getService('agent.secrets')?.clearPresenceCache?.(space);
+    }
+  } catch {
+    // ignore cleanup errors on already-disposed kernel
+  }
   if (space === 'personal') {
     for (const key of Array.from(docSessionAdmitted)) {
       if (key.startsWith('personal:')) {

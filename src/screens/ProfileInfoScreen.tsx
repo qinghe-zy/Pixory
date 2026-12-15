@@ -22,6 +22,7 @@ import {
 import { colors, rhythm, spacing, typography } from '../design/tokens';
 import { useProfileInfoPreferences } from '../services/aiChatPreferences';
 import { copyProfileAvatarToAppStorage } from '../services/fileStorageService';
+import { notifyProfileAvatarChanged } from '../services/profileAvatarEvents';
 import { UidService } from '../services/uidService';
 
 interface ProfileInfoScreenProps {
@@ -100,6 +101,7 @@ export function ProfileInfoScreen({ onBack, space }: ProfileInfoScreenProps) {
         settingsRepository.setProfileAvatarUri(db, localUri)
       );
       setAvatarUri(localUri);
+      notifyProfileAvatarChanged(space);
       showToast('头像更新成功');
     } catch {
       showToast('更换头像失败');
@@ -133,9 +135,9 @@ export function ProfileInfoScreen({ onBack, space }: ProfileInfoScreenProps) {
                 />
               ) : (
                 <Ionicons
-                  color={colors.primary.active}
-                  name="person"
-                  size={36}
+                  color="#1A1C1C"
+                  name="person-outline"
+                  size={34}
                 />
               )}
             </View>

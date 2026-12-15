@@ -22,9 +22,12 @@ export function TextFieldCard({
     <ContentCard>
       <FormField hint={hint} label={label}>
         <TextInput
+          multiline={false}
+          numberOfLines={1}
           placeholderTextColor={colors.text.placeholder}
           selectionColor={colors.primary.default}
           style={[styles.input, errorMessage ? styles.errorInput : null, style]}
+          textAlignVertical="center"
           {...inputProps}
         />
       </FormField>
@@ -34,15 +37,14 @@ export function TextFieldCard({
 
 const styles = StyleSheet.create({
   input: {
-    ...typography.textStyles.body,
+    ...typography.createSingleLineInputStyle(14),
     backgroundColor: colors.background.input,
     borderColor: colors.border.default,
     borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
     color: colors.text.title,
-    minHeight: 42,
+    height: 42,
     paddingHorizontal: spacing[3],
-    paddingVertical: spacing[2],
   },
   errorInput: {
     borderColor: colors.semantic.danger,

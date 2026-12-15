@@ -3,6 +3,13 @@ import { memo, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { colors, radius, shadows, spacing, typography } from '../design/tokens';
+import {
+  GlassPillOverlay,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+  type GallerySurfaceTone,
+} from './GlassPillSurface';
 
 export interface SearchStyleTagCardProps {
   name: string;
@@ -11,15 +18,15 @@ export interface SearchStyleTagCardProps {
   variant?: 'pill' | 'card';
   selected?: boolean;
   isSelectionMode?: boolean;
+  tone?: GallerySurfaceTone;
   onPress: () => void;
   onLongPress?: () => void;
   style?: StyleProp<ViewStyle>;
 }
 
 /**
- * Shared elevated white tag card/pill following Pixory's Global Search card language:
- * crisp `#FFFFFF` surface, subtle hairline border + sm shadow, muted `#` prefix,
- * and soft `#F3F3F4` count badge.
+ * Shared elevated white tag card/pill following Pixory's Global Search card language,
+ * with an optional smoked translucent `tone="glass"` variant for immersive gallery surfaces.
  */
 export const SearchStyleTagCard = memo(function SearchStyleTagCard({
   name,
@@ -28,11 +35,13 @@ export const SearchStyleTagCard = memo(function SearchStyleTagCard({
   variant = 'card',
   selected = false,
   isSelectionMode = false,
+  tone = 'default',
   onPress,
   onLongPress,
   style,
 }: SearchStyleTagCardProps) {
   const isCard = variant === 'card';
+  const isGlass = tone === 'glass';
 
   return (
     <Pressable
@@ -43,13 +52,30 @@ export const SearchStyleTagCard = memo(function SearchStyleTagCard({
       onPress={onPress}
       style={({ pressed }) => [
         isCard ? styles.cardContainer : styles.pillContainer,
-        selected && styles.selectedContainer,
+        isGlass && (
+          selected
+            ? [styles.glassSelectedContainer, glassPillStyles.activePill, isCard && styles.glassCardRadius]
+            : [isCard ? styles.glassCardContainer : styles.glassPillContainer]
+        ),
+        !isGlass && selected && styles.selectedContainer,
         pressed && styles.pressed,
         style,
       ]}
     >
+      {isGlass ? <GlassPillOverlay active={selected} pillRadius={isCard ? radius.md : radius.pill} /> : null}
       <View style={isCard ? styles.cardLeft : styles.pillLeft}>
-        <Text style={[styles.hashPrefix, selected && styles.hashPrefixSelected]}>#</Text>
+        <Text
+          style={[
+            styles.hashPrefix,
+            isGlass
+              ? selected
+                ? styles.hashPrefixGlassSelected
+                : styles.hashPrefixGlass
+              : selected && styles.hashPrefixSelected,
+          ]}
+        >
+          #
+        </Text>
         {labelNode ? (
           <View style={isCard ? styles.labelWrapCard : styles.labelWrapPill}>{labelNode}</View>
         ) : (
@@ -58,7 +84,11 @@ export const SearchStyleTagCard = memo(function SearchStyleTagCard({
             numberOfLines={1}
             style={[
               isCard ? styles.cardTitle : styles.pillTitle,
-              selected && styles.titleSelected,
+              isGlass
+                ? selected
+                  ? styles.titleGlassSelected
+                  : [styles.titleGlass, glassTypographyShadow]
+                : selected && styles.titleSelected,
             ]}
           >
             {name}
@@ -67,12 +97,40 @@ export const SearchStyleTagCard = memo(function SearchStyleTagCard({
       </View>
 
       <View style={styles.rightCluster}>
-        <View style={[styles.countBox, selected && styles.countBoxSelected]}>
-          <Text style={[styles.countText, selected && styles.countTextSelected]}>{count}</Text>
+        <View
+          style={[
+            styles.countBox,
+            isGlass
+              ? selected
+                ? styles.countBoxGlassSelected
+                : styles.countBoxGlass
+              : selected && styles.countBoxSelected,
+          ]}
+        >
+          <Text
+            style={[
+              styles.countText,
+              isGlass
+                ? selected
+                  ? styles.countTextGlassSelected
+                  : styles.countTextGlass
+                : selected && styles.countTextSelected,
+            ]}
+          >
+            {count}
+          </Text>
         </View>
         {isSelectionMode ? (
           <Ionicons
-            color={selected ? colors.primary.active : colors.text.tertiary}
+            color={
+              isGlass
+                ? selected
+                  ? glassSurfaceColors.activeText
+                  : 'rgba(255, 255, 255, 0.62)'
+                : selected
+                  ? colors.primary.active
+                  : colors.text.tertiary
+            }
             name={selected ? 'checkmark-circle' : 'ellipse-outline'}
             size={16}
           />
@@ -191,5 +249,58 @@ const styles = StyleSheet.create({
   },
   countTextSelected: {
     color: colors.text.inverse,
+  },
+  glassCardContainer: {
+    backgroundColor: glassSurfaceColors.panelFill,
+    borderColor: glassSurfaceColors.panelBorder,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth * 1.5,
+    elevation: 0,
+    overflow: 'hidden',
+    shadowOpacity: 0,
+  },
+  glassPillContainer: {
+    backgroundColor: glassSurfaceColors.idleFill,
+    borderColor: glassSurfaceColors.border,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth * 1.5,
+    elevation: 0,
+    overflow: 'hidden',
+    shadowOpacity: 0,
+  },
+  glassSelectedContainer: {
+    elevation: 0,
+    shadowOpacity: 0,
+  },
+  glassCardRadius: {
+    borderRadius: radius.md,
+  },
+  hashPrefixGlass: {
+    color: 'rgba(255, 255, 255, 0.62)',
+  },
+  hashPrefixGlassSelected: {
+    color: 'rgba(17, 24, 39, 0.56)',
+  },
+  titleGlass: {
+    color: glassSurfaceColors.idleText,
+  },
+  titleGlassSelected: {
+    color: glassSurfaceColors.activeText,
+    fontWeight: '600',
+  },
+  countBoxGlass: {
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    borderRadius: radius.pill,
+  },
+  countBoxGlassSelected: {
+    backgroundColor: 'rgba(17, 24, 39, 0.10)',
+    borderRadius: radius.pill,
+  },
+  countTextGlass: {
+    color: glassSurfaceColors.idleText,
+  },
+  countTextGlassSelected: {
+    color: glassSurfaceColors.activeText,
+    fontWeight: '600',
   },
 });

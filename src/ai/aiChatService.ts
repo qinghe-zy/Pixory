@@ -4889,6 +4889,7 @@ async function streamAssistantReply(input: {
   onTimeout?: () => void;
   onUpdated?: () => void;
   versionIndex?: number;
+  isFreshAssistantPlaceholder?: boolean;
 }): Promise<void> {
   if (input.thread.id !== 'pixory-system-assistant') {
     await stageExplicitMemoryIntentObservation({
@@ -5050,10 +5051,23 @@ async function streamAssistantReply(input: {
       : stoppedMessageIds.has(stoppedGenerationKey(input.assistantMessageId, generationId))
         ? 'user_stopped'
         : 'aborted';
+  let streamingTransition: Promise<void> | null = null;
+  const waitForPendingStreamingTransition = async (): Promise<void> => {
+    if (!streamingTransition) {
+      return;
+    }
+    try {
+      await streamingTransition;
+    } catch (error) {
+      // 吞没后台 streaming 跃迁异常（如短暂 SQLite 锁竞争），严禁连坐阻断后续终态写库
+      console.warn('Pixory AI background streaming transition failed before terminal write.', error);
+    }
+  };
   const stopForAbort = async (options?: { buildPromptSnapshotJson?: () => string }): Promise<boolean> => {
     if (!input.signal?.aborted) {
       return false;
     }
+    await waitForPendingStreamingTransition();
     const stopReason = currentStopReason();
     finalizeCitationParser();
     generationMetrics.context.stopReason = stopReason;
@@ -5119,54 +5133,59 @@ async function streamAssistantReply(input: {
     markGenerationMetric(generationMetrics, 'assistantPlaceholderPersistStartAt');
   }
   let resetAccepted = false;
-  await runWithDatabaseSpace(input.space, async (db) => {
-    if (mode === 'continue') {
-      retainedCitations = await revalidateRetainedCitations(
-        db,
-        input.thread,
-        await aiThreadRepository.listCitations(db, input.assistantMessageId),
-        initialAnswerText,
-        startedAt,
-      );
-      await aiThreadRepository.replaceCitations(db, input.assistantMessageId, retainedCitations);
-      retainedCitations = await aiThreadRepository.listCitations(db, input.assistantMessageId);
-    }
-    const resetPatch = mode === 'continue'
-      ? {
-          status: 'generating' as const,
-          content: initialAnswerText,
-          reasoningText: initialReasoningText,
-          errorMessage: null,
-          providerId: null,
-          modelId: null,
-          modelSnapshotJson: '{}',
-          promptSnapshotJson: buildGenerationGuardSnapshotJsonWithDisplayKind(
-            generationMetrics,
-            messageDisplayKind,
-          ),
-          completedAt: null,
-        }
-      : {
-          status: 'generating' as const,
-          content: '',
-          reasoningText: null,
-          errorMessage: null,
-          providerId: null,
-          modelId: null,
-          modelSnapshotJson: '{}',
-          promptSnapshotJson: buildGenerationGuardSnapshotJsonWithDisplayKind(
-            generationMetrics,
-            messageDisplayKind,
-          ),
-          completedAt: null,
-        };
-    const resetMessage = await updateAssistantMessageForGeneration(db, input.assistantMessageId, generationId, resetPatch);
-    if (!resetMessage) {
-      return;
-    }
-    if (mode !== 'continue') await aiThreadRepository.replaceCitations(db, input.assistantMessageId, []);
-    resetAccepted = await isAssistantMessageCurrentGeneration(db, input.assistantMessageId, generationId);
-  });
+  if (input.isFreshAssistantPlaceholder && mode === 'replace') {
+    // sendUserMessage 刚在同一事务内新建了空白 generating 占位记录，跳过重复写库直接复用
+    resetAccepted = true;
+  } else {
+    await runWithDatabaseSpace(input.space, async (db) => {
+      if (mode === 'continue') {
+        retainedCitations = await revalidateRetainedCitations(
+          db,
+          input.thread,
+          await aiThreadRepository.listCitations(db, input.assistantMessageId),
+          initialAnswerText,
+          startedAt,
+        );
+        await aiThreadRepository.replaceCitations(db, input.assistantMessageId, retainedCitations);
+        retainedCitations = await aiThreadRepository.listCitations(db, input.assistantMessageId);
+      }
+      const resetPatch = mode === 'continue'
+        ? {
+            status: 'generating' as const,
+            content: initialAnswerText,
+            reasoningText: initialReasoningText,
+            errorMessage: null,
+            providerId: null,
+            modelId: null,
+            modelSnapshotJson: '{}',
+            promptSnapshotJson: buildGenerationGuardSnapshotJsonWithDisplayKind(
+              generationMetrics,
+              messageDisplayKind,
+            ),
+            completedAt: null,
+          }
+        : {
+            status: 'generating' as const,
+            content: '',
+            reasoningText: null,
+            errorMessage: null,
+            providerId: null,
+            modelId: null,
+            modelSnapshotJson: '{}',
+            promptSnapshotJson: buildGenerationGuardSnapshotJsonWithDisplayKind(
+              generationMetrics,
+              messageDisplayKind,
+            ),
+            completedAt: null,
+          };
+      const resetMessage = await updateAssistantMessageForGeneration(db, input.assistantMessageId, generationId, resetPatch);
+      if (!resetMessage) {
+        return;
+      }
+      if (mode !== 'continue') await aiThreadRepository.replaceCitations(db, input.assistantMessageId, []);
+      resetAccepted = await isAssistantMessageCurrentGeneration(db, input.assistantMessageId, generationId);
+    });
+  }
   if (!resetAccepted) {
     return;
   }
@@ -6026,25 +6045,25 @@ async function streamAssistantReply(input: {
     providerId: provider.id,
     space: input.space,
   });
-  let streamingTransition: Promise<void> | null = null;
-  const ensureGenerationStreaming = async () => {
+  let pendingInlineSegmentSeparator = false;
+  const triggerGenerationStreamingAsync = () => {
     if (!streamingTransition) {
       streamingTransition = runWithDatabaseSpace(input.space, (db) => transitionGenerationJob(db, {
         generationId,
         now: new Date().toISOString(),
         state: 'streaming',
-      })).then((job) => {
-        if (!job) throw new Error('Generation recovery record disappeared while streaming.');
+      })).then(() => undefined).catch((error) => {
+        console.warn('Pixory AI async streaming job transition warning:', error);
       });
     }
-    await streamingTransition;
   };
 
   const unregisterStreamingControl = registerStreamingControl(input.space, input.thread.id, {
     generationId,
     publish: () => emitStreamingPatch(true),
     persist: async () => {
-      await waitForScheduledPersistStreamingSnapshot();
+      await waitForPendingStreamingTransition();
+  await waitForScheduledPersistStreamingSnapshot();
       await persistStreamingSnapshot(true);
     },
   });
@@ -6089,14 +6108,23 @@ async function streamAssistantReply(input: {
         onToolCallActivity: () => {
           clearProviderTimeout();
         },
-        onAnswerResetForTools: () => {
+        onAnswerResetForTools: (_intermediateText, _stepIdx, options) => {
           clearProviderTimeout();
           deltaChain = deltaChain.then(async () => {
+            if (options?.preserveVisiblePrefix) {
+              // 内嵌沙箱（artifact_create）保留前文段落，在后续步首个正文 delta 到达前补段落分隔符
+              flushStreamingTextChunks();
+              if (answerText.trim()) {
+                pendingInlineSegmentSeparator = true;
+              }
+              return;
+            }
             delete generationMetrics.timestamps.firstAnswerDeltaAt;
             delete generationMetrics.timestamps.thinkingEndedAt;
             answerText = mode === 'continue' ? initialAnswerText : '';
             pendingAnswerChunks.length = 0;
             pendingAnswerChars = 0;
+            pendingInlineSegmentSeparator = false;
             citationMarkerParser = new CitationMarkerStreamParser(answerText);
             citationParserFinalized = false;
             // 避免强刷 content: '' 引发气泡白屏闪烁，待后续步骤或最终答案平滑承接
@@ -6215,9 +6243,9 @@ async function streamAssistantReply(input: {
           if (!generationMetrics.timestamps.thinkingEndedAt) {
             markGenerationMetric(generationMetrics, 'thinkingEndedAt', generationMetrics.timestamps.firstAnswerDeltaAt);
           }
-          emitMessagePatch({ id: input.assistantMessageId, status: 'generating' });
         }
-        await ensureGenerationStreaming();
+        // 首字非阻塞：先推流上屏，后台单飞迁移 Job 状态至 streaming（终态写库前严格 await 串行屏障）
+        triggerGenerationStreamingAsync();
         recordStreamingProviderDelta(event);
         generationMetrics.counters.providerDeltaCount += 1;
         generationMetrics.counters.answerDeltaCount += 1;
@@ -6240,17 +6268,28 @@ async function streamAssistantReply(input: {
         if (mode === 'continue') {
           answerText = appendContinuationAnswerDelta(answerText, visibleDelta, initialAnswerText);
         } else {
-          if (visibleDelta) pendingAnswerChunks.push(visibleDelta);
+          if (visibleDelta) {
+            if (pendingInlineSegmentSeparator) {
+              pendingInlineSegmentSeparator = false;
+              const prefixSep = answerText.endsWith('\n\n') ? '' : answerText.endsWith('\n') ? '\n' : '\n\n';
+              if (prefixSep) {
+                pendingAnswerChunks.push(prefixSep);
+                pendingAnswerChars += prefixSep.length;
+              }
+            }
+            pendingAnswerChunks.push(visibleDelta);
+          }
           pendingAnswerChars += visibleDelta.length;
         }
         if (answerStarted) emitStreamingPatch(true);
       }
       if (event.type === 'reasoning_delta' && !input.thread.thinkingDisabled && !ignoreReasoningDeltas) {
         if (!legacyThinkingDisabled) {
-          if (event.text && !generationMetrics.timestamps.firstReasoningDeltaAt) {
+          const reasoningStarted = Boolean(event.text) && !generationMetrics.timestamps.firstReasoningDeltaAt;
+          if (reasoningStarted) {
             markGenerationMetric(generationMetrics, 'firstReasoningDeltaAt');
           }
-          await ensureGenerationStreaming();
+          triggerGenerationStreamingAsync();
           recordStreamingProviderDelta(event);
           generationMetrics.counters.providerDeltaCount += 1;
           generationMetrics.counters.reasoningDeltaCount += 1;
@@ -6271,6 +6310,7 @@ async function streamAssistantReply(input: {
           markGenerationMetric(generationMetrics, 'lastProviderDeltaAt');
           pendingReasoningChunks.push(event.text);
           pendingReasoningChars += event.text.length;
+          if (reasoningStarted) emitStreamingPatch(true);
         }
       }
       generationMetrics.counters.maxBufferedChars = Math.max(
@@ -6296,6 +6336,7 @@ async function streamAssistantReply(input: {
           clearTimeout(pendingUiPatchTimer);
           pendingUiPatchTimer = null;
         }
+        await waitForPendingStreamingTransition();
         const readableError = normalizeAiErrorMessage(event.message);
         const failureCode = setGenerationFailureReason(generationMetrics, event.message);
         const completedAt = await markAssistantFailed(input.space, input.assistantMessageId, generationId, readableError, answerText, reasoningText || null, createPromptSnapshotJson({ failureReason: failureCode }));
@@ -6310,6 +6351,7 @@ async function streamAssistantReply(input: {
     }
     streamFailed = true;
     finalizeCitationParser();
+    await waitForPendingStreamingTransition();
     const readableError = normalizeAiErrorMessage(error);
     const failureCode = setGenerationFailureReason(generationMetrics, error);
     const completedAt = await markAssistantFailed(input.space, input.assistantMessageId, generationId, readableError, answerText, reasoningText || null, createPromptSnapshotJson({ failureReason: failureCode }));
@@ -6390,6 +6432,7 @@ async function streamAssistantReply(input: {
         generationId, status: 'completed', roleCollecting: Boolean(systemAssistantRoleContext) });
     }
   }
+  await waitForPendingStreamingTransition();
   await waitForScheduledPersistStreamingSnapshot();
   flushStreamingTextChunks();
   mergeStreamingPerformanceSnapshot();
@@ -7071,6 +7114,7 @@ export async function sendUserMessage(
     assistantMessageId,
     generationMetrics,
     getStreamingVisibility: input.getStreamingVisibility,
+    isFreshAssistantPlaceholder: true,
     onCreated: input.onCreated,
     onMessagePatch: input.onMessagePatch,
     onTimeout: input.onTimeout,
@@ -7564,6 +7608,7 @@ export async function replyToAssistantMessage(
     assistantMessageId,
     generationMetrics,
     getStreamingVisibility: input.getStreamingVisibility,
+    isFreshAssistantPlaceholder: true,
     onCreated: input.onCreated,
     onMessagePatch: input.onMessagePatch,
     onTimeout: input.onTimeout,

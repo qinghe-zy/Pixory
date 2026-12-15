@@ -60,6 +60,7 @@ import {
   type IpImageItem,
 } from "../components/ai/AiIpImagePickerPanel";
 import { AiChatErrorBanner } from "../components/ai/AiChatErrorBanner";
+import { AiChatMessageSkeleton } from "../components/ai/AiChatMessageSkeleton";
 import { DiaryChatCard } from '../components/ai/DiaryChatCard';
 import { DreamChatCard } from '../components/ai/DreamChatCard';
 import {
@@ -236,6 +237,8 @@ import {
 import { buildBranchSelectionMap, prefetchBranchTree } from "../ai/aiBranchTreeService";
 import {
   resolveScrollToLatestGestureDirection,
+  shouldKeepReadBufferFrozenOnSettled,
+  shouldPreserveDetachedOnScrollEnd,
   shouldReattachToLatest,
   shouldShowScrollToLatest,
   type ScrollToLatestGestureDirection,
@@ -253,7 +256,12 @@ import {
   publishStreamingMessage,
   type AiStreamingMessageIdentity,
 } from "../ai/aiStreamingMessageStore";
-import { clearStreamingIdentityWatermarks } from "../hooks/streamingWatermarkStore";
+import {
+  buildStreamingWatermarkKey,
+  clearStreamingIdentityWatermarks,
+  getStreamingWatermark,
+  hasStreamingWatermark,
+} from "../hooks/streamingWatermarkStore";
 import {
   groupPromotedStreamingTailBlocks,
   type AiStreamingTailContinuationGroup,
@@ -1099,12 +1107,14 @@ const AiChatMessageListFooter = memo(function AiChatMessageListFooter({
   errorBannerMessage,
   onRetryFooter,
   hasEarlierMessages,
+  isLoadingEarlier = false,
   onLoadEarlierMessages,
 }: {
   thinkingAnchorSpacerHeight: number;
   errorBannerMessage: string | null;
   onRetryFooter?: () => void;
   hasEarlierMessages: boolean;
+  isLoadingEarlier?: boolean;
   onLoadEarlierMessages: () => void;
 }) {
   return (
@@ -1120,20 +1130,30 @@ const AiChatMessageListFooter = memo(function AiChatMessageListFooter({
       ) : null}
       {hasEarlierMessages ? (
         <Pressable
-          accessibilityLabel="加载更早消息"
+          accessibilityLabel={isLoadingEarlier ? "正在加载更早消息" : "加载更早消息"}
           accessibilityRole="button"
+          accessibilityState={{ busy: isLoadingEarlier, disabled: isLoadingEarlier }}
+          disabled={isLoadingEarlier}
+          hitSlop={spacing[2]}
           onPress={onLoadEarlierMessages}
           style={({ pressed }) => [
             styles.loadEarlierButton,
-            pressed && styles.pressed,
+            isLoadingEarlier && styles.pressed,
+            pressed && !isLoadingEarlier && styles.pressed,
           ]}
         >
-          <Ionicons
-            color={aiLightColors.muted}
-            name="chevron-up"
-            size={15}
-          />
-          <Text style={styles.loadEarlierText}>加载更早消息</Text>
+          {isLoadingEarlier ? (
+            <ActivityIndicator color={aiLightColors.muted} size="small" />
+          ) : (
+            <Ionicons
+              color={aiLightColors.muted}
+              name="chevron-up"
+              size={15}
+            />
+          )}
+          <Text style={styles.loadEarlierText}>
+            {isLoadingEarlier ? "正在加载更早消息..." : "加载更早消息"}
+          </Text>
         </Pressable>
       ) : null}
     </>
@@ -1262,8 +1282,8 @@ export function AiChatScreen({
   }, [isSystemAssistant]);
 
   useEffect(() => {
-    void prewarmDefaultAiConnection(space);
-  }, [space]);
+    void prewarmDefaultAiConnection(space, null, threadId ?? activeThreadIdRef.current);
+  }, [space, threadId]);
 
 
   const spaceRef = useRef(space);
@@ -1272,6 +1292,7 @@ export function AiChatScreen({
   const isMultiSelectModeRef = useRef(false);
   const isComposerGestureActiveRef = useRef(false);
   const isTaskCardInteractionActiveRef = useRef(false);
+  const nestedHorizontalGestureIdsRef = useRef(new Set<string>());
 
   // Right-swipe opens the left record drawer; left-swipe opens the right config drawer (classic mode; push_scale is handled interactively by AiPushScaleDrawerStage).
   const swipeDrawerPanResponder = useRef(
@@ -1281,6 +1302,7 @@ export function AiChatScreen({
         !isMultiSelectModeRef.current &&
         !isComposerGestureActiveRef.current &&
         !isTaskCardInteractionActiveRef.current &&
+        nestedHorizontalGestureIdsRef.current.size === 0 &&
         Math.abs(gs.dx) > DRAWER_SWIPE_ACTIVATION_DISTANCE &&
         Math.abs(gs.dx) > Math.abs(gs.dy) * DRAWER_SWIPE_HORIZONTAL_RATIO,
       onPanResponderRelease: (_evt, gs) => {
@@ -1329,6 +1351,8 @@ export function AiChatScreen({
   const messageTouchStartYRef = useRef<number | null>(null);
   const messageTouchDirectionRef =
     useRef<ScrollToLatestGestureDirection>('undetermined');
+  const lastExplicitGestureDirectionRef =
+    useRef<ScrollToLatestGestureDirection>('undetermined');
   const streamingReadBufferActiveRef = useRef(false);
   const bufferedStreamingPatchRef = useRef<AiStreamingMessagePatch | null>(
     null,
@@ -1340,6 +1364,12 @@ export function AiChatScreen({
   const frozenStreamingMessageByIdRef = useRef(
     new Map<string, AiMessageWithCitations>(),
   );
+  const frozenVisibleCharsByMessageIdRef = useRef(new Map<string, number>());
+  const frozenAgentRunByMessageIdRef = useRef(
+    new Map<string, AgentRunSnapshot | null>(),
+  );
+  const stableRenderKeyByMessageIdRef = useRef(new Map<string, string>());
+  const optimisticPlaceholderIdsRef = useRef(new Set<string>());
   const messagesRef = useRef<AiMessageWithCitations[]>([]);
   const messageIndexByIdRef = useRef(new Map<string, number>());
   const visibleMessagesRef = useRef<AiMessageWithCitations[]>([]);
@@ -1992,10 +2022,14 @@ export function AiChatScreen({
   }
 
   const [hasEarlierMessages, setHasEarlierMessages] = useState(false);
+  const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
+  const [hasBufferedScrollUpdates, setHasBufferedScrollUpdates] = useState(false);
+  const [inlineErrorBannerHeight, setInlineErrorBannerHeight] = useState(0);
   const [composerText, setComposerText] = useState("");
   const [generating, setGenerating] = useState(false);
   const [isInitialMessageLoading, setIsInitialMessageLoading] = useState(true);
   const [isMessageListReady, setIsMessageListReady] = useState(false);
+  const [showDelayedSkeleton, setShowDelayedSkeleton] = useState(false);
   const [appIsActive, setAppIsActive] = useState(AppState.currentState === "active");
   const [composerClearSignal, setComposerClearSignal] = useState(0);
   const locallyCreatedThreadIdRef = useRef<string | null>(null);
@@ -2011,6 +2045,19 @@ export function AiChatScreen({
       setShowSweep(true);
     }
   }, [isInitialMessageLoading]);
+
+  useEffect(() => {
+    if (isMessageListReady || !isInitialMessageLoading) {
+      setShowDelayedSkeleton(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (screenMountedRef.current) {
+        setShowDelayedSkeleton(true);
+      }
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [isInitialMessageLoading, isMessageListReady]);
 
   useEffect(() => {
     if (!isInitialMessageLoading && !isMessageListReady) {
@@ -2730,6 +2777,19 @@ export function AiChatScreen({
   const handleSystemTaskCardInteractionChange = useCallback((active: boolean) => {
     isTaskCardInteractionActiveRef.current = active;
   }, []);
+  const handleHorizontalGestureActiveChange = useCallback(
+    (gestureId: string, active: boolean) => {
+      if (active) {
+        nestedHorizontalGestureIdsRef.current.add(gestureId);
+      } else {
+        nestedHorizontalGestureIdsRef.current.delete(gestureId);
+      }
+    },
+    [],
+  );
+  const handleComposerTypingStart = useCallback(() => {
+    void prewarmDefaultAiConnection(space, null, activeThreadIdRef.current);
+  }, [space]);
   const [sidebarStyleMode] = useAiSidebarStylePreference(space);
   const [sidebarSpatialPreset] = useAiSidebarSpatialPresetPreference(space);
   const isPushScaleSidebar = sidebarStyleMode === 'push_scale';
@@ -3620,7 +3680,11 @@ export function AiChatScreen({
     });
 
     const nextInvertedMessageItems = nextVisibleMessageItems.slice().reverse();
+    // When user is detached in read-buffer mode, NEVER unshift growing tail segments or spacers
+    // at index 0 of an inverted Android FlatList (without native content-offset anchoring, any
+    // index-0 height expansion shifts all upper messages downward at generation speed).
     if (
+      !streamingReadBufferActiveRef.current &&
       (tailState.status === "detached" || tailState.status === "completed") &&
       tailState.generationId
     ) {
@@ -4064,6 +4128,7 @@ export function AiChatScreen({
       createdAt: string;
       hasAttachments: boolean;
       resetContext?: boolean;
+      tempAssistantMessageId?: string;
       tempMessageId?: string;
     },
   ): AiGenerationSubscriber {
@@ -4077,6 +4142,18 @@ export function AiChatScreen({
         }
         currentAssistantMessageId = assistantMessageId;
         activeAssistantIdRef.current = assistantMessageId;
+        const tempAssistantId = pendingUserMessage?.tempAssistantMessageId;
+        if (tempAssistantId) {
+          const stableKey = stableRenderKeyByMessageIdRef.current.get(tempAssistantId);
+          if (stableKey) {
+            stableRenderKeyByMessageIdRef.current.set(assistantMessageId, stableKey);
+            stableRenderKeyByMessageIdRef.current.delete(tempAssistantId);
+          }
+          optimisticPlaceholderIdsRef.current.delete(tempAssistantId);
+        }
+        if (pendingUserMessage?.tempMessageId) {
+          optimisticPlaceholderIdsRef.current.delete(pendingUserMessage.tempMessageId);
+        }
         const streamingIdentity = {
           generationId,
           messageId: assistantMessageId,
@@ -4143,6 +4220,20 @@ export function AiChatScreen({
                 pendingUserMessage.resetContext,
               ),
             ];
+          }
+          if (tempAssistantId) {
+            const tempAsstIdx = nextMessages.findIndex((m) => m.id === tempAssistantId);
+            if (tempAsstIdx !== -1) {
+              nextMessages = nextMessages.map((m, idx) =>
+                idx === tempAsstIdx
+                  ? {
+                      ...m,
+                      id: assistantMessageId,
+                      threadId: targetThreadId,
+                    }
+                  : m,
+              );
+            }
           }
           if (!nextMessages.some((message) => message.id === assistantMessageId)) {
             nextMessages = [
@@ -4227,7 +4318,36 @@ export function AiChatScreen({
         if (generationStateRef.current && generationStateRef.current.phase !== 'terminal' && generationStateRef.current.phase !== 'final_persisted' && generationStateRef.current.phase !== 'ui_stable') {
           transitionGenerationPhase('terminal');
         }
+        const keepReadBufferFrozen = shouldKeepReadBufferFrozenOnSettled({
+          hasPendingReadBuffer: hasPendingStreamingReadBuffer(),
+          bottomLocked: bottomLockedRef.current,
+          userScrolledAwayFromBottom: userScrolledAwayFromBottomRef.current,
+          offsetY: messageScrollOffsetRef.current,
+        });
         const terminalBufferedPatch = bufferedStreamingPatchRef.current;
+        if (keepReadBufferFrozen) {
+          // Patch #1: Decouple read-buffer freeze from isStreaming. Never flush buffered content
+          // into index 0 of the inverted list while user is still reading upper history.
+          if (currentAssistantMessageId) {
+            freezeVisibleStreamingMessage(currentAssistantMessageId);
+          }
+          streamingReadBufferActiveRef.current = true;
+          pendingFinalReloadRef.current = true;
+          pendingStreamingTailCommitRef.current = true;
+          hasBufferedStreamingUpdateRef.current = true;
+          setHasBufferedScrollUpdates(true);
+          pendingFinalStreamingIdentityRef.current =
+            activeStreamingIdentityRef.current;
+          setGenerating(false);
+          refreshSystemAssistantTask(currentAssistantMessageId);
+          activeAssistantIdRef.current = null;
+          setActiveAssistantId(null);
+          setPendingMessageActionId(null);
+          clearGenerationSubscription();
+          syncScrollToLatestVisibility();
+          reconcileActiveTweakPatch();
+          return;
+        }
         if (terminalBufferedPatch && (terminalBufferedPatch.status === 'completed' || terminalBufferedPatch.status === 'failed' || terminalBufferedPatch.status === 'stopped')) {
           applyStreamingMessagePatch(terminalBufferedPatch);
         }
@@ -4237,21 +4357,6 @@ export function AiChatScreen({
         setActiveAssistantId(null);
         setPendingMessageActionId(null);
         clearGenerationSubscription();
-        if (hasPendingStreamingReadBuffer() || !bottomLockedRef.current || userScrolledAwayFromBottomRef.current) {
-          streamingReadBufferActiveRef.current = true;
-          pendingFinalReloadRef.current = true;
-          pendingStreamingTailCommitRef.current = true;
-          hasBufferedStreamingUpdateRef.current = true;
-          pendingFinalStreamingIdentityRef.current =
-            activeStreamingIdentityRef.current;
-          syncScrollToLatestVisibility();
-          scheduleStreamingTailReconcile("final-completion", {
-            forceRender: true,
-            retainWindow: true,
-          });
-          reconcileActiveTweakPatch();
-          return;
-        }
         void (async () => {
           reconcileActiveTweakPatch();
           await reloadContinuityMilestones(targetThreadId);
@@ -4280,6 +4385,7 @@ export function AiChatScreen({
       createdAt: string;
       hasAttachments: boolean;
       resetContext?: boolean;
+      tempAssistantMessageId?: string;
       tempMessageId?: string;
     },
   ): {
@@ -4354,7 +4460,9 @@ export function AiChatScreen({
   }
 
   function syncScrollToLatestVisibility(offsetY = messageScrollOffsetRef.current) {
-    const nextShowScrollToLatest = shouldShowScrollToLatest(offsetY);
+    const hasBuffered =
+      hasBufferedStreamingUpdateRef.current || pendingFinalReloadRef.current;
+    const nextShowScrollToLatest = shouldShowScrollToLatest(offsetY, hasBuffered);
     setScrollToLatestVisible(nextShowScrollToLatest);
   }
 
@@ -4384,6 +4492,26 @@ export function AiChatScreen({
         streamingIdentity?.messageId === messageId
           ? getStreamingMessageSnapshot(streamingIdentity)
           : null;
+      if (streamingIdentity?.messageId === messageId) {
+        const contentWatermarkKey = buildStreamingWatermarkKey(
+          streamingIdentity,
+          "content",
+        );
+        if (hasStreamingWatermark(contentWatermarkKey)) {
+          frozenVisibleCharsByMessageIdRef.current.set(
+            messageId,
+            getStreamingWatermark(contentWatermarkKey),
+          );
+        }
+      }
+      const existingAgentRun = getAgentRunSnapshot(
+        space,
+        messageId,
+        visibleMessage.versionIndex ?? visibleMessage.branchVersionIndex,
+      );
+      if (existingAgentRun) {
+        frozenAgentRunByMessageIdRef.current.set(messageId, existingAgentRun);
+      }
       frozenStreamingMessageByIdRef.current.set(
         messageId,
         streamingSnapshot?.hasSnapshot
@@ -4510,7 +4638,12 @@ export function AiChatScreen({
     pendingFinalReloadRef.current = false;
     pendingFinalStreamingIdentityRef.current = null;
     hasBufferedStreamingUpdateRef.current = false;
+    setHasBufferedScrollUpdates(false);
     frozenStreamingMessageByIdRef.current.clear();
+    frozenVisibleCharsByMessageIdRef.current.clear();
+    frozenAgentRunByMessageIdRef.current.clear();
+    lastExplicitGestureDirectionRef.current = 'undetermined';
+    nestedHorizontalGestureIdsRef.current.clear();
     bottomLockedRef.current = true;
     isNearBottomRef.current = true;
     escapedFromLockRef.current = false;
@@ -4590,6 +4723,7 @@ export function AiChatScreen({
       }
       messageTouchStartYRef.current = event.nativeEvent.pageY;
       messageTouchDirectionRef.current = 'undetermined';
+      lastExplicitGestureDirectionRef.current = 'undetermined';
     },
     [],
   );
@@ -4598,10 +4732,14 @@ export function AiChatScreen({
     (event: NativeSyntheticEvent<NativeTouchEvent>) => {
       const startY = messageTouchStartYRef.current;
       if (startY == null) return;
-      messageTouchDirectionRef.current = resolveScrollToLatestGestureDirection(
+      const nextDirection = resolveScrollToLatestGestureDirection(
         messageTouchDirectionRef.current,
         event.nativeEvent.pageY - startY,
       );
+      messageTouchDirectionRef.current = nextDirection;
+      if (nextDirection !== 'undetermined') {
+        lastExplicitGestureDirectionRef.current = nextDirection;
+      }
     },
     [],
   );
@@ -4610,6 +4748,7 @@ export function AiChatScreen({
     isTouchActiveRef.current = false;
     messageTouchStartYRef.current = null;
     messageTouchDirectionRef.current = 'undetermined';
+    // Keep lastExplicitGestureDirectionRef intact for onScrollEndDrag / onMomentumScrollEnd.
   }, []);
 
   const handleMessageListContentSizeChange = useCallback((_: number, contentHeight: number) => {
@@ -4700,6 +4839,20 @@ export function AiChatScreen({
       bottomLockedRef.current = false;
       userScrolledAwayFromBottomRef.current = true;
       allowFullShrinkSettlementRef.current = false;
+      // Immediately freeze the live streaming bubble on first upward scroll intent (0ms)
+      // instead of waiting for the next SSE chunk to arrive.
+      const liveAssistantId = activeAssistantIdRef.current;
+      if (
+        liveAssistantId &&
+        activeStreamingIdentityRef.current?.messageId === liveAssistantId &&
+        !streamingReadBufferActiveRef.current
+      ) {
+        streamingReadBufferActiveRef.current = true;
+        hasBufferedStreamingUpdateRef.current = true;
+        setHasBufferedScrollUpdates(true);
+        freezeVisibleStreamingMessage(liveAssistantId);
+        forceUpdateTailState();
+      }
     } else {
       userScrolledAwayFromBottomRef.current = !isNearBottomRef.current;
     }
@@ -4716,7 +4869,10 @@ export function AiChatScreen({
       followLatestMessage(false);
       return;
     }
-    const nextShowScrollToLatest = shouldShowScrollToLatest(contentOffset.y);
+    const nextShowScrollToLatest = shouldShowScrollToLatest(
+      contentOffset.y,
+      hasBufferedStreamingUpdateRef.current || pendingFinalReloadRef.current,
+    );
     setScrollToLatestVisible(nextShowScrollToLatest);
     scheduleStreamingTailReconcile("scroll");
   }, [followLatestMessage, resetMessageTouchGesture, resetThinkingAnchorSpacerIfNeeded, scheduleStreamingTailReconcile, syncTailViewportPolicyForCurrentTailState, updateStreamingLockStateSnapshot]);
@@ -4728,6 +4884,7 @@ export function AiChatScreen({
           !screenMountedRef.current ||
           isTouchActiveRef.current ||
           isUserDraggingRef.current ||
+          isMomentumScrollingRef.current ||
           userScrolledAwayFromBottomRef.current
         ) {
           return;
@@ -4809,6 +4966,7 @@ export function AiChatScreen({
             !screenMountedRef.current ||
             isTouchActiveRef.current ||
             isUserDraggingRef.current ||
+            isMomentumScrollingRef.current ||
             userScrolledAwayFromBottomRef.current
           ) {
             return;
@@ -4838,7 +4996,7 @@ export function AiChatScreen({
   }
 
   function handleComposerFocus() {
-    void prewarmDefaultAiConnection(space);
+    void prewarmDefaultAiConnection(space, null, activeThreadIdRef.current);
     if (editingUserMessageIdRef.current) {
       return;
     }
@@ -5547,6 +5705,7 @@ export function AiChatScreen({
         let didForceTailRender = false;
         streamingReadBufferActiveRef.current = true;
         hasBufferedStreamingUpdateRef.current = true;
+        setHasBufferedScrollUpdates(true);
         freezeVisibleStreamingMessage(patch.id);
         const frozen = frozenStreamingMessageByIdRef.current.get(patch.id);
         if (frozen && patch.thinkingEndedAt && frozen.thinkingEndedAt !== patch.thinkingEndedAt) {
@@ -5554,67 +5713,17 @@ export function AiChatScreen({
           applyStreamingMessagePatch({ id: patch.id, generationId: patch.generationId, thinkingEndedAt: patch.thinkingEndedAt });
         }
         mergeBufferedStreamingPatch(patch);
-
-        if (patch.generationId) {
-          const currentTailState = streamingTailStateRef.current;
-          const frozenMessage = frozenStreamingMessageByIdRef.current.get(
-            patch.id,
-          );
-          const shouldStartDetachedTail =
-            Boolean(frozenMessage) &&
-            (currentTailState.status === "idle" ||
-              currentTailState.messageId !== patch.id ||
-              currentTailState.generationId !== patch.generationId);
-
-          const tailStateToMerge =
-            shouldStartDetachedTail && frozenMessage
-              ? startStreamingTailDetach({
-                  bubbleWidth: targetBubbleWidth,
-                  currentContent: frozenMessage.content ?? "",
-                  currentReasoningText: frozenMessage.reasoningText ?? null,
-                  generationId: patch.generationId,
-                  messageId: patch.id,
-                  targetContent: patch.content ?? frozenMessage.content ?? "",
-                  targetReasoningText:
-                    patch.reasoningText ?? frozenMessage.reasoningText ?? null,
-                })
-              : currentTailState;
-          if (shouldStartDetachedTail) {
-            // Treat a new replay as visible until FlatList reports the first viewport snapshot.
-            visibleStreamingTailMessageIdsRef.current.add(patch.id);
-            maxTailReservedHeightRef.current = 0;
-            maxTailReservedHeightMessageIdRef.current = null;
-          }
-          const tailMergeStartedAt = Date.now();
-          const nextTailState = mergeStreamingTailPatch({
-            bubbleWidth: targetBubbleWidth,
-            patch,
-            previous: tailStateToMerge,
-          });
-          recordDetachedTailMerge({
-            generationId: patch.generationId,
-            messageId: patch.id,
-            space,
-            threadId: targetThreadId,
-            elapsedMs: Date.now() - tailMergeStartedAt,
-          });
-          if (nextTailState !== currentTailState) {
-            streamingTailStateRef.current = nextTailState;
-            forceUpdateTailState();
-            didForceTailRender = true;
-            scheduleStreamingTailReconcile("detached-patch", {
-              forceRender: true,
-            });
-          }
-        }
-        if (!wasReadBufferActive && !didForceTailRender) {
+        // Zero-drift detached read mode: index 0 of the inverted FlatList stays completely frozen
+        // while the user is reading upper history; only force a single render on initial detach
+        // so the streaming bubble switches into frozenVisibleChars + frozenAgentRun snapshot mode.
+        if (!wasReadBufferActive) {
           forceUpdateTailState();
         }
 
         syncScrollToLatestVisibility();
       }
     },
-    [applyStreamingMessagePatch, scheduleStreamingTailReconcile],
+    [applyStreamingMessagePatch],
   );
 
   const loadEarlierMessages = useCallback(() => {
@@ -5624,6 +5733,8 @@ export function AiChatScreen({
       return;
     }
     isLoadingEarlierRef.current = true;
+    setIsLoadingEarlier(true);
+    setMessageLoadError(null);
     const startedAt = Date.now();
     recordDiagnosticEvent({ eventType: "chat_history_page_started", space, traceId: diagnosticTraceIdRef.current, payload: { pageSize: CHAT_MESSAGE_PAGE_SIZE } });
     void (async () => {
@@ -5682,6 +5793,9 @@ export function AiChatScreen({
         );
       } finally {
         isLoadingEarlierRef.current = false;
+        if (screenMountedRef.current) {
+          setIsLoadingEarlier(false);
+        }
       }
     })();
   }, [space]);
@@ -5805,7 +5919,10 @@ export function AiChatScreen({
       pendingFinalReloadRef.current = false;
       pendingFinalStreamingIdentityRef.current = null;
       hasBufferedStreamingUpdateRef.current = false;
+      setHasBufferedScrollUpdates(false);
       frozenStreamingMessageByIdRef.current.clear();
+      frozenVisibleCharsByMessageIdRef.current.clear();
+      frozenAgentRunByMessageIdRef.current.clear();
       bottomLockedRef.current = bottomLockedRef.current || followLatest || messageScrollOffsetRef.current <= MESSAGE_SAFE_FLUSH_OFFSET;
       isNearBottomRef.current = bottomLockedRef.current || messageScrollOffsetRef.current <= STICK_TO_BOTTOM_OFFSET_PX;
       escapedFromLockRef.current = !isNearBottomRef.current;
@@ -6058,7 +6175,11 @@ export function AiChatScreen({
           bottomLockedRef.current,
         retainWindow: true,
       });
-      if (nativeMessageScrollOffsetRef.current <= MESSAGE_SAFE_FLUSH_OFFSET) {
+      if (
+        nativeMessageScrollOffsetRef.current <= MESSAGE_SAFE_FLUSH_OFFSET &&
+        bottomLockedRef.current &&
+        !userScrolledAwayFromBottomRef.current
+      ) {
         requestStreamingTailCommit();
       }
     }, USER_SCROLL_IDLE_TIMEOUT_MS);
@@ -6066,6 +6187,8 @@ export function AiChatScreen({
 
   const handleMessageMomentumScrollBegin = useCallback(() => {
     isMomentumScrollingRef.current = true;
+    clearLatestJumpTimeouts();
+    clearComposerFocusVisibilityTimeouts();
   }, []);
 
   const handleMessageScrollEnd = useCallback(
@@ -6101,8 +6224,25 @@ export function AiChatScreen({
       lastUserScrollAtRef.current = Date.now();
       updateStreamingLockStateSnapshot(offsetY);
       syncTailViewportPolicyForCurrentTailState();
+      const effectiveDirection =
+        messageTouchDirectionRef.current !== 'undetermined'
+          ? messageTouchDirectionRef.current
+          : lastExplicitGestureDirectionRef.current;
+      const preserveDetached = shouldPreserveDetachedOnScrollEnd({
+        offsetY,
+        explicitDirection: effectiveDirection,
+        safeFlushOffset: MESSAGE_SAFE_FLUSH_OFFSET,
+      });
+      if (preserveDetached) {
+        bottomLockedRef.current = false;
+        userScrolledAwayFromBottomRef.current = true;
+        isUserDraggingRef.current = false;
+        syncScrollToLatestVisibility(offsetY);
+        markScrollGestureSettled();
+        return;
+      }
       const hasPendingBufferedFlush = hasBufferedStreamingUpdateRef.current || pendingFinalReloadRef.current;
-      if (event.nativeEvent.contentOffset.y <= MESSAGE_SAFE_FLUSH_OFFSET) {
+      if (offsetY <= MESSAGE_SAFE_FLUSH_OFFSET) {
         thinkingHeaderReadingRef.current = null;
         bottomLockedRef.current = true;
         isNearBottomRef.current = true;
@@ -6117,7 +6257,7 @@ export function AiChatScreen({
           markScrollGestureSettled();
           return;
         }
-        requestStreamingTailCommit();
+        void flushBufferedStreamingState({ followLatest: true, resetTail: true });
         markScrollGestureSettled();
         return;
       }
@@ -6125,8 +6265,8 @@ export function AiChatScreen({
       markScrollGestureSettled();
     },
     [
+      flushBufferedStreamingState,
       markScrollGestureSettled,
-      requestStreamingTailCommit,
       resetThinkingAnchorSpacerIfNeeded,
       syncTailViewportPolicyForCurrentTailState,
       updateStreamingLockStateSnapshot,
@@ -6141,6 +6281,7 @@ export function AiChatScreen({
       }
       resetThinkingAnchorSpacerIfNeeded(event.nativeEvent.contentOffset.y);
       handleMessageScrollEnd(event);
+      lastExplicitGestureDirectionRef.current = 'undetermined';
     },
     [handleMessageScrollEnd, resetThinkingAnchorSpacerIfNeeded],
   );
@@ -6178,9 +6319,14 @@ export function AiChatScreen({
   const tailListRemoveClippedSubviews = Platform.OS === "android" ? false : undefined;
 
   const handleReturnToLatestPress = useCallback(() => {
-    followLatestMessage(false);
+    lastExplicitGestureDirectionRef.current = 'toward_latest';
+    if (hasPendingStreamingReadBuffer()) {
+      void flushBufferedStreamingState({ followLatest: true, resetTail: true });
+    } else {
+      followLatestMessage(false);
+    }
     markScrollGestureSettled();
-  }, [followLatestMessage, markScrollGestureSettled]);
+  }, [flushBufferedStreamingState, followLatestMessage, markScrollGestureSettled]);
 
   async function renameRecentThread(
     thread: AiThreadHistoryItem,
@@ -7721,6 +7867,8 @@ export function AiChatScreen({
       return;
     }
     const userMessageId = createAiMessageId();
+    const optimisticAssistantId = `opt_asst_${userMessageId}`;
+    const assistantRenderKey = `rk_asst_${userMessageId}`;
     const activeBranch = replyTarget ? null : getActiveBranchForNextMessage();
     const optimisticInitialThreadId = activeThreadIdRef.current ?? threadId ?? 'draft_thread';
     const optimisticUserMessage = createOptimisticUserMessage(
@@ -7733,9 +7881,22 @@ export function AiChatScreen({
       attachments,
       false,
     );
+    const optimisticAssistantMessage = createStreamingAssistantMessage(
+      optimisticInitialThreadId,
+      optimisticAssistantId,
+    );
     function rollbackOptimisticSend() {
+      optimisticPlaceholderIdsRef.current.delete(userMessageId);
+      optimisticPlaceholderIdsRef.current.delete(optimisticAssistantId);
+      stableRenderKeyByMessageIdRef.current.delete(optimisticAssistantId);
+      if (activeAssistantIdRef.current === optimisticAssistantId) {
+        activeAssistantIdRef.current = null;
+        setActiveAssistantId(null);
+      }
       setMessages((current) => {
-        const next = current.filter((m) => m.id !== userMessageId);
+        const next = current.filter(
+          (m) => m.id !== userMessageId && m.id !== optimisticAssistantId,
+        );
         messagesRef.current = next;
         rebuildMessageIndex(next);
         return next;
@@ -7756,9 +7917,18 @@ export function AiChatScreen({
       }
       setGenerating(true);
       setErrorMessage(null);
-      // Frame 0: immediate optimistic user bubble render
+      // T2 Frame 0: Dual optimistic render (user + thinking assistant placeholder)
+      // with immutable clientRenderKey so onCreated ID replacement never remounts the bubble.
+      stableRenderKeyByMessageIdRef.current.set(
+        optimisticAssistantId,
+        assistantRenderKey,
+      );
+      optimisticPlaceholderIdsRef.current.add(userMessageId);
+      optimisticPlaceholderIdsRef.current.add(optimisticAssistantId);
+      activeAssistantIdRef.current = optimisticAssistantId;
+      setActiveAssistantId(optimisticAssistantId);
       setMessages((current) => {
-        const next = [...current, optimisticUserMessage];
+        const next = [...current, optimisticUserMessage, optimisticAssistantMessage];
         messagesRef.current = next;
         rebuildMessageIndex(next);
         return next;
@@ -7800,6 +7970,7 @@ export function AiChatScreen({
           createdAt: sendPressedAt,
           hasAttachments: attachments.length > 0,
           resetContext: shouldResetContext,
+          tempAssistantMessageId: optimisticAssistantId,
           tempMessageId: userMessageId,
         },
       );
@@ -7860,7 +8031,7 @@ export function AiChatScreen({
       setAssistantReplyTarget(null);
       await syncPersistedCurrentBranchRoute(targetThreadId, true);
     } catch (error) {
-      if (!streamUnsubscribe) {
+      if (!streamUnsubscribe || optimisticPlaceholderIdsRef.current.has(optimisticAssistantId)) {
         rollbackOptimisticSend();
         if (clearComposer) {
           setComposerText(typedText);
@@ -8058,11 +8229,31 @@ export function AiChatScreen({
   }: {
     reloadAfterStop: boolean;
   }) {
-    const targetAssistantId = activeAssistantIdRef.current ?? activeAssistantId;
+    const rawTargetAssistantId = activeAssistantIdRef.current ?? activeAssistantId;
+    const isUnpersistedOptimisticAssistant = Boolean(
+      rawTargetAssistantId &&
+      optimisticPlaceholderIdsRef.current.has(rawTargetAssistantId),
+    );
+    const targetAssistantId = isUnpersistedOptimisticAssistant
+      ? null
+      : rawTargetAssistantId;
     const targetThreadId = activeThreadIdRef.current;
+    if (optimisticPlaceholderIdsRef.current.size > 0) {
+      const pendingTempIds = new Set(optimisticPlaceholderIdsRef.current);
+      optimisticPlaceholderIdsRef.current.clear();
+      pendingTempIds.forEach((id) => stableRenderKeyByMessageIdRef.current.delete(id));
+      setMessages((current) => {
+        const next = current.filter((m) => !pendingTempIds.has(m.id));
+        if (next.length === current.length) return current;
+        messagesRef.current = next;
+        rebuildMessageIndex(next);
+        return next;
+      });
+    }
     cancelGenerationAction();
     abortActiveStreamingRequest();
     setGenerating(false);
+    activeAssistantIdRef.current = null;
     setActiveAssistantId(null);
     if (!targetAssistantId && !targetThreadId) {
       setGenerating(false);
@@ -9205,7 +9396,9 @@ export function AiChatScreen({
     (item: VisibleMessageItem) =>
       item.type === "messageSegment" || item.type === "tailDebtSpacer"
         ? getTailReplayItemKey(item)
-        : item.id,
+        : item.type === "message"
+          ? (stableRenderKeyByMessageIdRef.current.get(item.message.id) ?? item.id)
+          : item.id,
     [],
   );
 
@@ -9381,8 +9574,24 @@ export function AiChatScreen({
       const activeStreamingIdentity = activeStreamingIdentityRef.current;
       // prettier-ignore
       const streamingIdentity = activeStreamingIdentity?.messageId === message.id ? activeStreamingIdentity : null;
-      // prettier-ignore
-      const streamingReadModeActive = hasPendingStreamingReadBuffer() && message.status === 'generating';
+      // Patch #1: Decouple read-buffer freeze from `generating` / `message.status === 'generating'`
+      // so a completed reply remains frozen at its exact visible watermark while detached.
+      const streamingReadModeActive =
+        hasPendingStreamingReadBuffer() &&
+        (message.status === 'generating' ||
+          frozenStreamingMessageByIdRef.current.has(message.id) ||
+          frozenVisibleCharsByMessageIdRef.current.has(message.id));
+      const frozenVisibleChars = streamingReadModeActive
+        ? (frozenVisibleCharsByMessageIdRef.current.get(message.id) ?? null)
+        : null;
+      const frozenAgentRun =
+        streamingReadModeActive && frozenAgentRunByMessageIdRef.current.has(message.id)
+          ? frozenAgentRunByMessageIdRef.current.get(message.id)
+          : undefined;
+      const isOptimisticPlaceholder = optimisticPlaceholderIdsRef.current.has(message.id);
+      const displayMessage = streamingReadModeActive
+        ? (frozenStreamingMessageByIdRef.current.get(message.id) ?? message)
+        : message;
       // Keep live streaming subtrees mounted during detached read mode so returning to latest never replays from char 0.
       const streamingMountActive = Boolean(streamingIdentity) && generating && message.id === activeAssistantId;
       const activeTailState = streamingTailStateRef.current;
@@ -9491,7 +9700,7 @@ export function AiChatScreen({
               isLatestMessage={message.id === latestVisibleMessageId}
               isSandboxModalOpen={Boolean(sandboxViewerState?.visible)}
               isDeepHistory={index >= 8}
-              message={message}
+              message={displayMessage}
               pinnedDocumentIds={pinnedDocumentIds}
               pinningDocumentId={pinningDocumentId}
               inKbDocumentIds={inKbDocumentIds}
@@ -9515,6 +9724,10 @@ export function AiChatScreen({
               onToggleFavorite={handleBubbleToggleFavorite}
               streaming={streamingMountActive}
               streamingReadFrozen={streamingReadModeActive}
+              frozenVisibleChars={frozenVisibleChars}
+              agentRun={frozenAgentRun}
+              isOptimisticPlaceholder={isOptimisticPlaceholder}
+              onHorizontalGestureActiveChange={handleHorizontalGestureActiveChange}
               streamingIdentity={streamingIdentity}
               thinkingExpected={thinkingExpected}
               // prettier-ignore
@@ -9656,45 +9869,59 @@ export function AiChatScreen({
       isMultiSelectMode,
       selectedMessageIds,
       toggleMultiSelectMessage,
+      hasBufferedScrollUpdates,
+      handleHorizontalGestureActiveChange,
     ],
   );
 
-  const footerErrorBannerMessage = errorMessage ?? messageLoadError ?? null;
-  const canRetryFooter = Boolean(
-    (messageLoadError && activeThreadId) ||
-      latestAssistantMessage?.status === "failed",
+  const canRetryMessageLoadFooter = Boolean(
+    messageLoadError && (olderMessageCursorRef.current || activeThreadId),
   );
-  const handleRetryFooter = useCallback(() => {
-    if (messageLoadError && activeThreadId) {
-      void reloadMessages(activeThreadId, { forceToLatest: true });
+  const handleRetryMessageLoadFooter = useCallback(() => {
+    if (messagesRef.current.length > 0 && olderMessageCursorRef.current) {
+      loadEarlierMessages();
       return;
     }
-    if (latestAssistantMessage?.status === "failed") {
-      void handleRegenerateRef.current(latestAssistantMessage.id);
+    if (activeThreadId) {
+      void reloadMessages(activeThreadId, { forceToLatest: false });
     }
+  }, [activeThreadId, loadEarlierMessages, reloadMessages]);
+  const handleMessageListEndReached = useCallback(() => {
+    if (
+      !isMessageListReady ||
+      isInitialMessageLoading ||
+      !hasEarlierMessages ||
+      isLoadingEarlierRef.current ||
+      invertedMessageItems.length === 0
+    ) {
+      return;
+    }
+    loadEarlierMessages();
   }, [
-    activeThreadId,
-    latestAssistantMessage?.id,
-    latestAssistantMessage?.status,
-    messageLoadError,
-    reloadMessages,
+    hasEarlierMessages,
+    invertedMessageItems.length,
+    isInitialMessageLoading,
+    isMessageListReady,
+    loadEarlierMessages,
   ]);
   const messageListFooterElement = useMemo(
     () => (
       <AiChatMessageListFooter
-        errorBannerMessage={footerErrorBannerMessage}
+        errorBannerMessage={messageLoadError}
         hasEarlierMessages={hasEarlierMessages}
+        isLoadingEarlier={isLoadingEarlier}
         onLoadEarlierMessages={loadEarlierMessages}
-        onRetryFooter={canRetryFooter ? handleRetryFooter : undefined}
+        onRetryFooter={canRetryMessageLoadFooter ? handleRetryMessageLoadFooter : undefined}
         thinkingAnchorSpacerHeight={thinkingAnchorSpacerHeight}
       />
     ),
     [
-      canRetryFooter,
-      footerErrorBannerMessage,
-      handleRetryFooter,
+      canRetryMessageLoadFooter,
+      handleRetryMessageLoadFooter,
       hasEarlierMessages,
+      isLoadingEarlier,
       loadEarlierMessages,
+      messageLoadError,
       thinkingAnchorSpacerHeight,
     ],
   );
@@ -9738,6 +9965,7 @@ export function AiChatScreen({
       isMultiSelectMode,
       selectedMessageIds,
       generating,
+      hasBufferedScrollUpdates,
       systemAssistantTasksSignature,
       systemAssistantIpsSignature,
     }),
@@ -9750,6 +9978,7 @@ export function AiChatScreen({
       isMultiSelectMode,
       selectedMessageIds,
       generating,
+      hasBufferedScrollUpdates,
       systemAssistantTasksSignature,
       systemAssistantIpsSignature,
     ],
@@ -9960,6 +10189,8 @@ export function AiChatScreen({
                 onMomentumScrollBegin={handleMessageMomentumScrollBegin}
                 onMomentumScrollEnd={handleMessageMomentumScrollEnd}
                 onContentSizeChange={handleMessageListContentSizeChange}
+                onEndReached={handleMessageListEndReached}
+                onEndReachedThreshold={0.25}
                 onScrollEndDrag={handleMessageScrollEnd}
                 onScrollToIndexFailed={handleMessageScrollToIndexFailed}
                 onTouchCancel={resetMessageTouchGesture}
@@ -9975,7 +10206,12 @@ export function AiChatScreen({
                 viewabilityConfigCallbackPairs={viewabilityConfigCallbackPairsRef.current}
               />
             </View>
-            {invertedMessageItems.length === 0 && isMessageListReady && !errorMessage && !messageLoadError ? (
+            {showDelayedSkeleton && !isMessageListReady ? (
+              <View pointerEvents="none" style={styles.skeletonOverlay}>
+                <AiChatMessageSkeleton />
+              </View>
+            ) : null}
+            {invertedMessageItems.length === 0 && isMessageListReady && !messageLoadError ? (
               <View style={styles.starterOverlay}>
                 <AiChatStarterHints
                   isSystemAssistant={isSystemAssistant}
@@ -10210,6 +10446,41 @@ export function AiChatScreen({
                   paused={agentQueue.paused}
                 />
               ) : null}
+              {errorMessage ? (
+                <View
+                  onLayout={(event) => {
+                    setInlineErrorBannerHeight(
+                      Math.round(event.nativeEvent.layout.height),
+                    );
+                  }}
+                  style={styles.inlineErrorBannerWrap}
+                >
+                  <AiChatErrorBanner
+                    message={errorMessage}
+                    onDismiss={() => {
+                      setErrorMessage(null);
+                      setInlineErrorBannerHeight(0);
+                    }}
+                    onRetry={
+                      latestAssistantMessage?.status === "failed"
+                        ? () => {
+                            setErrorMessage(null);
+                            setInlineErrorBannerHeight(0);
+                            void handleRegenerateRef.current(
+                              latestAssistantMessage.id,
+                            );
+                          }
+                        : composerText.trim().length > 0 || pendingAttachments.length > 0
+                          ? () => {
+                              setErrorMessage(null);
+                              setInlineErrorBannerHeight(0);
+                              void handleSend();
+                            }
+                          : undefined
+                    }
+                  />
+                </View>
+              ) : null}
               <AiChatComposer
                 attachments={pendingAttachments}
                 clearSignal={composerClearSignal}
@@ -10226,6 +10497,7 @@ export function AiChatScreen({
                 onComposerHeightChange={handleComposerHeightChange}
                 onComposerShellHeightChange={setComposerShellHeight}
                 onFocus={handleComposerFocus}
+                onTypingStart={handleComposerTypingStart}
                 onInputGestureActiveChange={handleComposerGestureActiveChange}
                 onModelIconPress={() => void handleOpenSessionConfig()}
                 onReplyAssist={() => {
@@ -10281,8 +10553,14 @@ export function AiChatScreen({
             </Animated.View>
           )}
           <AiScrollToLatestButton
-            bottomOffset={composerShellHeight + spacing[3] + spacing[1.5]}
+            bottomOffset={
+              composerShellHeight +
+              (errorMessage ? inlineErrorBannerHeight : 0) +
+              spacing[3] +
+              spacing[1.5]
+            }
             generating={generating}
+            hasBufferedUpdates={hasBufferedScrollUpdates}
             visible={isMessageListReady && showScrollToLatest && !inlineEditingActive && !isMultiSelectMode}
             onPress={handleReturnToLatestPress}
           />
@@ -10356,6 +10634,11 @@ export function AiChatScreen({
         }
       }}
       onSettingsChanged={() => {
+        void prewarmDefaultAiConnection(
+          space,
+          null,
+          activeThreadId ?? activeThreadIdRef.current,
+        );
         if (activeThreadId) {
           void reloadParticipantAppearance(activeThreadId);
           void reloadThreadTitle(activeThreadId);
@@ -10432,7 +10715,11 @@ export function AiChatScreen({
       {isPushScaleSidebar ? (
         <AiPushScaleDrawerStage
           canOpenRightDrawer={activeThreadId !== SYSTEM_ASSISTANT_THREAD_ID}
-          disableSwipeOpen={() => isComposerGestureActiveRef.current || isTaskCardInteractionActiveRef.current}
+          disableSwipeOpen={() =>
+            isComposerGestureActiveRef.current ||
+            isTaskCardInteractionActiveRef.current ||
+            nestedHorizontalGestureIdsRef.current.size > 0
+          }
           leftDrawer={leftRecordDrawerNode}
           leftDrawerVisible={recordDrawerVisible}
           mainCardContentStyle={{ paddingBottom: mainBottomPadding }}
@@ -11188,6 +11475,10 @@ const styles = StyleSheet.create({
   inlineMemoryNotice: {
     alignSelf: "flex-end",
     maxWidth: "88%",
+  },
+  inlineErrorBannerWrap: {
+    marginBottom: rhythm.inlineGap,
+    paddingHorizontal: layout.pagePaddingHorizontal,
   },
   tailBlockContainer: {
     paddingHorizontal: spacing[4],

@@ -10,6 +10,7 @@ test('galleryHeroCoordinator isolates concurrent gallery instances across nested
   const hiddenByScope = { all: null, group: null };
   let groupScrollCalls = 0;
 
+  const allHiddenSV = { value: -1 };
   const unregisterAll = coordinator.registerGalleryHeroTarget({
     scopeKey: 'all-images-normal',
     space: 'normal',
@@ -17,7 +18,9 @@ test('galleryHeroCoordinator isolates concurrent gallery instances across nested
     scrollToAssetAndMeasure: async () => null,
     setHeroHiddenAssetId: (id) => {
       hiddenByScope.all = id;
+      allHiddenSV.value = typeof id === 'number' && id > 0 ? id : -1;
     },
+    heroHiddenAssetIdSV: allHiddenSV,
   });
 
   const unregisterGroup = coordinator.registerGalleryHeroTarget({
@@ -76,13 +79,17 @@ test('galleryHeroCoordinator isolates concurrent gallery instances across nested
   assert.equal(groupScrollCalls, 2); // unchanged from unpaged check
 
   // Hidden asset state is scope-isolated and idempotent on clear
+  assert.equal(coordinator.getGalleryHeroHiddenSharedValue('all-images-normal', 'normal'), allHiddenSV);
+  assert.equal(coordinator.getGalleryHeroHiddenSharedValue('all-images-normal', 'personal'), null);
   coordinator.setGalleryHeroHiddenAsset('all-images-normal', 10);
   assert.equal(hiddenByScope.all, 10);
+  assert.equal(allHiddenSV.value, 10);
   assert.equal(hiddenByScope.group, null);
 
   coordinator.clearGalleryHeroHiddenAsset('all-images-normal');
   coordinator.clearGalleryHeroHiddenAsset('all-images-normal');
   assert.equal(hiddenByScope.all, null);
+  assert.equal(allHiddenSV.value, -1);
 
   // Space isolation & personal space lock purge
   let personalHidden = 55;

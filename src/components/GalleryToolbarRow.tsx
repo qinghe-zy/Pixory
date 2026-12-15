@@ -15,7 +15,7 @@ import {
   GallerySelectionModeActions,
   GallerySelectTriggerButton,
 } from './GallerySelectionActions';
-import { GlassPillOverlay, type GallerySurfaceTone, glassPillStyles, glassSurfaceColors } from './GlassPillSurface';
+import type { GallerySurfaceTone } from './GlassPillSurface';
 import { LayoutMenuButton } from './LayoutMenuButton';
 import { SortMenuButton } from './SortMenuButton';
 
@@ -35,6 +35,7 @@ export interface GalleryToolbarRowProps {
   allSelected?: boolean;
   onToggleSelectAll?: () => void;
   selectionDisabled?: boolean;
+  onOpenContactSheet?: () => void;
   showLayoutToggle?: boolean;
   compact?: boolean;
   space?: PixorySpace;
@@ -63,6 +64,7 @@ export function GalleryToolbarRow({
   allSelected = false,
   onToggleSelectAll,
   selectionDisabled = false,
+  onOpenContactSheet,
   showLayoutToggle = true,
   compact = false,
   space = 'normal',
@@ -70,7 +72,7 @@ export function GalleryToolbarRow({
   leadingSlot,
   trailingSlot,
 }: GalleryToolbarRowProps) {
-  const isGlass = tone === 'glass';
+  const isDarkToolbar = tone === 'glass';
   const showAnnotatedToggle =
     Boolean(onToggleCardPresentation) &&
     viewMode === 'masonry' &&
@@ -95,56 +97,68 @@ export function GalleryToolbarRow({
 
       <View style={styles.rightGroup}>
         {showAnnotatedToggle ? (
-          <>
-            <Pressable
-              accessibilityLabel={cardPresentation === 'annotated' ? '切换为纯净画廊卡片' : '切换为注记卡片'}
-              accessibilityRole="button"
-              hitSlop={8}
-              onPress={onToggleCardPresentation}
-              style={({ pressed }) => [
-                styles.iconPill,
-                isGlass && (cardPresentation === 'annotated' ? glassPillStyles.activePill : glassPillStyles.idlePill),
-                compact && styles.iconPillCompact,
-                cardPresentation === 'annotated' && !isGlass && styles.iconPillActive,
-                pressed && styles.pressed,
-              ]}
-            >
-              {isGlass ? <GlassPillOverlay active={cardPresentation === 'annotated'} /> : null}
-              <Ionicons
-                color={
-                  isGlass
-                    ? cardPresentation === 'annotated'
-                      ? glassSurfaceColors.activeText
-                      : glassSurfaceColors.idleIcon
-                    : cardPresentation === 'annotated'
-                      ? colors.text.inverse
-                      : colors.text.primary
-                }
-                name="document-text-outline"
-                size={compact ? 13 : 14}
-              />
-            </Pressable>
-            {isGlass && (showLayoutToggle || onToggleSelectionMode) ? (
-              <View style={glassPillStyles.verticalDivider} />
-            ) : null}
-          </>
+          <Pressable
+            accessibilityLabel={cardPresentation === 'annotated' ? '切换为纯净画廊卡片' : '切换为注记卡片'}
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={onToggleCardPresentation}
+            style={({ pressed }) => [
+              styles.iconButton,
+              isDarkToolbar ? styles.iconButtonDark : styles.iconButtonLight,
+              compact && styles.iconButtonCompact,
+              cardPresentation === 'annotated' &&
+                (isDarkToolbar ? styles.iconButtonDarkActive : styles.iconButtonLightActive),
+              pressed && styles.pressed,
+            ]}
+          >
+            <Ionicons
+              color={
+                isDarkToolbar
+                  ? cardPresentation === 'annotated'
+                    ? colors.gallery.sheetDarkBg
+                    : 'rgba(244, 244, 242, 0.88)'
+                  : cardPresentation === 'annotated'
+                    ? colors.text.inverse
+                    : colors.gallery.inkPrimary
+              }
+              name="document-text-outline"
+              size={compact ? 13 : 14}
+            />
+          </Pressable>
+        ) : null}
+
+        {onOpenContactSheet && !isSelectionMode ? (
+          <Pressable
+            accessibilityLabel="打开 35mm 光学接触表"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={onOpenContactSheet}
+            style={({ pressed }) => [
+              styles.iconButton,
+              isDarkToolbar ? styles.iconButtonDark : styles.iconButtonLight,
+              compact && styles.iconButtonCompact,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Ionicons
+              color={isDarkToolbar ? 'rgba(244, 244, 242, 0.88)' : colors.gallery.inkPrimary}
+              name="film-outline"
+              size={compact ? 13 : 14}
+            />
+          </Pressable>
         ) : null}
 
         {showLayoutToggle ? (
-          <>
-            <LayoutMenuButton
-              compact={compact}
-              densityState={densityState}
-              onChangeDensityState={onChangeDensityState}
-              onChangeViewMode={onChangeViewMode}
-              space={space}
-              tone={tone}
-              viewMode={viewMode}
-            />
-            {isGlass && onToggleSelectionMode ? (
-              <View style={glassPillStyles.verticalDivider} />
-            ) : null}
-          </>
+          <LayoutMenuButton
+            compact={compact}
+            densityState={densityState}
+            onChangeDensityState={onChangeDensityState}
+            onChangeViewMode={onChangeViewMode}
+            onOpenContactSheet={onOpenContactSheet}
+            space={space}
+            tone={tone}
+            viewMode={viewMode}
+          />
         ) : null}
 
         {onToggleSelectionMode ? (
@@ -200,21 +214,31 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: spacing[2],
   },
-  iconPill: {
+  iconButton: {
     alignItems: 'center',
-    backgroundColor: colors.background.soft,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
+    borderRadius: radius.xs, // 6dp flat crisp toolbar icon matching Sort & Layout triggers
     borderWidth: StyleSheet.hairlineWidth,
     height: 32,
     justifyContent: 'center',
     width: 32,
   },
-  iconPillCompact: {
+  iconButtonCompact: {
     height: 28,
     width: 28,
   },
-  iconPillActive: {
+  iconButtonDark: {
+    backgroundColor: 'rgba(18, 18, 20, 0.56)',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  iconButtonDarkActive: {
+    backgroundColor: colors.gallery.sheetDarkActive,
+    borderColor: colors.gallery.sheetDarkActive,
+  },
+  iconButtonLight: {
+    backgroundColor: colors.gallery.sheetLightWell,
+    borderColor: colors.gallery.sheetLightHairline,
+  },
+  iconButtonLightActive: {
     backgroundColor: colors.primary.default,
     borderColor: colors.primary.default,
   },

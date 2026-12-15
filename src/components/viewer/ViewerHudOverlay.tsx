@@ -22,6 +22,8 @@ export interface ViewerHudOverlayProps {
   effectiveLandscape: boolean;
   readerSettingsVisible: boolean;
   curationSheetVisible: boolean;
+  loupeActive?: boolean;
+  reducedMotion?: boolean;
   showFilmstrip: boolean;
   fitMode: ImageFitMode;
   isVerticalContinuous: boolean;
@@ -37,11 +39,21 @@ export interface ViewerHudOverlayProps {
   space: PixorySpace;
   onBack: () => void;
   onToggleOrientation: () => void;
+  onToggleOpticalInspector?: () => void;
+  opticalInspectorActive?: boolean;
+  opticalToolsLatched?: boolean;
+  referenceLocked?: boolean;
+  onToggleMuseumFrame?: () => void;
+  museumFrameVisible?: boolean;
+  onStartExhibition?: () => void;
   onToggleSettings: () => void;
   onToggleFavorite: () => void;
+  onOpenMoreActions?: (image: ImageListItem) => void;
   onSendToAi?: (image: ImageListItem) => void;
   onJumpToIndex: (index: number, animated?: boolean) => void;
   onFilmstripVisibleRangeChange: (startIndex: number, endIndex: number) => void;
+  /** Reports measured bottom HUD bar height so bottom-right anchored popovers sit cleanly above `···`. */
+  onBottomBarHeightChange?: (height: number) => void;
 }
 
 /**
@@ -57,6 +69,8 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
   effectiveLandscape,
   readerSettingsVisible,
   curationSheetVisible,
+  loupeActive = false,
+  reducedMotion = false,
   showFilmstrip,
   fitMode,
   isVerticalContinuous,
@@ -72,11 +86,20 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
   space,
   onBack,
   onToggleOrientation,
+  onToggleOpticalInspector,
+  opticalInspectorActive = false,
+  opticalToolsLatched = false,
+  referenceLocked = false,
+  onToggleMuseumFrame,
+  museumFrameVisible = false,
+  onStartExhibition,
   onToggleSettings,
   onToggleFavorite,
+  onOpenMoreActions,
   onSendToAi,
   onJumpToIndex,
   onFilmstripVisibleRangeChange,
+  onBottomBarHeightChange,
 }: ViewerHudOverlayProps) {
   const insets = useSafeAreaInsets();
   const [progressWidth, setProgressWidth] = useState(1);
@@ -84,6 +107,20 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
   const scrubGrantXRef = useRef(0);
   const progressBarRef = useRef<View>(null);
   const progressBarPageXRef = useRef<number | null>(null);
+  const loupeFadeOpacity = useRef(new Animated.Value(loupeActive ? 0 : 1)).current;
+
+  useEffect(() => {
+    Animated.timing(loupeFadeOpacity, {
+      toValue: loupeActive ? 0 : 1,
+      duration: reducedMotion ? 0 : 120,
+      useNativeDriver: true,
+    }).start();
+  }, [loupeActive, loupeFadeOpacity, reducedMotion]);
+
+  const effectiveHudOpacity = useMemo(
+    () => Animated.multiply(controlsOpacity, loupeFadeOpacity),
+    [controlsOpacity, loupeFadeOpacity],
+  );
 
   const totalCount = orderedIds.length;
   const clampedActiveIndex =
@@ -160,7 +197,9 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
     sessionMode === 'similar' &&
     !controlsVisible &&
     !curationSheetVisible &&
-    !readerSettingsVisible;
+    !readerSettingsVisible &&
+    !referenceLocked &&
+    !loupeActive;
 
   const showOriginalBadge =
     fitMode === 'original' &&
@@ -168,7 +207,9 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
     !isVerticalContinuous &&
     !curationSheetVisible &&
     !readerSettingsVisible &&
-    !showImmersiveHint;
+    !showImmersiveHint &&
+    !referenceLocked &&
+    !loupeActive;
 
   const originalBadgeBottom = controlsVisible
     ? insets.bottom + (showFilmstrip ? 132 : 70)
@@ -197,9 +238,9 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
 
       {/* Top HUD */}
       <Animated.View
-        accessibilityElementsHidden={!controlsVisible}
-        importantForAccessibility={controlsVisible ? 'auto' : 'no-hide-descendants'}
-        pointerEvents={controlsVisible ? 'box-none' : 'none'}
+        accessibilityElementsHidden={!controlsVisible || loupeActive}
+        importantForAccessibility={controlsVisible && !loupeActive ? 'auto' : 'no-hide-descendants'}
+        pointerEvents={controlsVisible && !loupeActive ? 'box-none' : 'none'}
         style={[
           styles.topBar,
           {
@@ -208,12 +249,12 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
               : Math.max(insets.top + spacing[2], spacing[5]),
             paddingLeft: Math.max(spacing[4], insets.left + spacing[3]),
             paddingRight: Math.max(spacing[4], insets.right + spacing[3]),
-            opacity: controlsOpacity,
+            opacity: effectiveHudOpacity,
           },
         ]}
       >
         <LinearGradient
-          colors={['rgba(6, 8, 12, 0.72)', 'rgba(6, 8, 12, 0)']}
+          colors={['rgba(5, 5, 5, 0.78)', 'rgba(5, 5, 5, 0)']}
           pointerEvents="none"
           style={styles.topBarScrim}
         />
@@ -225,7 +266,7 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
           onPress={onBack}
           style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
         >
-          <Ionicons color={colors.text.inverse} name="chevron-back" size={20} />
+          <Ionicons color={colors.gallery.darkroomInk} name="chevron-back" size={20} />
         </Pressable>
 
         {sessionMode === 'similar' ? (
@@ -236,15 +277,68 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
           </View>
         ) : activeImage?.originalFilename ? (
           <View pointerEvents="none" style={styles.centerTitleWrap}>
-            <Text numberOfLines={1} style={styles.centerTitleText}>
+            <Text ellipsizeMode="middle" numberOfLines={1} style={styles.centerTitleText}>
               {activeImage.originalFilename}
             </Text>
+            {!effectiveLandscape && activeImage.width > 0 && activeImage.height > 0 ? (
+              <Text numberOfLines={1} style={styles.centerSpecMono}>
+                {`${activeImage.width}×${activeImage.height}${
+                  activeImage.mimeType?.split('/')[1]
+                    ? ` · ${activeImage.mimeType.split('/')[1].toUpperCase()}`
+                    : ''
+                }`}
+              </Text>
+            ) : null}
           </View>
         ) : (
           <View style={styles.centerTitleWrap} />
         )}
 
         <View style={styles.topActions}>
+          {onToggleOpticalInspector ? (
+            <Pressable
+              accessibilityLabel={opticalInspectorActive ? '收起暗房光学透视镜' : '打开暗房光学透视镜'}
+              accessibilityRole="button"
+              accessibilityState={{ selected: opticalInspectorActive }}
+              hitSlop={{ top: 10, bottom: 10, left: 4, right: 4 }}
+              onPress={onToggleOpticalInspector}
+              style={({ pressed }) => [
+                styles.iconButton,
+                opticalInspectorActive && styles.iconButtonActive,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Ionicons color={colors.gallery.darkroomInk} name="aperture-outline" size={17} />
+              {opticalToolsLatched ? <View style={styles.activeLatchDot} /> : null}
+            </Pressable>
+          ) : null}
+          {onToggleMuseumFrame ? (
+            <Pressable
+              accessibilityLabel={museumFrameVisible ? '退出装裱展签' : '画廊装裱与展签'}
+              accessibilityRole="button"
+              accessibilityState={{ selected: museumFrameVisible }}
+              hitSlop={{ top: 10, bottom: 10, left: 4, right: 4 }}
+              onPress={onToggleMuseumFrame}
+              style={({ pressed }) => [
+                styles.iconButton,
+                museumFrameVisible && styles.iconButtonActive,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Ionicons color={colors.gallery.darkroomInk} name="easel-outline" size={17} />
+            </Pressable>
+          ) : null}
+          {onStartExhibition && totalCount > 0 ? (
+            <Pressable
+              accessibilityLabel="开启桌面电子画框展映"
+              accessibilityRole="button"
+              hitSlop={{ top: 10, bottom: 10, left: 4, right: 4 }}
+              onPress={onStartExhibition}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={colors.gallery.darkroomInk} name="tv-outline" size={16.5} />
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityLabel={effectiveLandscape ? '切换竖屏查看' : '切换横屏查看'}
             accessibilityRole="button"
@@ -258,9 +352,9 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
             ]}
           >
             <Ionicons
-              color={colors.text.inverse}
+              color={colors.gallery.darkroomInk}
               name={effectiveLandscape ? 'phone-portrait-outline' : 'phone-landscape-outline'}
-              size={18}
+              size={17}
             />
           </Pressable>
           <Pressable
@@ -275,7 +369,7 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
               pressed && styles.pressed,
             ]}
           >
-            <Ionicons color={colors.text.inverse} name="options-outline" size={18} />
+            <Ionicons color={colors.gallery.darkroomInk} name="options-outline" size={17} />
           </Pressable>
         </View>
       </Animated.View>
@@ -297,7 +391,7 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
       ) : null}
 
       {/* One-time whisper hint (shown only on first 2 visits when HUD is hidden) */}
-      {showImmersiveHint && !controlsVisible && !curationSheetVisible ? (
+      {showImmersiveHint && !controlsVisible && !curationSheetVisible && !loupeActive ? (
         <View
           pointerEvents="none"
           style={[styles.hintWrap, { bottom: Math.max(insets.bottom + spacing[5], spacing[7]) }]}
@@ -315,14 +409,20 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
       {/* Bottom HUD */}
       {totalCount > 0 ? (
         <Animated.View
-          accessibilityElementsHidden={!controlsVisible}
-          importantForAccessibility={controlsVisible ? 'auto' : 'no-hide-descendants'}
-          pointerEvents={controlsVisible ? 'box-none' : 'none'}
+          accessibilityElementsHidden={!controlsVisible || loupeActive}
+          importantForAccessibility={controlsVisible && !loupeActive ? 'auto' : 'no-hide-descendants'}
+          onLayout={(ev) => {
+            const nextH = Math.round(ev.nativeEvent.layout.height);
+            if (nextH > 0) {
+              onBottomBarHeightChange?.(nextH);
+            }
+          }}
+          pointerEvents={controlsVisible && !loupeActive ? 'box-none' : 'none'}
           style={[
             styles.bottomContainer,
             {
               paddingBottom: Math.max(insets.bottom, effectiveLandscape ? spacing[1.5] : spacing[3]),
-              opacity: controlsOpacity,
+              opacity: effectiveHudOpacity,
             },
           ]}
         >
@@ -405,15 +505,25 @@ export const ViewerHudOverlay = memo(function ViewerHudOverlay({
                   size={20}
                 />
               </Pressable>
-              {onSendToAi && activeImage ? (
+              {activeImage && (onOpenMoreActions || onSendToAi) ? (
                 <Pressable
-                  accessibilityLabel="发送给 AI"
+                  accessibilityLabel={onOpenMoreActions ? '更多图片操作' : '发送给 AI'}
                   accessibilityRole="button"
                   hitSlop={4}
-                  onPress={() => onSendToAi(activeImage)}
+                  onPress={() => {
+                    if (onOpenMoreActions) {
+                      onOpenMoreActions(activeImage);
+                    } else {
+                      onSendToAi?.(activeImage);
+                    }
+                  }}
                   style={({ pressed }) => [styles.toolbarIcon, pressed && styles.pressed]}
                 >
-                  <Ionicons color={colors.text.inverse} name="chatbubble-ellipses-outline" size={19} />
+                  <Ionicons
+                    color={colors.text.inverse}
+                    name={onOpenMoreActions ? 'ellipsis-horizontal' : 'chatbubble-ellipses-outline'}
+                    size={20}
+                  />
                 </Pressable>
               ) : null}
             </View>
@@ -465,36 +575,57 @@ const styles = StyleSheet.create({
   centerTitleWrap: {
     alignItems: 'center',
     flex: 1,
-    paddingHorizontal: spacing[3],
+    gap: 1,
+    minWidth: 0,
+    paddingHorizontal: spacing[1.5],
   },
   centerTitleText: {
-    ...typography.textStyles.caption,
-    color: 'rgba(255, 255, 255, 0.88)',
+    color: 'rgba(244, 244, 242, 0.94)',
     fontFamily: typography.family.mono,
+    fontSize: 12,
+    fontVariant: ['tabular-nums'],
     fontWeight: '500',
+    letterSpacing: 0.1,
+  },
+  centerSpecMono: {
+    color: 'rgba(244, 244, 242, 0.46)',
+    fontFamily: typography.family.mono,
+    fontSize: 9.5,
+    fontVariant: ['tabular-nums'],
+    letterSpacing: 0.3,
   },
   iconButton: {
     alignItems: 'center',
-    backgroundColor: 'rgba(20, 24, 30, 0.42)',
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-    borderRadius: radius.sm,
+    backgroundColor: 'rgba(18, 18, 20, 0.72)',
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderRadius: 6, // Crisp darkroom optical instrument button (<= 8dp spec)
     borderWidth: StyleSheet.hairlineWidth,
-    height: 36,
+    height: 32,
     justifyContent: 'center',
-    width: 36,
+    position: 'relative',
+    width: 32,
   },
   iconButtonActive: {
-    backgroundColor: 'rgba(255, 255, 255, 0.24)',
-    borderColor: 'rgba(255, 255, 255, 0.46)',
+    backgroundColor: 'rgba(244, 244, 242, 0.22)',
+    borderColor: 'rgba(244, 244, 242, 0.48)',
+  },
+  activeLatchDot: {
+    backgroundColor: colors.semantic.favorite,
+    borderRadius: 3,
+    height: 5,
+    position: 'absolute',
+    right: 4,
+    top: 4,
+    width: 5,
   },
   topActions: {
     flexDirection: 'row',
-    gap: spacing[2],
+    gap: 5,
   },
   originalBadge: {
-    backgroundColor: 'rgba(12, 14, 18, 0.62)',
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-    borderRadius: radius.pill,
+    backgroundColor: 'rgba(18, 18, 20, 0.84)',
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 6,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: spacing[3],
     paddingVertical: spacing[1],
@@ -503,7 +634,7 @@ const styles = StyleSheet.create({
   },
   originalBadgeText: {
     ...typography.textStyles.micro,
-    color: 'rgba(255, 255, 255, 0.86)',
+    color: colors.gallery.darkroomInk,
     fontFamily: typography.family.mono,
     fontWeight: '600',
   },
@@ -515,20 +646,23 @@ const styles = StyleSheet.create({
     zIndex: 5,
   },
   hintPill: {
-    backgroundColor: 'rgba(14, 16, 22, 0.72)',
-    borderColor: 'rgba(255, 255, 255, 0.14)',
-    borderRadius: radius.pill,
+    backgroundColor: 'rgba(18, 18, 20, 0.84)',
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: spacing[4],
     paddingVertical: spacing[1.5],
   },
   hintText: {
-    ...typography.textStyles.micro,
-    color: 'rgba(255, 255, 255, 0.82)',
+    color: 'rgba(244, 244, 242, 0.82)',
+    fontFamily: typography.family.base,
+    fontSize: 11,
     fontWeight: '500',
   },
   bottomContainer: {
-    backgroundColor: 'rgba(8, 10, 14, 0.74)',
+    backgroundColor: 'rgba(5, 5, 5, 0.90)',
+    borderTopColor: 'rgba(255, 255, 255, 0.10)',
+    borderTopWidth: StyleSheet.hairlineWidth,
     bottom: 0,
     left: 0,
     paddingTop: spacing[2],
@@ -549,11 +683,12 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   progressText: {
-    ...typography.textStyles.micro,
-    color: colors.text.inverse,
+    color: '#F4F4F2',
+    fontFamily: typography.family.mono,
+    fontSize: 12,
     fontVariant: ['tabular-nums'],
     fontWeight: '600',
-    minWidth: 46,
+    minWidth: 54,
   },
   progressHitArea: {
     flex: 1,
@@ -561,9 +696,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   progressTrack: {
-    backgroundColor: 'rgba(255, 255, 255, 0.24)',
+    backgroundColor: 'rgba(255, 255, 255, 0.30)',
     borderRadius: radius.pill,
-    height: 3,
+    height: 3.5,
     justifyContent: 'center',
     position: 'relative',
   },
@@ -575,10 +710,10 @@ const styles = StyleSheet.create({
   progressThumb: {
     backgroundColor: colors.text.inverse,
     borderRadius: radius.pill,
-    height: 10,
-    marginLeft: -5,
+    height: 11,
+    marginLeft: -5.5,
     position: 'absolute',
-    width: 10,
+    width: 11,
   },
   progressThumbActive: {
     height: 14,

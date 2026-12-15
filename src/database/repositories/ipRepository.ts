@@ -35,6 +35,12 @@ export interface IpCoverContext {
   coverPaletteJson: string | null;
 }
 
+export interface IpExhibitionMeta {
+  ipId: number;
+  paletteHexes: string[];
+  previewThumbnailUris: string[];
+}
+
 const IP_LIBRARY_SELECT = `
   SELECT
     ips.id,
@@ -792,6 +798,121 @@ export const ipRepository = {
     }
 
     return { ipDeletedCount, imageDeletedCount, groupDeletedCount, importBatchDeletedCount };
+  },
+
+  async findExhibitionMetaByIpIds(
+    db: SQLiteDatabase,
+    ipIds: number[],
+  ): Promise<Record<number, IpExhibitionMeta>> {
+    const uniqueIds = Array.from(new Set(ipIds.filter((id) => Number.isInteger(id) && id > 0)));
+    if (uniqueIds.length === 0) {
+      return {};
+    }
+
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const result: Record<number, IpExhibitionMeta> = {};
+    for (const id of uniqueIds) {
+      result[id] = { ipId: id, paletteHexes: [], previewThumbnailUris: [] };
+    }
+
+    // 1. Aggregate top weighted pigment colors per IP from image_palettes (fallback to dominantHex)
+    try {
+      const paletteRows = await db.getAllAsync<{
+        ipId: number;
+        hex: string;
+        totalWeight: number;
+      }>(
+        `
+          SELECT
+            image_assets.ipId AS ipId,
+            UPPER(image_palettes.hex) AS hex,
+            SUM(image_palettes.weight) AS totalWeight
+          FROM image_palettes
+          INNER JOIN image_assets ON image_assets.id = image_palettes.imageAssetId
+          WHERE image_assets.ipId IN (${placeholders})
+            AND image_assets.deletedAt IS NULL
+            AND image_palettes.hex IS NOT NULL
+            AND LENGTH(image_palettes.hex) >= 7
+          GROUP BY image_assets.ipId, UPPER(image_palettes.hex)
+          ORDER BY image_assets.ipId ASC, totalWeight DESC
+        `,
+        ...uniqueIds,
+      );
+
+      for (const row of paletteRows) {
+        const entry = result[row.ipId];
+        if (!entry || entry.paletteHexes.length >= 6) continue;
+        const hex = row.hex.trim().toUpperCase();
+        if (/^#[0-9A-F]{6}$/.test(hex) && !entry.paletteHexes.includes(hex)) {
+          entry.paletteHexes.push(hex);
+        }
+      }
+    } catch {
+      // Older DBs without image_palettes gracefully fall back to dominantHex below
+    }
+
+    // Fallback to image_assets.dominantHex for any IP still missing palette colors
+    const missingPaletteIds = uniqueIds.filter((id) => result[id].paletteHexes.length === 0);
+    if (missingPaletteIds.length > 0) {
+      try {
+        const fallbackPlaceholders = missingPaletteIds.map(() => '?').join(', ');
+        const domRows = await db.getAllAsync<{ ipId: number; dominantHex: string }>(
+          `
+            SELECT ipId, UPPER(dominantHex) AS dominantHex
+            FROM image_assets
+            WHERE ipId IN (${fallbackPlaceholders})
+              AND deletedAt IS NULL
+              AND dominantHex IS NOT NULL
+            ORDER BY updatedAt DESC, id DESC
+            LIMIT ?
+          `,
+          ...missingPaletteIds,
+          missingPaletteIds.length * 10,
+        );
+        for (const row of domRows) {
+          const entry = result[row.ipId];
+          if (!entry || entry.paletteHexes.length >= 5) continue;
+          const hex = row.dominantHex.trim().toUpperCase();
+          if (/^#[0-9A-F]{6}$/.test(hex) && !entry.paletteHexes.includes(hex)) {
+            entry.paletteHexes.push(hex);
+          }
+        }
+      } catch {
+        // Ignore gracefully
+      }
+    }
+
+    // 2. Fetch up to 3 recent thumbnail URIs per IP for subtle contact preview strip
+    try {
+      const thumbRows = await db.getAllAsync<{ ipId: number; thumbnailFileUri: string }>(
+        `
+          SELECT ipId, thumbnailFileUri
+          FROM (
+            SELECT
+              ipId,
+              thumbnailFileUri,
+              ROW_NUMBER() OVER (PARTITION BY ipId ORDER BY updatedAt DESC, id DESC) AS rn
+            FROM image_assets
+            WHERE ipId IN (${placeholders})
+              AND deletedAt IS NULL
+              AND thumbnailFileUri IS NOT NULL
+          )
+          WHERE rn <= 3
+          ORDER BY ipId ASC, rn ASC
+        `,
+        ...uniqueIds,
+      );
+      for (const row of thumbRows) {
+        const entry = result[row.ipId];
+        if (entry && row.thumbnailFileUri && entry.previewThumbnailUris.length < 3) {
+          entry.previewThumbnailUris.push(row.thumbnailFileUri);
+        }
+      }
+    } catch {
+      // Ignore if window functions unavailable
+    }
+
+    return result;
   },
 
   async deleteById(db: SQLiteDatabase, id: number): Promise<number> {

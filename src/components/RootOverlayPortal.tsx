@@ -1,9 +1,13 @@
-import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { BackHandler, StyleSheet, View } from 'react-native';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { BackHandler, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+
+import { setViewerShellOrigin } from '../navigation/galleryHeroCoordinator';
 
 type OverlayOptions = {
   interceptBackPress?: boolean;
   onRequestClose?: () => void;
+  suspended?: boolean;
+  scope?: string;
 };
 
 type OverlayEntry = {
@@ -11,16 +15,72 @@ type OverlayEntry = {
   order: number;
   sequence: number;
   node: ReactNode;
+  scope: string;
   interceptBackPress?: boolean;
   onRequestClose?: () => void;
+  suspended?: boolean;
 };
 
-type RootOverlayContextValue = {
-  entries: OverlayEntry[];
+type RootOverlayActionsContextValue = {
   setOverlay: (id: string, order: number, node: ReactNode | null, options?: OverlayOptions) => void;
 };
 
-const RootOverlayContext = createContext<RootOverlayContextValue | null>(null);
+const RootOverlayEntriesContext = createContext<OverlayEntry[] | null>(null);
+const RootOverlayActionsContext = createContext<RootOverlayActionsContextValue | null>(null);
+const RouteFocusContext = createContext<boolean>(true);
+const OverlayScopeContext = createContext<string>('global');
+
+/**
+ * Provides route-level focus state (and optional scoped overlay host key) so overlays
+ * owned by backgrounded routes stay physically layered beneath pushed routes without
+ * unmounting or flashing the underlying screen during dismiss transitions.
+ */
+export function RouteFocusProvider({
+  children,
+  focused,
+  overlayScope,
+}: {
+  children: ReactNode;
+  focused: boolean;
+  overlayScope?: string;
+}) {
+  const content = (
+    <RouteFocusContext.Provider value={focused}>{children}</RouteFocusContext.Provider>
+  );
+  if (overlayScope) {
+    return (
+      <OverlayScopeContext.Provider value={overlayScope}>{content}</OverlayScopeContext.Provider>
+    );
+  }
+  return content;
+}
+
+/**
+ * Returns whether the enclosing route is currently the topmost active route.
+ * Defaults to true for global overlays mounted outside a route stack.
+ */
+export function useRouteFocus(): boolean {
+  return useContext(RouteFocusContext);
+}
+
+/**
+ * Invokes `onResume` when the enclosing route transitions from backgrounded (`false`)
+ * back to focused (`true`) while `enabled` is true.
+ */
+export function useOnRouteResume(enabled: boolean, onResume: () => void): void {
+  const isFocused = useRouteFocus();
+  const prevFocusedRef = useRef(isFocused);
+  const onResumeRef = useRef(onResume);
+  onResumeRef.current = onResume;
+
+  useEffect(() => {
+    const wasFocused = prevFocusedRef.current;
+    prevFocusedRef.current = isFocused;
+    if (enabled && !wasFocused && isFocused) {
+      onResumeRef.current();
+    }
+  }, [enabled, isFocused]);
+}
 
 /**
  * Provides an in-window overlay registry above root tabs/footers and below
@@ -39,7 +99,13 @@ export function RootOverlayProvider({ children }: { children: ReactNode }) {
       if (current.length === 0) {
         return false;
       }
-      const topEntry = current[current.length - 1];
+      let topEntry: OverlayEntry | undefined;
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        if (!current[i]?.suspended) {
+          topEntry = current[i];
+          break;
+        }
+      }
       if (!topEntry?.interceptBackPress) {
         return false;
       }
@@ -57,6 +123,21 @@ export function RootOverlayProvider({ children }: { children: ReactNode }) {
         if (node == null) {
           return filtered.length === current.length ? current : filtered;
         }
+        const nextInterceptBackPress = options?.interceptBackPress;
+        const nextOnRequestClose = options?.onRequestClose;
+        const nextSuspended = Boolean(options?.suspended);
+        const nextScope = options?.scope ?? 'global';
+        if (
+          existing &&
+          existing.order === order &&
+          existing.node === node &&
+          existing.scope === nextScope &&
+          existing.interceptBackPress === nextInterceptBackPress &&
+          existing.onRequestClose === nextOnRequestClose &&
+          Boolean(existing.suspended) === nextSuspended
+        ) {
+          return current;
+        }
         const sequence = existing ? existing.sequence : nextSequenceRef.current++;
         return [
           ...filtered,
@@ -65,8 +146,10 @@ export function RootOverlayProvider({ children }: { children: ReactNode }) {
             order,
             sequence,
             node,
-            interceptBackPress: options?.interceptBackPress,
-            onRequestClose: options?.onRequestClose,
+            scope: nextScope,
+            interceptBackPress: nextInterceptBackPress,
+            onRequestClose: nextOnRequestClose,
+            suspended: nextSuspended,
           },
         ].sort((a, b) => a.order - b.order || a.sequence - b.sequence);
       });
@@ -74,33 +157,89 @@ export function RootOverlayProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const value = useMemo(() => ({ entries, setOverlay }), [entries, setOverlay]);
+  const actionsValue = useMemo(() => ({ setOverlay }), [setOverlay]);
 
-  return <RootOverlayContext.Provider value={value}>{children}</RootOverlayContext.Provider>;
+  return (
+    <RootOverlayActionsContext.Provider value={actionsValue}>
+      <RootOverlayEntriesContext.Provider value={entries}>{children}</RootOverlayEntriesContext.Provider>
+    </RootOverlayActionsContext.Provider>
+  );
 }
 
 /**
- * Renders all active root-level in-window overlays in order.
+ * Renders active in-window overlays belonging to `scope` (default `'global'`).
+ * Scoped route hosts (`scope !== 'global'`) sit physically inside their owning route layer
+ * beneath pushed routes, so suspended overlays keep `opacity: 1` (zero flash-through on dismiss)
+ * while disabling touch, accessibility, and BackHandler.
  */
-export function RootOverlayHost() {
-  const ctx = useContext(RootOverlayContext);
-  if (!ctx || ctx.entries.length === 0) {
-    return null;
+export function RootOverlayHost({
+  scope = 'global',
+  style,
+  measureOrigin = false,
+}: {
+  scope?: string;
+  style?: StyleProp<ViewStyle>;
+  measureOrigin?: boolean;
+} = {}) {
+  const entries = useContext(RootOverlayEntriesContext);
+  const originProbeRef = useRef<View | null>(null);
+  const handleOriginProbeLayout = useCallback(() => {
+    originProbeRef.current?.measureInWindow((wx, wy) => {
+      if (Number.isFinite(wx) && Number.isFinite(wy)) {
+        setViewerShellOrigin(wx, wy);
+      }
+    });
+  }, []);
+
+  const scopedEntries = useMemo(
+    () => (entries ? entries.filter((entry) => entry.scope === scope) : []),
+    [entries, scope],
+  );
+  const isScopedRouteHost = scope !== 'global';
+
+  if (scopedEntries.length === 0) {
+    if (!measureOrigin) {
+      return null;
+    }
+    return (
+      <View
+        collapsable={false}
+        onLayout={handleOriginProbeLayout}
+        pointerEvents="none"
+        ref={originProbeRef}
+        style={styles.originProbe}
+      />
+    );
   }
 
   return (
-    <View pointerEvents="box-none" style={styles.host}>
-      {ctx.entries.map((entry) => (
-        <View key={entry.id} pointerEvents="box-none" style={StyleSheet.absoluteFill}>
-          {entry.node}
-        </View>
-      ))}
+    <View
+      collapsable={false}
+      onLayout={measureOrigin ? handleOriginProbeLayout : undefined}
+      pointerEvents="box-none"
+      ref={measureOrigin ? originProbeRef : undefined}
+      style={[isScopedRouteHost ? styles.scopedHost : styles.host, style]}
+    >
+      {scopedEntries.map((entry) => {
+        const shouldHideVisually = Boolean(entry.suspended) && !isScopedRouteHost;
+        return (
+          <View
+            collapsable={false}
+            importantForAccessibility={entry.suspended ? 'no-hide-descendants' : 'auto'}
+            key={entry.id}
+            pointerEvents={entry.suspended ? 'none' : 'box-none'}
+            style={[StyleSheet.absoluteFill, shouldHideVisually && styles.suspendedEntry]}
+          >
+            {entry.node}
+          </View>
+        );
+      })}
     </View>
   );
 }
 
 /**
- * Mounts children into the root in-window overlay host while visible,
+ * Mounts children into the enclosing route's (or global) in-window overlay host while visible,
  * falling back to inline rendering if no RootOverlayProvider is present.
  */
 export function RootOverlayPortal({
@@ -116,7 +255,10 @@ export function RootOverlayPortal({
   order?: number;
   visible: boolean;
 }) {
-  const ctx = useContext(RootOverlayContext);
+  const actionsCtx = useContext(RootOverlayActionsContext);
+  const isRouteFocused = useRouteFocus();
+  const overlayScope = useContext(OverlayScopeContext);
+  const suspended = visible && !isRouteFocused;
   const id = useId();
   const onRequestCloseRef = useRef(onRequestClose);
   onRequestCloseRef.current = onRequestClose;
@@ -125,22 +267,33 @@ export function RootOverlayPortal({
     onRequestCloseRef.current?.();
   }, []);
 
-  useEffect(() => {
-    if (!ctx) {
+  // Sync overlay props without returning a teardown cleanup here so parent re-renders
+  // never destroy and remount live modal subtrees (preserving scroll and selection state).
+  useLayoutEffect(() => {
+    if (!actionsCtx) {
       return;
     }
     if (visible) {
-      ctx.setOverlay(id, order, children, {
+      actionsCtx.setOverlay(id, order, children, {
         interceptBackPress,
         onRequestClose: onRequestClose ? stableOnRequestClose : undefined,
+        scope: overlayScope,
+        suspended,
       });
     } else {
-      ctx.setOverlay(id, order, null);
+      actionsCtx.setOverlay(id, order, null);
     }
-  }, [children, ctx, id, interceptBackPress, onRequestClose, order, stableOnRequestClose, visible]);
+  }, [actionsCtx, children, id, interceptBackPress, onRequestClose, order, overlayScope, stableOnRequestClose, suspended, visible]);
+
+  // Dedicated unmount / id-change cleanup commits synchronously before paint.
+  useLayoutEffect(() => {
+    return () => {
+      actionsCtx?.setOverlay(id, 0, null);
+    };
+  }, [actionsCtx, id]);
 
   useEffect(() => {
-    if (ctx || !visible || !interceptBackPress) {
+    if (actionsCtx || !visible || !interceptBackPress || suspended) {
       return;
     }
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -148,20 +301,22 @@ export function RootOverlayPortal({
       return true;
     });
     return () => subscription.remove();
-  }, [ctx, interceptBackPress, visible]);
-
-  useEffect(() => {
-    return () => {
-      ctx?.setOverlay(id, order, null);
-    };
-  }, [ctx, id, order]);
+  }, [actionsCtx, interceptBackPress, suspended, visible]);
 
   if (!visible) {
     return null;
   }
 
-  if (!ctx) {
-    return <View style={styles.fallbackHost}>{children}</View>;
+  if (!actionsCtx) {
+    return (
+      <View
+        importantForAccessibility={suspended ? 'no-hide-descendants' : 'auto'}
+        pointerEvents={suspended ? 'none' : 'box-none'}
+        style={[styles.fallbackHost, suspended && styles.suspendedEntry]}
+      >
+        {children}
+      </View>
+    );
   }
 
   return null;
@@ -170,11 +325,25 @@ export function RootOverlayPortal({
 const styles = StyleSheet.create({
   host: {
     ...StyleSheet.absoluteFillObject,
-    // Keep portals above root tab bar and route stacks, below PersonalStealthCurtain (zIndex 999).
+    // Keep global portals above root tab bar and route stacks, below PersonalStealthCurtain (zIndex 999).
     zIndex: 500,
+  },
+  scopedHost: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 5,
+  },
+  originProbe: {
+    ...StyleSheet.absoluteFillObject,
+    opacity: 0,
+    zIndex: -1,
   },
   fallbackHost: {
     ...StyleSheet.absoluteFillObject,
     zIndex: 500,
+  },
+  suspendedEntry: {
+    // Keep subtree mounted without display:'none' so Android Fabric preserves FlatList scroll offsets.
+    opacity: 0,
+    zIndex: -1,
   },
 });

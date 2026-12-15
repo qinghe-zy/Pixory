@@ -15,9 +15,11 @@ export interface SecureImageProps {
   contentFit?: ImageContentFit;
   decodeFormat?: ImageProps['decodeFormat'];
   decodeTargetSize?: { width: number; height: number } | null;
+  onDisplay?: ImageProps['onDisplay'];
   onError?: ImageProps['onError'];
   onLoad?: ImageProps['onLoad'];
   placeholder?: ImageProps['placeholder'];
+  placeholderContentFit?: ImageProps['placeholderContentFit'];
   priority?: ImageProps['priority'];
   recyclingKey?: string;
   contentPosition?: ImageProps['contentPosition'];
@@ -34,9 +36,11 @@ export const SecureImage = memo(function SecureImage({
   contentFit = 'cover',
   decodeFormat,
   decodeTargetSize,
+  onDisplay,
   onError,
   onLoad,
   placeholder,
+  placeholderContentFit,
   priority,
   recyclingKey,
   contentPosition,
@@ -107,9 +111,11 @@ export const SecureImage = memo(function SecureImage({
       cachePolicy={space === 'personal' ? 'memory' : 'disk'}
       contentFit={contentFit}
       decodeFormat={decodeFormat}
+      onDisplay={onDisplay}
       onError={handleError}
       onLoad={handleLoad}
       placeholder={placeholder}
+      placeholderContentFit={placeholderContentFit}
       priority={priority}
       recyclingKey={recyclingKey}
       contentPosition={contentPosition}

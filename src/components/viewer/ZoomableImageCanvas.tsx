@@ -1,8 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { LinearGradient } from 'expo-linear-gradient';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, PixelRatio, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, PixelRatio, Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from 'react-native';
 import {
   Gesture,
   GestureDetector,
@@ -13,6 +12,7 @@ export type ExternalBlockingGestureTarget = Parameters<
 >[0];
 import Animated, {
   cancelAnimation,
+  Easing,
   Extrapolation,
   interpolate,
   runOnJS,
@@ -28,14 +28,35 @@ import Animated, {
 
 import type { ImageListItem, PixorySpace } from '../../database';
 import { colors, metrics, radius, spacing, typography } from '../../design/tokens';
-import { buildAmbientGradientColors } from '../../services/imagePaletteService';
 import type { ImageFitMode } from '../../services/mediaExperiencePreferences';
 import {
   clampViewerBoxToBudget,
+  computeViewerImageRect,
   resolveSafeViewerDecodeSize,
   VIEWER_MAX_VISUAL_EDGE_DP,
 } from '../../utils/imageViewerMath';
+import {
+  buildOpticalCanvasTransform,
+  resolveValueCheckFilter,
+  type CompositionGridMode,
+  type SpiralOrientation,
+  type ValueCheckMode,
+} from '../../utils/opticalInspector';
+import {
+  resolvePipLoupeDockSide,
+  resolvePipLoupeLeft,
+  resolvePipLoupeTop,
+  resolveViewerImageNormalizedPoint,
+  resolveViewerLoupeMagnification,
+  VIEWER_PIP_LOUPE_BUFFER,
+  VIEWER_PIP_LOUPE_MARGIN_H,
+  VIEWER_PIP_LOUPE_SIZE,
+  type PipLoupeDockSide,
+} from '../../utils/viewerLoupeMath';
 import { SecureImage } from '../SecureImage';
+import { BacklitSlideGlow } from './BacklitSlideGlow';
+import { ViewerCompositionOverlay } from './ViewerCompositionOverlay';
+import { ViewerPrecisionLoupe } from './ViewerPrecisionLoupe';
 
 const MIN_ZOOM_SCALE = 1;
 const MAX_ZOOM_SCALE = 4;
@@ -58,13 +79,31 @@ export interface ZoomableImageCanvasProps {
   fallbackDominantHex?: string | null;
   isZoomedShared: SharedValue<boolean>;
   isPinchingShared: SharedValue<boolean>;
+  isLoupeActiveShared?: SharedValue<boolean>;
+  onLoupeActiveChange?: (active: boolean) => void;
+  safeTopInset?: number;
+  safeLeftInset?: number;
+  safeRightInset?: number;
+  safeBottomInset?: number;
   atTopBoundary: SharedValue<boolean>;
   atBottomBoundary: SharedValue<boolean>;
+  atLeftBoundary?: SharedValue<boolean>;
+  atRightBoundary?: SharedValue<boolean>;
   onZoomStateChange: (zoomed: boolean) => void;
   onPinchStateChange: (pinching: boolean) => void;
   onSingleTap: (tapX: number) => void;
   onDoubleTapFavorite: (image: ImageListItem) => void;
-  onLongPress: (image: ImageListItem) => void;
+  onLongPress?: (image: ImageListItem) => void;
+  mirrorX?: boolean;
+  valueCheckMode?: ValueCheckMode;
+  compositionGrid?: CompositionGridMode;
+  spiralOrientation?: SpiralOrientation;
+  isReferenceLocked?: boolean;
+  backlitGlowEnabled?: boolean;
+  /** Exact thumbnail URI reused from ThumbnailTile for instant memory-cache first-frame paint. */
+  heroPlaceholderUri?: string | null;
+  /** Fires once the first image frame (cached placeholder or original) is painted. */
+  onFirstFramePainted?: (imageId: number) => void;
 }
 
 interface BurstState {
@@ -81,50 +120,27 @@ export function computeCanvasBaseDimensions(
   fitMode: ImageFitMode,
   isVerticalFlow: boolean,
 ): { baseW: number; baseH: number; initialOffsetY: number } {
-  const safeW = Math.max(1, viewportWidth);
-  const safeH = Math.max(1, viewportHeight);
-  const hasValidDims =
-    image != null &&
-    typeof image.width === 'number' &&
-    typeof image.height === 'number' &&
-    Number.isFinite(image.width) &&
-    Number.isFinite(image.height) &&
-    image.width > 0 &&
-    image.height > 0;
-  const imgW = hasValidDims ? image.width : safeW;
-  const imgH = hasValidDims ? image.height : safeH;
-  const aspect = imgW / imgH;
+  const safeW = Math.max(1, Math.round(viewportWidth));
+  const safeH = Math.max(1, Math.round(viewportHeight));
 
   if (isVerticalFlow) {
+    const hasValidDims =
+      image != null &&
+      typeof image.width === 'number' &&
+      typeof image.height === 'number' &&
+      Number.isFinite(image.width) &&
+      Number.isFinite(image.height) &&
+      image.width > 0 &&
+      image.height > 0;
+    const aspect = hasValidDims ? image.width / image.height : safeW / safeH;
     const flowW = safeW;
     const flowH = Math.max(220, Math.min(safeH * 3.2, Math.round(flowW / aspect)));
     return { baseW: flowW, baseH: flowH, initialOffsetY: 0 };
   }
 
-  if (fitMode === 'original') {
-    const rawW = Math.max(safeW * 0.6, Math.min(imgW, safeW * 3));
-    const rawH = rawW / aspect;
-    const bounded = clampViewerBoxToBudget(rawW, rawH, VIEWER_MAX_VISUAL_EDGE_DP, 0);
-    return { baseW: bounded.width, baseH: bounded.height, initialOffsetY: 0 };
-  }
-
-  if (fitMode === 'width') {
-    const rawW = safeW;
-    const rawH = rawW / aspect;
-    const bounded = clampViewerBoxToBudget(rawW, rawH, VIEWER_MAX_VISUAL_EDGE_DP, 0);
-    // Start tall images aligned to top edge so reading begins naturally from the top
-    const initialOffsetY = bounded.height > safeH ? (bounded.height - safeH) / 2 : 0;
-    return { baseW: bounded.width, baseH: bounded.height, initialOffsetY };
-  }
-
-  // 'contain'
-  let baseW = safeW;
-  let baseH = baseW / aspect;
-  if (baseH > safeH) {
-    baseH = safeH;
-    baseW = baseH * aspect;
-  }
-  return { baseW, baseH, initialOffsetY: 0 };
+  // Share the exact pure geometry function with SharedAssetHeroOverlay so Hero handoff is 0px-aligned
+  const rect = computeViewerImageRect(safeW, safeH, image?.width, image?.height, fitMode, 0);
+  return { baseW: rect.width, baseH: rect.height, initialOffsetY: rect.initialOffsetY };
 }
 
 /**
@@ -152,13 +168,27 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
   fallbackDominantHex = null,
   isZoomedShared,
   isPinchingShared,
+  isLoupeActiveShared,
+  onLoupeActiveChange,
+  safeTopInset = 0,
+  safeLeftInset = 0,
+  safeRightInset = 0,
   atTopBoundary,
   atBottomBoundary,
+  atLeftBoundary: externalAtLeftBoundary,
+  atRightBoundary: externalAtRightBoundary,
   onZoomStateChange,
   onPinchStateChange,
   onSingleTap,
   onDoubleTapFavorite,
-  onLongPress,
+  mirrorX = false,
+  valueCheckMode = 'off',
+  compositionGrid = 'off',
+  spiralOrientation = 0,
+  isReferenceLocked = false,
+  backlitGlowEnabled = true,
+  heroPlaceholderUri = null,
+  onFirstFramePainted,
 }: ZoomableImageCanvasProps) {
   const reducedMotion = useReducedMotion();
   const scale = useSharedValue(1);
@@ -172,11 +202,47 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
   const panTouchStartX = useSharedValue(0);
   const panTouchStartY = useSharedValue(0);
   const isPanActive = useSharedValue(false);
-  const atLeftBoundary = useSharedValue(true);
-  const atRightBoundary = useSharedValue(true);
+  const mirrorXShared = useSharedValue(mirrorX);
+  const onLoupeActiveChangeRef = useRef(onLoupeActiveChange);
+  onLoupeActiveChangeRef.current = onLoupeActiveChange;
+  const loupeReportedActiveRef = useRef(false);
+
+  const reportLoupeActiveJS = useCallback((active: boolean) => {
+    if (loupeReportedActiveRef.current === active) {
+      return;
+    }
+    loupeReportedActiveRef.current = active;
+    onLoupeActiveChangeRef.current?.(active);
+  }, []);
+
+  useEffect(() => {
+    mirrorXShared.value = mirrorX;
+  }, [mirrorX, mirrorXShared]);
+
+  useEffect(() => {
+    return () => {
+      if (isLoupeActiveShared) {
+        isLoupeActiveShared.value = false;
+      }
+      reportLoupeActiveJS(false);
+    };
+  }, [isLoupeActiveShared, reportLoupeActiveJS]);
+  const localAtLeftBoundary = useSharedValue(true);
+  const localAtRightBoundary = useSharedValue(true);
+  const atLeftBoundary = externalAtLeftBoundary ?? localAtLeftBoundary;
+  const atRightBoundary = externalAtRightBoundary ?? localAtRightBoundary;
 
   const burstScale = useSharedValue(0.6);
   const burstOpacity = useSharedValue(0);
+  const loupeActiveLocal = useSharedValue(false);
+  const loupeOpacity = useSharedValue(0);
+  const loupeLeft = useSharedValue(16);
+  const loupeTop = useSharedValue(16);
+  const pipDockSideShared = useSharedValue<PipLoupeDockSide>('left');
+  const loupeU = useSharedValue(0.5);
+  const loupeV = useSharedValue(0.5);
+  const [isLoupeVisible, setIsLoupeVisible] = useState(false);
+  const [loupeMagLabel, setLoupeMagLabel] = useState('2.5×');
   const [burstState, setBurstState] = useState<BurstState | null>(null);
   const [failedOriginalUri, setFailedOriginalUri] = useState<string | null>(null);
   const [failedThumbUri, setFailedThumbUri] = useState<string | null>(null);
@@ -221,6 +287,8 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     cancelAnimation(scale);
     cancelAnimation(translateX);
     cancelAnimation(translateY);
+    cancelAnimation(loupeOpacity);
+    cancelAnimation(loupeLeft);
     scale.value = 1;
     translateX.value = 0;
     translateY.value = initialOffsetY;
@@ -228,6 +296,13 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     savedTranslateX.value = 0;
     savedTranslateY.value = initialOffsetY;
     isPanActive.value = false;
+    loupeActiveLocal.value = false;
+    loupeOpacity.value = 0;
+    if (isLoupeActiveShared) {
+      isLoupeActiveShared.value = false;
+    }
+    reportLoupeActiveJS(false);
+    setIsLoupeVisible(false);
 
     if (!isActive) {
       setBurstState(null);
@@ -264,12 +339,18 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     imageId,
     initialOffsetY,
     isActive,
+    isLoupeActiveShared,
     isPanActive,
     isPinchingShared,
+    isReferenceLocked,
     isVerticalFlow,
     isZoomedShared,
+    loupeActiveLocal,
+    loupeLeft,
+    loupeOpacity,
     onPinchStateChange,
     onZoomStateChange,
+    reportLoupeActiveJS,
     savedScale,
     savedTranslateX,
     savedTranslateY,
@@ -337,12 +418,17 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     onSingleTapRef.current(tapX);
   }, []);
 
-  const handleLongPressJS = useCallback(() => {
-    const current = imageRef.current;
-    if (current) {
-      onLongPress(current);
-    }
-  }, [onLongPress]);
+  const activateLoupeJS = useCallback((effectiveMag: number) => {
+    setLoupeMagLabel(`${effectiveMag.toFixed(1)}×`);
+    setIsLoupeVisible(true);
+    reportLoupeActiveJS(true);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }, [reportLoupeActiveJS]);
+
+  const deactivateLoupeJS = useCallback(() => {
+    setIsLoupeVisible(false);
+    reportLoupeActiveJS(false);
+  }, [reportLoupeActiveJS]);
 
   const composedGesture = useMemo(() => {
     const safeW = Math.max(1, width);
@@ -387,7 +473,7 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     };
 
     let pinch = Gesture.Pinch()
-      .enabled(!isVerticalFlow && isActive && hasImage)
+      .enabled(!isVerticalFlow && isActive && hasImage && !isReferenceLocked)
       .onTouchesDown((e) => {
         'worklet';
         if (e.numberOfTouches >= 2) {
@@ -469,7 +555,7 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     }
 
     let pan = Gesture.Pan()
-      .enabled(!isVerticalFlow && isActive && hasImage)
+      .enabled(!isVerticalFlow && isActive && hasImage && !isReferenceLocked)
       .manualActivation(true)
       .onTouchesDown((e, state) => {
         'worklet';
@@ -489,7 +575,7 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
       })
       .onTouchesMove((e, state) => {
         'worklet';
-        if (e.numberOfTouches !== 1 || isPinchingShared.value) {
+        if (e.numberOfTouches !== 1 || isPinchingShared.value || loupeActiveLocal.value) {
           if (isPanActive.value) {
             state.end();
           } else {
@@ -517,6 +603,17 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
         const zoomed = scale.value > ZOOM_ACTIVE_EPSILON;
 
         if (zoomed) {
+          if (absDx > 8 && absDx > absDy * 1.15) {
+            const canMoveRight = dx > 0 && !atLeftBoundary.value;
+            const canMoveLeft = dx < 0 && !atRightBoundary.value;
+            if (canMoveRight || canMoveLeft) {
+              state.activate();
+            } else {
+              // At outer zoomed edge dragging outward: yield cleanly to outer 3-slot pager
+              state.fail();
+            }
+            return;
+          }
           if (absDx > 6 || absDy > 6) {
             state.activate();
           }
@@ -604,7 +701,7 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     }
 
     const doubleTap = Gesture.Tap()
-      .enabled(hasImage)
+      .enabled(hasImage && !isReferenceLocked)
       .numberOfTaps(2)
       .maxDelay(250)
       .maxDistance(24)
@@ -644,46 +741,183 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
       });
 
     const singleTap = Gesture.Tap()
+      .enabled(!isReferenceLocked)
       .numberOfTaps(1)
       .maxDuration(250)
-      .maxDistance(16)
+      .maxDistance(10)
       .onEnd((e, success) => {
         'worklet';
         if (!success || isPinchingShared.value || e.numberOfPointers > 1) return;
         runOnJS(handleSingleTapJS)(e.x);
       });
 
-    const longPress = Gesture.LongPress()
-      .enabled(hasImage)
-      .minDuration(460)
-      .maxDistance(10)
-      .onStart(() => {
+    let loupePan = Gesture.Pan()
+      .enabled(!isVerticalFlow && isActive && hasImage && !isReferenceLocked)
+      .activateAfterLongPress(260)
+      .maxPointers(1)
+      .onStart((e) => {
         'worklet';
-        if (isPinchingShared.value || scale.value > ZOOM_ACTIVE_EPSILON) {
+        if (isPinchingShared.value || e.numberOfPointers > 1) {
           return;
         }
-        runOnJS(handleLongPressJS)();
+        const sample = resolveViewerImageNormalizedPoint({
+          fingerX: e.x,
+          fingerY: e.y,
+          viewportW: safeW,
+          viewportH: safeH,
+          baseW,
+          baseH,
+          translateX: translateX.value,
+          translateY: translateY.value,
+          scale: scale.value,
+          mirrorX: mirrorXShared.value,
+        });
+        if (!sample.isInsideImage) {
+          return;
+        }
+        cancelAnimation(loupeOpacity);
+        cancelAnimation(loupeLeft);
+        loupeActiveLocal.value = true;
+        if (isLoupeActiveShared) {
+          isLoupeActiveShared.value = true;
+        }
+        loupeU.value = sample.u;
+        loupeV.value = sample.v;
+        const pipHorizontalMargin = Math.max(
+          VIEWER_PIP_LOUPE_MARGIN_H,
+          safeLeftInset,
+          safeRightInset,
+        );
+        const initialSide = resolvePipLoupeDockSide(
+          e.x,
+          e.y,
+          null,
+          safeW,
+          safeTopInset,
+          VIEWER_PIP_LOUPE_SIZE,
+          VIEWER_PIP_LOUPE_BUFFER,
+          pipHorizontalMargin,
+        );
+        pipDockSideShared.value = initialSide;
+        loupeLeft.value = resolvePipLoupeLeft(
+          initialSide,
+          safeW,
+          VIEWER_PIP_LOUPE_SIZE,
+          pipHorizontalMargin,
+        );
+        loupeTop.value = resolvePipLoupeTop(safeTopInset);
+        loupeOpacity.value = reducedMotion
+          ? 1
+          : withTiming(1, { duration: 120, easing: Easing.out(Easing.quad) });
+        runOnJS(activateLoupeJS)(resolveViewerLoupeMagnification(scale.value));
+      })
+      .onUpdate((e) => {
+        'worklet';
+        if (!loupeActiveLocal.value) {
+          return;
+        }
+        const sample = resolveViewerImageNormalizedPoint({
+          fingerX: e.x,
+          fingerY: e.y,
+          viewportW: safeW,
+          viewportH: safeH,
+          baseW,
+          baseH,
+          translateX: translateX.value,
+          translateY: translateY.value,
+          scale: scale.value,
+          mirrorX: mirrorXShared.value,
+        });
+        loupeU.value = sample.u;
+        loupeV.value = sample.v;
+        const pipHorizontalMargin = Math.max(
+          VIEWER_PIP_LOUPE_MARGIN_H,
+          safeLeftInset,
+          safeRightInset,
+        );
+        const nextSide = resolvePipLoupeDockSide(
+          e.x,
+          e.y,
+          pipDockSideShared.value,
+          safeW,
+          safeTopInset,
+          VIEWER_PIP_LOUPE_SIZE,
+          VIEWER_PIP_LOUPE_BUFFER,
+          pipHorizontalMargin,
+        );
+        if (nextSide !== pipDockSideShared.value) {
+          pipDockSideShared.value = nextSide;
+          const targetLeft = resolvePipLoupeLeft(
+            nextSide,
+            safeW,
+            VIEWER_PIP_LOUPE_SIZE,
+            pipHorizontalMargin,
+          );
+          loupeLeft.value = reducedMotion
+            ? targetLeft
+            : withTiming(targetLeft, { duration: 180, easing: Easing.out(Easing.cubic) });
+        }
+      })
+      .onFinalize(() => {
+        'worklet';
+        if (!loupeActiveLocal.value) {
+          return;
+        }
+        loupeActiveLocal.value = false;
+        if (isLoupeActiveShared) {
+          isLoupeActiveShared.value = false;
+        }
+        runOnJS(reportLoupeActiveJS)(false);
+        if (reducedMotion) {
+          loupeOpacity.value = 0;
+          runOnJS(deactivateLoupeJS)();
+          return;
+        }
+        loupeOpacity.value = withTiming(
+          0,
+          { duration: 120, easing: Easing.out(Easing.quad) },
+          (finished) => {
+            'worklet';
+            if (finished) {
+              runOnJS(deactivateLoupeJS)();
+            }
+          },
+        );
       });
 
+    if (pagerNativeGesture) {
+      loupePan = loupePan.blocksExternalGesture(pagerNativeGesture);
+    }
+
     const taps = Gesture.Exclusive(doubleTap, singleTap);
-    return Gesture.Race(Gesture.Simultaneous(pinch, pan), longPress, taps);
+    return Gesture.Race(Gesture.Simultaneous(pinch, pan), loupePan, taps);
   }, [
+    activateLoupeJS,
     atBottomBoundary,
     atLeftBoundary,
     atRightBoundary,
     atTopBoundary,
     baseH,
     baseW,
-    handleLongPressJS,
+    deactivateLoupeJS,
     handleSingleTapJS,
     hasImage,
     height,
     initialOffsetY,
     isActive,
+    isLoupeActiveShared,
     isPanActive,
     isPinchingShared,
+    isReferenceLocked,
     isVerticalFlow,
     isZoomedShared,
+    loupeActiveLocal,
+    loupeLeft,
+    loupeOpacity,
+    loupeTop,
+    loupeU,
+    loupeV,
+    mirrorXShared,
     onPinchStateChange,
     onZoomStateChange,
     pagerNativeGesture,
@@ -691,7 +925,10 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     panTouchStartY,
     pinchFocalX,
     pinchFocalY,
+    pipDockSideShared,
     reducedMotion,
+    reportLoupeActiveJS,
+    safeTopInset,
     savedScale,
     savedTranslateX,
     savedTranslateY,
@@ -704,12 +941,21 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
   ]);
 
   const imageLayerStyle = useAnimatedStyle(() => ({
-    transform: [
-      { translateX: translateX.value },
-      { translateY: translateY.value },
-      { scale: scale.value },
-    ],
+    transform: buildOpticalCanvasTransform(
+      translateX.value,
+      translateY.value,
+      scale.value,
+      mirrorXShared.value,
+    ),
   }));
+
+  const valueFilterStyle = useMemo<ViewStyle | undefined>(() => {
+    const filter = resolveValueCheckFilter(valueCheckMode, Platform.OS);
+    if (!filter) {
+      return undefined;
+    }
+    return { filter };
+  }, [valueCheckMode]);
 
   const burstAnimStyle = useAnimatedStyle(() => ({
     opacity: burstOpacity.value,
@@ -717,23 +963,19 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
   }));
 
   const effectiveHex = image?.dominantHex ?? fallbackDominantHex;
-  const pageGradientColors = useMemo(
-    () => buildAmbientGradientColors(effectiveHex),
-    [effectiveHex],
-  );
 
-  // Per-page ambient backdrop travels pixel-locked with its image during swipes,
-  // and yields immediately to Layer 1 whenever dismissing OR pushing up for Curation Sheet
-  // so the floating/scaled stage never displays a rectangular colored box seam.
-  const pageBackdropStyle = useAnimatedStyle(() => {
+  // Backlit slide glow stays pixel-locked to the artwork frame in #050505 darkroom mode,
+  // gently receding when zooming in (> 1.04x), dismissing, or pushing up for Curation Sheet.
+  const backlitGlowStyle = useAnimatedStyle(() => {
     const dismissFade = dismissProgress
-      ? interpolate(dismissProgress.value, [0, 0.08], [1, 0], Extrapolation.CLAMP)
+      ? interpolate(dismissProgress.value, [0, 0.14], [1, 0], Extrapolation.CLAMP)
       : 1;
-    const scaleFade = stageScaleShared
-      ? interpolate(stageScaleShared.value, [0.97, 0.998], [0, 1], Extrapolation.CLAMP)
+    const stageFade = stageScaleShared
+      ? interpolate(stageScaleShared.value, [0.94, 0.998], [0, 1], Extrapolation.CLAMP)
       : 1;
+    const zoomFade = interpolate(scale.value, [1.04, 1.24], [1, 0], Extrapolation.CLAMP);
     return {
-      opacity: Math.min(dismissFade, scaleFade),
+      opacity: Math.min(dismissFade, stageFade, zoomFade),
     };
   });
 
@@ -742,7 +984,17 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     : { width, height, overflow: 'hidden' as const };
 
   const originalUri = image?.originalFileUri?.trim() || null;
-  const thumbUri = image?.thumbnailFileUri?.trim() || null;
+  const thumbUri =
+    heroPlaceholderUri?.trim() ||
+    (image as { coverThumbnailFileUri?: string | null } | undefined)?.coverThumbnailFileUri?.trim() ||
+    image?.thumbnailFileUri?.trim() ||
+    null;
+  const reportedFirstFrameIdRef = useRef<number | null>(null);
+  const reportFirstFramePainted = useCallback(() => {
+    if (!imageId || reportedFirstFrameIdRef.current === imageId) return;
+    reportedFirstFrameIdRef.current = imageId;
+    onFirstFramePainted?.(imageId);
+  }, [imageId, onFirstFramePainted]);
   const originalFailed = Boolean(originalUri && failedOriginalUri === originalUri);
   const thumbFailed = Boolean(thumbUri && failedThumbUri === thumbUri);
   const canShowFallbackThumb = originalFailed && Boolean(thumbUri) && !thumbFailed;
@@ -758,21 +1010,6 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     <View style={[styles.page, pageStyle]}>
       <GestureDetector gesture={composedGesture}>
         <View collapsable={false} style={styles.gestureStage}>
-          {!isVerticalFlow ? (
-            <Animated.View
-              pointerEvents="none"
-              style={[StyleSheet.absoluteFill, pageBackdropStyle]}
-            >
-              <LinearGradient
-                colors={pageGradientColors}
-                end={{ x: 0.5, y: 1 }}
-                locations={[0, 0.48, 1]}
-                start={{ x: 0.5, y: 0 }}
-                style={StyleSheet.absoluteFill}
-              />
-            </Animated.View>
-          ) : null}
-
           {!image ? (
             <View style={styles.skeletonWrap}>
               <ActivityIndicator color="rgba(255,255,255,0.68)" size="small" />
@@ -786,31 +1023,86 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
                 imageLayerStyle,
               ]}
             >
-              {canShowFallbackThumb && thumbUri ? (
-                <SecureImage
-                  allowDownscaling
-                  contentFit="contain"
-                  onError={() => setFailedThumbUri(thumbUri)}
-                  recyclingKey={`viewer-thumb-fallback-${image.id}-${retryNonce}`}
-                  space={space}
-                  style={styles.fullImage}
-                  uri={thumbUri}
-                />
-              ) : originalUri ? (
-                <SecureImage
-                  allowDownscaling
-                  contentFit="contain"
-                  decodeTargetSize={safeDecodeSize}
-                  onError={() => setFailedOriginalUri(originalUri)}
-                  placeholder={thumbUri ? { uri: thumbUri } : undefined}
-                  recyclingKey={`viewer-${image.id}-${retryNonce}`}
-                  space={space}
-                  style={styles.fullImage}
-                  uri={originalUri}
+              {/* 1px Darkroom Lightbox Backlit Slide Glow: skip when 1:1/width-fit overflows all 4 edges */}
+              {!isVerticalFlow &&
+              backlitGlowEnabled &&
+              (baseW <= width + 2 || baseH <= height + 2) ? (
+                <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, backlitGlowStyle]}>
+                  <BacklitSlideGlow
+                    dominantHex={effectiveHex}
+                    height={baseH}
+                    monochrome={valueCheckMode !== 'off'}
+                    width={baseW}
+                  />
+                </Animated.View>
+              ) : null}
+
+              {/* Innermost tight filter wrapper isolates RN 0.81 Fabric implicit overflow:hidden */}
+              <View pointerEvents="none" style={[styles.fullImage, valueFilterStyle]}>
+                {canShowFallbackThumb && thumbUri ? (
+                  <SecureImage
+                    allowDownscaling
+                    contentFit="contain"
+                    onDisplay={reportFirstFramePainted}
+                    onError={() => setFailedThumbUri(thumbUri)}
+                    onLoad={reportFirstFramePainted}
+                    priority={isActive ? 'high' : 'normal'}
+                    recyclingKey={`viewer-thumb-fallback-${image.id}-${retryNonce}`}
+                    space={space}
+                    style={styles.fullImage}
+                    transition={0}
+                    uri={thumbUri}
+                  />
+                ) : originalUri ? (
+                  <SecureImage
+                    allowDownscaling
+                    contentFit="contain"
+                    decodeTargetSize={safeDecodeSize}
+                    onDisplay={reportFirstFramePainted}
+                    onError={() => setFailedOriginalUri(originalUri)}
+                    onLoad={reportFirstFramePainted}
+                    placeholder={thumbUri ? { uri: thumbUri } : undefined}
+                    placeholderContentFit="contain"
+                    priority={isActive ? 'high' : 'normal'}
+                    recyclingKey={`viewer-${image.id}-${retryNonce}`}
+                    space={space}
+                    style={styles.fullImage}
+                    transition={0}
+                    uri={originalUri}
+                  />
+                ) : null}
+              </View>
+              {compositionGrid !== 'off' ? (
+                <ViewerCompositionOverlay
+                  height={baseH}
+                  mode={compositionGrid}
+                  spiralOrientation={spiralOrientation}
+                  width={baseW}
                 />
               ) : null}
             </Animated.View>
           )}
+
+          {isLoupeVisible && !bothFailed && (originalUri || thumbUri) ? (
+            <ViewerPrecisionLoupe
+              baseH={baseH}
+              baseW={baseW}
+              canvasScale={scale}
+              decodeTargetSize={safeDecodeSize}
+              imageUri={canShowFallbackThumb && thumbUri ? thumbUri : (originalUri ?? thumbUri ?? '')}
+              loupeLeft={loupeLeft}
+              loupeOpacity={loupeOpacity}
+              loupeTop={loupeTop}
+              loupeU={loupeU}
+              loupeV={loupeV}
+              magnificationLabel={loupeMagLabel}
+              mirrorXShared={mirrorXShared}
+              space={space}
+              thumbUri={thumbUri}
+              valueFilterStyle={valueFilterStyle}
+              visible={isLoupeVisible}
+            />
+          ) : null}
 
           {burstState ? (
             <Animated.View
@@ -905,7 +1197,8 @@ const styles = StyleSheet.create({
   errorTitle: {
     ...typography.textStyles.body,
     color: colors.text.inverse,
-    fontWeight: '700',
+    fontFamily: typography.family.base,
+    fontWeight: '600',
   },
   errorDesc: {
     ...typography.textStyles.caption,

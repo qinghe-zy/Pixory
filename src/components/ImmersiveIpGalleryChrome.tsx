@@ -1,13 +1,14 @@
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { memo, type ReactNode } from 'react';
-import { Platform, Pressable, StatusBar, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View, type AccessibilityState, type GestureResponderEvent } from 'react-native';
 import Animated from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Path } from 'react-native-svg';
 
 import type { PixorySpace } from '../database';
-import { layout, metrics, radius, spacing } from '../design/tokens';
+import { layout, metrics, radius, spacing, typography } from '../design/tokens';
+import { useStableTopInset } from '../hooks/useStableTopInset';
 import type { ImmersiveBackdropTheme } from '../services/imagePaletteService';
 import { GlassPillOverlay, glassPillStyles, glassSurfaceColors, glassTypographyShadow } from './GlassPillSurface';
 import { SecureImage } from './SecureImage';
@@ -80,7 +81,8 @@ export const ImmersiveBottomGlassEdge = memo(function ImmersiveBottomGlassEdge({
 
 export interface ImmersiveGlassIconButtonProps {
   accessibilityLabel: string;
-  onPress: () => void;
+  accessibilityState?: AccessibilityState;
+  onPress: (event: GestureResponderEvent) => void;
   children: ReactNode;
   active?: boolean;
   compact?: boolean;
@@ -93,6 +95,7 @@ export interface ImmersiveGlassIconButtonProps {
  */
 export const ImmersiveGlassIconButton = memo(function ImmersiveGlassIconButton({
   accessibilityLabel,
+  accessibilityState,
   onPress,
   children,
   active = false,
@@ -103,7 +106,7 @@ export const ImmersiveGlassIconButton = memo(function ImmersiveGlassIconButton({
     <Pressable
       accessibilityLabel={accessibilityLabel}
       accessibilityRole="button"
-      accessibilityState={{ selected: active }}
+      accessibilityState={{ selected: active, ...accessibilityState }}
       disabled={disabled}
       hitSlop={8}
       onPress={onPress}
@@ -204,10 +207,7 @@ export const ImmersiveIpHeroHeader = memo(function ImmersiveIpHeroHeader({
   animatedStyle,
   animatedProps,
 }: ImmersiveIpHeroHeaderProps) {
-  const { top: insetsTop } = useSafeAreaInsets();
-  const statusBarHeight = Platform.OS === 'android'
-    ? Math.max(StatusBar.currentHeight ?? 0, insetsTop)
-    : insetsTop;
+  const statusBarHeight = useStableTopInset();
 
   return (
     <Animated.View
@@ -288,6 +288,7 @@ export const ImmersiveIpHeroHeader = memo(function ImmersiveIpHeroHeader({
 
 export interface ImmersiveIpStickyHeaderProps {
   title: string;
+  titleSlot?: ReactNode;
   count?: number;
   theme: ImmersiveBackdropTheme;
   showBackButton?: boolean;
@@ -305,6 +306,7 @@ export interface ImmersiveIpStickyHeaderProps {
  */
 export const ImmersiveIpStickyHeader = memo(function ImmersiveIpStickyHeader({
   title,
+  titleSlot,
   count,
   theme,
   showBackButton = false,
@@ -314,10 +316,7 @@ export const ImmersiveIpStickyHeader = memo(function ImmersiveIpStickyHeader({
   animatedProps,
   staticFallback = false,
 }: ImmersiveIpStickyHeaderProps) {
-  const { top: insetsTop } = useSafeAreaInsets();
-  const statusBarHeight = Platform.OS === 'android'
-    ? Math.max(StatusBar.currentHeight ?? 0, insetsTop)
-    : insetsTop;
+  const statusBarHeight = useStableTopInset();
 
   const content = (
     <View
@@ -334,14 +333,20 @@ export const ImmersiveIpStickyHeader = memo(function ImmersiveIpStickyHeader({
             <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={18} />
           </ImmersiveGlassIconButton>
         ) : null}
-        <Text numberOfLines={1} style={[styles.stickyTitle, glassTypographyShadow]}>
-          {title}
-        </Text>
-        {typeof count === 'number' ? (
-          <View style={styles.stickyCountGlassBadge}>
-            <Text style={styles.stickyCountGlassText}>{count}</Text>
-          </View>
-        ) : null}
+        {titleSlot ? (
+          <View style={styles.stickyTitleSlot}>{titleSlot}</View>
+        ) : (
+          <>
+            <Text numberOfLines={1} style={[styles.stickyTitle, glassTypographyShadow]}>
+              {title}
+            </Text>
+            {typeof count === 'number' ? (
+              <View style={styles.stickyCountGlassBadge}>
+                <Text style={styles.stickyCountGlassText}>{count}</Text>
+              </View>
+            ) : null}
+          </>
+        )}
       </View>
       {rightActions ? <View style={styles.stickyRight}>{rightActions}</View> : null}
     </View>
@@ -420,9 +425,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing[3],
   },
   importGlassText: {
+    ...typography.createControlLabelStyle(12),
     color: glassSurfaceColors.idleText,
-    fontSize: 12,
-    fontWeight: '600',
     letterSpacing: 0.4,
   },
   importGlassCompactButton: {
@@ -433,9 +437,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10, // Between spacing[2] and spacing[3] to keep header action compact
   },
   importGlassCompactText: {
+    ...typography.createControlLabelStyle(11),
     color: glassSurfaceColors.idleText,
-    fontSize: 11,
-    fontWeight: '600',
     letterSpacing: 0.4,
   },
   disabled: {
@@ -555,6 +558,10 @@ const styles = StyleSheet.create({
     marginRight: spacing[2],
     minWidth: 0,
     overflow: 'hidden',
+  },
+  stickyTitleSlot: {
+    flex: 1,
+    minWidth: 0,
   },
   stickyTitle: {
     color: glassSurfaceColors.idleText,

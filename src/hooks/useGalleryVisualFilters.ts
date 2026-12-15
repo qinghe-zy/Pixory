@@ -13,7 +13,7 @@ import {
   type ChromaticToneFilter,
   type ImageColorHueBucket,
 } from '../utils/colorSpectrum';
-import { srgbToOklab, type OklabColor } from '../utils/oklabColor';
+import { srgbToOklab, type OklabWeightedTarget } from '../utils/oklabColor';
 import type { PaletteToneVariant, VisualSimilarityMode } from '../utils/visualSimilarity';
 
 export type VisualFilterChipKey =
@@ -180,15 +180,19 @@ export function useGalleryVisualFilters({
     };
   }, [initialSimilarSeedImage, onToast, space]);
 
-  const recipeTargets = useMemo<OklabColor[]>(() => {
+  const recipeTargets = useMemo<OklabWeightedTarget[]>(() => {
     if (!recipeSwatches || recipeSwatches.length === 0) {
       return [];
     }
-    const out: OklabColor[] = [];
+    const out: OklabWeightedTarget[] = [];
     for (const swatch of recipeSwatches) {
       const rgb = parseHexRgb(swatch.hex);
       if (rgb) {
-        out.push(srgbToOklab(rgb[0], rgb[1], rgb[2]));
+        const lab = srgbToOklab(rgb[0], rgb[1], rgb[2]);
+        out.push({
+          ...lab,
+          weight: typeof swatch.weight === 'number' && swatch.weight > 0 ? swatch.weight : undefined,
+        });
       }
     }
     return out;
@@ -423,8 +427,27 @@ export function useGalleryVisualFilters({
     [onClearHueBucket],
   );
 
+  const applyRecipeSwatches = useCallback((nextSwatches: PaletteSwatch[] | null) => {
+    if (!nextSwatches || nextSwatches.length === 0) {
+      setRecipeSwatches(null);
+      setSimilarOrderMode('relevance');
+      return;
+    }
+    setSimilarSeedImage(null);
+    setSimilarOrderMode('relevance');
+    setRecipeSwatches(nextSwatches);
+  }, []);
+
+  const clearRecipeSwatches = useCallback(() => {
+    setRecipeSwatches(null);
+    setSimilarOrderMode('relevance');
+  }, []);
+
   const recipeKey = useMemo(
-    () => (recipeSwatches ? recipeSwatches.map((s) => s.hex).join(',') : ''),
+    () =>
+      recipeSwatches
+        ? recipeSwatches.map((s) => `${s.hex.toUpperCase()}:${Math.round((s.weight ?? 0) * 100)}`).join(',')
+        : '',
     [recipeSwatches],
   );
 
@@ -442,6 +465,8 @@ export function useGalleryVisualFilters({
     setPaletteToneVariant: handleChangePaletteToneVariant,
     recipeSwatches,
     setRecipeSwatches,
+    applyRecipeSwatches,
+    clearRecipeSwatches,
     recipeTargets,
     recipeKey,
     hasRecipeQuery,

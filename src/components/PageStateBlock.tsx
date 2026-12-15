@@ -6,6 +6,7 @@ import { commonButtonCopy, commonErrorCopy } from '../constants/copy';
 import { typography } from '../design/tokens';
 import { ContentCard } from './ContentCard';
 import { EmptyState } from './EmptyState';
+import type { GallerySurfaceTone } from './GlassPillSurface';
 import { LoadingTransition } from './LoadingTransition';
 import { PrimaryButton } from './PrimaryButton';
 
@@ -19,6 +20,7 @@ interface PageStateBlockProps {
   onEmptyAction?: () => void;
   emptyIconName?: keyof typeof Ionicons.glyphMap;
   emptyVariant?: 'card' | 'inline';
+  emptyTone?: GallerySurfaceTone;
   children: ReactNode;
   retryLabel?: string;
   onRetry?: () => void;
@@ -39,6 +41,7 @@ export function PageStateBlock({
   onEmptyAction,
   emptyIconName,
   emptyVariant = 'inline',
+  emptyTone = 'default',
   children,
   retryLabel = commonButtonCopy.retry,
   onRetry,
@@ -78,6 +81,7 @@ export function PageStateBlock({
           iconName={emptyIconName}
           onAction={onEmptyAction}
           title={emptyTitle}
+          tone={emptyTone}
           variant={emptyVariant}
         />
       </View>

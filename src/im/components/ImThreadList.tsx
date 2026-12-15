@@ -13,7 +13,12 @@ import { FlatList } from 'react-native-gesture-handler';
 import { Ionicons } from '@expo/vector-icons';
 import type { PixorySpace } from '../../database';
 import { SecureImage } from '../../components/SecureImage';
-import { colors, radius, spacing } from '../../design/tokens';
+import {
+  ARCHITECTURAL_HAIRLINE_WIDTH,
+  ArchitecturalDivider,
+  DEFAULT_ARCHITECTURAL_HAIRLINE_COLOR,
+} from '../../components/EditorialListChrome';
+import { colors, radius, spacing, typography } from '../../design/tokens';
 import type { ImThreadListItem } from '../types';
 import { useImTheme } from '../theme/ImThemeProvider';
 import { formatImPreviewText } from '../utils/formatImPreviewText';
@@ -38,9 +43,14 @@ export interface ImThreadListProps {
   contentContainerStyle?: StyleProp<ViewStyle>;
   onScroll?: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
   scrollEventThrottle?: number;
+  hairlineColor?: string;
+  rowPinnedBg?: string;
+  rowPressedBg?: string;
 }
 
 const SKELETON_ROWS = [1, 2, 3];
+// 16dp horizontal padding + 44dp avatar/icon cabin + 12dp gap = 72dp exact text left edge
+const IM_ROW_DIVIDER_INSET_LEFT = 72;
 
 /**
  * 微信经典消息流列表 (Authentic WeChat Conversation Stream)
@@ -62,6 +72,9 @@ export function ImThreadList({
   contentContainerStyle,
   onScroll,
   scrollEventThrottle = 16,
+  hairlineColor = DEFAULT_ARCHITECTURAL_HAIRLINE_COLOR,
+  rowPinnedBg = 'rgba(24, 26, 31, 0.032)',
+  rowPressedBg = 'rgba(24, 26, 31, 0.048)',
 }: ImThreadListProps) {
   const theme = useImTheme();
   const internalFeed = useImThreadFeed(space, refreshTrigger, !externalFeed);
@@ -69,7 +82,7 @@ export function ImThreadList({
   const { displayItems, initialLoading } = feed;
 
   const renderItem = useCallback(
-    ({ item }: { item: ImFeedItem }) => {
+    ({ item, index }: { item: ImFeedItem; index: number }) => {
       if (item.type === 'folded') {
         const foldedList = item.list;
         const latestThread = foldedList[0];
@@ -81,13 +94,18 @@ export function ImThreadList({
             onPress={() => onOpenFoldedThreads?.(foldedList)}
             style={({ pressed }) => [
               styles.threadRow,
-              styles.foldedRow,
-              { borderBottomColor: theme.colors.headerBorder },
-              pressed ? styles.rowPressed : null,
+              pressed ? { backgroundColor: rowPressedBg } : null,
             ]}
           >
+            {index > 0 ? (
+              <ArchitecturalDivider
+                color={hairlineColor}
+                insetLeft={IM_ROW_DIVIDER_INSET_LEFT}
+                style={styles.rowTopDivider}
+              />
+            ) : null}
             <View style={styles.foldedIconBox}>
-              <Ionicons color="#EAB308" name="folder" size={24} />
+              <Ionicons color="#1A1C1C" name="folder-outline" size={21} />
               {totalUnread > 0 ? (
                 <DraggableBadge
                   count={totalUnread}
@@ -143,15 +161,17 @@ export function ImThreadList({
           onPress={() => onOpenImChat(threadItem)}
           style={({ pressed }) => [
             styles.threadRow,
-            {
-              backgroundColor: threadItem.isPinned
-                ? colors.background.soft
-                : colors.background.surface,
-              borderBottomColor: theme.colors.headerBorder,
-            },
-            pressed ? styles.rowPressed : null,
+            threadItem.isPinned ? { backgroundColor: rowPinnedBg } : null,
+            pressed ? { backgroundColor: rowPressedBg } : null,
           ]}
         >
+          {index > 0 ? (
+            <ArchitecturalDivider
+              color={hairlineColor}
+              insetLeft={IM_ROW_DIVIDER_INSET_LEFT}
+              style={styles.rowTopDivider}
+            />
+          ) : null}
           {/* 头像、未读红点与在线呼吸点 */}
           <View
             style={[
@@ -214,21 +234,25 @@ export function ImThreadList({
         </Pressable>
       );
     },
-    [onLongPressThread, onOpenFoldedThreads, onOpenImChat, space, theme]
+    [feed, hairlineColor, onLongPressThread, onOpenFoldedThreads, onOpenImChat, rowPinnedBg, rowPressedBg, space, theme]
   );
 
   const renderEmptyOrLoading = useCallback(() => {
     if (initialLoading) {
       return (
         <View accessibilityLabel="正在加载会话列表" style={styles.skeletonWrap}>
-          {SKELETON_ROWS.map((rowKey) => (
+          {SKELETON_ROWS.map((rowKey, idx) => (
             <View
               key={rowKey}
-              style={[
-                styles.threadRow,
-                { borderBottomColor: theme.colors.headerBorder },
-              ]}
+              style={styles.threadRow}
             >
+              {idx > 0 ? (
+                <ArchitecturalDivider
+                  color={hairlineColor}
+                  insetLeft={IM_ROW_DIVIDER_INSET_LEFT}
+                  style={styles.rowTopDivider}
+                />
+              ) : null}
               <View
                 style={[
                   styles.skeletonAvatar,
@@ -264,7 +288,7 @@ export function ImThreadList({
         ) : null}
       </View>
     );
-  }, [initialLoading, onOpenRoleLibrary, theme]);
+  }, [hairlineColor, initialLoading, onOpenRoleLibrary, theme]);
 
   return (
     <FlatList
@@ -292,7 +316,7 @@ export function ImThreadList({
 const styles = StyleSheet.create({
   list: {
     flex: 1,
-    backgroundColor: colors.background.surface,
+    backgroundColor: 'transparent',
   },
   listContent: {
     paddingBottom: 80,
@@ -305,22 +329,25 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: spacing[4],
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    backgroundColor: 'transparent',
+    position: 'relative',
   },
-  foldedRow: {
-    backgroundColor: colors.background.surface,
+  rowTopDivider: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
   },
   foldedIconBox: {
     width: 44,
     height: 44,
     borderRadius: radius.md,
-    backgroundColor: 'rgba(234, 179, 8, 0.12)',
+    backgroundColor: 'rgba(255, 255, 255, 0.46)',
+    borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
+    borderColor: 'rgba(24, 26, 31, 0.14)',
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: spacing[3],
-  },
-  rowPressed: {
-    backgroundColor: colors.primary.hover,
   },
   avatarWrap: {
     position: 'relative',
@@ -333,14 +360,16 @@ const styles = StyleSheet.create({
   avatarPlaceholder: {
     width: 44,
     height: 44,
-    backgroundColor: colors.background.soft,
+    backgroundColor: 'rgba(255, 255, 255, 0.46)',
+    borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
+    borderColor: 'rgba(24, 26, 31, 0.14)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   avatarLetter: {
-    fontSize: 18,
-    fontWeight: '600',
-    color: colors.text.primary,
+    fontSize: 17,
+    fontWeight: '500',
+    color: '#1A1C1C',
   },
   livingIndicator: {
     position: 'absolute',
@@ -351,7 +380,7 @@ const styles = StyleSheet.create({
     borderRadius: 5,
     backgroundColor: '#10B981',
     borderWidth: 2,
-    borderColor: colors.background.surface,
+    borderColor: 'rgba(245, 247, 251, 0.92)',
   },
   unreadBadge: {
     position: 'absolute',
@@ -390,7 +419,9 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   timeText: {
-    fontSize: 12,
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
+    fontSize: 11.5,
     color: colors.text.tertiary,
     marginLeft: spacing[2],
   },
@@ -404,21 +435,21 @@ const styles = StyleSheet.create({
   skeletonAvatar: {
     width: 44,
     height: 44,
-    backgroundColor: colors.background.soft,
+    backgroundColor: 'rgba(24, 26, 31, 0.07)',
     marginRight: spacing[3],
   },
   skeletonTitleBar: {
     width: '45%',
     height: 14,
     borderRadius: radius.xs,
-    backgroundColor: colors.background.soft,
+    backgroundColor: 'rgba(24, 26, 31, 0.07)',
     marginBottom: 8,
   },
   skeletonPreviewBar: {
     width: '75%',
     height: 12,
     borderRadius: radius.xs,
-    backgroundColor: colors.background.soft,
+    backgroundColor: 'rgba(24, 26, 31, 0.05)',
   },
   emptyContainer: {
     flex: 1,

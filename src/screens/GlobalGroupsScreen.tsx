@@ -7,6 +7,7 @@ import {
   Platform,
   Pressable,
   SectionList,
+  StatusBar,
   StyleSheet,
   Text,
   useWindowDimensions,
@@ -17,18 +18,37 @@ import {
 import Animated, { Extrapolation, interpolate, runOnJS, useAnimatedStyle, useSharedValue, useAnimatedScrollHandler } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+interface GroupSectionRow {
+  key: string;
+  items: GlobalGroupListItem[];
+}
+
 interface GroupSection {
   value: string;
   label: string;
+  totalCount: number;
   description?: string;
-  data: GlobalGroupListItem[];
+  data: GroupSectionRow[];
 }
 
-const AnimatedSectionList = Animated.createAnimatedComponent(SectionList<GlobalGroupListItem, GroupSection>);
+const AnimatedSectionList = Animated.createAnimatedComponent(SectionList<GroupSectionRow, GroupSection>);
 
 import { AnchoredContextMenu } from '../components/AnchoredContextMenu';
 import { AppDialog } from '../components/AppDialog';
 import { FloatingFooterContext } from '../components/AppScreen';
+import {
+  GlassPanelSurface,
+  GlassPillOverlay,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+} from '../components/GlassPillSurface';
+import { ImmersiveGroupCoverCard } from '../components/ImmersiveGroupCoverCard';
+import {
+  ImmersiveBottomGlassEdge,
+  ImmersiveGlassIconButton,
+  ImmersivePageBackdrop,
+} from '../components/ImmersiveIpGalleryChrome';
 import { ListSkeleton } from '../components/ListSkeleton';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { ScreenScaffold } from '../components/ScreenScaffold';
@@ -39,8 +59,13 @@ import { GroupCategoryManagerSheet } from '../components/taxonomy';
 import { resolvePersonalCoverBlurRadius } from '../constants/privacy';
 import { groupRepository, ipRepository, runWithDatabaseSpace, type GlobalGroupListItem, type IpListItem, type PixorySpace } from '../database';
 import { radius, shadows, spacing, typography } from '../design/tokens';
+import { useOrganizeBackdrop } from '../hooks/useOrganizeBackdrop';
 import { usePagedScreenLoad } from '../hooks/usePagedScreenLoad';
 import { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
+import {
+  useOrganizeGroupLayoutPreference,
+  useOrganizePageStylePreference,
+} from '../services/aiChatPreferences';
 import { buildGroupCategorySections, emitTaxonomyChanged, subscribeTaxonomyChanged } from '../taxonomy';
 import { useToast } from '../components/AppToast';
 import { formatDate } from '../utils/formatters';
@@ -90,11 +115,17 @@ export function GlobalGroupsScreen({
 }: GlobalGroupsScreenProps) {
   const { showToast } = useToast();
   const insets = useSafeAreaInsets();
+  const statusBarHeight = Platform.OS === 'android'
+    ? Math.max(StatusBar.currentHeight ?? 0, insets.top)
+    : insets.top;
   const { width: windowWidth } = useWindowDimensions();
   const isNarrowHeader = windowWidth < 400;
   const floatingFooterHeight = useContext(FloatingFooterContext);
-  const sectionListRef = useRef<SectionList<GlobalGroupListItem, GroupSection> | null>(null);
+  const sectionListRef = useRef<SectionList<GroupSectionRow, GroupSection> | null>(null);
   const listViewportHeightRef = useRef(0);
+  const [organizeStyleMode] = useOrganizePageStylePreference(space);
+  const [groupLayout, setGroupLayout] = useOrganizeGroupLayoutPreference(space);
+  const isImmersive = organizeStyleMode === 'immersive';
   const [actionGroupState, setActionGroupState] = useState<{ group: GlobalGroupListItem; anchorX: number; anchorY: number } | null>(null);
   const [deleteGroup, setDeleteGroup] = useState<GlobalGroupListItem | null>(null);
   const [selectedIpId, setSelectedIpId] = useState<number | null>(null);
@@ -199,15 +230,50 @@ export function GlobalGroupsScreen({
     });
   }, [reload, space]);
 
-  const groupedSections = useMemo<GroupSection[]>(
-    () =>
-      buildGroupCategorySections(groups).map((section) => ({
+  const fallbackBackdropIpId = useMemo(
+    () => ipScopes.find((ip) => Boolean(ip.coverThumbnailFileUri))?.id ?? ipScopes[0]?.id ?? null,
+    [ipScopes],
+  );
+  const {
+    coverUri: backdropCoverUri,
+    coverBlurRadius: backdropCoverBlurRadius,
+    theme: backdropTheme,
+  } = useOrganizeBackdrop({
+    enabled: isImmersive && hasActivated,
+    fallbackIpId: fallbackBackdropIpId,
+    refreshToken,
+    selectedIpId,
+    space,
+  });
+
+  const groupedSections = useMemo<GroupSection[]>(() => {
+    const pairIntoTwoCols = isImmersive && groupLayout === 'poster';
+    return buildGroupCategorySections(groups).map((section) => {
+      const rows: GroupSectionRow[] = [];
+      if (pairIntoTwoCols) {
+        for (let i = 0; i < section.items.length; i += 2) {
+          const slice = section.items.slice(i, i + 2);
+          rows.push({
+            key: `pair-${slice.map((item) => item.id).join('-')}`,
+            items: slice,
+          });
+        }
+      } else {
+        for (const item of section.items) {
+          rows.push({
+            key: `single-${item.id}`,
+            items: [item],
+          });
+        }
+      }
+      return {
         value: section.key,
         label: section.label,
-        data: section.items,
-      })),
-    [groups]
-  );
+        totalCount: section.items.length,
+        data: rows,
+      };
+    });
+  }, [groupLayout, groups, isImmersive]);
 
   function confirmDeleteGroup() {
     if (!deleteGroup) {
@@ -290,28 +356,61 @@ export function GlobalGroupsScreen({
 
   const canCreateGroupDirectly = Boolean(onCreateGroup && (selectedIpId !== null || ipScopes.length > 0));
 
+  const handleToggleGroupLayout = useCallback(() => {
+    setGroupLayout(groupLayout === 'poster' ? 'wide' : 'poster');
+  }, [groupLayout, setGroupLayout]);
+
   const rightAction = useMemo(
     () => (
       <View style={styles.headerActions}>
-        <Pressable
-          accessibilityLabel="管理分组分类"
-          accessibilityRole="button"
-          hitSlop={8}
-          onPress={() => setIsCategoryManagerOpen(true)}
-          style={({ pressed }) => [styles.categoryBtn, pressed && styles.pressed]}
-        >
-          <Ionicons color={protoColors.onSurface} name="options-outline" size={15} />
-        </Pressable>
+        {isImmersive ? (
+          <ImmersiveGlassIconButton
+            accessibilityLabel={groupLayout === 'poster' ? '切换为宽幅电影流' : '切换为双列大画报'}
+            compact
+            onPress={handleToggleGroupLayout}
+          >
+            <Ionicons
+              color={glassSurfaceColors.idleIcon}
+              name={groupLayout === 'poster' ? 'albums-outline' : 'grid-outline'}
+              size={14}
+            />
+          </ImmersiveGlassIconButton>
+        ) : null}
+        {isImmersive ? (
+          <ImmersiveGlassIconButton
+            accessibilityLabel="管理分组分类"
+            compact
+            onPress={() => setIsCategoryManagerOpen(true)}
+          >
+            <Ionicons color={glassSurfaceColors.idleIcon} name="options-outline" size={15} />
+          </ImmersiveGlassIconButton>
+        ) : (
+          <Pressable
+            accessibilityLabel="管理分组分类"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => setIsCategoryManagerOpen(true)}
+            style={({ pressed }) => [styles.categoryBtn, pressed && styles.pressed]}
+          >
+            <Ionicons color={protoColors.onSurface} name="options-outline" size={15} />
+          </Pressable>
+        )}
         {canCreateGroupDirectly ? (
           <Pressable
             accessibilityLabel="新建分组"
             accessibilityRole="button"
             hitSlop={8}
             onPress={() => onCreateGroup?.(selectedIpId ?? undefined)}
-            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+            style={({ pressed }) => [
+              isImmersive ? [styles.newBtnGlass, glassPillStyles.idlePill] : styles.newBtn,
+              pressed && styles.pressed,
+            ]}
           >
-            <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
-            <Text style={styles.newBtnText}>{isNarrowHeader ? '新建' : '新建分组'}</Text>
+            {isImmersive ? <GlassPillOverlay /> : null}
+            <MaterialIcons name="add" size={14} color={isImmersive ? glassSurfaceColors.idleIcon : protoColors.onPrimary} />
+            <Text style={[styles.newBtnText, isImmersive && [styles.newBtnTextGlass, glassTypographyShadow]]}>
+              {isNarrowHeader ? '新建' : '新建分组'}
+            </Text>
           </Pressable>
         ) : onCreateFirstIp ? (
           <Pressable
@@ -319,53 +418,102 @@ export function GlobalGroupsScreen({
             accessibilityRole="button"
             hitSlop={8}
             onPress={onCreateFirstIp}
-            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+            style={({ pressed }) => [
+              isImmersive ? [styles.newBtnGlass, glassPillStyles.idlePill] : styles.newBtn,
+              pressed && styles.pressed,
+            ]}
           >
-            <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
-            <Text style={styles.newBtnText}>新建 IP</Text>
+            {isImmersive ? <GlassPillOverlay /> : null}
+            <MaterialIcons name="add" size={14} color={isImmersive ? glassSurfaceColors.idleIcon : protoColors.onPrimary} />
+            <Text style={[styles.newBtnText, isImmersive && [styles.newBtnTextGlass, glassTypographyShadow]]}>
+              新建 IP
+            </Text>
           </Pressable>
         ) : null}
       </View>
     ),
-    [canCreateGroupDirectly, isNarrowHeader, onCreateFirstIp, onCreateGroup, selectedIpId],
+    [canCreateGroupDirectly, groupLayout, handleToggleGroupLayout, isImmersive, isNarrowHeader, onCreateFirstIp, onCreateGroup, selectedIpId],
   );
 
   const compactRightAction = useMemo(
     () => (
       <View style={styles.headerActions}>
-        <Pressable
-          accessibilityLabel="管理分组分类"
-          accessibilityRole="button"
-          hitSlop={8}
-          onPress={() => setIsCategoryManagerOpen(true)}
-          style={({ pressed }) => [styles.categoryBtn, pressed && styles.pressed]}
-        >
-          <Ionicons color={protoColors.onSurface} name="options-outline" size={15} />
-        </Pressable>
+        {isImmersive ? (
+          <ImmersiveGlassIconButton
+            accessibilityLabel={groupLayout === 'poster' ? '切换为宽幅电影流' : '切换为双列大画报'}
+            compact
+            onPress={handleToggleGroupLayout}
+          >
+            <Ionicons
+              color={glassSurfaceColors.idleIcon}
+              name={groupLayout === 'poster' ? 'albums-outline' : 'grid-outline'}
+              size={14}
+            />
+          </ImmersiveGlassIconButton>
+        ) : null}
+        {isImmersive ? (
+          <ImmersiveGlassIconButton
+            accessibilityLabel="管理分组分类"
+            compact
+            onPress={() => setIsCategoryManagerOpen(true)}
+          >
+            <Ionicons color={glassSurfaceColors.idleIcon} name="options-outline" size={15} />
+          </ImmersiveGlassIconButton>
+        ) : (
+          <Pressable
+            accessibilityLabel="管理分组分类"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => setIsCategoryManagerOpen(true)}
+            style={({ pressed }) => [styles.categoryBtn, pressed && styles.pressed]}
+          >
+            <Ionicons color={protoColors.onSurface} name="options-outline" size={15} />
+          </Pressable>
+        )}
         {canCreateGroupDirectly ? (
-          <Pressable
-            accessibilityLabel="新建分组"
-            accessibilityRole="button"
-            hitSlop={8}
-            onPress={() => onCreateGroup?.(selectedIpId ?? undefined)}
-            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
-          >
-            <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
-          </Pressable>
+          isImmersive ? (
+            <ImmersiveGlassIconButton
+              accessibilityLabel="新建分组"
+              compact
+              onPress={() => onCreateGroup?.(selectedIpId ?? undefined)}
+            >
+              <MaterialIcons name="add" size={16} color={glassSurfaceColors.idleIcon} />
+            </ImmersiveGlassIconButton>
+          ) : (
+            <Pressable
+              accessibilityLabel="新建分组"
+              accessibilityRole="button"
+              hitSlop={8}
+              onPress={() => onCreateGroup?.(selectedIpId ?? undefined)}
+              style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+            >
+              <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
+            </Pressable>
+          )
         ) : onCreateFirstIp ? (
-          <Pressable
-            accessibilityLabel="新建 IP"
-            accessibilityRole="button"
-            hitSlop={8}
-            onPress={onCreateFirstIp}
-            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
-          >
-            <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
-          </Pressable>
+          isImmersive ? (
+            <ImmersiveGlassIconButton
+              accessibilityLabel="新建 IP"
+              compact
+              onPress={onCreateFirstIp}
+            >
+              <MaterialIcons name="add" size={16} color={glassSurfaceColors.idleIcon} />
+            </ImmersiveGlassIconButton>
+          ) : (
+            <Pressable
+              accessibilityLabel="新建 IP"
+              accessibilityRole="button"
+              hitSlop={8}
+              onPress={onCreateFirstIp}
+              style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+            >
+              <MaterialIcons name="add" size={14} color={protoColors.onPrimary} />
+            </Pressable>
+          )
         ) : null}
       </View>
     ),
-    [canCreateGroupDirectly, onCreateFirstIp, onCreateGroup, selectedIpId],
+    [canCreateGroupDirectly, groupLayout, handleToggleGroupLayout, isImmersive, onCreateFirstIp, onCreateGroup, selectedIpId],
   );
 
   const expandedHeaderStyle = useAnimatedStyle(() => {
@@ -377,24 +525,45 @@ export function GlobalGroupsScreen({
 
   const expandedHeader = useMemo(
     () => (
-      <Animated.View animatedProps={heroAnimatedProps} style={[styles.topSection, expandedHeaderStyle]}>
+      <Animated.View
+        animatedProps={heroAnimatedProps}
+        style={[
+          styles.topSection,
+          isImmersive && { paddingTop: statusBarHeight + spacing[2] },
+          expandedHeaderStyle,
+        ]}
+      >
         {mode && onSelectMode ? (
-          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} rightAction={rightAction} collapsed={false} />
+          <OrganizeSegmentedControl
+            mode={mode}
+            onSelect={onSelectMode}
+            rightAction={rightAction}
+            collapsed={false}
+            tone={isImmersive ? 'glass' : 'default'}
+          />
         ) : (
           <View style={styles.standaloneHeaderRow}>
             <View style={styles.standaloneHeaderLeft}>
               {onBack ? (
-                <Pressable
-                  accessibilityLabel="返回"
-                  accessibilityRole="button"
-                  hitSlop={10}
-                  onPress={onBack}
-                  style={({ pressed }) => [styles.standaloneBackBtn, pressed && styles.pressed]}
-                >
-                  <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
-                </Pressable>
+                isImmersive ? (
+                  <ImmersiveGlassIconButton accessibilityLabel="返回" compact onPress={onBack}>
+                    <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={18} />
+                  </ImmersiveGlassIconButton>
+                ) : (
+                  <Pressable
+                    accessibilityLabel="返回"
+                    accessibilityRole="button"
+                    hitSlop={10}
+                    onPress={onBack}
+                    style={({ pressed }) => [styles.standaloneBackBtn, pressed && styles.pressed]}
+                  >
+                    <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
+                  </Pressable>
+                )
               ) : null}
-              <Text style={styles.standaloneTitle}>分组</Text>
+              <Text style={[styles.standaloneTitle, isImmersive && [styles.standaloneTitleGlass, glassTypographyShadow]]}>
+                分组
+              </Text>
             </View>
             {rightAction}
           </View>
@@ -406,31 +575,57 @@ export function GlobalGroupsScreen({
           allOptionBadgeCount={allOptionBadgeCount}
           style={styles.ipRailExpanded}
           railId="globalGroups"
+          tone={isImmersive ? 'glass' : 'default'}
         />
       </Animated.View>
     ),
-    [allOptionBadgeCount, expandedHeaderStyle, heroAnimatedProps, ipScopes, mode, onBack, onSelectMode, rightAction, selectedIpId],
+    [allOptionBadgeCount, expandedHeaderStyle, heroAnimatedProps, ipScopes, isImmersive, mode, onBack, onSelectMode, rightAction, selectedIpId, statusBarHeight],
   );
 
   const compactHeader = (
-    <Animated.View style={[styles.headerContainer, compactHeaderStyle]} animatedProps={compactAnimatedProps}>
+    <Animated.View
+      style={[
+        styles.headerContainer,
+        isImmersive && {
+          backgroundColor: backdropTheme.stickyHeaderBg,
+          borderBottomColor: backdropTheme.stickyBorderColor,
+          paddingTop: statusBarHeight,
+        },
+        compactHeaderStyle,
+      ]}
+      animatedProps={compactAnimatedProps}
+    >
       <View pointerEvents="box-none" style={styles.topSectionCollapsed}>
         {mode && onSelectMode ? (
-          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} collapsed={true} />
+          <OrganizeSegmentedControl
+            mode={mode}
+            onSelect={onSelectMode}
+            collapsed={true}
+            scrollY={scrollY}
+            tone={isImmersive ? 'glass' : 'default'}
+          />
         ) : (
           <View style={styles.standaloneHeaderLeft}>
             {onBack ? (
-              <Pressable
-                accessibilityLabel="返回"
-                accessibilityRole="button"
-                hitSlop={10}
-                onPress={onBack}
-                style={({ pressed }) => [styles.standaloneBackBtn, pressed && styles.pressed]}
-              >
-                <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
-              </Pressable>
+              isImmersive ? (
+                <ImmersiveGlassIconButton accessibilityLabel="返回" compact onPress={onBack}>
+                  <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={18} />
+                </ImmersiveGlassIconButton>
+              ) : (
+                <Pressable
+                  accessibilityLabel="返回"
+                  accessibilityRole="button"
+                  hitSlop={10}
+                  onPress={onBack}
+                  style={({ pressed }) => [styles.standaloneBackBtn, pressed && styles.pressed]}
+                >
+                  <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
+                </Pressable>
+              )
             ) : null}
-            <Text style={styles.standaloneTitleCompact}>分组</Text>
+            <Text style={[styles.standaloneTitleCompact, isImmersive && [styles.standaloneTitleGlass, glassTypographyShadow]]}>
+              分组
+            </Text>
           </View>
         )}
         {isCompactHeaderRevealed ? (
@@ -443,6 +638,7 @@ export function GlobalGroupsScreen({
             style={styles.ipScrollCollapsed}
             contentContainerStyle={styles.ipRailCollapsed}
             railId="globalGroups"
+            tone={isImmersive ? 'glass' : 'default'}
           />
         ) : (
           <View style={styles.ipScrollCollapsed} />
@@ -457,7 +653,7 @@ export function GlobalGroupsScreen({
   }, [groups, actionGroupState]);
 
   const scrollHandlers = useMemo(() => createScrollHandlers(), []);
-  const keyExtractor = useCallback((group: GlobalGroupListItem) => String(group.id), []);
+  const keyExtractor = useCallback((row: GroupSectionRow) => row.key, []);
   const onOpenGroupRef = useRef(onOpenGroup);
   onOpenGroupRef.current = onOpenGroup;
   const handleOpenGroupStable = useCallback(
@@ -472,80 +668,160 @@ export function GlobalGroupsScreen({
   );
 
   const renderGroupItem = useCallback(
-    ({ item: group }: { item: GlobalGroupListItem }) => {
-      const blurRadius =
-        space === 'personal' && (group.ipCoverBlurEnabled ?? true)
-          ? resolvePersonalCoverBlurRadius(group.ipCoverBlurRadius)
-          : undefined;
+    ({ item: row }: { item: GroupSectionRow }) => {
+      if (!isImmersive) {
+        const group = row.items[0];
+        if (!group) return null;
+        const blurRadius =
+          space === 'personal' && (group.ipCoverBlurEnabled ?? true)
+            ? resolvePersonalCoverBlurRadius(group.ipCoverBlurRadius)
+            : undefined;
+        return (
+          <GlobalGroupCard
+            blurRadius={blurRadius}
+            group={group}
+            onOpenGroup={handleOpenGroupStable}
+            onOpenMenu={handleOpenGroupMenu}
+            space={space}
+          />
+        );
+      }
+
+      if (groupLayout === 'wide') {
+        const group = row.items[0];
+        if (!group) return null;
+        const blurRadius =
+          space === 'personal' && (group.ipCoverBlurEnabled ?? true)
+            ? resolvePersonalCoverBlurRadius(group.ipCoverBlurRadius)
+            : undefined;
+        return (
+          <ImmersiveGroupCoverCard
+            accentColor={backdropTheme.accentColor}
+            blurRadius={blurRadius}
+            group={group}
+            layoutVariant="wide"
+            onOpenMenu={(ax, ay) => handleOpenGroupMenu(group, ax, ay)}
+            onPress={() => handleOpenGroupStable(group.ipId, group.id)}
+            showIpBadge={selectedIpId === null}
+            space={space}
+          />
+        );
+      }
+
       return (
-        <GlobalGroupCard
-          blurRadius={blurRadius}
-          group={group}
-          onOpenGroup={handleOpenGroupStable}
-          onOpenMenu={handleOpenGroupMenu}
-          space={space}
-        />
+        <View style={styles.posterRow}>
+          {row.items.map((group) => {
+            const blurRadius =
+              space === 'personal' && (group.ipCoverBlurEnabled ?? true)
+                ? resolvePersonalCoverBlurRadius(group.ipCoverBlurRadius)
+                : undefined;
+            return (
+              <View key={group.id} style={styles.posterCell}>
+                <ImmersiveGroupCoverCard
+                  accentColor={backdropTheme.accentColor}
+                  blurRadius={blurRadius}
+                  group={group}
+                  layoutVariant="poster"
+                  onOpenMenu={(ax, ay) => handleOpenGroupMenu(group, ax, ay)}
+                  onPress={() => handleOpenGroupStable(group.ipId, group.id)}
+                  showIpBadge={selectedIpId === null}
+                  space={space}
+                />
+              </View>
+            );
+          })}
+          {row.items.length === 1 ? <View style={styles.posterCell} /> : null}
+        </View>
       );
     },
-    [handleOpenGroupMenu, handleOpenGroupStable, space],
+    [backdropTheme.accentColor, groupLayout, handleOpenGroupMenu, handleOpenGroupStable, isImmersive, selectedIpId, space],
   );
 
   const renderSectionHeader = useCallback(
-    ({ section }: { section: SectionListData<GlobalGroupListItem, GroupSection> }) => (
-      <View style={styles.sectionHeader}>
-        <Text style={styles.sectionTitle}>分组归档 · {section.data.length}</Text>
-        <Text style={styles.sectionType}>{section.label}</Text>
-      </View>
-    ),
-    [],
+    ({ section }: { section: SectionListData<GroupSectionRow, GroupSection> }) =>
+      isImmersive ? (
+        <View style={styles.immersiveSectionHeader}>
+          <Text style={[styles.immersiveSectionLabel, glassTypographyShadow]}>{section.label}</Text>
+          <View style={[styles.immersiveSectionCountPill, glassPillStyles.idlePill]}>
+            <GlassPillOverlay />
+            <Text style={styles.immersiveSectionCountText}>{section.totalCount}</Text>
+          </View>
+        </View>
+      ) : (
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionTitle}>分组归档 · {section.totalCount}</Text>
+          <Text style={styles.sectionType}>{section.label}</Text>
+        </View>
+      ),
+    [isImmersive],
   );
 
   const listEmptyElement = useMemo(() => {
     if (isLoading) {
-      return <ListSkeleton active={isActive} showHeader={false} />;
+      return (
+        <ListSkeleton
+          active={isActive}
+          showHeader={false}
+          tone={isImmersive ? 'glass' : 'default'}
+          variant={isImmersive ? groupLayout : 'list'}
+        />
+      );
     }
     if (groups.length > 0) {
       return null;
     }
-    if (selectedIpId !== null) {
+    const isScopedEmpty = selectedIpId !== null;
+    const title = isScopedEmpty ? '当前 IP 还没有分组' : '还没有分组';
+    const desc = isScopedEmpty
+      ? '为这个 IP 新建分组后，可以按场景或主题整理素材。'
+      : '分组需要先归属于一个 IP。先创建或打开 IP，再在详情页新建分组。';
+    const actionLabel = isScopedEmpty ? (onCreateGroup ? '新建分组' : null) : onCreateFirstIp ? '前往 IP 库' : null;
+    const actionHandler = isScopedEmpty
+      ? onCreateGroup
+        ? () => onCreateGroup(selectedIpId)
+        : undefined
+      : onCreateFirstIp;
+
+    if (isImmersive) {
       return (
-        <View style={styles.emptyInline}>
-          <MaterialIcons name="folder-open" size={32} color={protoColors.outlineVariant} />
-          <Text style={styles.emptyInlineTitle}>当前 IP 还没有分组</Text>
-          <Text style={styles.emptyInlineDesc}>为这个 IP 新建分组后，可以按场景或主题整理素材。</Text>
-          {onCreateGroup ? (
+        <GlassPanelSurface panelRadius={radius.lg} style={styles.emptyGlassPanel}>
+          <MaterialIcons name="folder-open" size={32} color={glassSurfaceColors.idleIcon} />
+          <Text style={[styles.emptyGlassTitle, glassTypographyShadow]}>{title}</Text>
+          <Text style={styles.emptyGlassDesc}>{desc}</Text>
+          {actionLabel && actionHandler ? (
             <Pressable
-              accessibilityLabel="新建分组"
+              accessibilityLabel={actionLabel}
               accessibilityRole="button"
               hitSlop={8}
-              onPress={() => onCreateGroup(selectedIpId)}
-              style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
+              onPress={actionHandler}
+              style={({ pressed }) => [styles.emptyGlassActionBtn, glassPillStyles.activePill, pressed && styles.pressed]}
             >
-              <Text style={styles.emptyActionBtnText}>新建分组</Text>
+              <Text style={styles.emptyGlassActionText}>{actionLabel}</Text>
             </Pressable>
           ) : null}
-        </View>
+        </GlassPanelSurface>
       );
     }
+
     return (
       <View style={styles.emptyInline}>
         <MaterialIcons name="folder-open" size={32} color={protoColors.outlineVariant} />
-        <Text style={styles.emptyInlineTitle}>还没有分组</Text>
-        <Text style={styles.emptyInlineDesc}>分组需要先归属于一个 IP。先创建或打开 IP，再在详情页新建分组。</Text>
-        {onCreateFirstIp ? (
+        <Text style={styles.emptyInlineTitle}>{title}</Text>
+        <Text style={styles.emptyInlineDesc}>{desc}</Text>
+        {actionLabel && actionHandler ? (
           <Pressable
-            accessibilityLabel="前往 IP 库"
+            accessibilityLabel={actionLabel}
             accessibilityRole="button"
             hitSlop={8}
-            onPress={onCreateFirstIp}
+            onPress={actionHandler}
             style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
           >
-            <Text style={styles.emptyActionBtnText}>前往 IP 库</Text>
+            <Text style={styles.emptyActionBtnText}>{actionLabel}</Text>
           </Pressable>
         ) : null}
       </View>
     );
-  }, [groups.length, isActive, isLoading, onCreateFirstIp, onCreateGroup, selectedIpId]);
+  }, [groupLayout, groups.length, isActive, isImmersive, isLoading, onCreateFirstIp, onCreateGroup, selectedIpId]);
 
   const listContentStyle = useMemo(
     () => [
@@ -640,8 +916,24 @@ export function GlobalGroupsScreen({
   );
 
   return (
-    <>
-    <ScreenScaffold showHeader={false} backgroundColor={protoColors.surface} contentContainerStyle={{ paddingHorizontal: spacing[4], gap: 0 }} decorativeTitle={undefined} footer={footer} title="">
+    <View style={styles.screenRoot}>
+    {isImmersive ? (
+      <ImmersivePageBackdrop
+        coverBlurRadius={backdropCoverBlurRadius}
+        coverUri={backdropCoverUri}
+        space={space}
+        theme={backdropTheme}
+      />
+    ) : null}
+    <ScreenScaffold
+      backgroundColor={isImmersive ? 'transparent' : protoColors.surface}
+      contentContainerStyle={{ paddingHorizontal: spacing[4], gap: 0 }}
+      decorativeTitle={undefined}
+      footer={footer}
+      fullScreen={isImmersive}
+      showHeader={false}
+      title=""
+    >
       <PageStateBlock
         errorMessage={errorMessage}
         isEmpty={false} emptyTitle="" emptyDescription=""
@@ -664,7 +956,7 @@ export function GlobalGroupsScreen({
           keyExtractor={keyExtractor}
           ListHeaderComponent={expandedHeader}
           ListEmptyComponent={listEmptyElement}
-          ListFooterComponent={isLoadingMore ? <ActivityIndicator color={protoColors.primary} style={styles.loadingMore} /> : null}
+          ListFooterComponent={isLoadingMore ? <ActivityIndicator color={isImmersive ? glassSurfaceColors.idleText : protoColors.primary} style={styles.loadingMore} /> : null}
           onEndReached={loadMore}
           onEndReachedThreshold={0.5}
           renderItem={renderGroupItem}
@@ -677,6 +969,7 @@ export function GlobalGroupsScreen({
         />
       </PageStateBlock>
     </ScreenScaffold>
+    {isImmersive && !footer ? <ImmersiveBottomGlassEdge theme={backdropTheme} /> : null}
     <AnchoredContextMenu
       actions={actionMenuActions}
       anchorX={actionGroupState?.anchorX ?? 0}
@@ -684,6 +977,7 @@ export function GlobalGroupsScreen({
       dismissAccessibilityLabel="关闭分组菜单"
       onClose={() => setActionGroupState(null)}
       space={space}
+      tone={isImmersive ? 'glass' : 'default'}
       visible={Boolean(actionGroupState)}
     />
     <AppDialog
@@ -704,7 +998,7 @@ export function GlobalGroupsScreen({
       space={space}
       visible={isCategoryManagerOpen}
     />
-    </>
+    </View>
   );
 }
 
@@ -816,11 +1110,97 @@ const GroupCardCopy = memo(function GroupCardCopy({ group, onOpenMenu }: { group
 });
 
 const styles = StyleSheet.create({
+  screenRoot: {
+    flex: 1,
+    position: 'relative',
+  },
   pressed: {
     opacity: 0.8,
   },
   pressedCard: {
     transform: [{ scale: 0.995 }],
+  },
+  posterRow: {
+    flexDirection: 'row',
+    gap: spacing[3],
+    width: '100%',
+  },
+  posterCell: {
+    flex: 1,
+    minWidth: 0,
+  },
+  immersiveSectionHeader: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+    paddingBottom: spacing[2],
+    paddingTop: spacing[2],
+  },
+  immersiveSectionLabel: {
+    color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.base,
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  immersiveSectionCountPill: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing[2],
+    paddingVertical: 2,
+  },
+  immersiveSectionCountText: {
+    color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.mono,
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  standaloneTitleGlass: {
+    color: glassSurfaceColors.idleText,
+  },
+  newBtnGlass: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 4,
+    height: 28,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+  },
+  newBtnTextGlass: {
+    color: glassSurfaceColors.idleText,
+  },
+  emptyGlassPanel: {
+    alignItems: 'center',
+    gap: spacing[2],
+    marginTop: spacing[4],
+    paddingHorizontal: spacing[5],
+    paddingVertical: spacing[7],
+  },
+  emptyGlassTitle: {
+    color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.base,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  emptyGlassDesc: {
+    color: glassSurfaceColors.idleSubtext,
+    fontFamily: typography.family.base,
+    fontSize: 12,
+    lineHeight: 18,
+    textAlign: 'center',
+  },
+  emptyGlassActionBtn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: spacing[2],
+    paddingHorizontal: spacing[4],
+    paddingVertical: spacing[2],
+  },
+  emptyGlassActionText: {
+    color: glassSurfaceColors.activeText,
+    fontFamily: typography.family.base,
+    fontSize: 12,
+    fontWeight: '600',
   },
   headerContainer: {
     position: 'absolute',
@@ -916,6 +1296,7 @@ const styles = StyleSheet.create({
   },
   ipScrollCollapsed: {
     flex: 1,
+    minWidth: 0,
     marginHorizontal: 0,
     maxWidth: '62%',
     marginLeft: 'auto',

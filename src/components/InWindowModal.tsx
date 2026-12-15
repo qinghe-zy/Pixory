@@ -74,6 +74,7 @@ function InWindowModalContent({
   return (
     <View
       accessibilityViewIsModal={accessibilityViewIsModal}
+      collapsable={false}
       pointerEvents="auto"
       style={[StyleSheet.absoluteFill, !transparent && styles.opaqueBackdrop]}
       testID={testID}

@@ -718,6 +718,102 @@ export function computePaletteCoverageDistanceFromBuffers(
 }
 
 const RECIPE_MIN_CANDIDATE_WEIGHT = 0.08;
+const WEIGHTED_RECIPE_MIN_CANDIDATE_WEIGHT = 0.06;
+const WEIGHTED_RECIPE_MAX_DELTA_E = 0.16;
+const WEIGHTED_RECIPE_RATIO_PENALTY = 0.34;
+
+export interface OklabWeightedTarget extends OklabColor {
+  /** Target area proportion in (0, 1]; optional for backwards compatibility. */
+  weight?: number;
+}
+
+export interface WeightedRecipeEvaluation {
+  matchedTargets: number;
+  totalTargets: number;
+  matchedWeightSum: number;
+  /** Lower is better (combines OKLab color distance + area proportion gap). */
+  score: number;
+  isFullMatch: boolean;
+}
+
+/**
+ * Weighted multi-color recipe scorer with soft-fallback support for 2-3 slab recipes.
+ * - Full match (Tier 1): every target matches a candidate swatch within `maxDeltaE`,
+ *   scored by weighted OKLab distance + area proportion deviation (`weightPenaltyFactor`).
+ * - Partial match (Tier 2): when some targets miss, retains high-weight partial hits
+ *   so 3-color recipes gracefully degrade instead of returning a cold 0-result screen.
+ */
+export function evaluateWeightedRecipeMatch(
+  targets: ReadonlyArray<OklabWeightedTarget>,
+  candidateBuf: Float32Array,
+  candidateCount: number,
+  options?: {
+    maxDeltaE?: number;
+    minCandidateWeight?: number;
+    weightPenaltyFactor?: number;
+  },
+): WeightedRecipeEvaluation | null {
+  if (targets.length === 0 || candidateCount <= 0) {
+    return null;
+  }
+  const maxDeltaE = options?.maxDeltaE ?? WEIGHTED_RECIPE_MAX_DELTA_E;
+  const minWeight = options?.minCandidateWeight ?? WEIGHTED_RECIPE_MIN_CANDIDATE_WEIGHT;
+  const ratioPenalty = options?.weightPenaltyFactor ?? WEIGHTED_RECIPE_RATIO_PENALTY;
+
+  const rawWeights = targets.map((t) =>
+    typeof t.weight === 'number' && Number.isFinite(t.weight) && t.weight > 0
+      ? t.weight
+      : 1 / targets.length,
+  );
+  const weightSum = rawWeights.reduce((acc, w) => acc + w, 0) || 1;
+  const normWeights = rawWeights.map((w) => w / weightSum);
+
+  let matchedTargets = 0;
+  let matchedWeightSum = 0;
+  let weightedScoreSum = 0;
+
+  for (let t = 0; t < targets.length; t += 1) {
+    const target = targets[t];
+    const targetW = normWeights[t];
+    let bestDist = Number.POSITIVE_INFINITY;
+    let bestCombined = Number.POSITIVE_INFINITY;
+
+    for (let j = 0; j < candidateCount; j += 1) {
+      const base = j * 4;
+      const candW = candidateBuf[base + 3];
+      if (candW < minWeight) {
+        continue;
+      }
+      const dl = target.l - candidateBuf[base];
+      const da = target.a - candidateBuf[base + 1];
+      const db = target.b - candidateBuf[base + 2];
+      const d = Math.sqrt(dl * dl + da * da + db * db);
+      const combined = d + ratioPenalty * Math.abs(candW - targetW);
+      if (d < bestDist || (Math.abs(d - bestDist) < 0.012 && combined < bestCombined)) {
+        bestDist = d;
+        bestCombined = combined;
+      }
+    }
+
+    if (bestDist <= maxDeltaE) {
+      matchedTargets += 1;
+      matchedWeightSum += targetW;
+      weightedScoreSum += targetW * bestCombined;
+    }
+  }
+
+  if (matchedTargets === 0 || matchedWeightSum <= 0) {
+    return null;
+  }
+
+  return {
+    matchedTargets,
+    totalTargets: targets.length,
+    matchedWeightSum,
+    score: weightedScoreSum / matchedWeightSum,
+    isFullMatch: matchedTargets === targets.length,
+  };
+}
 
 /**
  * Multi-color recipe matching: returns worst-case min-distance across all selected target colors

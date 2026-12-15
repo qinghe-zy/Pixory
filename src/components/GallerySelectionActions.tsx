@@ -3,7 +3,7 @@ import { memo } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { colors, radius, spacing } from '../design/tokens';
-import { GlassPillOverlay, type GallerySurfaceTone, glassPillStyles, glassSurfaceColors } from './GlassPillSurface';
+import type { GallerySurfaceTone } from './GlassPillSurface';
 
 export interface GallerySelectTriggerButtonProps {
   onPress: () => void;
@@ -21,7 +21,7 @@ export const GallerySelectTriggerButton = memo(function GallerySelectTriggerButt
   compact = false,
   tone = 'default',
 }: GallerySelectTriggerButtonProps) {
-  const isGlass = tone === 'glass';
+  const isDark = tone === 'glass';
   return (
     <Pressable
       accessibilityLabel="进入多选"
@@ -31,17 +31,16 @@ export const GallerySelectTriggerButton = memo(function GallerySelectTriggerButt
       onPress={onPress}
       style={({ pressed }) => [
         styles.iconButton,
-        isGlass && glassPillStyles.idlePill,
+        isDark ? styles.iconButtonDark : styles.iconButtonLight,
         compact && styles.iconButtonCompact,
         disabled && styles.disabled,
         pressed && !disabled && styles.pressed,
       ]}
     >
-      {isGlass ? <GlassPillOverlay /> : null}
       <Ionicons
-        color={isGlass ? glassSurfaceColors.idleIcon : colors.text.primary}
+        color={isDark ? 'rgba(244, 244, 242, 0.88)' : colors.gallery.inkPrimary}
         name="checkbox-outline"
-        size={compact ? 16 : 17}
+        size={compact ? 15 : 16}
       />
     </Pressable>
   );
@@ -65,7 +64,7 @@ export const GallerySelectAllIconButton = memo(function GallerySelectAllIconButt
   compact = false,
   tone = 'default',
 }: GallerySelectAllIconButtonProps) {
-  const isGlass = tone === 'glass';
+  const isDark = tone === 'glass';
   return (
     <Pressable
       accessibilityLabel={allSelected ? '取消全选' : '全选'}
@@ -76,26 +75,25 @@ export const GallerySelectAllIconButton = memo(function GallerySelectAllIconButt
       onPress={onPress}
       style={({ pressed }) => [
         styles.iconButton,
-        isGlass && (allSelected ? glassPillStyles.activePill : glassPillStyles.idlePill),
+        isDark ? styles.iconButtonDark : styles.iconButtonLight,
         compact && styles.iconButtonCompact,
-        allSelected && !isGlass && styles.iconButtonActive,
+        allSelected && (isDark ? styles.iconButtonDarkActive : styles.iconButtonLightActive),
         disabled && styles.disabled,
         pressed && !disabled && styles.pressed,
       ]}
     >
-      {isGlass ? <GlassPillOverlay active={allSelected} /> : null}
       <Ionicons
         color={
-          isGlass
+          isDark
             ? allSelected
-              ? glassSurfaceColors.activeText
-              : glassSurfaceColors.idleIcon
+              ? colors.gallery.sheetDarkBg
+              : 'rgba(244, 244, 242, 0.88)'
             : allSelected
               ? colors.text.inverse
-              : colors.text.primary
+              : colors.gallery.inkPrimary
         }
         name={allSelected ? 'checkmark-done' : 'checkmark-done-outline'}
-        size={compact ? 16 : 17}
+        size={compact ? 15 : 16}
       />
     </Pressable>
   );
@@ -118,7 +116,7 @@ export const GalleryCompleteSelectionIconButton = memo(function GalleryCompleteS
   accessibilityLabel = '退出多选',
   tone = 'default',
 }: GalleryCompleteSelectionIconButtonProps) {
-  const isGlass = tone === 'glass';
+  const isDark = tone === 'glass';
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -127,16 +125,15 @@ export const GalleryCompleteSelectionIconButton = memo(function GalleryCompleteS
       onPress={onPress}
       style={({ pressed }) => [
         styles.iconButton,
-        isGlass && glassPillStyles.idlePill,
+        isDark ? styles.iconButtonDark : styles.iconButtonLight,
         compact && styles.iconButtonCompact,
         pressed && styles.pressed,
       ]}
     >
-      {isGlass ? <GlassPillOverlay /> : null}
       <Ionicons
-        color={isGlass ? glassSurfaceColors.idleIcon : colors.text.primary}
+        color={isDark ? 'rgba(244, 244, 242, 0.88)' : colors.gallery.inkPrimary}
         name="close"
-        size={compact ? 16 : 18}
+        size={compact ? 15 : 17}
       />
     </Pressable>
   );
@@ -184,9 +181,7 @@ const styles = StyleSheet.create({
   },
   iconButton: {
     alignItems: 'center',
-    backgroundColor: colors.background.soft,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.pill,
+    borderRadius: radius.xs, // 6dp flat crisp toolbar icon matching Sort & Layout triggers
     borderWidth: StyleSheet.hairlineWidth,
     height: 32,
     justifyContent: 'center',
@@ -196,7 +191,19 @@ const styles = StyleSheet.create({
     height: 28,
     width: 28,
   },
-  iconButtonActive: {
+  iconButtonDark: {
+    backgroundColor: 'rgba(18, 18, 20, 0.56)',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  iconButtonDarkActive: {
+    backgroundColor: colors.gallery.sheetDarkActive,
+    borderColor: colors.gallery.sheetDarkActive,
+  },
+  iconButtonLight: {
+    backgroundColor: colors.gallery.sheetLightWell,
+    borderColor: colors.gallery.sheetLightHairline,
+  },
+  iconButtonLightActive: {
     backgroundColor: colors.primary.default,
     borderColor: colors.primary.default,
   },

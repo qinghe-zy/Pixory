@@ -1,13 +1,13 @@
 import { memo, type ReactNode } from 'react';
-import { Platform, Pressable, StatusBar, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated from 'react-native-reanimated';
 import { BlurView } from 'expo-blur';
 import { Svg, Path } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { PixorySpace } from '../database';
 import { colors, layout } from '../design/tokens';
+import { useStableTopInset } from '../hooks/useStableTopInset';
 export { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
 
 export const FilterIcon = memo(function FilterIcon({ color = "#4B5563" }: { color?: string }) {
@@ -23,10 +23,7 @@ export const FilterIcon = memo(function FilterIcon({ color = "#4B5563" }: { colo
  * Android time/battery icons beneath translucent edge-to-edge headers.
  */
 export const GalleryStatusBarShield = memo(function GalleryStatusBarShield() {
-  const { top: insetsTop } = useSafeAreaInsets();
-  const statusBarHeight = Platform.OS === 'android'
-    ? Math.max(StatusBar.currentHeight ?? 0, insetsTop)
-    : insetsTop;
+  const statusBarHeight = useStableTopInset();
   if (statusBarHeight <= 0) {
     return null;
   }
@@ -60,10 +57,7 @@ interface CompactHeaderProps {
 }
 
 export const GalleryCompactHeader = memo(function GalleryCompactHeader({ title, count, onBack, leftActions, centerSlot, rightActions, animatedStyle, animatedProps, staticMode }: CompactHeaderProps) {
-  const { top: insetsTop } = useSafeAreaInsets();
-  const statusBarHeight = Platform.OS === 'android'
-    ? Math.max(StatusBar.currentHeight ?? 0, insetsTop)
-    : insetsTop;
+  const statusBarHeight = useStableTopInset();
   const surfaceBg = staticMode
     ? '#FAFAFA'
     : Platform.OS === 'ios'
@@ -136,10 +130,7 @@ interface NormalHeaderProps {
 }
 
 export const GalleryNormalHeader = memo(function GalleryNormalHeader({ title, count, countUnit = '张素材', onBack, animatedStyle, animatedProps, topLeftActions, topRightActions, middleContent, bottomContent }: NormalHeaderProps) {
-  const { top: insetsTop } = useSafeAreaInsets();
-  const statusBarHeight = Platform.OS === 'android'
-    ? Math.max(StatusBar.currentHeight ?? 0, insetsTop)
-    : insetsTop;
+  const statusBarHeight = useStableTopInset();
   
   return (
     <Animated.View animatedProps={animatedProps} style={[{ paddingTop: statusBarHeight + 12, paddingBottom: 10, paddingHorizontal: layout.pagePaddingHorizontal, backgroundColor: '#FAFAFA' }, animatedStyle]}>

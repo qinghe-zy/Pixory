@@ -1,3 +1,4 @@
+import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
   Pressable,
@@ -15,6 +16,7 @@ import { AssetFilterDrawer, FilterOptionChip } from '../components/AssetFilterDr
 import { CrossIpFilterSections } from '../components/taxonomy';
 import { AssetPeekModal } from '../components/AssetPeekModal';
 import { BatchImageOrganizePanel } from '../components/BatchImageOrganizePanel';
+import { ZineMonographReaderModal } from '../components/gallery/ZineMonographReaderModal';
 import { ChromaticRibbon } from '../components/ChromaticRibbon';
 import { SimilarModeFilterSection } from '../components/SimilarModeFilterSection';
 import { CollectionMoodboardHeader, CollectionStickyHeaderTitle } from '../components/CollectionMoodboardHeader';
@@ -22,12 +24,17 @@ import { EmptyState } from '../components/EmptyState';
 import { MoodboardEditorModal } from '../components/MoodboardEditorModal';
 import {
   FilterIcon,
-  GalleryCompactHeader,
-  galleryHeaderStyles,
 } from '../components/GalleryHeaders';
 import { GallerySelectionModeActions } from '../components/GallerySelectionActions';
 import { GallerySkeleton } from '../components/GallerySkeleton';
 import { GalleryToolbarRow } from '../components/GalleryToolbarRow';
+import { glassSurfaceColors } from '../components/GlassPillSurface';
+import {
+  ImmersiveBottomGlassEdge,
+  ImmersiveGlassIconButton,
+  ImmersiveIpStickyHeader,
+  ImmersivePageBackdrop,
+} from '../components/ImmersiveIpGalleryChrome';
 import { emitAssetPatched } from '../services/assetMutationEvents';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
@@ -42,10 +49,11 @@ import {
 } from '../components/VirtualizedAssetCollection';
 import { commonEmptyStateCopy } from '../constants/copy';
 import { getGroupTypeLabel } from '../constants/groups';
-import { imageRepository, runWithDatabaseSpace, tagRepository, type ImageAspectRatioFilter, type ImageListItem, type PixorySpace, type TagMatchMode, type TagRecord } from '../database';
+import { imageRepository, runWithDatabaseSpace, tagRepository, type ImageAspectRatioFilter, type ImageListItem, type IpCoverContext, type PixorySpace, type TagMatchMode, type TagRecord } from '../database';
 import { colors, componentTokens, metrics, rhythm, spacing, typography } from '../design/tokens';
 import { useCrossIpFilterScope } from '../hooks/taxonomy/useCrossIpFilterScope';
 import { useCollectionMoodboard } from '../hooks/useCollectionMoodboard';
+import { useIpImmersiveBackdrop } from '../hooks/useIpImmersiveBackdrop';
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { useEdgeFilterDrawerGesture } from '../hooks/useEdgeFilterDrawerGesture';
 import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
@@ -58,7 +66,7 @@ import {
 } from '../hooks/useGalleryVisualFilters';
 import { useAssetListPreferences } from '../services/assetListPreferences';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
-import { useLastViewedAssetId } from '../services/globalViewState';
+import { useStableBottomInset } from '../hooks/useStableTopInset';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
 import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 
@@ -127,10 +135,10 @@ export function TagResultScreen({
 }: TagResultScreenProps) {
   const { showToast } = useToast();
   const heroScopeKey = `tag-result:${tagId}:${useId()}`;
-  const lastViewedImageId = useLastViewedAssetId(space);
   const [activeFilters, setActiveFilters] = useState<TagResultFilterState>(EMPTY_TAG_RESULT_FILTERS);
   const [isFilterDrawerOpen, setIsFilterDrawerOpen] = useState(false);
   const [isMoodboardEditorOpen, setIsMoodboardEditorOpen] = useState(false);
+  const [isZineVisible, setIsZineVisible] = useState(false);
   const [peekImage, setPeekImage] = useState<ImageListItem | null>(null);
   const [peekOriginRect, setPeekOriginRect] = useState<HeroSourceRect | null>(null);
   const {
@@ -514,13 +522,14 @@ export function TagResultScreen({
     }
   }, [combinedLoading, hasActiveFilters, images.length, scrollY]);
 
+  const stableBottomInset = useStableBottomInset();
   const selectionListContentContainerStyle = useMemo(
     () => ({
       paddingBottom: multiSelect.isSelectionMode
-        ? insets.bottom + metrics.bottomActionHeight + spacing[5]
-        : insets.bottom + spacing[4],
+        ? stableBottomInset + metrics.bottomActionHeight + spacing[5]
+        : stableBottomInset + spacing[4],
     }),
-    [multiSelect.isSelectionMode, insets.bottom]
+    [multiSelect.isSelectionMode, stableBottomInset]
   );
 
   const swipeFilterDrawerPanResponder = useEdgeFilterDrawerGesture({
@@ -777,9 +786,13 @@ export function TagResultScreen({
     resetAllVisualFilters();
   }, [resetAllVisualFilters]);
 
-  const handleEnterSelection = useCallback(() => {
-    multiSelect.enterSelection();
-  }, [multiSelect.enterSelection]);
+  const handleToggleSelectionMode = useCallback(() => {
+    if (multiSelect.isSelectionMode) {
+      multiSelect.clearSelection();
+    } else {
+      multiSelect.enterSelection();
+    }
+  }, [multiSelect.clearSelection, multiSelect.enterSelection, multiSelect.isSelectionMode]);
 
   const rawTopCovers = useMemo(
     () =>
@@ -827,6 +840,39 @@ export function TagResultScreen({
     targetType: 'tag',
   });
 
+  const tagCoverContext = useMemo<IpCoverContext | null>(() => {
+    const primaryAsset = images.find((item) => Boolean(item.coverThumbnailFileUri || item.thumbnailFileUri)) ?? images[0];
+    const primaryUri = resolvedCoverUris[0] ?? primaryAsset?.coverThumbnailFileUri ?? primaryAsset?.thumbnailFileUri ?? null;
+    if (!primaryUri && !primaryAsset) {
+      return null;
+    }
+    return {
+      ip: {
+        id: tagId,
+        name: tag?.name ?? '',
+        description: null,
+        isFavorite: false,
+        isPinned: false,
+        sortOrder: 0,
+        coverImageAssetId: primaryAsset?.id ?? null,
+        coverBlurEnabled: false,
+        coverBlurRadius: null,
+        deletedAt: null,
+        createdAt: '',
+        updatedAt: '',
+      },
+      coverImageAssetId: primaryAsset?.id ?? null,
+      coverThumbnailFileUri: primaryUri,
+      coverDominantHex: primaryAsset?.dominantHex ?? null,
+      coverPaletteJson: null,
+    };
+  }, [images, resolvedCoverUris, tag?.name, tagId]);
+  const {
+    coverUri: backdropCoverUri,
+    coverBlurRadius: backdropCoverBlurRadius,
+    theme: backdropTheme,
+  } = useIpImmersiveBackdrop(tagCoverContext, space);
+
   const hasCollectionAssets =
     resolvedCoverUris.length > 0 ||
     moodboard.isCustomized ||
@@ -871,6 +917,7 @@ export function TagResultScreen({
         onClearAll={handleClearAllFilters}
         onRemoveChip={handleRemoveFilterChip}
         resultCount={media.totalCount ?? images.length}
+        tone="glass"
       />
     ),
     [activeFilterChips, handleClearAllFilters, handleRemoveFilterChip, images.length, media.totalCount, singleSeedNotice],
@@ -889,10 +936,11 @@ export function TagResultScreen({
           onChangeViewMode={setViewMode}
           onToggleCardPresentation={toggleCardPresentation}
           onToggleSelectAll={multiSelect.toggleSelectAll}
-          onToggleSelectionMode={multiSelect.isSelectionMode ? undefined : handleEnterSelection}
+          onToggleSelectionMode={handleToggleSelectionMode}
           selectionDisabled={selectableAssets.length === 0}
           sortOrder={sortOrder}
           space={space}
+          tone="glass"
           viewMode={viewMode}
         />
       </View>
@@ -901,7 +949,7 @@ export function TagResultScreen({
       cardPresentation,
       densityState,
       handleChangeSortOrder,
-      handleEnterSelection,
+      handleToggleSelectionMode,
       multiSelect.allSelected,
       multiSelect.isSelectionMode,
       multiSelect.toggleSelectAll,
@@ -921,14 +969,14 @@ export function TagResultScreen({
         <CollectionMoodboardHeader
           coverBlurEnabled={false}
           coverUris={resolvedCoverUris}
-          editable={canEditMoodboard}
+          editable={false}
           filterStripSlot={filterStripSlot}
           imageCount={resolvedImageCount}
-          onPressCard={handleOpenMoodboardEditor}
           slotUris={moodboard.resolvedSlotUris}
           space={space}
           templateId={moodboard.resolvedTemplateId}
           title={tag ? `#${tag.name}` : '标签结果'}
+          tone="glass"
           toolbarSlot={toolbarSlot}
           videoCount={resolvedVideoCount}
         />
@@ -955,6 +1003,7 @@ export function TagResultScreen({
         <GallerySkeleton
           columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
           justifiedTargetHeight={densityState.justified}
+          tone="glass"
           viewMode={viewMode}
           withTopInset={false}
         />
@@ -984,6 +1033,7 @@ export function TagResultScreen({
         iconName="search-outline"
         onAction={guidance.onAction}
         title={guidance.title}
+        tone="glass"
       />
     );
   }, [
@@ -1009,7 +1059,6 @@ export function TagResultScreen({
       viewMode === 'detail' ? (
         <AssetDetailRow
           image={image}
-          isLastViewed={lastViewedImageId === image.id}
           onLongPress={handleTileLongPress}
           onPress={handleTilePress}
           selected={selectedIdSet.has(image.id)}
@@ -1026,7 +1075,6 @@ export function TagResultScreen({
           image={image}
           imageHeight={renderCtx?.imageHeight}
           index={index}
-          isLastViewed={lastViewedImageId === image.id}
           isTallOverflow={renderCtx?.isTallOverflow}
           onLongPress={handleTileLongPress}
           onPress={handleTilePress}
@@ -1035,7 +1083,7 @@ export function TagResultScreen({
           space={space}
         />
       ),
-    [handleTileLongPress, handleTilePress, lastViewedImageId, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
+    [handleTileLongPress, handleTilePress, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
   );
 
   const isInitialTagLoading =
@@ -1046,29 +1094,23 @@ export function TagResultScreen({
 
   return (
     <View style={styles.host} {...swipeFilterDrawerPanResponder.panHandlers}>
+    <ImmersivePageBackdrop
+      coverBlurRadius={backdropCoverBlurRadius}
+      coverUri={backdropCoverUri}
+      space={space}
+      theme={backdropTheme}
+    />
     <ScreenScaffold
-      backgroundColor={colors.background.surface}
+      backgroundColor="transparent"
       footer={footer}
       footerNaked={true}
       showHeader={false}
       fullScreen={true}
       contentContainerStyle={{ paddingHorizontal: 0, paddingTop: 0, paddingBottom: 0, gap: 0, flex: 1 }}
     >
-      <GalleryCompactHeader
-        title={tag ? `#${tag.name}` : '标签结果'}
-        count={undefined}
-        space={space}
+      <ImmersiveIpStickyHeader
+        count={showFallbackStateHeader ? undefined : (media.totalCount ?? images.length)}
         onBack={onBack}
-        staticMode={true}
-        centerSlot={
-          showFallbackStateHeader ? undefined : (
-            <CollectionStickyHeaderTitle
-              count={media.totalCount ?? images.length}
-              scrollY={scrollY}
-              title={tag ? `#${tag.name}` : '标签结果'}
-            />
-          )
-        }
         rightActions={
           showFallbackStateHeader ? undefined : multiSelect.isSelectionMode ? (
             <GallerySelectionModeActions
@@ -1077,21 +1119,50 @@ export function TagResultScreen({
               onComplete={multiSelect.clearSelection}
               onToggleSelectAll={multiSelect.toggleSelectAll}
               selectAllDisabled={selectableAssets.length === 0}
+              tone="glass"
             />
           ) : (
             <View style={styles.pinnedRightActions}>
-              <SortMenuButton compact={true} onChange={handleChangeSortOrder} orderBy={sortOrder} space={space} />
-              <Pressable
+              {resolvedImageCount > 0 ? (
+                <ImmersiveGlassIconButton
+                  accessibilityLabel={`打开标签画册：${tag ? `#${tag.name}` : '标签'}`}
+                  compact
+                  onPress={() => setIsZineVisible(true)}
+                >
+                  <Ionicons color={glassSurfaceColors.idleIcon} name="book-outline" size={15} />
+                </ImmersiveGlassIconButton>
+              ) : null}
+              <SortMenuButton
+                compact={true}
+                onChange={handleChangeSortOrder}
+                orderBy={sortOrder}
+                space={space}
+                tone="glass"
+              />
+              <ImmersiveGlassIconButton
                 accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
-                accessibilityRole="button"
                 accessibilityState={{ expanded: isFilterDrawerOpen }}
-                hitSlop={8}
+                active={hasActiveFilters}
+                compact
                 onPress={() => setIsFilterDrawerOpen(true)}
-                style={[galleryHeaderStyles.filterButton, hasActiveFilters && styles.filterHeaderButtonActive]}
               >
-                <FilterIcon color={hasActiveFilters ? colors.text.inverse : colors.text.secondary} />
-              </Pressable>
+                <FilterIcon color={hasActiveFilters ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon} />
+              </ImmersiveGlassIconButton>
             </View>
+          )
+        }
+        showBackButton
+        staticFallback
+        theme={backdropTheme}
+        title={tag ? `#${tag.name}` : '标签结果'}
+        titleSlot={
+          showFallbackStateHeader ? undefined : (
+            <CollectionStickyHeaderTitle
+              count={media.totalCount ?? images.length}
+              scrollY={scrollY}
+              title={tag ? `#${tag.name}` : '标签结果'}
+              tone="glass"
+            />
           )
         }
       />
@@ -1110,7 +1181,6 @@ export function TagResultScreen({
             <FilterOptionChip label="瀑布流" selected={viewMode === 'masonry'} onPress={() => setViewMode('masonry')} />
             <FilterOptionChip label="自适应排版" selected={viewMode === 'justified'} onPress={() => setViewMode('justified')} />
             <FilterOptionChip label="宫格展示" selected={viewMode === 'grid'} onPress={() => setViewMode('grid')} />
-            <FilterOptionChip label="详细信息" selected={viewMode === 'detail'} onPress={() => setViewMode('detail')} />
           </View>
         </View>
 
@@ -1195,11 +1265,12 @@ export function TagResultScreen({
       </AssetFilterDrawer>
 
       <PageStateBlock
-        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} viewMode={viewMode} />}
+        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} tone="glass" viewMode={viewMode} />}
         emptyActionLabel={undefined}
         emptyDescription="这个标签当前没有关联中的图片，可能都已移入回收站或还没被使用。"
         emptyIconName="search-outline"
         emptyTitle="暂无标签结果"
+        emptyTone="glass"
         errorMessage={combinedError}
         isEmpty={isTagEmpty}
         loading={isInitialTagLoading}
@@ -1217,11 +1288,10 @@ export function TagResultScreen({
           scrollY={scrollY}
           datasetResetKey={filterResetKey}
           isSelectionMode={multiSelect.isSelectionMode}
-          lastViewedImageId={lastViewedImageId}
           selectedIds={multiSelect.selectedImageIds}
           onChangeSelectedIds={multiSelect.setSelectedImageIds}
           onChangeDensityState={setDensityState}
-          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + insets.bottom}
+          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + stableBottomInset}
           scrubberSortOrder={sortOrder}
           scrubberTopInset={spacing[4]}
           selectableMediaTypes={SELECTABLE_MEDIA_TYPES}
@@ -1237,6 +1307,7 @@ export function TagResultScreen({
         />
       </PageStateBlock>
     </ScreenScaffold>
+    {!multiSelect.isSelectionMode ? <ImmersiveBottomGlassEdge theme={backdropTheme} /> : null}
     <AssetPeekModal
       image={peekImage}
       onClose={() => {
@@ -1271,6 +1342,26 @@ export function TagResultScreen({
       videoCount={resolvedVideoCount}
       visible={isMoodboardEditorOpen}
     />
+    <ZineMonographReaderModal
+      ipName={tag ? `#${tag.name}` : '标签画册'}
+      onClose={() => setIsZineVisible(false)}
+      onMutated={() => {
+        reload();
+        onChanged?.();
+      }}
+      onOpenImage={(img) =>
+        onOpenImage(
+          img.id,
+          { type: 'tag', tagId, space, orderBy: 'createdAtDesc' },
+          null,
+          heroScopeKey,
+        )
+      }
+      onToast={showToast}
+      space={space}
+      tagId={tagId}
+      visible={isZineVisible}
+    />
     <PersonalStealthCurtain space={space} />
     </View>
   );
@@ -1285,7 +1376,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   moodboardHeroWrapper: {
-    backgroundColor: colors.background.surface,
+    backgroundColor: 'transparent',
     paddingTop: spacing[2],
   },
   toolbarSpacer: {
@@ -1295,9 +1386,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     flexDirection: 'row',
     gap: spacing[1],
-  },
-  filterHeaderButtonActive: {
-    backgroundColor: colors.primary.default,
   },
   drawerSections: {
     gap: rhythm.cardContentGap,

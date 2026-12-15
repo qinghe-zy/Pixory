@@ -5,6 +5,9 @@ import {
   type AiSidebarSpatialPreset,
   type AiSidebarStyleMode,
   type AiStreamingPacingMode,
+  type HomePageStyleMode,
+  type OrganizeGroupLayoutMode,
+  type OrganizePageStyleMode,
   type PixorySpace,
   type ProfilePageStyleMode,
   type TypographyGear,
@@ -737,6 +740,160 @@ export function useProfilePageStylePreference(space: PixorySpace = 'normal') {
   );
 
   return [styleMode, setProfilePageStyleMode] as const;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 整理页视觉风格偏好（沉浸玻璃模式 / 简约列表模式）与分组大封面布局
+// ─────────────────────────────────────────────────────────────
+
+const cachedOrganizePageStyleBySpace: Record<PixorySpace, OrganizePageStyleMode> = {
+  normal: 'immersive',
+  personal: 'immersive',
+};
+const organizePageStyleListeners = new Set<(space: PixorySpace, mode: OrganizePageStyleMode) => void>();
+
+export function getCachedOrganizePageStyleMode(space: PixorySpace = 'normal'): OrganizePageStyleMode {
+  return cachedOrganizePageStyleBySpace[space] ?? 'immersive';
+}
+
+export function useOrganizePageStylePreference(space: PixorySpace = 'normal') {
+  const [styleMode, setStyleModeState] = useState<OrganizePageStyleMode>(
+    () => cachedOrganizePageStyleBySpace[space] ?? 'immersive',
+  );
+
+  useEffect(() => {
+    let isMounted = true;
+    setStyleModeState(cachedOrganizePageStyleBySpace[space] ?? 'immersive');
+    const listener = (targetSpace: PixorySpace, val: OrganizePageStyleMode) => {
+      if (isMounted && targetSpace === space) {
+        setStyleModeState(val);
+      }
+    };
+    organizePageStyleListeners.add(listener);
+
+    void runWithDatabaseSpace(space, async (db) => {
+      const mode = await settingsRepository.getOrganizePageStyleMode(db);
+      cachedOrganizePageStyleBySpace[space] = mode;
+      if (isMounted) setStyleModeState(mode);
+    }).catch(() => undefined);
+
+    return () => {
+      isMounted = false;
+      organizePageStyleListeners.delete(listener);
+    };
+  }, [space]);
+
+  const setOrganizePageStyleMode = useCallback(
+    (mode: OrganizePageStyleMode) => {
+      cachedOrganizePageStyleBySpace[space] = mode;
+      setStyleModeState(mode);
+      organizePageStyleListeners.forEach((fn) => fn(space, mode));
+      void runWithDatabaseSpace(space, (db) => settingsRepository.setOrganizePageStyleMode(db, mode)).catch(() => undefined);
+    },
+    [space],
+  );
+
+  return [styleMode, setOrganizePageStyleMode] as const;
+}
+
+const cachedOrganizeGroupLayoutBySpace: Record<PixorySpace, OrganizeGroupLayoutMode> = {
+  normal: 'poster',
+  personal: 'poster',
+};
+const organizeGroupLayoutListeners = new Set<(space: PixorySpace, mode: OrganizeGroupLayoutMode) => void>();
+
+export function useOrganizeGroupLayoutPreference(space: PixorySpace = 'normal') {
+  const [layoutMode, setLayoutModeState] = useState<OrganizeGroupLayoutMode>(
+    () => cachedOrganizeGroupLayoutBySpace[space] ?? 'poster',
+  );
+
+  useEffect(() => {
+    let isMounted = true;
+    setLayoutModeState(cachedOrganizeGroupLayoutBySpace[space] ?? 'poster');
+    const listener = (targetSpace: PixorySpace, val: OrganizeGroupLayoutMode) => {
+      if (isMounted && targetSpace === space) {
+        setLayoutModeState(val);
+      }
+    };
+    organizeGroupLayoutListeners.add(listener);
+
+    void runWithDatabaseSpace(space, async (db) => {
+      const mode = await settingsRepository.getOrganizeGroupLayoutMode(db);
+      cachedOrganizeGroupLayoutBySpace[space] = mode;
+      if (isMounted) setLayoutModeState(mode);
+    }).catch(() => undefined);
+
+    return () => {
+      isMounted = false;
+      organizeGroupLayoutListeners.delete(listener);
+    };
+  }, [space]);
+
+  const setOrganizeGroupLayoutMode = useCallback(
+    (mode: OrganizeGroupLayoutMode) => {
+      cachedOrganizeGroupLayoutBySpace[space] = mode;
+      setLayoutModeState(mode);
+      organizeGroupLayoutListeners.forEach((fn) => fn(space, mode));
+      void runWithDatabaseSpace(space, (db) => settingsRepository.setOrganizeGroupLayoutMode(db, mode)).catch(() => undefined);
+    },
+    [space],
+  );
+
+  return [layoutMode, setOrganizeGroupLayoutMode] as const;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 首页视觉风格偏好（画廊模式 / 既有简约模式）
+// ─────────────────────────────────────────────────────────────
+
+const cachedHomePageStyleBySpace: Record<PixorySpace, HomePageStyleMode> = {
+  normal: 'gallery',
+  personal: 'gallery',
+};
+const homePageStyleListeners = new Set<(space: PixorySpace, mode: HomePageStyleMode) => void>();
+
+export function getCachedHomePageStyleMode(space: PixorySpace = 'normal'): HomePageStyleMode {
+  return cachedHomePageStyleBySpace[space] ?? 'gallery';
+}
+
+export function useHomePageStylePreference(space: PixorySpace = 'normal') {
+  const [styleMode, setStyleModeState] = useState<HomePageStyleMode>(
+    () => cachedHomePageStyleBySpace[space] ?? 'gallery',
+  );
+
+  useEffect(() => {
+    let isMounted = true;
+    setStyleModeState(cachedHomePageStyleBySpace[space] ?? 'gallery');
+    const listener = (targetSpace: PixorySpace, val: HomePageStyleMode) => {
+      if (isMounted && targetSpace === space) {
+        setStyleModeState(val);
+      }
+    };
+    homePageStyleListeners.add(listener);
+
+    void runWithDatabaseSpace(space, async (db) => {
+      const mode = await settingsRepository.getHomePageStyleMode(db);
+      cachedHomePageStyleBySpace[space] = mode;
+      if (isMounted) setStyleModeState(mode);
+    }).catch(() => undefined);
+
+    return () => {
+      isMounted = false;
+      homePageStyleListeners.delete(listener);
+    };
+  }, [space]);
+
+  const setHomePageStyleMode = useCallback(
+    (mode: HomePageStyleMode) => {
+      cachedHomePageStyleBySpace[space] = mode;
+      setStyleModeState(mode);
+      homePageStyleListeners.forEach((fn) => fn(space, mode));
+      void runWithDatabaseSpace(space, (db) => settingsRepository.setHomePageStyleMode(db, mode)).catch(() => undefined);
+    },
+    [space],
+  );
+
+  return [styleMode, setHomePageStyleMode] as const;
 }
 
 // ─────────────────────────────────────────────────────────────

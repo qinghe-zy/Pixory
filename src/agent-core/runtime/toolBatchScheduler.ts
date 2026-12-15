@@ -659,12 +659,43 @@ export async function executeToolBatch(batch: ToolBatchExecuteInput): Promise<To
     if (!blockedByPost) {
       batch.addCitations(slot.output.citations);
       if (slot.output.artifacts) {
+        if (!Array.isArray(batch.snapshot.contentParts)) {
+          batch.snapshot.contentParts = [];
+        }
+        const parts = batch.snapshot.contentParts;
+        const nextOrder = () =>
+          parts.reduce((max, p) => (p.kind === 'artifact' ? Math.max(max, p.order + 1) : max), 0);
+
         for (const art of slot.output.artifacts) {
           const existingIdx = batch.snapshot.artifacts.findIndex((a) => a.id === art.id);
           if (existingIdx >= 0) {
             batch.snapshot.artifacts[existingIdx] = art;
           } else {
             batch.snapshot.artifacts.push(art);
+          }
+
+          // 原位绑定到流式创建的 artifact 段落（保持 part.id 不变防 WebView 重建闪白）；
+          // artifact_patch 命中已有 artifactId 同样保持原位置不新增。
+          const matchedPart = parts.find(
+            (p): p is Extract<(typeof parts)[number], { kind: 'artifact' }> =>
+              p.kind === 'artifact' &&
+              (p.artifactId === art.id ||
+                (Boolean(plan.tc.id) && p.callId === plan.tc.id && !p.artifactId)),
+          );
+          if (matchedPart) {
+            matchedPart.artifactId = art.id;
+            if (plan.tc.id && !matchedPart.callId) {
+              matchedPart.callId = plan.tc.id;
+            }
+          } else {
+            parts.push({
+              kind: 'artifact',
+              id: `part_art_${batch.stepIdx}_${plan.tc.id || art.id}_${parts.length}`,
+              artifactId: art.id,
+              callId: plan.tc.id,
+              order: nextOrder(),
+              stepIndex: batch.stepIdx,
+            });
           }
         }
       }

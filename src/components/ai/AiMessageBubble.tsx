@@ -94,6 +94,12 @@ import { DocumentBubbleCard } from '../document/DocumentBubbleCard';
 import { parseDocumentTag, parseDocumentPatchTag } from '../../im/engine/imTagParser';
 import { stripMetaTags } from '../../im/engine/tagAwareStreamParser';
 import { exportDocumentToShare } from '../../im/utils/documentExport';
+import { fastSafeSlice } from '../../hooks/streamingWatermarkStore';
+import {
+  buildAgentInlineRenderSegments,
+  parseOrderedInlineSegments,
+  sliceOrderedInlineSegmentsByVisibleChars,
+} from '../../services/sandbox/inlineContentSegments';
 
 interface AiMessageBubbleProps {
   isSystemAssistant?: boolean;
@@ -118,7 +124,10 @@ interface AiMessageBubbleProps {
   space: PixorySpace;
   streaming?: boolean;
   streamingReadFrozen?: boolean;
+  frozenVisibleChars?: number | null;
+  isOptimisticPlaceholder?: boolean;
   streamingIdentity?: AiStreamingMessageIdentity | null;
+  onHorizontalGestureActiveChange?: (gestureId: string, active: boolean) => void;
   generating?: boolean;
   thinkingExpected?: boolean;
   thinkingDefaultExpanded?: boolean;
@@ -432,7 +441,10 @@ function AiMessageBubbleComponent({
   space,
   streaming = false,
   streamingReadFrozen = false,
+  frozenVisibleChars = null,
+  isOptimisticPlaceholder = false,
   streamingIdentity = null,
+  onHorizontalGestureActiveChange,
   userProfile,
   disableShadow = false,
   displayName,
@@ -513,6 +525,20 @@ function AiMessageBubbleComponent({
         ? (step: AgentStep) => onInspectAgentStep(step, latestMessageRef.current)
         : undefined,
     [onInspectAgentStep],
+  );
+  const handlePreviewAgentArtifact = useMemo(
+    () =>
+      onPreviewAgentArtifact
+        ? (artifact: AgentArtifactRef) => onPreviewAgentArtifact(artifact, latestMessageRef.current)
+        : undefined,
+    [onPreviewAgentArtifact],
+  );
+  const handleExportAgentArtifact = useMemo(
+    () =>
+      onExportAgentArtifact
+        ? (artifact: AgentArtifactRef) => onExportAgentArtifact(artifact, latestMessageRef.current)
+        : undefined,
+    [onExportAgentArtifact],
   );
   const isLightSearchRun = useMemo(
     () => (!isUser ? isLightSearchOnlyRun(effectiveAgentRun) : false),
@@ -698,6 +724,7 @@ function AiMessageBubbleComponent({
   const isContinuousPacing = getCachedAiStreamingPacingMode() === 'continuous';
   const isMessageGenerating = generating || message.status === 'generating';
   const footerActionsVisible =
+    !isOptimisticPlaceholder &&
     !hideFooterActions &&
     (!isContinuousPacing || !isMessageGenerating) &&
     ((showActionButtons && !isUser && assistantTerminal) ||
@@ -737,9 +764,64 @@ function AiMessageBubbleComponent({
 
   const effectiveAssistantContent = displayContent || (streamingDoc ? '' : content);
 
+  // 有序三明治内嵌分段：优先使用 Agent 结构化 contentParts，其次解析直聊多沙箱或 [DOCUMENT] 三明治文本
+  const orderedInlineSegments = useMemo(() => {
+    if (isUser) return null;
+    const agentSegs = buildAgentInlineRenderSegments({
+      agentRun: effectiveAgentRun,
+      liveText: effectiveAssistantContent,
+      messageId: message.id,
+      isMessageStreaming: Boolean(streaming && !streamingReadFrozen),
+    });
+    if (agentSegs && agentSegs.some((s) => s.kind !== 'markdown')) {
+      return agentSegs;
+    }
+    const mayContainInlineCard = Boolean(
+      docTag ||
+        patchTag ||
+        streamingDoc ||
+        rawContent.includes('```') ||
+        rawContent.includes('<html') ||
+        rawContent.includes('<!doctype') ||
+        rawContent.includes('<!DOCTYPE') ||
+        rawContent.includes('<svg'),
+    );
+    if (mayContainInlineCard) {
+      const directParsed = parseOrderedInlineSegments(
+        rawContent,
+        Boolean(streaming && !streamingReadFrozen),
+        message.id,
+      );
+      if (directParsed.hasInlineCard) {
+        return directParsed.segments;
+      }
+    }
+    return null;
+  }, [
+    docTag,
+    effectiveAgentRun,
+    effectiveAssistantContent,
+    isUser,
+    message.id,
+    patchTag,
+    rawContent,
+    streaming,
+    streamingDoc,
+    streamingReadFrozen,
+  ]);
+  const hasInlineOrderedLayout = Boolean(orderedInlineSegments && orderedInlineSegments.length > 0);
+  const frozenAppliedOrderedSegments = useMemo(() => {
+    if (!orderedInlineSegments) return null;
+    if (streamingReadFrozen && typeof frozenVisibleChars === 'number') {
+      return sliceOrderedInlineSegmentsByVisibleChars(orderedInlineSegments, frozenVisibleChars);
+    }
+    return orderedInlineSegments;
+  }, [frozenVisibleChars, orderedInlineSegments, streamingReadFrozen]);
+
   const assistantHasBody =
     !isUser &&
     (editing ||
+      hasInlineOrderedLayout ||
       Boolean(effectiveAssistantContent.trim()) ||
       waitingForFirstToken ||
       Boolean(message.errorMessage?.trim()) ||
@@ -767,15 +849,20 @@ function AiMessageBubbleComponent({
   );
 
   function renderAssistantContentWithCursor(content: string, streaming: boolean) {
-    if (!streaming || !content.trim()) {
+    const resolvedContent =
+      streamingReadFrozen && typeof frozenVisibleChars === 'number'
+        ? fastSafeSlice(content, frozenVisibleChars)
+        : content;
+    if (!streaming || !resolvedContent.trim()) {
       return (
         <AiMessageContent
-          content={content}
+          content={resolvedContent}
           isDeepHistory={isDeepHistory}
           isLatestMessage={isLatestMessage}
           isSandboxModalOpen={isSandboxModalOpen}
           messageId={message.id}
           onAnchorShift={onAnchorShift}
+          onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
           onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
           onRequestTweak={onRequestTweak ? handleRequestTweak : undefined}
         />
@@ -783,10 +870,11 @@ function AiMessageBubbleComponent({
     }
     return (
       <AiMessageContent
-        content={content}
+        content={resolvedContent}
         isLatestMessage={isLatestMessage}
         isSandboxModalOpen={isSandboxModalOpen}
         messageId={message.id}
+        onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
         onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
         onRequestTweak={onRequestTweak ? handleRequestTweak : undefined}
         streaming={streaming}
@@ -1215,7 +1303,7 @@ function AiMessageBubbleComponent({
             delayLongPress={500}
             unstable_pressDelay={50}
             onLongPress={
-              editing || !onLongPress
+              editing || isOptimisticPlaceholder || !onLongPress
                 ? undefined
                 : (event) =>
                     onLongPress(
@@ -1303,11 +1391,18 @@ function AiMessageBubbleComponent({
               >
                 {streaming && streamingIdentity ? (
                   <AiStreamingMessageText
+                    agentRun={effectiveAgentRun}
+                    frozenVisibleChars={streamingReadFrozen ? frozenVisibleChars : null}
                     identity={streamingIdentity}
                     initialContent={message.content}
+                    isLatestMessage={isLatestMessage}
                     isSandboxModalOpen={isSandboxModalOpen}
                     messageId={message.id}
+                    onExportAgentArtifact={handleExportAgentArtifact}
+                    onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
+                    onOpenDocument={onOpenDocument}
                     onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
+                    onPreviewAgentArtifact={handlePreviewAgentArtifact}
                     readFrozen={streamingReadFrozen}
                     suppressTypingIndicator={Boolean(
                       thinkingActive ||
@@ -1318,6 +1413,98 @@ function AiMessageBubbleComponent({
                   />
                 ) : waitingForFirstToken ? (
                   <AiTypingIndicator />
+                ) : frozenAppliedOrderedSegments && frozenAppliedOrderedSegments.length > 0 ? (
+                  <View style={styles.artifactsWrap}>
+                    {frozenAppliedOrderedSegments.map((seg) => {
+                      if (seg.kind === 'markdown') {
+                        return (
+                          <AiMessageContent
+                            content={seg.text}
+                            disableInlineArtifactSplit
+                            isDeepHistory={isDeepHistory}
+                            isLatestMessage={isLatestMessage}
+                            isSandboxModalOpen={isSandboxModalOpen}
+                            key={seg.id}
+                            messageId={message.id}
+                            onAnchorShift={onAnchorShift}
+                            onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
+                            onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
+                            onRequestTweak={onRequestTweak ? handleRequestTweak : undefined}
+                          />
+                        );
+                      }
+                      if (seg.kind === 'sandbox') {
+                        return (
+                          <AiSandboxArtifactViewfinder
+                            code={seg.sandbox.code}
+                            cspPolicy={seg.sandbox.cspPolicy}
+                            defaultExpanded={isLatestMessage}
+                            id={seg.sandbox.partId}
+                            isSandboxModalOpen={isSandboxModalOpen}
+                            key={seg.id}
+                            language={seg.sandbox.language}
+                            lineCount={seg.sandbox.lineCount}
+                            messageId={message.id}
+                            onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
+                            onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
+                            streaming={seg.sandbox.streaming}
+                            title={seg.sandbox.title}
+                          />
+                        );
+                      }
+                      if (seg.kind === 'document') {
+                        return (
+                          <View key={seg.id} style={styles.inlineDocCardWrap}>
+                            <DocumentBubbleCard
+                              charCount={seg.document.charCount}
+                              diffSummary={seg.document.isPatch ? '基于原件差量修订' : undefined}
+                              hasRevisions={seg.document.isPatch}
+                              onLongPress={
+                                !editing && !isOptimisticPlaceholder && onLongPress
+                                  ? (event) =>
+                                      onLongPress(
+                                        message,
+                                        event?.nativeEvent?.pageX ?? 0,
+                                        event?.nativeEvent?.pageY ?? 0,
+                                      )
+                                  : undefined
+                              }
+                              onPress={
+                                seg.document.status === 'ready'
+                                  ? () =>
+                                      onOpenDocument?.({
+                                        title: seg.document.title,
+                                        content: seg.document.content,
+                                        mode: seg.document.isPatch ? 'diff' : 'clean',
+                                      })
+                                  : undefined
+                              }
+                              onShare={
+                                seg.document.status === 'ready'
+                                  ? () => {
+                                      void exportDocumentToShare({
+                                        title: seg.document.title,
+                                        content: seg.document.content,
+                                      });
+                                    }
+                                  : undefined
+                              }
+                              status={seg.document.status === 'streaming' ? 'streaming' : undefined}
+                              title={seg.document.title}
+                            />
+                          </View>
+                        );
+                      }
+                      return (
+                        <AgentDeliverableCard
+                          artifact={seg.deliverable.artifact}
+                          key={seg.id}
+                          onExport={handleExportAgentArtifact}
+                          onPreview={handlePreviewAgentArtifact}
+                        />
+                      );
+                    })}
+                  </View>
                 ) : (
                   renderAssistantContentWithCursor(effectiveAssistantContent, streaming)
                 )}
@@ -1339,13 +1526,15 @@ function AiMessageBubbleComponent({
             {!isUser && !hideCitations && effectiveAgentRun?.citations?.length ? (
               <AgentCitationBar
                 citations={effectiveAgentRun.citations}
+                gestureScopeId={message.id}
+                onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
                 onOpenCitation={onOpenAgentCitation}
                 onOpenSources={onOpenAgentSources}
               />
             ) : null}
           </Pressable>
         ) : null}
-        {docTag ? (
+        {!hasInlineOrderedLayout && docTag ? (
           <View style={{ marginTop: 8, alignSelf: isUser ? 'flex-end' : 'flex-start' }}>
             <DocumentBubbleCard
               title={docTag.title}
@@ -1404,7 +1593,7 @@ function AiMessageBubbleComponent({
             />
           </View>
         ) : null}
-        {renderedAgentArtifacts.length > 0 ? (
+        {!hasInlineOrderedLayout && renderedAgentArtifacts.length > 0 ? (
           <View style={styles.artifactsWrap}>
             {renderedAgentArtifacts.map((slot) => {
               if ((slot.kind === 'sandbox_html' || slot.kind === 'sandbox_svg') && (slot.code || slot.streaming)) {
@@ -1419,6 +1608,7 @@ function AiMessageBubbleComponent({
                     language={slot.language}
                     lineCount={slot.lineCount}
                     messageId={message.id}
+                    onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
                     onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
                     streaming={slot.streaming}
                     title={slot.title}
@@ -1526,7 +1716,8 @@ function areAiMessageBubblePropsEqual(previous: AiMessageBubbleProps, next: AiMe
       previous.userProfile?.avatarUri === next.userProfile?.avatarUri &&
       previous.userProfile?.nickname === next.userProfile?.nickname &&
       previous.isPlayingVoice === next.isPlayingVoice &&
-      previous.isLoadingVoice === next.isLoadingVoice
+      previous.isLoadingVoice === next.isLoadingVoice &&
+      previous.isOptimisticPlaceholder === next.isOptimisticPlaceholder
     );
   }
 
@@ -1557,6 +1748,9 @@ function areAiMessageBubblePropsEqual(previous: AiMessageBubbleProps, next: AiMe
     previous.space === next.space &&
     previous.streaming === next.streaming &&
     previous.streamingReadFrozen === next.streamingReadFrozen &&
+    previous.frozenVisibleChars === next.frozenVisibleChars &&
+    previous.isOptimisticPlaceholder === next.isOptimisticPlaceholder &&
+    previous.onHorizontalGestureActiveChange === next.onHorizontalGestureActiveChange &&
     previous.streamingIdentity?.generationId === next.streamingIdentity?.generationId &&
     previous.streamingIdentity?.messageId === next.streamingIdentity?.messageId &&
     (!generatingMatters || previous.generating === next.generating) &&
@@ -1962,6 +2156,10 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '500',
     color: colors.semantic.warning,
+  },
+  inlineDocCardWrap: {
+    alignSelf: 'flex-start',
+    marginVertical: spacing[1],
   },
 });
 

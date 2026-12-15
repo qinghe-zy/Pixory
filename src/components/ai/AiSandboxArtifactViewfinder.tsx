@@ -75,6 +75,7 @@ export interface AiSandboxArtifactViewfinderProps {
     messageId?: string;
   }) => void;
   onDegradeToCodeBlock?: () => void;
+  onHorizontalGestureActiveChange?: (gestureId: string, active: boolean) => void;
 }
 
 function buildViewfinderHtmlDocument(code: string, language: 'html' | 'svg', cspPolicy?: string): string {
@@ -281,12 +282,20 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
   onToggleExpand,
   onOpenSandbox,
   onDegradeToCodeBlock,
+  onHorizontalGestureActiveChange,
 }: AiSandboxArtifactViewfinderProps) {
   const instanceId = useMemo(() => {
     if (idProp) return idProp;
     if (messageId) return `${messageId}:${title}`;
     return `viewfinder:${title}:${language}`;
   }, [idProp, messageId, title, language]);
+
+  const gestureId = `sandbox:${instanceId}`;
+  useEffect(() => {
+    return () => {
+      onHorizontalGestureActiveChange?.(gestureId, false);
+    };
+  }, [gestureId, onHorizontalGestureActiveChange]);
 
   const [internalExpanded, setInternalExpanded] = useState(defaultExpanded);
   const isControlled = isExpandedProp !== undefined;
@@ -632,7 +641,12 @@ export const AiSandboxArtifactViewfinder = React.memo(function AiSandboxArtifact
       </View>
 
       {/* 取景器视口 (160dp)：展开态或流式期间展开 */}
-      <View style={styles.viewport}>
+      <View
+        onTouchCancel={() => onHorizontalGestureActiveChange?.(gestureId, false)}
+        onTouchEnd={() => onHorizontalGestureActiveChange?.(gestureId, false)}
+        onTouchStart={() => onHorizontalGestureActiveChange?.(gestureId, true)}
+        style={styles.viewport}
+      >
         {viewfinderStatus === 'error' ? (
           <View style={styles.fallbackContainer}>
             <View style={styles.fallbackContent}>

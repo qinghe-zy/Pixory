@@ -169,7 +169,8 @@ test('Round 2 privacy hardening, modal stealth curtains, and back-button contrac
   assert.doesNotMatch(groupImages, /<GalleryNormalHeader/);
 
   const tagResult = readProjectFile('src/screens/TagResultScreen.tsx');
-  assert.match(tagResult, /<GalleryCompactHeader[\s\S]{0,600}onBack=\{onBack\}[\s\S]{0,600}staticMode=\{true\}/);
+  assert.match(tagResult, /<ImmersivePageBackdrop/);
+  assert.match(tagResult, /<ImmersiveIpStickyHeader[\s\S]{0,1400}onBack=\{onBack\}[\s\S]{0,1400}staticFallback/);
   assert.match(tagResult, /<CollectionMoodboardHeader/);
   assert.doesNotMatch(tagResult, /<GalleryNormalHeader/);
 
@@ -227,8 +228,8 @@ test('Android hardware bitmap crash fix, drag-only scrubber, drawer contrast, ma
   const ipDetail = readProjectFile('src/screens/IpDetailScreen.tsx');
   assert.match(ipDetail, /RECENT_GRID_COLUMNS\s*=\s*3/);
   assert.match(ipDetail, /RECENT_GRID_MAX_ITEMS\s*=\s*9/);
-  assert.match(ipDetail, /recentFullBleed/);
-  assert.match(ipDetail, /<\/ScreenScaffold>\s*<GalleryStatusBarShield \/>/);
+  assert.match(ipDetail, /<ImmersivePageBackdrop/);
+  assert.match(ipDetail, /<ImmersiveIpStickyHeader/);
 
   const moodboard = readProjectFile('src/components/CollectionMoodboardHeader.tsx');
   assert.match(moodboard, /numberOfLines=\{1\}/);

@@ -26,11 +26,14 @@ export function PasswordInput({
         autoCapitalize="none"
         autoCorrect={false}
         editable={editable}
+        multiline={false}
+        numberOfLines={1}
         onChangeText={onChangeText}
         placeholder={placeholder}
         placeholderTextColor={colors.text.placeholder}
         secureTextEntry={secureTextEntry}
         style={styles.passwordInput}
+        textAlignVertical="center"
         textContentType="password"
         value={value}
       />
@@ -43,19 +46,21 @@ export function PasswordInput({
 
 const styles = StyleSheet.create({
   passwordInputWrap: {
+    alignItems: 'center',
     backgroundColor: colors.background.secondary,
     borderColor: colors.border.default,
     borderRadius: radius.md,
     borderWidth: 1,
     flexDirection: 'row',
+    height: 44,
     position: 'relative',
   },
   passwordInput: {
+    ...typography.createSingleLineInputStyle(typography.size.body),
     color: colors.text.primary,
     flex: 1,
-    fontSize: typography.size.body,
+    height: '100%',
     paddingHorizontal: spacing[3],
-    paddingVertical: spacing[3],
   },
   passwordToggle: {
     alignItems: 'center',

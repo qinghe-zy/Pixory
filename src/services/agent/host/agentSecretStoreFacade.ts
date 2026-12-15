@@ -75,6 +75,8 @@ function parseFieldIndex(raw: string | null): string[] {
 
 export function createAgentSecretStoreFacade(backend?: SecureStoreBackend): AgentSecretStoreFacade {
   let resolvedBackend: SecureStoreBackend | undefined = backend;
+  // 仅缓存非敏感布尔存在性，严禁在 JS 堆中缓存任何密钥明文；按空间前缀严格隔离
+  const presenceByKey = new Map<string, boolean>();
   const resolveBackend = (): SecureStoreBackend => {
     if (!resolvedBackend) {
       resolvedBackend = getDefaultExpoSecureStoreBackend();
@@ -87,7 +89,21 @@ export function createAgentSecretStoreFacade(backend?: SecureStoreBackend): Agen
       const key = buildSecretKey(space, pluginId, field);
       // 严禁 Personal 空间回退读取 Normal 空间密钥：直接按目标空间精确查询
       const val = await resolveBackend().getItemAsync(key);
-      return typeof val === 'string' && val.length > 0 ? val : null;
+      const normalized = typeof val === 'string' && val.length > 0 ? val : null;
+      presenceByKey.set(key, normalized !== null);
+      return normalized;
+    },
+
+    async has(space: AgentSpace, pluginId: string, field: string): Promise<boolean> {
+      const key = buildSecretKey(space, pluginId, field);
+      const cached = presenceByKey.get(key);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const val = await resolveBackend().getItemAsync(key);
+      const present = typeof val === 'string' && val.length > 0;
+      presenceByKey.set(key, present);
+      return present;
     },
 
     async set(space: AgentSpace, pluginId: string, field: string, value: string): Promise<void> {
@@ -96,7 +112,9 @@ export function createAgentSecretStoreFacade(backend?: SecureStoreBackend): Agen
       const key = buildSecretKey(space, pluginId, safeField);
       const indexKey = buildIndexKey(space, pluginId);
 
-      await store.setItemAsync(key, String(value));
+      const serialized = String(value);
+      await store.setItemAsync(key, serialized);
+      presenceByKey.set(key, serialized.length > 0);
       const existing = parseFieldIndex(await store.getItemAsync(indexKey));
       if (!existing.includes(safeField)) {
         existing.push(safeField);
@@ -111,6 +129,7 @@ export function createAgentSecretStoreFacade(backend?: SecureStoreBackend): Agen
       const indexKey = buildIndexKey(space, pluginId);
 
       await store.deleteItemAsync(key);
+      presenceByKey.set(key, false);
       const existing = parseFieldIndex(await store.getItemAsync(indexKey));
       const remaining = existing.filter((item) => item !== safeField);
       if (remaining.length === 0) {
@@ -127,9 +146,31 @@ export function createAgentSecretStoreFacade(backend?: SecureStoreBackend): Agen
       const fields = parseFieldIndex(await store.getItemAsync(indexKey));
 
       for (const field of fields) {
-        await store.deleteItemAsync(buildSecretKey(space, safePlugin, field));
+        const key = buildSecretKey(space, safePlugin, field);
+        await store.deleteItemAsync(key);
+        presenceByKey.delete(key);
+      }
+      const pluginPrefix = `${SECRET_PREFIX}${space}.${safePlugin}.`;
+      for (const cachedKey of Array.from(presenceByKey.keys())) {
+        if (cachedKey.startsWith(pluginPrefix)) {
+          presenceByKey.delete(cachedKey);
+        }
       }
       await store.deleteItemAsync(indexKey);
+    },
+
+    clearPresenceCache(space?: AgentSpace): void {
+      if (!space) {
+        presenceByKey.clear();
+        return;
+      }
+      assertValidSpace(space);
+      const spacePrefix = `${SECRET_PREFIX}${space}.`;
+      for (const cachedKey of Array.from(presenceByKey.keys())) {
+        if (cachedKey.startsWith(spacePrefix)) {
+          presenceByKey.delete(cachedKey);
+        }
+      }
     },
   };
 }

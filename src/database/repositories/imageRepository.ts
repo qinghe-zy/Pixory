@@ -1,4 +1,5 @@
 import { ipRepository } from './ipRepository';
+import { reconcileStacksInTransaction } from './assetStackRepository';
 import { normalizeGroupCategoryValue } from '../../constants/groups';
 import type {
   CountRow,
@@ -51,8 +52,9 @@ import {
 import {
   buildPaletteSlots,
   parsePaletteJsonSwatches,
-  type OklabColor,
+  type OklabWeightedTarget,
 } from '../../utils/oklabColor';
+import type { ConstellationSourcePoint } from '../../utils/constellationLayout';
 import type {
   PaletteToneVariant,
   SimilarMatchReason,
@@ -62,8 +64,10 @@ import {
   hasV82VisualColumns,
   invalidateVisualFeatureIndex,
   rankRecipePaletteMatches,
+  rankRecipePaletteMatchesDetailed,
   rankSimilarVisualMatches,
   upsertVisualFeatureRecords,
+  type RankedRecipePaletteResult,
   type VisualFeatureUpsertEntry,
 } from '../../services/visualFeatureIndexService';
 
@@ -439,6 +443,53 @@ function buildImageListQueryParts(
     }
   }
 
+  // Scheme A safety invariant: only allow stack collapsing when NO narrow filter/search/group/tag/trash
+  // predicate is active, preventing non-cover stack members from vanishing inside filtered subsets.
+  const hasNarrowFilter = Boolean(
+    options?.deletedOnly ||
+      options?.favoritesOnly ||
+      options?.ungroupedOnly ||
+      options?.untaggedOnly ||
+      options?.recentlyViewedOnly ||
+      options?.groupId != null ||
+      (options?.groupIds && options.groupIds.length > 0) ||
+      (options?.groupTypes && options.groupTypes.length > 0) ||
+      options?.tagId != null ||
+      (options?.tagIds && options.tagIds.length > 0) ||
+      options?.mimeType ||
+      options?.aspectRatio ||
+      options?.hueBucket ||
+      options?.toneFilter ||
+      options?.minFileSize != null ||
+      options?.maxFileSize != null ||
+      searchText ||
+      options?.importBatchId != null,
+  );
+  if (options?.collapseStacks && !hasNarrowFilter) {
+    clauses.push(`(
+      image_assets.stackId IS NULL
+      OR image_assets.id = COALESCE(
+        (
+          SELECT s.coverAssetId
+          FROM asset_stacks AS s
+          INNER JOIN image_assets AS sc ON sc.id = s.coverAssetId
+          WHERE s.id = image_assets.stackId
+            AND sc.stackId = image_assets.stackId
+            AND sc.deletedAt IS NULL
+          LIMIT 1
+        ),
+        (
+          SELECT s_fallback.id
+          FROM image_assets AS s_fallback
+          WHERE s_fallback.stackId = image_assets.stackId
+            AND s_fallback.deletedAt IS NULL
+          ORDER BY s_fallback.stackOrder ASC, s_fallback.id ASC
+          LIMIT 1
+        )
+      )
+    )`);
+  }
+
   return {
     whereClause: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
     values,
@@ -741,7 +792,16 @@ const IMAGE_LIST_SELECT = `
       INNER JOIN tags ON tags.id = image_tags.tagId
       WHERE image_tags.imageAssetId = image_assets.id
       ORDER BY tags.name COLLATE NOCASE ASC, tags.id ASC
-    ) AS tagNames
+    ) AS tagNames,
+    CASE
+      WHEN image_assets.stackId IS NOT NULL THEN (
+        SELECT COUNT(*)
+        FROM image_assets AS stack_members
+        WHERE stack_members.stackId = image_assets.stackId
+          AND stack_members.deletedAt IS NULL
+      )
+      ELSE 0
+    END AS stackCount
   FROM image_assets
   INNER JOIN ips ON ips.id = image_assets.ipId
 `;
@@ -1419,14 +1479,14 @@ export const imageRepository = {
     return matches.map((item) => item.id);
   },
 
-  async findRecipeMatchedImageIds(
+  async findRecipeMatchedImageIdsDetailed(
     db: SQLiteDatabase,
-    targets: ReadonlyArray<OklabColor>,
+    targets: ReadonlyArray<OklabWeightedTarget>,
     options?: ImageListQueryOptions,
     limit = 160
-  ): Promise<number[]> {
+  ): Promise<RankedRecipePaletteResult> {
     if (targets.length === 0) {
-      return [];
+      return { ids: [], exactCount: 0, fallbackCount: 0 };
     }
     const queryParts = buildImageListQueryParts([], [], {
       ...options,
@@ -1442,9 +1502,109 @@ export const imageRepository = {
     );
     const allowedCandidateIds = new Set<number>(candidateRows.map((row) => row.id));
     if (allowedCandidateIds.size === 0) {
-      return [];
+      return { ids: [], exactCount: 0, fallbackCount: 0 };
     }
-    return rankRecipePaletteMatches(db, targets, allowedCandidateIds, limit);
+    return rankRecipePaletteMatchesDetailed(db, targets, allowedCandidateIds, limit);
+  },
+
+  async findRecipeMatchedImageIds(
+    db: SQLiteDatabase,
+    targets: ReadonlyArray<OklabWeightedTarget>,
+    options?: ImageListQueryOptions,
+    limit = 160
+  ): Promise<number[]> {
+    const detailed = await this.findRecipeMatchedImageIdsDetailed(db, targets, options, limit);
+    return detailed.ids;
+  },
+
+  /**
+   * Lightweight chromatic observatory projection for ChromaticConstellationModal.
+   * Explicitly excludes videos, deleted assets, and unindexed assets (`dominantHex IS NULL`)
+   * so uncolored images never clump at the center of the polar chart.
+   */
+  async listChromaticConstellationPoints(
+    db: SQLiteDatabase,
+    limit = 1200,
+  ): Promise<{ items: ConstellationSourcePoint[]; unindexedCount: number }> {
+    const safeLimit = Math.max(1, Math.min(1200, Math.floor(limit)));
+    const hasV82 = await hasV82VisualColumns(db);
+    const okColumnsSql = hasV82
+      ? 'image_assets.dominantOkHue, image_assets.dominantL'
+      : 'NULL AS dominantOkHue, NULL AS dominantL';
+
+    const [rows, unindexedRow] = await Promise.all([
+      db.getAllAsync<{
+        id: number;
+        ipId: number;
+        ipName: string;
+        originalFilename: string;
+        dominantHex: string | null;
+        dominantHue: number | null;
+        dominantOkHue: number | null;
+        dominantL: number | null;
+        width: number | null;
+        height: number | null;
+        thumbnailFileUri: string | null;
+        coverThumbnailFileUri: string | null;
+        originalFileUri: string;
+        isFavorite: number;
+        createdAt: string | null;
+      }>(
+        `SELECT
+           image_assets.id,
+           image_assets.ipId,
+           ips.name AS ipName,
+           image_assets.originalFilename,
+           image_assets.dominantHex,
+           image_assets.dominantHue,
+           ${okColumnsSql},
+           image_assets.width,
+           image_assets.height,
+           image_assets.thumbnailFileUri,
+           image_assets.coverThumbnailFileUri,
+           image_assets.originalFileUri,
+           image_assets.isFavorite,
+           image_assets.createdAt
+         FROM image_assets
+         INNER JOIN ips ON ips.id = image_assets.ipId
+         WHERE image_assets.deletedAt IS NULL
+           AND image_assets.mediaType = 'image'
+           AND image_assets.dominantHex IS NOT NULL
+           AND TRIM(image_assets.dominantHex) != ''
+         ORDER BY image_assets.isFavorite DESC, image_assets.createdAt DESC, image_assets.id DESC
+         LIMIT ?`,
+        safeLimit,
+      ),
+      db.getFirstAsync<{ count: number }>(
+        `SELECT COUNT(*) AS count
+         FROM image_assets
+         WHERE deletedAt IS NULL
+           AND mediaType = 'image'
+           AND (dominantHex IS NULL OR TRIM(dominantHex) = '')`,
+      ),
+    ]);
+
+    return {
+      items: rows.map((row) => ({
+        id: row.id,
+        ipId: row.ipId,
+        ipName: row.ipName,
+        originalFilename: row.originalFilename,
+        dominantHex: row.dominantHex,
+        dominantHue: row.dominantHue,
+        dominantOkHue: row.dominantOkHue,
+        dominantL: row.dominantL,
+        dominantC: null,
+        width: row.width,
+        height: row.height,
+        thumbnailFileUri: row.thumbnailFileUri,
+        coverThumbnailFileUri: row.coverThumbnailFileUri,
+        originalFileUri: row.originalFileUri,
+        isFavorite: Boolean(row.isFavorite),
+        createdAt: row.createdAt,
+      })),
+      unindexedCount: unindexedRow?.count ?? 0,
+    };
   },
 
   async findRepeatedAttributeImageIds(
@@ -3095,6 +3255,13 @@ export const imageRepository = {
           changedCount += updateResult.changes;
         }
 
+        const affectedStackIds = currentImages
+          .map((image) => image.stackId)
+          .filter((stackId): stackId is number => stackId != null);
+        if (affectedStackIds.length > 0) {
+          await reconcileStacksInTransaction(tx, affectedStackIds, { pruneUnderTwo: false });
+        }
+
         await touchManyParentRecords(tx, currentImages);
       });
 
@@ -3140,6 +3307,13 @@ export const imageRepository = {
           changedCount += updateResult.changes;
         }
 
+        const affectedStackIds = currentImages
+          .map((image) => image.stackId)
+          .filter((stackId): stackId is number => stackId != null);
+        if (affectedStackIds.length > 0) {
+          await reconcileStacksInTransaction(tx, affectedStackIds, { pruneUnderTwo: false });
+        }
+
         await touchManyParentRecords(tx, currentImages);
       });
 
@@ -3183,6 +3357,13 @@ export const imageRepository = {
             ...inClause.values
           );
           changedCount += deleteResult.changes;
+        }
+
+        const affectedStackIds = currentImages
+          .map((image) => image.stackId)
+          .filter((stackId): stackId is number => stackId != null);
+        if (affectedStackIds.length > 0) {
+          await reconcileStacksInTransaction(tx, affectedStackIds, { pruneUnderTwo: true });
         }
 
         await touchManyParentRecords(tx, currentImages);

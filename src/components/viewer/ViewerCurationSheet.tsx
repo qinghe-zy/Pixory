@@ -98,6 +98,7 @@ export interface ViewerCurationSheetProps {
   isSavingToAlbum?: boolean;
   onClose: () => void;
   onToast: (message: string) => void;
+  onCompareImages?: (imageA: ImageListItem, imageB: ImageListItem) => void;
   onOpenSimilarSession: (targetImageId: number, similarIds: number[], label?: string) => void;
   onExploreSimilarInGallery?: (
     seedImage: ImageListItem,
@@ -123,12 +124,14 @@ interface SimilarTileCardProps {
   entry: SimilarDisplayItem;
   space: PixorySpace;
   onPress: (itemId: number) => void;
+  onLongPress?: (item: ImageListItem) => void;
 }
 
 const SimilarTileCard = memo(function SimilarTileCard({
   entry,
   space,
   onPress,
+  onLongPress,
 }: SimilarTileCardProps) {
   const { item, reason, flipped } = entry;
   const uri = item.thumbnailFileUri?.trim() || item.originalFileUri?.trim() || null;
@@ -137,11 +140,17 @@ const SimilarTileCard = memo(function SimilarTileCard({
   const handlePress = useCallback(() => {
     onPress(item.id);
   }, [item.id, onPress]);
+  const handleLongPress = useCallback(() => {
+    if (!onLongPress) return;
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+    onLongPress(item);
+  }, [item, onLongPress]);
 
   return (
     <Pressable
-      accessibilityLabel={`浏览同频作品 ${item.originalFilename}`}
+      accessibilityLabel={`浏览同频作品 ${item.originalFilename}，长按进入双图灯箱对比`}
       accessibilityRole="button"
+      onLongPress={onLongPress ? handleLongPress : undefined}
       onPress={handlePress}
       style={({ pressed }) => [styles.similarTile, { backgroundColor: bg }, pressed && styles.pressed]}
     >
@@ -185,6 +194,7 @@ export const ViewerCurationSheet = memo(function ViewerCurationSheet({
   isSavingToAlbum = false,
   onClose,
   onToast,
+  onCompareImages,
   onOpenSimilarSession,
   onExploreSimilarInGallery,
   onExploreColorInGallery,
@@ -629,11 +639,28 @@ export const ViewerCurationSheet = memo(function ViewerCurationSheet({
     [activeModeLabel, onOpenSimilarSession, similarIdsList, similarScope],
   );
 
+  const handleLongPressSimilarItem = useCallback(
+    (target: ImageListItem) => {
+      const current = enrichedImageRef.current ?? imageRef.current;
+      if (!current || !onCompareImages || target.mediaType === 'video' || current.mediaType === 'video') {
+        return;
+      }
+      onClose();
+      onCompareImages(current, target);
+    },
+    [onClose, onCompareImages],
+  );
+
   const renderSimilarItem = useCallback(
     ({ item: entry }: { item: SimilarDisplayItem }) => (
-      <SimilarTileCard entry={entry} onPress={handlePressSimilarItem} space={space} />
+      <SimilarTileCard
+        entry={entry}
+        onLongPress={onCompareImages ? handleLongPressSimilarItem : undefined}
+        onPress={handlePressSimilarItem}
+        space={space}
+      />
     ),
-    [handlePressSimilarItem, space],
+    [handleLongPressSimilarItem, handlePressSimilarItem, onCompareImages, space],
   );
 
   const similarKeyExtractor = useCallback((entry: SimilarDisplayItem) => `similar-${entry.item.id}`, []);
@@ -1294,7 +1321,8 @@ const styles = StyleSheet.create({
   landscapeHeaderTitle: {
     ...typography.textStyles.body,
     color: colors.text.inverse,
-    fontWeight: '700',
+    fontFamily: typography.family.base,
+    fontWeight: '600',
   },
   landscapeCloseBtn: {
     alignItems: 'center',
@@ -1369,7 +1397,8 @@ const styles = StyleSheet.create({
   sectionTitle: {
     ...typography.textStyles.caption,
     color: colors.text.inverse,
-    fontWeight: '700',
+    fontFamily: typography.family.base,
+    fontWeight: '600',
   },
   sectionHint: {
     ...typography.textStyles.micro,
@@ -1612,6 +1641,8 @@ const styles = StyleSheet.create({
     ...typography.textStyles.caption,
     color: colors.text.inverse,
     flex: 1,
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
     fontWeight: '600',
   },
   assetCode: {

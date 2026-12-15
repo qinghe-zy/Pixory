@@ -301,25 +301,14 @@ const styles = StyleSheet.create({
   },
   addAvatarBox: {
     borderRadius: radius.sm,
-    backgroundColor: '#FFFFFF',
+    backgroundColor: 'rgba(255, 255, 255, 0.52)',
     height: 48,
     width: 48,
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
-    borderWidth: 1.2,
-    borderColor: 'rgba(0, 0, 0, 0.12)',
-    ...Platform.select({
-      ios: {
-        shadowColor: '#000000',
-        shadowOpacity: 0.08,
-        shadowOffset: { width: 0, height: 2 },
-        shadowRadius: 4,
-      },
-      android: {
-        elevation: 1,
-      },
-    }),
+    borderWidth: 0.5, // Explicit 0.5dp architectural hairline matching soft-mist surfaces
+    borderColor: 'rgba(24, 26, 31, 0.14)',
   },
   addShortcutLabel: {
     ...typography.textStyles.micro,
@@ -331,23 +320,12 @@ const styles = StyleSheet.create({
   guideCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#FFFFFF',
+    backgroundColor: 'rgba(255, 255, 255, 0.52)',
     borderRadius: 12,
     paddingHorizontal: spacing[3],
     paddingVertical: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(0, 0, 0, 0.08)',
-    ...Platform.select({
-      ios: {
-        shadowColor: '#000000',
-        shadowOpacity: 0.05,
-        shadowOffset: { width: 0, height: 2 },
-        shadowRadius: 6,
-      },
-      android: {
-        elevation: 1,
-      },
-    }),
+    borderWidth: 0.5,
+    borderColor: 'rgba(24, 26, 31, 0.10)',
   },
   guideTextWrap: {
     justifyContent: 'center',
@@ -364,10 +342,10 @@ const styles = StyleSheet.create({
   },
   emptyRoleHint: {
     alignItems: 'center',
-    backgroundColor: aiLightColors.cardWash,
-    borderColor: aiLightColors.hairline,
+    backgroundColor: 'rgba(255, 255, 255, 0.44)',
+    borderColor: 'rgba(24, 26, 31, 0.10)',
     borderRadius: radius.sm,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderWidth: 0.5,
     flexDirection: 'row',
     gap: rhythm.microGap,
     minHeight: 46,

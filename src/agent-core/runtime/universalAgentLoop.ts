@@ -257,6 +257,9 @@ function cloneAndBoundSnapshot(snapshot: AgentRunSnapshot): AgentRunSnapshot {
     }),
     citations: [...snapshot.citations],
     artifacts: [...snapshot.artifacts],
+    ...(Array.isArray(snapshot.contentParts)
+      ? { contentParts: snapshot.contentParts.map((part) => ({ ...part })) }
+      : {}),
     pendingApproval: snapshot.pendingApproval ? { ...snapshot.pendingApproval } : null,
     pendingQuestion: snapshot.pendingQuestion ? { ...snapshot.pendingQuestion } : null,
     todos: snapshot.todos ? [...snapshot.todos] : undefined,
@@ -431,6 +434,7 @@ export class UniversalAgentLoop implements AgentLoopService {
             steps: [],
             citations: [],
             artifacts: [],
+            contentParts: [],
             pendingApproval: null,
             usage: {
               promptTokens: 0,
@@ -698,12 +702,23 @@ export class UniversalAgentLoop implements AgentLoopService {
 
         streamedPrefixOnAbort = '';
         let stepResetEmitted = false;
-        const triggerAnswerResetForTools = (intermediateText: string) => {
+        let stepPreservedPrefix = false;
+        const triggerAnswerResetForTools = (
+          intermediateText: string,
+          options?: { preserveVisiblePrefix?: boolean },
+        ) => {
           streamedPrefixOnAbort = '';
-          if (stepResetEmitted) return;
+          if (stepResetEmitted) {
+            if (options?.preserveVisiblePrefix && !stepPreservedPrefix) {
+              stepPreservedPrefix = true;
+              input.onAnswerResetForTools?.(intermediateText, stepIdx, { preserveVisiblePrefix: true });
+            }
+            return;
+          }
           stepResetEmitted = true;
+          stepPreservedPrefix = Boolean(options?.preserveVisiblePrefix);
           callbacks?.onTurnResetToTools?.(intermediateText);
-          input.onAnswerResetForTools?.(intermediateText, stepIdx);
+          input.onAnswerResetForTools?.(intermediateText, stepIdx, options);
         };
 
         const turnResult = await this.streamTurnWithRetry({
@@ -873,7 +888,23 @@ export class UniversalAgentLoop implements AgentLoopService {
             }
           }
 
-          finalAnswerText = turnResult.answerText;
+          if (Array.isArray(snapshot.contentParts) && snapshot.contentParts.length > 0) {
+            const finalTrimmed = turnResult.answerText.trim();
+            if (finalTrimmed) {
+              snapshot.contentParts.push({
+                kind: 'text',
+                id: `part_text_final_${stepIdx}`,
+                text: finalTrimmed,
+                stepIndex: stepIdx,
+              });
+            }
+            finalAnswerText = snapshot.contentParts
+              .filter((p): p is Extract<(typeof snapshot.contentParts)[number], { kind: 'text' }> => p.kind === 'text' && Boolean(p.text.trim()))
+              .map((p) => p.text.trim())
+              .join('\n\n');
+          } else {
+            finalAnswerText = turnResult.answerText;
+          }
           snapshot.status = 'completed';
           snapshot.completedAt = nowIso();
           await emitSnapshot();
@@ -901,18 +932,50 @@ export class UniversalAgentLoop implements AgentLoopService {
           }
         }
 
+        const hasArtifactCreateCall = turnResult.toolCalls.some((tc) => tc.name === 'artifact_create');
         if (turnResult.answerText.trim()) {
-          triggerAnswerResetForTools(turnResult.answerText);
-          snapshot.steps.push({
-            id: `step_note_${stepIdx}`,
-            index: snapshot.steps.length,
-            kind: 'note',
-            status: 'completed',
-            title: '推演过程说明',
-            detail: turnResult.answerText.trim(),
-            startedAt: nowIso(),
-            completedAt: nowIso(),
-          });
+          if (hasArtifactCreateCall) {
+            if (!Array.isArray(snapshot.contentParts)) {
+              snapshot.contentParts = [];
+            }
+            const preTextId = `part_text_${stepIdx}`;
+            const existingTextPart = snapshot.contentParts.find(
+              (p): p is Extract<(typeof snapshot.contentParts)[number], { kind: 'text' }> =>
+                p.kind === 'text' && p.id === preTextId,
+            );
+            if (existingTextPart) {
+              existingTextPart.text = turnResult.answerText.trim();
+            } else {
+              // Insert before the first artifact part of this step if already pre-created during streaming
+              const firstStepArtIdx = snapshot.contentParts.findIndex(
+                (p) => p.kind === 'artifact' && p.stepIndex === stepIdx,
+              );
+              const textPart = {
+                kind: 'text' as const,
+                id: preTextId,
+                text: turnResult.answerText.trim(),
+                stepIndex: stepIdx,
+              };
+              if (firstStepArtIdx >= 0) {
+                snapshot.contentParts.splice(firstStepArtIdx, 0, textPart);
+              } else {
+                snapshot.contentParts.push(textPart);
+              }
+            }
+            triggerAnswerResetForTools(turnResult.answerText, { preserveVisiblePrefix: true });
+          } else {
+            triggerAnswerResetForTools(turnResult.answerText);
+            snapshot.steps.push({
+              id: `step_note_${stepIdx}`,
+              index: snapshot.steps.length,
+              kind: 'note',
+              status: 'completed',
+              title: '推演过程说明',
+              detail: turnResult.answerText.trim(),
+              startedAt: nowIso(),
+              completedAt: nowIso(),
+            });
+          }
         }
 
         const assistantParts: AgentContentPart[] = [];
@@ -1096,7 +1159,7 @@ export class UniversalAgentLoop implements AgentLoopService {
     addCitations: (items?: AgentCitation[]) => void;
     emitSnapshot: () => Promise<void>;
     onPartialText: (text: string) => void;
-    onResetForTools?: (intermediateText: string) => void;
+    onResetForTools?: (intermediateText: string, options?: { preserveVisiblePrefix?: boolean }) => void;
   }): Promise<{
     answerText: string;
     thinkingText: string;
@@ -1112,6 +1175,7 @@ export class UniversalAgentLoop implements AgentLoopService {
 
     for (let attempt = 0; ; attempt += 1) {
       const stepCountAtAttemptStart = params.snapshot.steps.length;
+      const contentPartsCountAtAttemptStart = params.snapshot.contentParts?.length ?? 0;
       let receivedAnyByte = false;
       let hasStartedToolsInAttempt = false;
       let committedStreamThinkingStep = false;
@@ -1121,6 +1185,7 @@ export class UniversalAgentLoop implements AgentLoopService {
       const signatureChunks: string[] = [];
       const toolCallsByIdx = new Map<number, { id: string; name: string; argChunks: string[] }>();
       const streamStepPosByIdx = new Map<number, number>();
+      const streamArtifactPartIdByIdx = new Map<number, string>();
       const completeCalls: AgentToolCall[] = [];
       const completeStepPos: number[] = [];
       const seenCallIds = new Set<string>();
@@ -1131,6 +1196,50 @@ export class UniversalAgentLoop implements AgentLoopService {
       let usage: ReturnType<typeof extractUsageTokens> = null;
       let streamErrorMsg: string | null = null;
       let nextAutoIdx = 0;
+
+      const ensureInlineArtifactCreatePart = (slotKey: number, callId: string): string => {
+        if (!Array.isArray(params.snapshot.contentParts)) {
+          params.snapshot.contentParts = [];
+        }
+        const parts = params.snapshot.contentParts;
+        const preText = answerChunks.join('').trim();
+        const preTextId = `part_text_${params.stepIdx}`;
+        if (preText && !parts.some((p) => p.kind === 'text' && p.id === preTextId)) {
+          parts.push({
+            kind: 'text',
+            id: preTextId,
+            text: preText,
+            stepIndex: params.stepIdx,
+          });
+        }
+        let partId = streamArtifactPartIdByIdx.get(slotKey);
+        if (!partId) {
+          partId = `part_art_${params.stepIdx}_${slotKey}`;
+          streamArtifactPartIdByIdx.set(slotKey, partId);
+        }
+        const existing = parts.find(
+          (p): p is Extract<(typeof parts)[number], { kind: 'artifact' }> =>
+            p.kind === 'artifact' && p.id === partId,
+        );
+        if (existing) {
+          if (callId && !existing.callId) {
+            existing.callId = callId;
+          }
+          return partId;
+        }
+        const nextOrder = parts.reduce(
+          (max, p) => (p.kind === 'artifact' ? Math.max(max, p.order + 1) : max),
+          0,
+        );
+        parts.push({
+          kind: 'artifact',
+          id: partId,
+          callId: callId || `stream_${params.stepIdx}_${slotKey}`,
+          order: nextOrder,
+          stepIndex: params.stepIdx,
+        });
+        return partId;
+      };
 
       const ensurePreToolThinkingCommitted = () => {
         if (committedStreamThinkingStep) return;
@@ -1150,12 +1259,18 @@ export class UniversalAgentLoop implements AgentLoopService {
         });
       };
 
-      const notifyToolTransitionIfNeeded = () => {
+      const notifyToolTransitionIfNeeded = (toolName?: string) => {
         params.input.onToolCallActivity?.();
-        if (hasStartedToolsInAttempt) return;
+        const preserveVisiblePrefix = toolName === 'artifact_create';
+        if (hasStartedToolsInAttempt) {
+          if (preserveVisiblePrefix && answerChunks.length > 0) {
+            params.onResetForTools?.(answerChunks.join(''), { preserveVisiblePrefix: true });
+          }
+          return;
+        }
         hasStartedToolsInAttempt = true;
         if (answerChunks.length > 0) {
-          params.onResetForTools?.(answerChunks.join(''));
+          params.onResetForTools?.(answerChunks.join(''), preserveVisiblePrefix ? { preserveVisiblePrefix: true } : undefined);
         }
       };
 
@@ -1232,7 +1347,6 @@ export class UniversalAgentLoop implements AgentLoopService {
                 signatureChunks.push(ev.signature);
                 params.input.onThinkingSignature?.(ev.signature);
               } else if (ev.type === 'tool_call_delta') {
-                notifyToolTransitionIfNeeded();
                 const idx = typeof ev.index === 'number' ? ev.index : nextAutoIdx++;
                 let rec = toolCallsByIdx.get(idx);
                 if (!rec) {
@@ -1242,8 +1356,13 @@ export class UniversalAgentLoop implements AgentLoopService {
                 if (ev.toolCallId && !rec.id) rec.id = ev.toolCallId;
                 if (ev.name && !rec.name) rec.name = ev.name;
                 if (ev.argumentsDelta) rec.argChunks.push(ev.argumentsDelta);
+                notifyToolTransitionIfNeeded(rec.name);
 
                 const isArtifactTool = rec.name === 'artifact_create' || rec.name === 'artifact_patch';
+                const streamPartId =
+                  rec.name === 'artifact_create'
+                    ? ensureInlineArtifactCreatePart(idx, rec.id)
+                    : undefined;
                 const stepPosExisting = streamStepPosByIdx.get(idx);
                 const now = Date.now();
                 const shouldComputeDraft = isArtifactTool && now - lastDraftEmitAt >= 120;
@@ -1260,7 +1379,9 @@ export class UniversalAgentLoop implements AgentLoopService {
                 if (shouldComputeDraft) {
                   const draft = extractPartialArtifactDraft(rec.id, rec.name, rawJoined);
                   if (draft) {
-                    params.snapshot.streamingArtifactDraft = draft;
+                    params.snapshot.streamingArtifactDraft = streamPartId
+                      ? { ...draft, partId: streamPartId }
+                      : draft;
                     lastDraftEmitAt = now;
                     didEmitDraftSnapshot = true;
                     void params.emitSnapshot();
@@ -1305,9 +1426,12 @@ export class UniversalAgentLoop implements AgentLoopService {
                   }
                 }
               } else if (ev.type === 'tool_call_complete') {
-                notifyToolTransitionIfNeeded();
+                notifyToolTransitionIfNeeded(ev.toolCall.name);
                 ensurePreToolThinkingCommitted();
                 const allocatedId = allocateId(ev.toolCall.id, completeCalls.length);
+                if (ev.toolCall.name === 'artifact_create') {
+                  ensureInlineArtifactCreatePart(completeCalls.length, allocatedId);
+                }
                 completeCalls.push({
                   ...ev.toolCall,
                   id: allocatedId,
@@ -1437,6 +1561,16 @@ export class UniversalAgentLoop implements AgentLoopService {
           const rec = toolCallsByIdx.get(idxKey)!;
           if (!rec.name) continue;
           const callId = allocateId(rec.id, mergedCalls.length);
+          const prePartId = streamArtifactPartIdByIdx.get(idxKey);
+          if (prePartId && Array.isArray(params.snapshot.contentParts)) {
+            const part = params.snapshot.contentParts.find(
+              (p): p is Extract<(typeof params.snapshot.contentParts)[number], { kind: 'artifact' }> =>
+                p.kind === 'artifact' && p.id === prePartId,
+            );
+            if (part) {
+              part.callId = callId;
+            }
+          }
           const prePos = streamStepPosByIdx.get(idxKey);
           if (prePos !== undefined && params.snapshot.steps[prePos]) {
             precreatedStepPosByCallId.set(callId, prePos);
@@ -1482,6 +1616,12 @@ export class UniversalAgentLoop implements AgentLoopService {
         const rollbackAttemptSteps = () => {
           if (params.snapshot.steps.length > stepCountAtAttemptStart) {
             params.snapshot.steps.length = stepCountAtAttemptStart;
+          }
+          if (
+            Array.isArray(params.snapshot.contentParts) &&
+            params.snapshot.contentParts.length > contentPartsCountAtAttemptStart
+          ) {
+            params.snapshot.contentParts.length = contentPartsCountAtAttemptStart;
           }
           params.snapshot.streamingArtifactDraft = null;
         };

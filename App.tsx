@@ -5,6 +5,8 @@ import * as SplashScreen from 'expo-splash-screen';
 import * as Updates from 'expo-updates';
 import { useFonts, PlayfairDisplay_400Regular, PlayfairDisplay_400Regular_Italic } from '@expo-google-fonts/playfair-display';
 import { JetBrainsMono_400Regular, JetBrainsMono_700Bold } from '@expo-google-fonts/jetbrains-mono';
+import { NotoSansSC_400Regular } from '@expo-google-fonts/noto-sans-sc/400Regular';
+import { NotoSansSC_500Medium } from '@expo-google-fonts/noto-sans-sc/500Medium';
 import { MaShanZheng_400Regular } from '@expo-google-fonts/ma-shan-zheng';
 import { ZCOOLXiaoWei_400Regular } from '@expo-google-fonts/zcool-xiaowei';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -18,7 +20,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import { AppDialog } from './src/components/AppDialog';
 import { AppScreen, FloatingFooterContext } from './src/components/AppScreen';
 import { AppToastProvider, useToast } from './src/components/AppToast';
-import { RootOverlayHost, RootOverlayProvider } from './src/components/RootOverlayPortal';
+import { RootOverlayHost, RootOverlayProvider, RouteFocusProvider } from './src/components/RootOverlayPortal';
 import { ArchiveReaderScreen } from './src/screens/ArchiveReaderScreen';
 import { BackupExportManagerScreen } from './src/screens/BackupExportManagerScreen';
 import { BackupScreen } from './src/screens/BackupScreen';
@@ -30,6 +32,7 @@ import { PrimaryButton } from './src/components/PrimaryButton';
 import { clearPersonalImageCache } from './src/components/SecureImage';
 import { subscribeTaxonomyChanged } from './src/taxonomy';
 import { clearLastViewedAssetId } from './src/services/globalViewState';
+import { useStableBottomInset } from './src/hooks/useStableTopInset';
 import { clearPagedScreenCache } from './src/hooks/usePagedScreenLoad';
 import { clearScreenLoadCache } from './src/hooks/useScreenLoad';
 import { clearPersonalMediaReaderSessions } from './src/media/mediaReaderSessionCache';
@@ -182,7 +185,12 @@ import { StorageUsageScreen } from './src/screens/StorageUsageScreen';
 import { ChatStorageUsageScreen } from './src/screens/ChatStorageUsageScreen';
 import { MilestonesDetailScreen } from './src/screens/MilestonesDetailScreen';
 import type { AiDocumentReaderLocator } from './src/ai/readers/readerTypes';
-import { getCachedAiSidebarStyleMode } from './src/services/aiChatPreferences';
+import {
+  getCachedAiSidebarStyleMode,
+  useHomePageStylePreference,
+  useOrganizePageStylePreference,
+} from './src/services/aiChatPreferences';
+import { useUserSoftMistBackdrop } from './src/hooks/useSoftMistBackdrop';
 import { clearAssetListPreferencesCache } from './src/services/assetListPreferences';
 import { resumeColorExtraction, suspendColorExtraction } from './src/services/colorExtractionService';
 
@@ -639,6 +647,8 @@ export default function App() {
   const globalScrollOffset = useSharedValue(0);
 
   const [fontsLoaded, fontError] = useFonts({
+    NotoSansSC_400Regular,
+    NotoSansSC_500Medium,
     JetBrainsMono_400Regular,
     JetBrainsMono_700Bold,
   });
@@ -959,6 +969,7 @@ export default function App() {
       void Font.loadAsync({
         PlayfairDisplay_400Regular,
         PlayfairDisplay_400Regular_Italic,
+        ZCOOLXiaoWei_400Regular,
         DiaryHandwriting: MaShanZheng_400Regular,
         DiaryKai: ZCOOLXiaoWei_400Regular,
       }).catch((error) => {
@@ -2021,6 +2032,7 @@ export default function App() {
                 onImportIp={(ipId) => pushRoute({ name: 'import-images', ipId, space: activeSpace })}
                 onEditIp={(ipId) => pushRoute({ name: 'edit-ip', ipId, space: activeSpace })}
               onOpenIp={(ipId) => pushRoute({ name: 'ip-detail', ipId, space: activeSpace })}
+              onOpenImage={openImageViewer}
               onStartChatWithIp={(ipId, ipName) =>
                 pushRoute({
                   name: 'ai-chat',
@@ -2194,6 +2206,15 @@ export default function App() {
         onEditGroup={(groupId) => pushRoute({ name: 'edit-group', ipId: currentRoute.ipId, groupId, space: currentRoute.space })}
         onImportImages={() => pushRoute({ name: 'import-images', ipId: currentRoute.ipId, space: currentRoute.space })}
         onOpenAllImages={() => pushRoute({ name: 'all-images', ipId: currentRoute.ipId, space: currentRoute.space })}
+        onOpenAllImagesByColor={(hueBucket) =>
+          pushRoute({
+            name: 'all-images',
+            ipId: currentRoute.ipId,
+            space: currentRoute.space,
+            initialHueBucket: hueBucket,
+            initialIncludeSecondaryPalette: true,
+          })
+        }
         onOpenBatchManagement={(imageId) =>
           pushRoute({
             name: 'batch-manage-images',
@@ -3302,9 +3323,13 @@ export default function App() {
         <AppOtaUpdateFetchNotice isReady={isReady} />
         <View style={{ flex: 1 }}>
           {/* Always-mounted base layer: root tab pager stays alive under overlays */}
-          <View style={StyleSheet.absoluteFill} pointerEvents={currentRoute.name === 'root' ? 'auto' : 'none'}>
-            {rootTabContent}
+          <View collapsable={false} style={StyleSheet.absoluteFill} pointerEvents={currentRoute.name === 'root' ? 'auto' : 'none'}>
+            <RouteFocusProvider focused={currentRoute.name === 'root'} overlayScope="root">
+              {rootTabContent}
+            </RouteFocusProvider>
           </View>
+          {/* Scoped overlay host for root tabs (above BottomTabBar, physically below pushed routeStack) */}
+          <RootOverlayHost scope="root" style={{ zIndex: 9 }} />
           
           {/* Overlays: stack of pushed screens sit on top via absoluteFill */}
           {routeStack.map((route, index) => {
@@ -3317,11 +3342,15 @@ export default function App() {
                 : `${route.name}-${index}`;
             return (
               <View
+                collapsable={false}
                 key={routeWrapperKey}
                 style={[StyleSheet.absoluteFill, { zIndex: 10 + index }]}
                 pointerEvents={isTop ? 'auto' : 'none'}
               >
-                {routeContent}
+                <RouteFocusProvider focused={isTop} overlayScope={routeWrapperKey}>
+                  {routeContent}
+                </RouteFocusProvider>
+                <RootOverlayHost scope={routeWrapperKey} style={{ zIndex: 5 }} />
               </View>
             );
           })}
@@ -3339,7 +3368,7 @@ export default function App() {
             />
           ) : null}
         </View>
-        <RootOverlayHost />
+        <RootOverlayHost measureOrigin />
         <PersonalUnlockModal
           hasCredential={personalCredentialAvailable}
           loading={personalAuthBusy}
@@ -3422,8 +3451,8 @@ export default function App() {
 }
 
 function FloatingFooterProvider({ children }: { children: React.ReactNode }) {
-  const insets = useSafeAreaInsets();
-  const floatingFooterHeight = 46 + Math.max(insets.bottom, 4);
+  const stableBottomInset = useStableBottomInset();
+  const floatingFooterHeight = 46 + Math.max(stableBottomInset, 4);
   return <FloatingFooterContext.Provider value={floatingFooterHeight}>{children}</FloatingFooterContext.Provider>;
 }
 
@@ -3441,7 +3470,21 @@ function FloatingRootFooter({
   hidden?: boolean;
 }) {
   const [imUnread, setImUnread] = useState(0);
+  const [homeStyleMode] = useHomePageStylePreference(space);
+  const [organizeStyleMode] = useOrganizePageStylePreference(space);
+  const isSoftMistTab = activeTab === 'im' || activeTab === 'ai' || activeTab === 'me';
+  const { theme: softMistTheme } = useUserSoftMistBackdrop(space, { enabled: isSoftMistTab });
   const footerTranslateY = useSharedValue(0);
+  // 底部导航栏全站统一透明样式，按所在板块叠加对应底色 0%→92% 渐隐防列表滚动撞车
+  const bottomBarSurfaceTone = 'transparent' as const;
+  const bottomBarFadeMaskColor =
+    activeTab === 'organize' && organizeStyleMode === 'immersive'
+      ? undefined
+      : isSoftMistTab
+        ? softMistTheme.bottomMistColor
+        : activeTab === 'home' && homeStyleMode === 'gallery'
+          ? '#FAFAF8'
+          : '#F6F6F7';
 
   useEffect(() => {
     footerTranslateY.value = withTiming(hidden ? 120 : 0, { duration: 250 });
@@ -3496,9 +3539,11 @@ function FloatingRootFooter({
     >
       <BottomTabBar
         activeTab={activeTab}
+        fadeMaskColor={bottomBarFadeMaskColor}
         imUnreadCount={imUnread}
         onClearAllImUnread={handleClearAllImUnread}
         onSelectTab={onSelectTab}
+        surfaceTone={bottomBarSurfaceTone}
       />
     </Animated.View>
   );

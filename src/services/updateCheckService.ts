@@ -3,8 +3,8 @@ import { Alert, Linking } from 'react-native';
 import * as Updates from 'expo-updates';
 
 const DEFAULT_TIMEOUT_MS = 5000;
-const FALLBACK_CURRENT_VERSION = '2.9.6';
-const FALLBACK_CURRENT_VERSION_CODE = 29009;
+const FALLBACK_CURRENT_VERSION = '2.9.7';
+const FALLBACK_CURRENT_VERSION_CODE = 29010;
 
 export interface AppUpdateInfo {
   version: string;
@@ -280,14 +280,18 @@ export async function checkAllAppUpdates(
   isCheckUpdateInProgress = true;
   try {
     showToast({ message: '正在检查更新...', durationMs: 999999 });
+    let otaCheckError: any = null;
     const [versionInfo, otaUpdate] = await Promise.all([
       checkForAppUpdate().catch(() => null),
       __DEV__ || !Updates.isEnabled
         ? Promise.resolve(null)
         : Promise.race([
-            Updates.checkForUpdateAsync().catch(() => null),
-            new Promise<any>((_, reject) => setTimeout(() => reject(new Error('OTA_TIMEOUT')), 10000)),
-          ]).catch(() => null),
+            Updates.checkForUpdateAsync(),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('OTA_TIMEOUT')), 12000)),
+          ]).catch((err) => {
+            otaCheckError = err;
+            return null;
+          }),
     ]);
 
     if (versionInfo) {
@@ -307,6 +311,13 @@ export async function checkAllAppUpdates(
         { text: '稍后', style: 'cancel' },
         { text: '重启', onPress: () => Updates.reloadAsync() },
       ]);
+    } else if (otaCheckError) {
+      const errMessage = String(otaCheckError?.message ?? otaCheckError);
+      if (errMessage === 'OTA_TIMEOUT' || /timeout|timed out/i.test(errMessage)) {
+        showToast({ message: '热更新服务连接超时，请检查网络或代理后重试', durationMs: 3200, tone: 'warning' });
+      } else {
+        showToast({ message: '热更新检查失败，请检查网络连接后重试', durationMs: 3200, tone: 'warning' });
+      }
     } else {
       showToast({ message: '当前已是最新版本', durationMs: 2600, tone: 'neutral' });
     }

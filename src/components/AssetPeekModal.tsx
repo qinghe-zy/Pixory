@@ -48,6 +48,8 @@ export interface AssetPeekModalProps {
   onSendToAi?: (image: ImageListItem) => void;
   onOpenDetail?: (image: ImageListItem) => void;
   onOpenViewer?: (image: ImageListItem) => void;
+  onOpenStack?: (stackId: number, assetId: number) => void;
+  onDissolveStack?: (stackId: number) => void;
 }
 
 /**
@@ -70,6 +72,8 @@ export const AssetPeekModal = memo(function AssetPeekModal({
   onSendToAi,
   onOpenDetail,
   onOpenViewer,
+  onOpenStack,
+  onDissolveStack,
 }: AssetPeekModalProps) {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
@@ -354,10 +358,12 @@ export const AssetPeekModal = memo(function AssetPeekModal({
     fn?.(image);
   };
 
+  const isStacked = Boolean(image.stackId != null && (image.stackCount ?? 0) >= 2);
   const hasDockActions = Boolean(
     onToggleFavorite ||
       onEnterMultiSelect ||
       onOpenDetail ||
+      (isStacked && (onOpenStack || onDissolveStack)) ||
       (isImageAsset && (onFindSimilarVisual || onSendToAi)),
   );
 
@@ -472,6 +478,9 @@ export const AssetPeekModal = memo(function AssetPeekModal({
                   ) : null}
 
                   <View style={styles.metaLine}>
+                    {isStacked ? (
+                      <Text style={styles.metaChip}>{`版本叠栈 · ${image.stackCount} 版`}</Text>
+                    ) : null}
                     {showIpChip && image.ipName ? <Text style={styles.metaChip}>{image.ipName}</Text> : null}
                     {image.groupName ? <Text style={styles.metaChip}>{image.groupName}</Text> : null}
                     {noteHeading && specSummary ? <Text style={styles.metaMono}>{specSummary}</Text> : null}
@@ -552,6 +561,30 @@ export const AssetPeekModal = memo(function AssetPeekModal({
                       >
                         <Ionicons color={colors.text.heading} name="information-circle-outline" size={19} />
                         <Text style={styles.actionLabel}>详情</Text>
+                      </Pressable>
+                    ) : null}
+
+                    {isStacked && onOpenStack ? (
+                      <Pressable
+                        accessibilityLabel="打开版本叠栈手翻书"
+                        accessibilityRole="button"
+                        onPress={() => handleAction((item) => onOpenStack(item.stackId!, item.id))}
+                        style={({ pressed }) => [styles.actionButton, pressed && styles.pressed]}
+                      >
+                        <Ionicons color={colors.text.heading} name="layers-outline" size={19} />
+                        <Text style={styles.actionLabel}>手翻书</Text>
+                      </Pressable>
+                    ) : null}
+
+                    {isStacked && onDissolveStack ? (
+                      <Pressable
+                        accessibilityLabel="解散版本叠栈"
+                        accessibilityRole="button"
+                        onPress={() => handleAction((item) => onDissolveStack(item.stackId!))}
+                        style={({ pressed }) => [styles.actionButton, pressed && styles.pressed]}
+                      >
+                        <Ionicons color={colors.text.heading} name="git-branch-outline" size={19} />
+                        <Text style={styles.actionLabel}>解散栈</Text>
                       </Pressable>
                     ) : null}
 

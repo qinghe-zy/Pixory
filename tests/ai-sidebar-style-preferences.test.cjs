@@ -86,8 +86,8 @@ test('SettingsScreen places 外观设置 directly below 性能设置 and Appeara
   const appearanceCode = read('src/screens/AppearanceSettingsScreen.tsx');
   const appCode = read('App.tsx');
 
-  const perfIdx = settingsCode.indexOf('title="性能设置"');
-  const appearanceIdx = settingsCode.indexOf('title="外观设置"');
+  const perfIdx = settingsCode.search(/title(?:=|:\s*)['"]性能设置['"]/);
+  const appearanceIdx = settingsCode.search(/title(?:=|:\s*)['"]外观设置['"]/);
   assert.ok(perfIdx > 0, 'SettingsScreen must contain 性能设置 row');
   assert.ok(appearanceIdx > perfIdx, '外观设置 row must be placed below 性能设置 row');
 
@@ -257,12 +257,14 @@ test('AiMessageBubble action bar places version pagination leftmost and auto-fil
   assert.match(bubbleCode, /onRegenerate/);
 });
 
-test('MeScreen minimalist mode enforces full-bleed edge-to-edge layout, physical gap spacing, no section titles, and 20px monochrome icons', () => {
+test('MeScreen minimalist mode enforces unified soft-mist full-bleed layout, eyebrow headers, 0.5px hairlines, and 20px fine outline icons', () => {
   const meCode = read('src/screens/MeScreen.tsx');
 
   assert.match(meCode, /profileStyleMode === 'minimalist'/);
-  assert.match(meCode, /minimalistGroup/);
-  assert.match(meCode, /minimalistGap/);
+  assert.match(meCode, /EditorialSectionHeader/);
+  assert.match(meCode, /ARCHITECTURAL_HAIRLINE_WIDTH/);
+  assert.doesNotMatch(meCode, /minimalistGap/);
+  assert.match(meCode, /name="person-outline"/);
   assert.match(meCode, /color="#1A1C1C"/);
   assert.match(meCode, /size=\{20\}/);
 });

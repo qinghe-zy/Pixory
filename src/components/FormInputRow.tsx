@@ -25,6 +25,8 @@ export function FormInputRow({
         {hint ? <Text numberOfLines={2} style={styles.hint}>{hint}</Text> : null}
       </View>
       <TextInput
+        multiline={false}
+        numberOfLines={1}
         placeholderTextColor={colors.text.placeholder}
         selectionColor={colors.primary.default}
         style={[
@@ -34,6 +36,7 @@ export function FormInputRow({
           errorMessage ? styles.errorInput : null,
           style
         ]}
+        textAlignVertical="center"
         {...inputProps}
       />
     </View>
@@ -64,11 +67,10 @@ const styles = StyleSheet.create({
     color: colors.text.secondary,
   },
   input: {
-    ...typography.textStyles.body,
+    ...typography.createSingleLineInputStyle(14),
     color: colors.text.title,
-    minHeight: 40,
+    height: 42,
     paddingHorizontal: spacing[4],
-    paddingBottom: spacing[3],
   },
   inputCell: {
     backgroundColor: 'transparent',
@@ -79,7 +81,6 @@ const styles = StyleSheet.create({
     borderColor: colors.border.default,
     borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
-    paddingVertical: spacing[2],
   },
   errorInput: {
     color: colors.semantic.danger,

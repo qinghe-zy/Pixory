@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
 import React, { useEffect, useRef } from 'react';
 import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
 
@@ -10,6 +11,8 @@ import {
   AI_SIDEBAR_SPATIAL_PRESET_LIST,
   useAiSidebarSpatialPresetPreference,
   useAiSidebarStylePreference,
+  useHomePageStylePreference,
+  useOrganizePageStylePreference,
   useProfilePageStylePreference,
 } from '../services/aiChatPreferences';
 
@@ -268,6 +271,204 @@ function ClassicOverlayDrawerPreview() {
   );
 }
 
+function HomeGalleryPreview() {
+  return (
+    <View style={styles.homeMiniGalleryCanvas}>
+      <View style={styles.homeMiniGalleryTopRule}>
+        <View style={styles.homeMiniGalleryBrand} />
+        <View style={styles.homeMiniGalleryIcons}>
+          <View style={styles.homeMiniGalleryDot} />
+          <View style={styles.homeMiniGalleryDot} />
+        </View>
+      </View>
+      <View style={styles.homeMiniGalleryHeroImage} />
+      <View style={styles.homeMiniGalleryDnaRow}>
+        <View style={[styles.homeMiniDnaCell, { backgroundColor: '#2B3A4A' }]} />
+        <View style={[styles.homeMiniDnaCell, { backgroundColor: '#6E7F91' }]} />
+        <View style={[styles.homeMiniDnaCell, { backgroundColor: '#B8B2A6' }]} />
+        <View style={[styles.homeMiniDnaCell, { backgroundColor: '#8B5A3C' }]} />
+        <View style={[styles.homeMiniDnaCell, { backgroundColor: '#222426' }]} />
+      </View>
+      <View style={styles.homeMiniGalleryCaptionRow}>
+        <View style={[styles.homeMiniGalleryTitleBar, { width: '54%' }]} />
+        <View style={[styles.homeMiniGalleryMonoBar, { width: '28%' }]} />
+      </View>
+    </View>
+  );
+}
+
+function HomeMinimalistPreview() {
+  return (
+    <View style={styles.homeMiniClassicCanvas}>
+      <View style={styles.homeMiniSearchBar} />
+      <View style={styles.homeMiniClassicCard}>
+        <View style={styles.homeMiniClassicImage} />
+        <View style={styles.homeMiniClassicBtnRow}>
+          <View style={styles.homeMiniClassicBtn} />
+          <View style={styles.homeMiniClassicBtn} />
+          <View style={styles.homeMiniClassicBtnPrimary} />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+function OrganizeImmersivePreview() {
+  return (
+    <View style={styles.organizeMiniCanvas}>
+      <LinearGradient
+        colors={['#3A4660', '#5A6783', '#CED5E4', '#EEF1F7']}
+        locations={[0, 0.34, 0.72, 1]}
+        style={StyleSheet.absoluteFill}
+      />
+      <View style={styles.orgMiniGlassBar}>
+        <View style={styles.orgMiniGlassSegActive} />
+        <View style={styles.orgMiniGlassSegIdle} />
+        <View style={styles.orgMiniGlassSegIdle} />
+      </View>
+      <View style={styles.orgMiniPosterRow}>
+        <LinearGradient
+          colors={['#566A8E', '#2A3346']}
+          style={styles.orgMiniPosterCard}
+        >
+          <View style={styles.orgMiniPosterPill} />
+          <View style={styles.orgMiniPosterFooter} />
+        </LinearGradient>
+        <LinearGradient
+          colors={['#6C5E7B', '#2F293B']}
+          style={styles.orgMiniPosterCard}
+        >
+          <View style={styles.orgMiniPosterPill} />
+          <View style={styles.orgMiniPosterFooter} />
+        </LinearGradient>
+      </View>
+    </View>
+  );
+}
+
+function OrganizeMinimalistPreview() {
+  return (
+    <View style={styles.organizeMiniCanvasLight}>
+      <View style={styles.orgMiniLightBar}>
+        <View style={styles.orgMiniLightSegActive} />
+        <View style={styles.orgMiniLightSegIdle} />
+        <View style={styles.orgMiniLightSegIdle} />
+      </View>
+      <View style={styles.orgMiniLightCard}>
+        <View style={styles.orgMiniLightThumb} />
+        <View style={styles.orgMiniLightLines}>
+          <View style={[styles.orgMiniLightLine, { width: '72%' }]} />
+          <View style={[styles.orgMiniLightLineSub, { width: '48%' }]} />
+        </View>
+      </View>
+      <View style={styles.orgMiniLightCard}>
+        <View style={styles.orgMiniLightThumb} />
+        <View style={styles.orgMiniLightLines}>
+          <View style={[styles.orgMiniLightLine, { width: '64%' }]} />
+          <View style={[styles.orgMiniLightLineSub, { width: '40%' }]} />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+function ProfileMinimalistPreview() {
+  return (
+    <View style={styles.profileMiniMinCanvas}>
+      <LinearGradient
+        colors={['#CFD9E7', '#DFE7F1', '#EEF2F7', '#F7F8FB']}
+        locations={[0, 0.34, 0.72, 1]}
+        style={StyleSheet.absoluteFill}
+      />
+      {/* Translucent top profile identity row */}
+      <View style={[styles.profileMiniHeaderCard, { backgroundColor: 'transparent', borderWidth: 0 }]}>
+        <View style={[styles.profileMiniAvatarDark, { backgroundColor: 'rgba(255, 255, 255, 0.56)', borderWidth: 0.5, borderColor: 'rgba(24, 26, 31, 0.16)' }]}>
+          <View style={[styles.profileMiniAvatarInner, { backgroundColor: 'transparent', borderWidth: 1, borderColor: '#1A1C1C' }]} />
+        </View>
+        <View style={styles.profileMiniIdentityLines}>
+          <View style={[styles.profileMiniNameBar, { width: '56%' }]} />
+          <View style={[styles.profileMiniUidBar, { width: '38%' }]} />
+        </View>
+        <View style={styles.profileMiniChevronDot} />
+      </View>
+
+      {/* Eyebrow + full-bleed transparent rows separated by 0.5px indented hairlines */}
+      <View style={[styles.profileMiniListGroup, { backgroundColor: 'transparent', borderWidth: 0 }]}>
+        <View style={{ height: 3, width: '24%', borderRadius: 1.5, backgroundColor: 'rgba(24, 26, 31, 0.32)', marginHorizontal: 6, marginBottom: 4 }} />
+        {[
+          { w: '54%' as const },
+          { w: '66%' as const },
+          { w: '46%' as const },
+        ].map((row, idx) => (
+          <View
+            key={`pm-row-${idx}`}
+            style={[
+              styles.profileMiniListRow,
+              idx > 0 && { borderTopWidth: 0.5, borderTopColor: 'rgba(24, 26, 31, 0.10)' },
+            ]}
+          >
+            <View style={[styles.profileMiniMonoIcon, { backgroundColor: 'transparent', borderWidth: 1, borderColor: '#1A1C1C' }]} />
+            <View style={[styles.profileMiniRowBar, { width: row.w }]} />
+            <View style={styles.profileMiniChevronDot} />
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+function ProfileClassicPreview() {
+  return (
+    <View style={styles.profileMiniClassicCanvas}>
+      {/* Rich elevated profile + multi-segment storage hero card */}
+      <LinearGradient
+        colors={['#242B3D', '#3B4B6B']}
+        end={{ x: 1, y: 1 }}
+        start={{ x: 0, y: 0 }}
+        style={styles.profileMiniClassicHero}
+      >
+        <View style={styles.profileMiniClassicHeroTop}>
+          <View style={styles.profileMiniClassicAvatarRing}>
+            <View style={styles.profileMiniClassicAvatarCore} />
+          </View>
+          <View style={styles.profileMiniIdentityLines}>
+            <View style={[styles.profileMiniClassicTitle, { width: '58%' }]} />
+            <View style={[styles.profileMiniClassicSub, { width: '40%' }]} />
+          </View>
+          <View style={styles.profileMiniClassicBadge} />
+        </View>
+
+        {/* Multi-segment storage capacity progress bar */}
+        <View style={styles.profileMiniStorageTrack}>
+          <View style={[styles.profileMiniStorageSeg, { backgroundColor: '#60A5FA', flex: 4 }]} />
+          <View style={[styles.profileMiniStorageSeg, { backgroundColor: '#A78BFA', flex: 2.5 }]} />
+          <View style={[styles.profileMiniStorageSeg, { backgroundColor: '#34D399', flex: 1.5 }]} />
+          <View style={{ flex: 2 }} />
+        </View>
+      </LinearGradient>
+
+      {/* Dual colorful shortcut / stats cards */}
+      <View style={styles.profileMiniClassicGrid}>
+        <View style={styles.profileMiniStatCard}>
+          <View style={[styles.profileMiniColorBadge, { backgroundColor: '#EFF6FF' }]}>
+            <View style={[styles.profileMiniColorDot, { backgroundColor: '#3B82F6' }]} />
+          </View>
+          <View style={[styles.profileMiniStatNum, { width: '58%' }]} />
+          <View style={[styles.profileMiniStatSub, { width: '42%' }]} />
+        </View>
+
+        <View style={styles.profileMiniStatCard}>
+          <View style={[styles.profileMiniColorBadge, { backgroundColor: '#F5F3FF' }]}>
+            <View style={[styles.profileMiniColorDot, { backgroundColor: '#8B5CF6' }]} />
+          </View>
+          <View style={[styles.profileMiniStatNum, { width: '52%' }]} />
+          <View style={[styles.profileMiniStatSub, { width: '48%' }]} />
+        </View>
+      </View>
+    </View>
+  );
+}
+
 export function AppearanceSettingsScreen({
   onBack,
   space,
@@ -276,6 +477,8 @@ export function AppearanceSettingsScreen({
   const [sidebarStyleMode, setSidebarStyleMode] = useAiSidebarStylePreference(space);
   const [spatialPreset, setSpatialPreset] = useAiSidebarSpatialPresetPreference(space);
   const [profileStyleMode, setProfileStyleMode] = useProfilePageStylePreference(space);
+  const [homeStyleMode, setHomeStyleMode] = useHomePageStylePreference(space);
+  const [organizeStyleMode, setOrganizeStyleMode] = useOrganizePageStylePreference(space);
   const isPushScale = sidebarStyleMode === 'push_scale';
   const activePresetConfig =
     AI_SIDEBAR_SPATIAL_PRESET_CONFIGS[spatialPreset] ??
@@ -429,68 +632,194 @@ export function AppearanceSettingsScreen({
           </View>
         ) : null}
 
-        {/* 我的页面风格切换：默认极简模式 */}
+        {/* 首页视觉风格切换：画廊策展 / 既有简约 */}
+        <View style={styles.categorySection}>
+          <Text style={styles.sectionHeader}>「首页」页面风格</Text>
+          <View style={styles.selectorRow}>
+            <Pressable
+              accessibilityLabel="首页画廊模式"
+              accessibilityRole="radio"
+              accessibilityState={{ checked: homeStyleMode === 'gallery' }}
+              onPress={() => setHomeStyleMode('gallery')}
+              style={[
+                styles.selectorTile,
+                homeStyleMode === 'gallery'
+                  ? styles.selectorTileActive
+                  : styles.selectorTileInactive,
+              ]}
+            >
+              <HomeGalleryPreview />
+              <View style={styles.tileFooter}>
+                <View style={styles.tileHeaderRow}>
+                  <Text style={styles.tileTitle}>画廊模式（默认）</Text>
+                  <View
+                    style={[
+                      styles.radioCircle,
+                      homeStyleMode === 'gallery' && styles.radioCircleActive,
+                    ]}
+                  >
+                    {homeStyleMode === 'gallery' && <View style={styles.radioDot} />}
+                  </View>
+                </View>
+                <Text style={styles.tileSubtitle}>消色纸白画册流、大留白排印与双联对页</Text>
+              </View>
+            </Pressable>
+
+            <Pressable
+              accessibilityLabel="首页简约模式"
+              accessibilityRole="radio"
+              accessibilityState={{ checked: homeStyleMode === 'minimalist' }}
+              onPress={() => setHomeStyleMode('minimalist')}
+              style={[
+                styles.selectorTile,
+                homeStyleMode === 'minimalist'
+                  ? styles.selectorTileActive
+                  : styles.selectorTileInactive,
+              ]}
+            >
+              <HomeMinimalistPreview />
+              <View style={styles.tileFooter}>
+                <View style={styles.tileHeaderRow}>
+                  <Text style={styles.tileTitle}>简约模式</Text>
+                  <View
+                    style={[
+                      styles.radioCircle,
+                      homeStyleMode === 'minimalist' && styles.radioCircleActive,
+                    ]}
+                  >
+                    {homeStyleMode === 'minimalist' && <View style={styles.radioDot} />}
+                  </View>
+                </View>
+                <Text style={styles.tileSubtitle}>保留现有经典 IP 卡片与快捷操作按钮</Text>
+              </View>
+            </Pressable>
+          </View>
+        </View>
+
+        {/* 整理页视觉风格切换：默认沉浸玻璃，支持切回简约列表 */}
+        <View style={styles.categorySection}>
+          <Text style={styles.sectionHeader}>「整理」页面风格</Text>
+          <View style={styles.selectorRow}>
+            <Pressable
+              accessibilityLabel="整理页沉浸玻璃模式"
+              accessibilityRole="radio"
+              accessibilityState={{ checked: organizeStyleMode === 'immersive' }}
+              onPress={() => setOrganizeStyleMode('immersive')}
+              style={[
+                styles.selectorTile,
+                organizeStyleMode === 'immersive'
+                  ? styles.selectorTileActive
+                  : styles.selectorTileInactive,
+              ]}
+            >
+              <OrganizeImmersivePreview />
+              <View style={styles.tileFooter}>
+                <View style={styles.tileHeaderRow}>
+                  <Text style={styles.tileTitle}>沉浸玻璃（默认）</Text>
+                  <View
+                    style={[
+                      styles.radioCircle,
+                      organizeStyleMode === 'immersive' && styles.radioCircleActive,
+                    ]}
+                  >
+                    {organizeStyleMode === 'immersive' && <View style={styles.radioDot} />}
+                  </View>
+                </View>
+                <Text style={styles.tileSubtitle}>柔和渐变背景、玻璃质感与大封面画廊</Text>
+              </View>
+            </Pressable>
+
+            <Pressable
+              accessibilityLabel="整理页简约模式"
+              accessibilityRole="radio"
+              accessibilityState={{ checked: organizeStyleMode === 'minimalist' }}
+              onPress={() => setOrganizeStyleMode('minimalist')}
+              style={[
+                styles.selectorTile,
+                organizeStyleMode === 'minimalist'
+                  ? styles.selectorTileActive
+                  : styles.selectorTileInactive,
+              ]}
+            >
+              <OrganizeMinimalistPreview />
+              <View style={styles.tileFooter}>
+                <View style={styles.tileHeaderRow}>
+                  <Text style={styles.tileTitle}>简约模式</Text>
+                  <View
+                    style={[
+                      styles.radioCircle,
+                      organizeStyleMode === 'minimalist' && styles.radioCircleActive,
+                    ]}
+                  >
+                    {organizeStyleMode === 'minimalist' && <View style={styles.radioDot} />}
+                  </View>
+                </View>
+                <Text style={styles.tileSubtitle}>保留清爽浅灰列表与紧凑分组卡片</Text>
+              </View>
+            </Pressable>
+          </View>
+        </View>
+
+        {/* 「我的」页面风格切换：统一置底并配精致预览图 */}
         <View style={styles.categorySection}>
           <Text style={styles.sectionHeader}>「我的」页面风格</Text>
           <View style={styles.selectorRow}>
-            {/* 极简模式（默认） */}
             <Pressable
-              accessibilityLabel="简约模式"
+              accessibilityLabel="我的页简约模式"
               accessibilityRole="radio"
               accessibilityState={{ checked: profileStyleMode === 'minimalist' }}
               onPress={() => setProfileStyleMode('minimalist')}
               style={[
-                styles.styleModeTile,
-                profileStyleMode === 'minimalist' ? styles.selectorTileActive : styles.selectorTileInactive,
+                styles.selectorTile,
+                profileStyleMode === 'minimalist'
+                  ? styles.selectorTileActive
+                  : styles.selectorTileInactive,
               ]}
             >
-              <View style={styles.styleModeHeader}>
-                <Ionicons
-                  color={profileStyleMode === 'minimalist' ? '#3B82F6' : '#64748B'}
-                  name="list-outline"
-                  size={20}
-                />
-                <View
-                  style={[
-                    styles.radioCircle,
-                    profileStyleMode === 'minimalist' && styles.radioCircleActive,
-                  ]}
-                >
-                  {profileStyleMode === 'minimalist' && <View style={styles.radioDot} />}
+              <ProfileMinimalistPreview />
+              <View style={styles.tileFooter}>
+                <View style={styles.tileHeaderRow}>
+                  <Text style={styles.tileTitle}>简约模式（默认）</Text>
+                  <View
+                    style={[
+                      styles.radioCircle,
+                      profileStyleMode === 'minimalist' && styles.radioCircleActive,
+                    ]}
+                  >
+                    {profileStyleMode === 'minimalist' && <View style={styles.radioDot} />}
+                  </View>
                 </View>
+                <Text style={styles.tileSubtitle}>柔雾通透画布、留白眉标与 0.5px 细线排布</Text>
               </View>
-              <Text style={styles.styleModeTitle}>简约模式（默认）</Text>
-              <Text style={styles.styleModeDesc}>纯净列表与统一黑白图标，10px 窄空行物理分隔</Text>
             </Pressable>
 
-            {/* 经典模式 */}
             <Pressable
-              accessibilityLabel="经典模式"
+              accessibilityLabel="我的页经典模式"
               accessibilityRole="radio"
               accessibilityState={{ checked: profileStyleMode === 'classic' }}
               onPress={() => setProfileStyleMode('classic')}
               style={[
-                styles.styleModeTile,
-                profileStyleMode === 'classic' ? styles.selectorTileActive : styles.selectorTileInactive,
+                styles.selectorTile,
+                profileStyleMode === 'classic'
+                  ? styles.selectorTileActive
+                  : styles.selectorTileInactive,
               ]}
             >
-              <View style={styles.styleModeHeader}>
-                <Ionicons
-                  color={profileStyleMode === 'classic' ? '#3B82F6' : '#64748B'}
-                  name="apps-outline"
-                  size={20}
-                />
-                <View
-                  style={[
-                    styles.radioCircle,
-                    profileStyleMode === 'classic' && styles.radioCircleActive,
-                  ]}
-                >
-                  {profileStyleMode === 'classic' && <View style={styles.radioDot} />}
+              <ProfileClassicPreview />
+              <View style={styles.tileFooter}>
+                <View style={styles.tileHeaderRow}>
+                  <Text style={styles.tileTitle}>经典模式</Text>
+                  <View
+                    style={[
+                      styles.radioCircle,
+                      profileStyleMode === 'classic' && styles.radioCircleActive,
+                    ]}
+                  >
+                    {profileStyleMode === 'classic' && <View style={styles.radioDot} />}
+                  </View>
                 </View>
+                <Text style={styles.tileSubtitle}>全彩大卡片、存储占用进度条与多维数据统计图表</Text>
               </View>
-              <Text style={styles.styleModeTitle}>经典模式</Text>
-              <Text style={styles.styleModeDesc}>全彩大卡片、存储占用进度条与多维数据统计图表</Text>
             </Pressable>
           </View>
         </View>
@@ -899,31 +1228,418 @@ const styles = StyleSheet.create({
   entryRowRight: {
     marginLeft: spacing[2],
   },
-  styleModeTile: {
-    flex: 1,
+  profileMiniMinCanvas: {
+    backgroundColor: '#F3F4F6',
+    borderColor: 'rgba(15, 23, 42, 0.08)',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 5,
+    height: 112,
+    overflow: 'hidden',
+    padding: 7,
+  },
+  profileMiniHeaderCard: {
+    alignItems: 'center',
     backgroundColor: '#FFFFFF',
-    borderRadius: radius.md,
-    padding: spacing[3],
-    borderWidth: 1.5,
-    borderColor: '#E2E8F0',
+    borderColor: 'rgba(0, 0, 0, 0.04)',
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 6,
+  },
+  profileMiniAvatarDark: {
+    alignItems: 'center',
+    backgroundColor: '#1E293B',
+    borderRadius: 9,
+    height: 18,
+    justifyContent: 'center',
+    width: 18,
+  },
+  profileMiniAvatarInner: {
+    backgroundColor: 'rgba(255, 255, 255, 0.72)',
+    borderRadius: 4,
+    height: 7,
+    width: 7,
+  },
+  profileMiniIdentityLines: {
+    flex: 1,
+    gap: 3.5,
+  },
+  profileMiniNameBar: {
+    backgroundColor: '#1E293B',
+    borderRadius: 2,
+    height: 4.5,
+  },
+  profileMiniUidBar: {
+    backgroundColor: '#CBD5E1',
+    borderRadius: 2,
+    height: 3,
+  },
+  profileMiniChevronDot: {
+    backgroundColor: '#CBD5E1',
+    borderRadius: 2,
+    height: 5,
+    width: 3,
+  },
+  profileMiniListGroup: {
+    backgroundColor: '#FFFFFF',
+    borderColor: 'rgba(0, 0, 0, 0.04)',
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    flex: 1,
+    justifyContent: 'center',
+    overflow: 'hidden',
+    paddingHorizontal: 6,
+  },
+  profileMiniListRow: {
+    alignItems: 'center',
+    flex: 1,
+    flexDirection: 'row',
     gap: 6,
   },
-  styleModeHeader: {
-    flexDirection: 'row',
+  profileMiniListRowBorder: {
+    borderTopColor: 'rgba(15, 23, 42, 0.06)',
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  profileMiniMonoIcon: {
+    backgroundColor: '#334155',
+    borderRadius: 2.5,
+    height: 7,
+    width: 7,
+  },
+  profileMiniRowBar: {
+    backgroundColor: '#64748B',
+    borderRadius: 2,
+    height: 4,
+    marginRight: 'auto',
+  },
+  profileMiniClassicCanvas: {
+    backgroundColor: '#F6F7F9',
+    borderColor: 'rgba(15, 23, 42, 0.08)',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 6,
+    height: 112,
+    overflow: 'hidden',
+    padding: 7,
+  },
+  profileMiniClassicHero: {
+    borderRadius: 7,
+    gap: 7,
+    padding: 7,
+  },
+  profileMiniClassicHeroTop: {
     alignItems: 'center',
+    flexDirection: 'row',
+    gap: 6,
+  },
+  profileMiniClassicAvatarRing: {
+    alignItems: 'center',
+    borderColor: 'rgba(96, 165, 250, 0.72)',
+    borderRadius: 10,
+    borderWidth: 1.2,
+    height: 20,
+    justifyContent: 'center',
+    width: 20,
+  },
+  profileMiniClassicAvatarCore: {
+    backgroundColor: 'rgba(255, 255, 255, 0.85)',
+    borderRadius: 6,
+    height: 12,
+    width: 12,
+  },
+  profileMiniClassicTitle: {
+    backgroundColor: 'rgba(255, 255, 255, 0.92)',
+    borderRadius: 2,
+    height: 4.5,
+  },
+  profileMiniClassicSub: {
+    backgroundColor: 'rgba(255, 255, 255, 0.44)',
+    borderRadius: 2,
+    height: 3,
+  },
+  profileMiniClassicBadge: {
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    borderRadius: 4,
+    height: 10,
+    width: 14,
+  },
+  profileMiniStorageTrack: {
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 3,
+    flexDirection: 'row',
+    gap: 1.5,
+    height: 4.5,
+    overflow: 'hidden',
+  },
+  profileMiniStorageSeg: {
+    borderRadius: 2,
+    height: '100%',
+  },
+  profileMiniClassicGrid: {
+    flex: 1,
+    flexDirection: 'row',
+    gap: 6,
+  },
+  profileMiniStatCard: {
+    backgroundColor: '#FFFFFF',
+    borderColor: 'rgba(15, 23, 42, 0.06)',
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    flex: 1,
+    gap: 3.5,
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+    paddingVertical: 5,
+  },
+  profileMiniColorBadge: {
+    alignItems: 'center',
+    borderRadius: 4,
+    height: 13,
+    justifyContent: 'center',
+    width: 13,
+  },
+  profileMiniColorDot: {
+    borderRadius: 3,
+    height: 6,
+    width: 6,
+  },
+  profileMiniStatNum: {
+    backgroundColor: '#1E293B',
+    borderRadius: 2,
+    height: 4.5,
+  },
+  profileMiniStatSub: {
+    backgroundColor: '#CBD5E1',
+    borderRadius: 2,
+    height: 3,
+  },
+  organizeMiniCanvas: {
+    borderColor: 'rgba(15, 23, 42, 0.08)',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: spacing[2],
+    height: 112,
+    overflow: 'hidden',
+    padding: spacing[2],
+  },
+  organizeMiniCanvasLight: {
+    backgroundColor: '#F6F6F7',
+    borderColor: '#E2E8F0',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: spacing[1.5],
+    height: 112,
+    overflow: 'hidden',
+    padding: spacing[2],
+  },
+  orgMiniGlassBar: {
+    alignSelf: 'flex-start',
+    backgroundColor: 'rgba(18, 22, 30, 0.36)',
+    borderColor: 'rgba(255, 255, 255, 0.28)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 4,
+    padding: 2,
+  },
+  orgMiniGlassSegActive: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: radius.pill,
+    height: 9,
+    width: 22,
+  },
+  orgMiniGlassSegIdle: {
+    backgroundColor: 'rgba(255, 255, 255, 0.32)',
+    borderRadius: radius.pill,
+    height: 9,
+    width: 18,
+  },
+  orgMiniPosterRow: {
+    flex: 1,
+    flexDirection: 'row',
+    gap: 6,
+  },
+  orgMiniPosterCard: {
+    borderColor: 'rgba(255, 255, 255, 0.25)',
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    flex: 1,
+    justifyContent: 'space-between',
+    padding: 5,
+  },
+  orgMiniPosterPill: {
+    backgroundColor: 'rgba(18, 22, 30, 0.42)',
+    borderRadius: radius.pill,
+    height: 6,
+    width: 22,
+  },
+  orgMiniPosterFooter: {
+    backgroundColor: 'rgba(255, 255, 255, 0.85)',
+    borderRadius: 3,
+    height: 5,
+    width: '68%',
+  },
+  orgMiniLightBar: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#EAECEF',
+    borderRadius: 5,
+    flexDirection: 'row',
+    gap: 3,
+    padding: 2,
+  },
+  orgMiniLightSegActive: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 4,
+    height: 9,
+    width: 22,
+  },
+  orgMiniLightSegIdle: {
+    backgroundColor: '#CBD5E1',
+    borderRadius: 4,
+    height: 9,
+    width: 18,
+  },
+  orgMiniLightCard: {
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    borderColor: 'rgba(0, 0, 0, 0.05)',
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    flex: 1,
+    flexDirection: 'row',
+    gap: 6,
+    paddingHorizontal: 6,
+  },
+  orgMiniLightThumb: {
+    backgroundColor: '#E2E8F0',
+    borderRadius: 4,
+    height: 22,
+    width: 22,
+  },
+  orgMiniLightLines: {
+    flex: 1,
+    gap: 4,
+  },
+  orgMiniLightLine: {
+    backgroundColor: '#475569',
+    borderRadius: 2,
+    height: 4.5,
+  },
+  orgMiniLightLineSub: {
+    backgroundColor: '#CBD5E1',
+    borderRadius: 2,
+    height: 3.5,
+  },
+  homeMiniGalleryCanvas: {
+    backgroundColor: colors.gallery.paperCanvas,
+    borderColor: colors.gallery.hairline,
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 6,
+    height: 112,
+    overflow: 'hidden',
+    padding: 8,
+  },
+  homeMiniGalleryTopRule: {
+    alignItems: 'center',
+    borderBottomColor: colors.gallery.hairline,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingBottom: 4,
+  },
+  homeMiniGalleryBrand: {
+    backgroundColor: colors.gallery.inkPrimary,
+    borderRadius: 2,
+    height: 5,
+    width: 26,
+  },
+  homeMiniGalleryIcons: {
+    flexDirection: 'row',
+    gap: 4,
+  },
+  homeMiniGalleryDot: {
+    backgroundColor: colors.gallery.inkMuted,
+    borderRadius: 3,
+    height: 5,
+    width: 5,
+  },
+  homeMiniGalleryHeroImage: {
+    backgroundColor: '#2B3A4A',
+    borderRadius: 4,
+    flex: 1,
+  },
+  homeMiniGalleryDnaRow: {
+    flexDirection: 'row',
+    gap: 1,
+    height: 2.5,
+  },
+  homeMiniDnaCell: {
+    flex: 1,
+  },
+  homeMiniGalleryCaptionRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
     justifyContent: 'space-between',
   },
-  styleModeTitle: {
-    ...typography.textStyles.body,
-    fontSize: 14.5,
-    fontWeight: '600',
-    color: colors.text.primary,
-    marginTop: 2,
+  homeMiniGalleryTitleBar: {
+    backgroundColor: colors.gallery.inkPrimary,
+    borderRadius: 2,
+    height: 4.5,
   },
-  styleModeDesc: {
-    ...typography.textStyles.caption,
-    fontSize: 11,
-    color: colors.text.secondary,
-    lineHeight: 15,
+  homeMiniGalleryMonoBar: {
+    backgroundColor: colors.gallery.inkMuted,
+    borderRadius: 2,
+    height: 3.5,
+  },
+  homeMiniClassicCanvas: {
+    backgroundColor: '#F6F7F9',
+    borderColor: 'rgba(0, 0, 0, 0.06)',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 6,
+    height: 112,
+    overflow: 'hidden',
+    padding: 7,
+  },
+  homeMiniSearchBar: {
+    backgroundColor: '#FFFFFF',
+    borderColor: 'rgba(0, 0, 0, 0.06)',
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 11,
+    width: '100%',
+  },
+  homeMiniClassicCard: {
+    backgroundColor: '#FFFFFF',
+    borderColor: 'rgba(0, 0, 0, 0.06)',
+    borderRadius: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+    flex: 1,
+    overflow: 'hidden',
+  },
+  homeMiniClassicImage: {
+    backgroundColor: '#94A3B8',
+    flex: 1,
+  },
+  homeMiniClassicBtnRow: {
+    flexDirection: 'row',
+    gap: 4,
+    padding: 4,
+  },
+  homeMiniClassicBtn: {
+    backgroundColor: '#EAECEF',
+    borderRadius: 4,
+    flex: 1,
+    height: 9,
+  },
+  homeMiniClassicBtnPrimary: {
+    backgroundColor: '#1A1C1C',
+    borderRadius: 4,
+    flex: 1.3,
+    height: 9,
   },
 });

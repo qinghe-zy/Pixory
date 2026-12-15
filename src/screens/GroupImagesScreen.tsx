@@ -2,7 +2,6 @@ import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
   Platform,
-  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -16,6 +15,8 @@ import { AssetDetailRow } from '../components/AssetDetailRow';
 import { AssetFilterDrawer, FilterOptionChip } from '../components/AssetFilterDrawer';
 import { CrossIpFilterSections } from '../components/taxonomy';
 import { AssetPeekModal } from '../components/AssetPeekModal';
+import { ContactSheetLoupeModal } from '../components/gallery/ContactSheetLoupeModal';
+import { ZineMonographReaderModal } from '../components/gallery/ZineMonographReaderModal';
 import { BatchImageOrganizePanel } from '../components/BatchImageOrganizePanel';
 import { ChromaticRibbon } from '../components/ChromaticRibbon';
 import { SimilarModeFilterSection } from '../components/SimilarModeFilterSection';
@@ -57,6 +58,7 @@ import { useEdgeFilterDrawerGesture } from '../hooks/useEdgeFilterDrawerGesture'
 import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
 import { useIpImmersiveBackdrop } from '../hooks/useIpImmersiveBackdrop';
 import { useMediaCursorCollection } from '../hooks/useMediaCursorCollection';
+import { useStableBottomInset, useStableTopInset } from '../hooks/useStableTopInset';
 import {
   buildOrderedIdsKey,
   resolveSingleSeedNotice,
@@ -65,7 +67,6 @@ import {
 } from '../hooks/useGalleryVisualFilters';
 import { useAssetListPreferences } from '../services/assetListPreferences';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
-import { useLastViewedAssetId } from '../services/globalViewState';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
 import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 
@@ -129,10 +130,11 @@ export function GroupImagesScreen({
 }: GroupImagesScreenProps) {
   const { showToast } = useToast();
   const heroScopeKey = `group-images:${groupId}:${useId()}`;
-  const lastViewedImageId = useLastViewedAssetId(space);
   const [activeFilters, setActiveFilters] = useState<GroupResultFilterState>(EMPTY_GROUP_RESULT_FILTERS);
   const [isFilterDrawerOpen, setIsFilterDrawerOpen] = useState(false);
   const [isMoodboardEditorOpen, setIsMoodboardEditorOpen] = useState(false);
+  const [isContactSheetVisible, setIsContactSheetVisible] = useState(false);
+  const [isZineVisible, setIsZineVisible] = useState(false);
   const [peekImage, setPeekImage] = useState<ImageListItem | null>(null);
   const [peekOriginRect, setPeekOriginRect] = useState<HeroSourceRect | null>(null);
   const {
@@ -461,9 +463,7 @@ export function GroupImagesScreen({
   }, [drawerScope.errorMessage, drawerScope.isLoading, drawerScope.tags, shouldLoadDrawerTags]);
 
   const insets = useSafeAreaInsets();
-  const statusBarHeight = Platform.OS === 'android'
-    ? Math.max(StatusBar.currentHeight ?? 0, insets.top)
-    : insets.top;
+  const statusBarHeight = useStableTopInset();
   const scrollY = useSharedValue(0);
   const scrollOffsetRef = useRef(0);
   const { compactHeaderStyle, compactAnimatedProps, heroStyle, heroAnimatedProps } = useCompactHeaderAnimation(scrollY, {
@@ -471,13 +471,14 @@ export function GroupImagesScreen({
     translateYRange: [5, 0],
   });
 
+  const stableBottomInset = useStableBottomInset();
   const selectionListContentContainerStyle = useMemo(
     () => ({
       paddingBottom: multiSelect.isSelectionMode
-        ? insets.bottom + metrics.bottomActionHeight + spacing[5]
-        : insets.bottom + spacing[4],
+        ? stableBottomInset + metrics.bottomActionHeight + spacing[5]
+        : stableBottomInset + spacing[4],
     }),
-    [multiSelect.isSelectionMode, insets.bottom]
+    [multiSelect.isSelectionMode, stableBottomInset]
   );
 
   const filterResetKey = useMemo(
@@ -697,9 +698,13 @@ export function GroupImagesScreen({
     resetAllVisualFilters();
   }, [resetAllVisualFilters]);
 
-  const handleEnterSelection = useCallback(() => {
-    multiSelect.enterSelection();
-  }, [multiSelect.enterSelection]);
+  const handleToggleSelectionMode = useCallback(() => {
+    if (multiSelect.isSelectionMode) {
+      multiSelect.clearSelection();
+    } else {
+      multiSelect.enterSelection();
+    }
+  }, [multiSelect.clearSelection, multiSelect.enterSelection, multiSelect.isSelectionMode]);
 
   const rawTopCovers = useMemo(
     () =>
@@ -812,9 +817,10 @@ export function GroupImagesScreen({
         onChangeDensityState={setDensityState}
         onChangeSortOrder={handleChangeSortOrder}
         onChangeViewMode={setViewMode}
+        onOpenContactSheet={images.length > 0 ? () => setIsContactSheetVisible(true) : undefined}
         onToggleCardPresentation={toggleCardPresentation}
         onToggleSelectAll={multiSelect.toggleSelectAll}
-        onToggleSelectionMode={multiSelect.isSelectionMode ? undefined : handleEnterSelection}
+        onToggleSelectionMode={handleToggleSelectionMode}
         selectionDisabled={selectableAssets.length === 0}
         sortOrder={sortOrder}
         space={space}
@@ -826,10 +832,11 @@ export function GroupImagesScreen({
       cardPresentation,
       densityState,
       handleChangeSortOrder,
-      handleEnterSelection,
+      handleToggleSelectionMode,
       multiSelect.allSelected,
       multiSelect.isSelectionMode,
       multiSelect.toggleSelectAll,
+      images.length,
       selectableAssets.length,
       setDensityState,
       setViewMode,
@@ -852,16 +859,17 @@ export function GroupImagesScreen({
         onBack={onBack}
         rightActions={
           <>
-            {canEditMoodboard ? (
+            {!multiSelect.isSelectionMode && resolvedImageCount > 0 ? (
               <ImmersiveGlassIconButton
-                accessibilityLabel={`自定义拼图：${group ? group.name : '分组'}`}
-                onPress={handleOpenMoodboardEditor}
+                accessibilityLabel={`打开分组画册：${group ? group.name : '分组'}`}
+                onPress={() => setIsZineVisible(true)}
               >
-                <Ionicons color={glassSurfaceColors.idleIcon} name="grid-outline" size={15} />
+                <Ionicons color={glassSurfaceColors.idleIcon} name="book-outline" size={15} />
               </ImmersiveGlassIconButton>
             ) : null}
             <ImmersiveGlassIconButton
               accessibilityLabel={hasActiveFilters ? '已筛选，打开筛选抽屉' : '打开筛选抽屉'}
+              accessibilityState={{ expanded: isFilterDrawerOpen }}
               active={hasActiveFilters}
               onPress={() => setIsFilterDrawerOpen(true)}
             >
@@ -880,10 +888,8 @@ export function GroupImagesScreen({
     ),
     [
       backdropTheme,
-      canEditMoodboard,
       filterStripSlot,
       group,
-      handleOpenMoodboardEditor,
       hasActiveFilters,
       heroAnimatedProps,
       heroStyle,
@@ -892,8 +898,10 @@ export function GroupImagesScreen({
       headerCoverBlurRadius,
       headerCoverUri,
       media.totalCount,
+      multiSelect.isSelectionMode,
       onBack,
       onImportImages,
+      resolvedImageCount,
       space,
       toolbarSlot,
     ],
@@ -905,6 +913,7 @@ export function GroupImagesScreen({
         <GallerySkeleton
           columns={viewMode === 'grid' ? densityState.grid : densityState.masonry}
           justifiedTargetHeight={densityState.justified}
+          tone="glass"
           viewMode={viewMode}
           withTopInset={false}
         />
@@ -934,6 +943,7 @@ export function GroupImagesScreen({
         iconName="images-outline"
         onAction={guidance.onAction}
         title={guidance.title}
+        tone="glass"
       />
     );
   }, [
@@ -959,7 +969,6 @@ export function GroupImagesScreen({
       viewMode === 'detail' ? (
         <AssetDetailRow
           image={image}
-          isLastViewed={lastViewedImageId === image.id}
           isSelectionMode={multiSelect.isSelectionMode}
           onLongPress={handleTileLongPress}
           onPress={handleTilePress}
@@ -976,7 +985,6 @@ export function GroupImagesScreen({
           image={image}
           imageHeight={renderCtx?.imageHeight}
           index={index}
-          isLastViewed={lastViewedImageId === image.id}
           isSelectionMode={multiSelect.isSelectionMode}
           isTallOverflow={renderCtx?.isTallOverflow}
           onLongPress={handleTileLongPress}
@@ -985,7 +993,7 @@ export function GroupImagesScreen({
           space={space}
         />
       ),
-    [handleTileLongPress, handleTilePress, lastViewedImageId, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
+    [handleTileLongPress, handleTilePress, multiSelect.isSelectionMode, selectedIdSet, space, viewMode],
   );
 
   const isInitialGroupLoading =
@@ -1070,7 +1078,6 @@ export function GroupImagesScreen({
             <FilterOptionChip label="瀑布流" selected={viewMode === 'masonry'} onPress={() => setViewMode('masonry')} />
             <FilterOptionChip label="自适应排版" selected={viewMode === 'justified'} onPress={() => setViewMode('justified')} />
             <FilterOptionChip label="宫格展示" selected={viewMode === 'grid'} onPress={() => setViewMode('grid')} />
-            <FilterOptionChip label="详细信息" selected={viewMode === 'detail'} onPress={() => setViewMode('detail')} />
           </View>
         </View>
 
@@ -1148,11 +1155,12 @@ export function GroupImagesScreen({
       </AssetFilterDrawer>
 
       <PageStateBlock
-        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} viewMode={viewMode} />}
+        loadingComponent={<GallerySkeleton columns={viewMode === 'grid' ? densityState.grid : densityState.masonry} justifiedTargetHeight={densityState.justified} tone="glass" viewMode={viewMode} />}
         emptyActionLabel={commonButtonCopy.importImages}
         emptyDescription="导入图片后，可以在这里查看该分组下的素材"
         emptyIconName="images-outline"
         emptyTitle={commonEmptyStateCopy.noImagesTitle}
+        emptyTone="glass"
         errorMessage={errorMessage}
         isEmpty={isGroupEmpty}
         loading={isInitialGroupLoading}
@@ -1173,14 +1181,13 @@ export function GroupImagesScreen({
           images={images}
           isLoadingMore={media.isLoadingMore}
           isSelectionMode={multiSelect.isSelectionMode}
-          lastViewedImageId={lastViewedImageId}
           listRef={scrollViewRef}
           onChangeDensityState={setDensityState}
           onChangeSelectedIds={multiSelect.setSelectedImageIds}
           onEndReached={media.loadMore}
           scrollOffsetRef={scrollOffsetRef}
           scrollY={scrollY}
-          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + insets.bottom}
+          scrubberBottomInset={(multiSelect.isSelectionMode ? 84 : 24) + stableBottomInset}
           scrubberSortOrder={sortOrder}
           scrubberTopInset={statusBarHeight + 52}
           selectableMediaTypes={SELECTABLE_MEDIA_TYPES}
@@ -1226,6 +1233,43 @@ export function GroupImagesScreen({
       title={group ? group.name : '分组图片'}
       videoCount={resolvedVideoCount}
       visible={isMoodboardEditorOpen}
+    />
+    <ContactSheetLoupeModal
+      hasMore={media.hasMore}
+      images={images}
+      isLoadingMore={media.isLoadingMore}
+      onChanged={() => {
+        reload();
+        onChanged?.();
+      }}
+      onClose={() => setIsContactSheetVisible(false)}
+      onLoadMore={media.loadMore}
+      onSelectImage={(targetId) => openViewerDirect(targetId)}
+      onToast={showToast}
+      space={space}
+      title={group ? `${group.name} · 35MM 接触表` : '35MM 接触表'}
+      visible={isContactSheetVisible}
+    />
+    <ZineMonographReaderModal
+      groupId={groupId}
+      ipId={ipId}
+      ipName={group ? group.name : '分组画册'}
+      onClose={() => setIsZineVisible(false)}
+      onMutated={() => {
+        reload();
+        onChanged?.();
+      }}
+      onOpenImage={(img) =>
+        onOpenImage(
+          img.id,
+          { type: 'group', ipId, groupId, space, orderBy: 'createdAtDesc' },
+          null,
+          heroScopeKey,
+        )
+      }
+      onToast={showToast}
+      space={space}
+      visible={isZineVisible}
     />
     <PersonalStealthCurtain space={space} />
     </View>

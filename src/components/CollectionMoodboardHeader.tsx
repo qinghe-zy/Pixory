@@ -19,6 +19,11 @@ import {
   type MoodboardLayoutNode,
   type MoodboardTemplateId,
 } from '../utils/moodboardTemplates';
+import {
+  glassSurfaceColors,
+  glassTypographyShadow,
+  type GallerySurfaceTone,
+} from './GlassPillSurface';
 import { MediaCountMeta } from './MediaCountMeta';
 import { SecureImage } from './SecureImage';
 
@@ -230,6 +235,7 @@ export interface CollectionMoodboardHeaderProps {
   onPressCard?: () => void;
   toolbarSlot?: ReactNode;
   filterStripSlot?: ReactNode;
+  tone?: GallerySurfaceTone;
 }
 
 /**
@@ -252,7 +258,9 @@ export const CollectionMoodboardHeader = memo(function CollectionMoodboardHeader
   onPressCard,
   toolbarSlot,
   filterStripSlot,
+  tone = 'default',
 }: CollectionMoodboardHeaderProps) {
+  const isGlass = tone === 'glass';
   const validCovers = coverUris.filter((uri): uri is string => Boolean(uri && uri.trim())).slice(0, 4);
   const resolvedTemplateId = templateId ?? resolveDefaultMoodboardTemplate(validCovers.length);
   const resolvedSlotUris = slotUris ?? validCovers;
@@ -285,18 +293,18 @@ export const CollectionMoodboardHeader = memo(function CollectionMoodboardHeader
   );
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, isGlass && styles.containerGlass]}>
       {editable && onPressCard ? (
         <Pressable
           accessibilityLabel={`自定义顶部拼图：${title}`}
           accessibilityRole="button"
           onPress={onPressCard}
-          style={({ pressed }) => [styles.collageBox, pressed && styles.collageBoxPressed]}
+          style={({ pressed }) => [styles.collageBox, isGlass && styles.collageBoxGlass, pressed && styles.collageBoxPressed]}
         >
           {collageBody}
         </Pressable>
       ) : (
-        <View style={styles.collageBox}>{collageBody}</View>
+        <View style={[styles.collageBox, isGlass && styles.collageBoxGlass]}>{collageBody}</View>
       )}
 
       {toolbarSlot}
@@ -309,11 +317,14 @@ export const CollectionStickyHeaderTitle = memo(function CollectionStickyHeaderT
   title,
   count,
   scrollY,
+  tone = 'default',
 }: {
   title: string;
   count: number;
   scrollY: SharedValue<number>;
+  tone?: GallerySurfaceTone;
 }) {
+  const isGlass = tone === 'glass';
   const [visible, setVisible] = useState(false);
   useAnimatedReaction(
     () => scrollY.value > 88,
@@ -339,11 +350,19 @@ export const CollectionStickyHeaderTitle = memo(function CollectionStickyHeaderT
       pointerEvents={visible ? 'auto' : 'none'}
       style={[styles.stickyCenterTitleRow, animatedStyle]}
     >
-      <Text numberOfLines={1} style={styles.stickyCenterTitleText}>
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.stickyCenterTitleText,
+          isGlass && [styles.stickyCenterTitleTextGlass, glassTypographyShadow],
+        ]}
+      >
         {title}
       </Text>
-      <View style={styles.stickyCenterCountBadge}>
-        <Text style={styles.stickyCenterCountText}>{count}</Text>
+      <View style={[styles.stickyCenterCountBadge, isGlass && styles.stickyCenterCountBadgeGlass]}>
+        <Text style={[styles.stickyCenterCountText, isGlass && styles.stickyCenterCountTextGlass]}>
+          {count}
+        </Text>
       </View>
     </Animated.View>
   );
@@ -353,6 +372,9 @@ const styles = StyleSheet.create({
   container: {
     backgroundColor: colors.background.surface,
     paddingBottom: 0,
+  },
+  containerGlass: {
+    backgroundColor: 'transparent',
   },
   collageBox: {
     ...shadows.xs,
@@ -364,6 +386,10 @@ const styles = StyleSheet.create({
     marginTop: spacing[1],
     overflow: 'hidden',
     position: 'relative',
+  },
+  collageBoxGlass: {
+    borderColor: 'rgba(255, 255, 255, 0.24)',
+    borderWidth: StyleSheet.hairlineWidth * 1.5,
   },
   collageBoxPressed: {
     opacity: 0.94,
@@ -569,6 +595,9 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     letterSpacing: -0.2,
   },
+  stickyCenterTitleTextGlass: {
+    color: glassSurfaceColors.idleText,
+  },
   stickyCenterCountBadge: {
     backgroundColor: colors.background.soft,
     borderRadius: radius.pill,
@@ -576,11 +605,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 2,
   },
+  stickyCenterCountBadgeGlass: {
+    backgroundColor: glassSurfaceColors.idleFill,
+    borderColor: glassSurfaceColors.border,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   stickyCenterCountText: {
     color: colors.text.secondary,
     fontSize: 10,
     fontWeight: '500',
     lineHeight: 12,
+  },
+  stickyCenterCountTextGlass: {
+    color: glassSurfaceColors.idleText,
+    fontWeight: '600',
   },
   pressed: {
     opacity: 0.72,

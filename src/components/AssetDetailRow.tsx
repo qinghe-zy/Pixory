@@ -6,8 +6,46 @@ import { GestureDetector } from 'react-native-gesture-handler';
 import type { ImageListItem, PixorySpace } from '../database';
 import { colors, componentTokens, radius, shadows, spacing, typography } from '../design/tokens';
 import { useGalleryTileLongPress } from '../hooks/useGalleryTileLongPress';
+import { useIsLastViewedAsset } from '../services/globalViewState';
 import { formatDateTime, formatDuration, formatFileSize, formatImageDimensions } from '../utils/formatters';
 import { SecureImage } from './SecureImage';
+
+const RowLastViewedPill = memo(function RowLastViewedPill({
+  assetId,
+  space,
+  suppressed,
+}: {
+  assetId: number;
+  space: PixorySpace;
+  suppressed: boolean;
+}) {
+  const isLastViewed = useIsLastViewedAsset(space, assetId);
+  if (!isLastViewed || suppressed) {
+    return null;
+  }
+  return (
+    <View style={styles.lastViewedPill}>
+      <Ionicons color={colors.text.inverse} name="eye-outline" size={10} />
+      <Text style={styles.lastViewedPillText}>上次查看</Text>
+    </View>
+  );
+});
+
+const RowLastViewedBorder = memo(function RowLastViewedBorder({
+  assetId,
+  space,
+  suppressed,
+}: {
+  assetId: number;
+  space: PixorySpace;
+  suppressed: boolean;
+}) {
+  const isLastViewed = useIsLastViewedAsset(space, assetId);
+  if (!isLastViewed || suppressed) {
+    return null;
+  }
+  return <View pointerEvents="none" style={styles.rowLastViewedOverlay} />;
+});
 
 interface AssetDetailRowProps {
   image: ImageListItem;
@@ -28,7 +66,7 @@ export const AssetDetailRow = memo(function AssetDetailRow({
   onPress,
   onLongPress,
   selected = false,
-  isLastViewed = false,
+  isLastViewed,
   isSelectionMode = false,
   onLayout,
   hideFavoriteBadge = false,
@@ -47,7 +85,14 @@ export const AssetDetailRow = memo(function AssetDetailRow({
   ].filter((part): part is string => Boolean(part));
 
   const content = (
-    <View style={[styles.row, selected ? styles.rowSelected : isLastViewed ? styles.rowLastViewed : null, heroHidden && { opacity: 0 }]}>
+    <View style={[styles.row, selected ? styles.rowSelected : isLastViewed === true ? styles.rowLastViewed : null, heroHidden && { opacity: 0 }]}>
+      {isLastViewed === undefined ? (
+        <RowLastViewedBorder
+          assetId={image.id}
+          space={space}
+          suppressed={selected || isSelectionMode}
+        />
+      ) : null}
       <View style={styles.thumbnail}>
         {previewUri ? (
           <SecureImage contentFit="cover" recyclingKey={String(image.id)} space={space} style={styles.thumbnailImage} uri={previewUri} />
@@ -65,12 +110,20 @@ export const AssetDetailRow = memo(function AssetDetailRow({
       <View style={styles.content}>
         <View style={styles.titleRow}>
           <Text numberOfLines={1} style={styles.dateTitle}>{formatDateTime(image.createdAt)}</Text>
-          {isLastViewed && !selected && !isSelectionMode ? (
-            <View style={styles.lastViewedPill}>
-              <Ionicons color={colors.text.inverse} name="eye-outline" size={10} />
-              <Text style={styles.lastViewedPillText}>上次查看</Text>
-            </View>
-          ) : null}
+          {typeof isLastViewed === 'boolean' ? (
+            isLastViewed && !selected && !isSelectionMode ? (
+              <View style={styles.lastViewedPill}>
+                <Ionicons color={colors.text.inverse} name="eye-outline" size={10} />
+                <Text style={styles.lastViewedPillText}>上次查看</Text>
+              </View>
+            ) : null
+          ) : (
+            <RowLastViewedPill
+              assetId={image.id}
+              space={space}
+              suppressed={selected || isSelectionMode}
+            />
+          )}
           {!hideFavoriteBadge && image.isFavorite ? <Ionicons color={colors.semantic.favorite} name="star" size={14} /> : null}
         </View>
         <Text numberOfLines={1} style={styles.meta}>
@@ -135,6 +188,13 @@ const styles = StyleSheet.create({
     gap: spacing[3],
     minHeight: 86,
     padding: spacing[2],
+    position: 'relative',
+  },
+  rowLastViewedOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    borderColor: colors.primary.active,
+    borderRadius: radius.md,
+    borderWidth: 1.5,
   },
   rowSelected: {
     backgroundColor: colors.primary.weak,

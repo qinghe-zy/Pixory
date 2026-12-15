@@ -70,3 +70,15 @@ export function useLastViewedAssetId(space: PixorySpace = 'normal'): number | nu
     () => null,
   );
 }
+
+/**
+ * Fine-grained boolean selector for leaf bookmark indicators so updating the active asset
+ * only re-renders the previous and next matching leaf nodes (at most 2 tiles).
+ */
+export function useIsLastViewedAsset(space: PixorySpace = 'normal', assetId: number): boolean {
+  return useSyncExternalStore(
+    subscribeLastViewedAsset,
+    () => assetId > 0 && lastViewedBySpace[space] === assetId,
+    () => false,
+  );
+}

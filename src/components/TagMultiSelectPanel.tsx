@@ -82,11 +82,14 @@ export function TagMultiSelectPanel({
               <TextInput
                 autoCapitalize="none"
                 autoCorrect={false}
+                multiline={false}
+                numberOfLines={1}
                 onChangeText={setTagSearchText}
                 placeholder="搜索标签"
                 placeholderTextColor={colors.text.placeholder}
                 selectionColor={'#111827'}
                 style={styles.searchInput}
+                textAlignVertical="center"
                 value={tagSearchText}
               />
               {tagSearchText ? (
@@ -124,6 +127,8 @@ export function TagMultiSelectPanel({
           autoCapitalize="none"
           autoCorrect={false}
           maxLength={TAG_NAME_MAX_LENGTH}
+          multiline={false}
+          numberOfLines={1}
           onChangeText={(value) => {
             if (/[,\uFF0C\s]/.test(value)) {
               addInputTag(value);
@@ -137,6 +142,7 @@ export function TagMultiSelectPanel({
           returnKeyType="done"
           selectionColor={'#111827'}
           style={styles.input}
+          textAlignVertical="center"
           value={inputValue}
         />
         <Pressable onPress={() => addInputTag()} style={({ pressed }) => [styles.addButton, pressed && styles.pressed]}>
@@ -195,15 +201,14 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     gap: spacing[1],
-    minHeight: 34,
+    height: 36,
     paddingHorizontal: spacing[2],
   },
   searchInput: {
-    ...typography.textStyles.caption,
+    ...typography.createSingleLineInputStyle(12),
     color: colors.text.title,
     flex: 1,
-    minHeight: 32,
-    paddingVertical: 0,
+    height: '100%',
   },
   clearSearchButton: {
     alignItems: 'center',
@@ -249,14 +254,14 @@ const styles = StyleSheet.create({
     gap: spacing[2],
   },
   input: {
-    ...typography.textStyles.body,
+    ...typography.createSingleLineInputStyle(14),
     backgroundColor: colors.background.input,
     borderColor: colors.border.subtle,
     borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
     color: colors.text.title,
     flex: 1,
-    minHeight: 40,
+    height: 40,
     paddingHorizontal: spacing[3],
   },
   addButton: {

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import React, { useCallback, useLayoutEffect } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
-import { ActivityIndicator, Image, LayoutAnimation, Linking, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
+import { ActivityIndicator, Image, LayoutAnimation, Linking, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { LinearGradient } from 'expo-linear-gradient';
 
@@ -11,6 +11,7 @@ import { radius, rhythm, spacing, typography } from '../../design/tokens';
 import { useAiHistoryLongMessageFoldingPreference, useChatTypographyPreferences } from '../../services/aiChatPreferences';
 import { detectStandaloneArtifactCandidate, isExecutableSandboxCode } from '../../services/sandbox/sandboxDetector';
 import { parseStreamingArtifactSegments } from '../../services/sandbox/streamingArtifactSplitter';
+import { parseOrderedInlineSegments } from '../../services/sandbox/inlineContentSegments';
 import { splitStreamingParagraphs } from '../../utils/streamingParagraphSplitter';
 import { aiLightColors, aiLightDisplayFont } from './aiLightTheme';
 import { AiInlineFeedback } from './AiInlineFeedback';
@@ -52,11 +53,13 @@ export interface AiMessageContentProps {
   isLatestMessage?: boolean;
   isDeepHistory?: boolean;
   disableFolding?: boolean;
+  disableInlineArtifactSplit?: boolean;
   defaultExpanded?: boolean;
   space?: PixorySpace;
   isSandboxModalOpen?: boolean;
   messageId?: string;
   onAnchorShift?: (offsetDelta: number) => void;
+  onHorizontalGestureActiveChange?: (gestureId: string, active: boolean) => void;
   onOpenSandbox?: (params: {
     code: string;
     language?: string;
@@ -987,6 +990,9 @@ function AiMarkdownImage({ alt, uri }: { alt: string; uri: string }) {
 }
 
 const EMPTY_STREAMING_BLOCKS: readonly string[] = Object.freeze([]);
+const EMPTY_MARKDOWN_BLOCKS: MarkdownBlock[] = [];
+const EMPTY_FOOTNOTES: Footnotes = new Map();
+const EMPTY_REFERENCE_LINKS: ReferenceLinks = new Map();
 
 interface FrozenStreamingParagraphsProps {
   blocks: readonly string[];
@@ -1245,10 +1251,12 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
     isLatestMessage = false,
     isDeepHistory = false,
     disableFolding = false,
+    disableInlineArtifactSplit = false,
     defaultExpanded = false,
     isSandboxModalOpen = false,
     messageId,
     onAnchorShift,
+    onHorizontalGestureActiveChange,
     onOpenSandbox,
     onRequestTweak,
   } = props;
@@ -1354,6 +1362,135 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
     () => (shouldParseMarkdown ? getCachedMarkdownContent(normalizedContent) : null),
     [normalizedContent, shouldParseMarkdown]
   );
+  const blocks = parsedMarkdown ? parsedMarkdown.blocks : EMPTY_MARKDOWN_BLOCKS;
+  const footnotes = parsedMarkdown ? parsedMarkdown.footnotes : EMPTY_FOOTNOTES;
+  const referenceLinks = parsedMarkdown ? parsedMarkdown.referenceLinks : EMPTY_REFERENCE_LINKS;
+  const hasComplex = useMemo(
+    () => (shouldParseMarkdown ? hasComplexMarkdownStructure(blocks, normalizedContent) : false),
+    [blocks, normalizedContent, shouldParseMarkdown]
+  );
+
+  // 计算有效视觉行数：独立可运行制品呈现为 ~50dp 小卡片，在折叠决策中仅按 2 行估算，
+  // 彻底防止因 300 行制品代码将包含简短文字说明的消息误判为超长长文而触发折叠！
+  const effectiveLineCount = useMemo(() => {
+    if (!shouldParseMarkdown) return 0;
+    let effective = 0;
+    for (const block of blocks) {
+      if (block.type === 'code' && (getCachedArtifactCandidate(block) || detectStandaloneArtifactCandidate(block.text, block.language))) {
+        effective += 2;
+      } else if (
+        block.type === 'paragraph' ||
+        block.type === 'code' ||
+        block.type === 'heading' ||
+        block.type === 'quote'
+      ) {
+        effective += countMessageLines(block.text) || 1;
+      } else if (block.type === 'list') {
+        effective += block.items.length;
+      } else if (block.type === 'table') {
+        effective += block.rows.length + 1;
+      } else {
+        effective += 2;
+      }
+    }
+    return effective;
+  }, [blocks, shouldParseMarkdown]);
+
+  const markdownIsEligibleForFolding = shouldParseMarkdown
+    ? shouldFoldAiHistoryMessage({
+        variant,
+        streaming,
+        isLatestMessage,
+        isFoldingEnabled,
+        lineCount: effectiveLineCount,
+        hasComplexMarkdown: hasComplex,
+        isDeepHistory,
+        disableFolding,
+      })
+    : false;
+  const markdownIsFolded = markdownIsEligibleForFolding && !manuallyExpanded;
+
+  // Virtual Slicing: when folded, only pass the first ~14 lines of blocks to React Native
+  // to prevent instantiating hundreds of native views and StaticLayout computations!
+  const { renderedBlocks, hasTruncatedProseBeforeCard } = useMemo(() => {
+    if (!shouldParseMarkdown || !markdownIsFolded) {
+      return { renderedBlocks: blocks, hasTruncatedProseBeforeCard: false };
+    }
+    const subset: MarkdownBlock[] = [];
+    let linesAccumulated = 0;
+    let proseTruncated = false;
+    let truncatedBeforeCard = false;
+
+    for (const block of blocks) {
+      if (block.type === 'code') {
+        // 独立可运行制品呈现为 4px 小卡片，两阶段保卡机制：绝不截断代码文本破坏其自包含性，即使累积超 14 行也坚决保留
+        const candidate = getCachedArtifactCandidate(block) || detectStandaloneArtifactCandidate(block.text, block.language);
+        if (candidate) {
+          if (proseTruncated) {
+            truncatedBeforeCard = true;
+          }
+          subset.push(block);
+          linesAccumulated += 2;
+          continue;
+        }
+      }
+
+      // 非制品普通内容：如果已达到或超过 14 行，标记截断并跳过，继续扫描后续是否包含可保留的制品
+      if (linesAccumulated >= 14) {
+        proseTruncated = true;
+        continue;
+      }
+
+      switch (block.type) {
+        case 'paragraph': {
+          const lines = countMessageLines(block.text) || 1;
+          const remainingLines = Math.max(1, 14 - linesAccumulated);
+          const slicedText = lines > remainingLines ? block.text.split('\n').slice(0, remainingLines).join('\n') : block.text;
+          subset.push({ ...block, text: slicedText });
+          linesAccumulated += Math.min(lines, remainingLines);
+          if (lines > remainingLines) proseTruncated = true;
+          break;
+        }
+        case 'heading':
+        case 'quote': {
+          const lines = countMessageLines(block.text) || 1;
+          subset.push(block);
+          linesAccumulated += lines;
+          break;
+        }
+        case 'code': {
+          const lines = countMessageLines(block.text);
+          const remainingLines = Math.max(2, 14 - linesAccumulated);
+          const slicedText = lines > remainingLines ? block.text.split('\n').slice(0, remainingLines).join('\n') : block.text;
+          subset.push({ ...block, text: slicedText });
+          linesAccumulated += Math.min(lines + 2, remainingLines);
+          if (lines > remainingLines) proseTruncated = true;
+          break;
+        }
+        case 'table': {
+          const remainingRows = Math.max(2, 14 - linesAccumulated);
+          const slicedRows = block.rows.slice(0, remainingRows);
+          subset.push({ ...block, rows: slicedRows });
+          linesAccumulated += slicedRows.length + 1;
+          if (block.rows.length > remainingRows) proseTruncated = true;
+          break;
+        }
+        case 'list': {
+          const remainingItems = Math.max(1, 14 - linesAccumulated);
+          const slicedItems = block.items.slice(0, remainingItems);
+          subset.push({ ...block, items: slicedItems });
+          linesAccumulated += slicedItems.length;
+          if (block.items.length > remainingItems) proseTruncated = true;
+          break;
+        }
+        default:
+          subset.push(block);
+          linesAccumulated += 2;
+          break;
+      }
+    }
+    return { renderedBlocks: subset, hasTruncatedProseBeforeCard: truncatedBeforeCard };
+  }, [blocks, markdownIsFolded, shouldParseMarkdown]);
   const streamingSplitCacheRef = useRef<{
     lastContent: string;
     frozenBlocks: readonly string[];
@@ -1428,16 +1565,18 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
   }
 
   if (streaming) {
-    const parsed = parseStreamingArtifactSegments(content, streaming);
-
-    if (parsed.hasArtifact) {
-      if (parsed.status === 'pending_sniff') {
-        // 微缓冲挂起阶段（<60 字符，未换行）：先展示前置文本，暂缓渲染代码块，杜绝黑白块闪烁
+    if (!disableInlineArtifactSplit) {
+      const ordered = parseOrderedInlineSegments(content, streaming, messageId ?? 'stream');
+      if (ordered.hasPendingSniff && !ordered.hasInlineCard) {
+        const preText = ordered.segments
+          .filter((s): s is Extract<(typeof ordered.segments)[number], { kind: 'markdown' }> => s.kind === 'markdown')
+          .map((s) => s.text)
+          .join('\n\n');
         return (
           <View style={styles.streamingWrap}>
-            {parsed.preText ? (
+            {preText ? (
               <Text selectable={false} style={[styles.body, styles.assistantText]}>
-                {parsed.preText}
+                {preText}
               </Text>
             ) : null}
             {trailingInline ?? null}
@@ -1445,43 +1584,66 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
         );
       }
 
-      const streamArtifactKey = messageId ? `${messageId}-artifact-0` : 'artifact-0';
-      if (parsed.artifact && !degradedArtifactKeys[streamArtifactKey]) {
-        const { preText, artifact, postText } = parsed;
-        const isReady = artifact.status === 'ready';
-
+      if (ordered.hasInlineCard) {
+        const lastMarkdownIdx = ordered.segments.reduce(
+          (acc, seg, idx) => (seg.kind === 'markdown' ? idx : acc),
+          -1,
+        );
         return (
-          <View style={styles.streamingWrap}>
-            {/* 1. 前置引导文：正常打字流式输出 */}
-            {preText ? (
-              <Text selectable={false} style={[styles.body, styles.assistantText, styles.streamingBlockGap]}>
-                {preText}
-              </Text>
-            ) : null}
-
-            {/* 2. 原位极光骨架取景框：构建期纯原生 0 WebView 极光扫弦，闭合就绪后揭开画面 */}
-            <AiSandboxArtifactViewfinder
-              code={artifact.code}
-              id={streamArtifactKey}
-              isSandboxModalOpen={isSandboxModalOpen}
-              language={artifact.language}
-              lineCount={artifact.lineCount}
-              messageId={messageId}
-              onDegradeToCodeBlock={() =>
-                setDegradedArtifactKeys((prev) => ({ ...prev, [streamArtifactKey]: true }))
+          <View style={[styles.streamingWrap, { gap: paragraphSpacing }]}>
+            {ordered.segments.map((seg, idx) => {
+              if (seg.kind === 'sandbox') {
+                if (degradedArtifactKeys[seg.id]) {
+                  return (
+                    <AiCodeBlockView
+                      accessibilityLabel="复制代码块"
+                      code={seg.sandbox.code}
+                      key={seg.id}
+                      language={seg.sandbox.language}
+                      onFeedback={handleFeedback}
+                      onOpenSandbox={onOpenSandbox}
+                      onRequestTweak={onRequestTweak}
+                      streaming={seg.sandbox.streaming}
+                      style={styles.codeBlock}
+                    />
+                  );
+                }
+                return (
+                  <AiSandboxArtifactViewfinder
+                    code={seg.sandbox.code}
+                    id={seg.sandbox.partId}
+                    isSandboxModalOpen={isSandboxModalOpen}
+                    key={seg.id}
+                    language={seg.sandbox.language}
+                    lineCount={seg.sandbox.lineCount}
+                    messageId={messageId}
+                    onDegradeToCodeBlock={() =>
+                      setDegradedArtifactKeys((prev) => ({ ...prev, [seg.id]: true }))
+                    }
+                    onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
+                    onOpenSandbox={onOpenSandbox}
+                    streaming={seg.sandbox.streaming}
+                    title={seg.sandbox.title}
+                  />
+                );
               }
-              onOpenSandbox={onOpenSandbox}
-              streaming={!isReady}
-              title={artifact.title}
-            />
-
-            {/* 3. 后续说明文字：代码闭合瞬间即保留光标，并在取景框下方平滑流式续流 */}
-            {isReady && (postText || trailingInline) ? (
-              <Text selectable={false} style={[styles.body, styles.assistantText]}>
-                {postText}
-                {trailingInline ?? null}
-              </Text>
-            ) : null}
+              if (seg.kind === 'markdown') {
+                const isLastMd = idx === lastMarkdownIdx;
+                const paraBlocks = splitStreamingParagraphs(seg.text);
+                const frozenParas = paraBlocks.length > 1 ? paraBlocks.slice(0, -1) : EMPTY_STREAMING_BLOCKS;
+                const tailPara = paraBlocks[paraBlocks.length - 1] ?? '';
+                return (
+                  <View key={seg.id} style={styles.streamingWrap}>
+                    {frozenParas.length > 0 ? <FrozenStreamingParagraphs blocks={frozenParas} /> : null}
+                    <Text selectable={false} style={[styles.body, styles.assistantText]}>
+                      {tailPara}
+                      {isLastMd ? trailingInline ?? null : null}
+                    </Text>
+                  </View>
+                );
+              }
+              return null;
+            })}
           </View>
         );
       }
@@ -1649,125 +1811,8 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
       </View>
     );
   }
-  const { blocks, footnotes, referenceLinks } = parsedMarkdown ?? getCachedMarkdownContent(normalizedContent);
-  const hasComplex = useMemo(() => hasComplexMarkdownStructure(blocks, normalizedContent), [blocks, normalizedContent]);
-
-  // 计算有效视觉行数：独立可运行制品呈现为 ~50dp 小卡片，在折叠决策中仅按 2 行估算，
-  // 彻底防止因 300 行制品代码将包含简短文字说明的消息误判为超长长文而触发折叠！
-  const effectiveLineCount = useMemo(() => {
-    let effective = 0;
-    for (const block of blocks) {
-      if (block.type === 'code' && (getCachedArtifactCandidate(block) || detectStandaloneArtifactCandidate(block.text, block.language))) {
-        effective += 2;
-      } else if (
-        block.type === 'paragraph' ||
-        block.type === 'code' ||
-        block.type === 'heading' ||
-        block.type === 'quote'
-      ) {
-        effective += countMessageLines(block.text) || 1;
-      } else if (block.type === 'list') {
-        effective += block.items.length;
-      } else if (block.type === 'table') {
-        effective += block.rows.length + 1;
-      } else {
-        effective += 2;
-      }
-    }
-    return effective;
-  }, [blocks]);
-
-  const isEligibleForFolding = shouldFoldAiHistoryMessage({
-    variant,
-    streaming,
-    isLatestMessage,
-    isFoldingEnabled,
-    lineCount: effectiveLineCount,
-    hasComplexMarkdown: hasComplex,
-    isDeepHistory,
-    disableFolding,
-  });
-  const isFolded = isEligibleForFolding && !manuallyExpanded;
-
-  // Virtual Slicing: when folded, only pass the first ~14 lines of blocks to React Native
-  // to prevent instantiating hundreds of native views and StaticLayout computations!
-  const { renderedBlocks, hasTruncatedProseBeforeCard } = useMemo(() => {
-    if (!isFolded) return { renderedBlocks: blocks, hasTruncatedProseBeforeCard: false };
-    const subset: MarkdownBlock[] = [];
-    let linesAccumulated = 0;
-    let proseTruncated = false;
-    let truncatedBeforeCard = false;
-
-    for (const block of blocks) {
-      if (block.type === 'code') {
-        // 独立可运行制品呈现为 4px 小卡片，两阶段保卡机制：绝不截断代码文本破坏其自包含性，即使累积超 14 行也坚决保留
-        const candidate = getCachedArtifactCandidate(block) || detectStandaloneArtifactCandidate(block.text, block.language);
-        if (candidate) {
-          if (proseTruncated) {
-            truncatedBeforeCard = true;
-          }
-          subset.push(block);
-          linesAccumulated += 2;
-          continue;
-        }
-      }
-
-      // 非制品普通内容：如果已达到或超过 14 行，标记截断并跳过，继续扫描后续是否包含可保留的制品
-      if (linesAccumulated >= 14) {
-        proseTruncated = true;
-        continue;
-      }
-
-      switch (block.type) {
-        case 'paragraph': {
-          const lines = countMessageLines(block.text) || 1;
-          const remainingLines = Math.max(1, 14 - linesAccumulated);
-          const slicedText = lines > remainingLines ? block.text.split('\n').slice(0, remainingLines).join('\n') : block.text;
-          subset.push({ ...block, text: slicedText });
-          linesAccumulated += Math.min(lines, remainingLines);
-          if (lines > remainingLines) proseTruncated = true;
-          break;
-        }
-        case 'heading':
-        case 'quote': {
-          const lines = countMessageLines(block.text) || 1;
-          subset.push(block);
-          linesAccumulated += lines;
-          break;
-        }
-        case 'code': {
-          const lines = countMessageLines(block.text);
-          const remainingLines = Math.max(2, 14 - linesAccumulated);
-          const slicedText = lines > remainingLines ? block.text.split('\n').slice(0, remainingLines).join('\n') : block.text;
-          subset.push({ ...block, text: slicedText });
-          linesAccumulated += Math.min(lines + 2, remainingLines);
-          if (lines > remainingLines) proseTruncated = true;
-          break;
-        }
-        case 'table': {
-          const remainingRows = Math.max(2, 14 - linesAccumulated);
-          const slicedRows = block.rows.slice(0, remainingRows);
-          subset.push({ ...block, rows: slicedRows });
-          linesAccumulated += slicedRows.length + 1;
-          if (block.rows.length > remainingRows) proseTruncated = true;
-          break;
-        }
-        case 'list': {
-          const remainingItems = Math.max(1, 14 - linesAccumulated);
-          const slicedItems = block.items.slice(0, remainingItems);
-          subset.push({ ...block, items: slicedItems });
-          linesAccumulated += slicedItems.length;
-          if (block.items.length > remainingItems) proseTruncated = true;
-          break;
-        }
-        default:
-          subset.push(block);
-          linesAccumulated += 2;
-          break;
-      }
-    }
-    return { renderedBlocks: subset, hasTruncatedProseBeforeCard: truncatedBeforeCard };
-  }, [blocks, isFolded]);
+  const isEligibleForFolding = markdownIsEligibleForFolding;
+  const isFolded = markdownIsFolded;
 
   const trailingTargetIndex = trailingInline
     ? renderedBlocks.reduce((targetIndex, block, index) => (block.type === 'hr' || block.type === 'image' ? targetIndex : index), -1)
@@ -1909,6 +1954,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
                       onDegradeToCodeBlock={() =>
                         setDegradedArtifactKeys((prev) => ({ ...prev, [key]: true }))
                       }
+                      onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
                       onOpenSandbox={onOpenSandbox}
                       streaming={streaming}
                       title={candidate.title}
@@ -2001,27 +2047,41 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
             );
           }
           if (block.type === 'table') {
+            const tableGestureId = `table:${messageId ?? 'msg'}:${key}`;
             return (
-              <View key={key} style={styles.tableBlock}>
-                {block.rows.map((row, rowIndex) => (
-                  <View key={`${key}-${rowIndex}`} style={[styles.tableRow, rowIndex === 0 && styles.tableHeaderRow]}>
-                    {row.map((cell, cellIndex) => (
-                      <Text
-                        key={`${key}-${rowIndex}-${cellIndex}`}
-                        style={[
-                          styles.tableCell,
-                          block.alignments[cellIndex] === 'center' && styles.tableCellCenter,
-                          block.alignments[cellIndex] === 'right' && styles.tableCellRight,
-                          rowIndex === 0 && styles.tableHeaderCell,
-                        ]}
-                      >
-                        {renderInlineText(cell, [styles.tableCell, rowIndex === 0 && styles.tableHeaderCell], openSafeLink, referenceLinks, footnotes)}
-                        {appendTrailingInline && rowIndex === block.rows.length - 1 && cellIndex === row.length - 1 ? trailingInline : null}
-                      </Text>
-                    ))}
-                  </View>
-                ))}
-              </View>
+              <ScrollView
+                horizontal
+                key={key}
+                nestedScrollEnabled
+                onMomentumScrollEnd={() => onHorizontalGestureActiveChange?.(tableGestureId, false)}
+                onScrollEndDrag={() => onHorizontalGestureActiveChange?.(tableGestureId, false)}
+                onTouchCancel={() => onHorizontalGestureActiveChange?.(tableGestureId, false)}
+                onTouchEnd={() => onHorizontalGestureActiveChange?.(tableGestureId, false)}
+                onTouchStart={() => onHorizontalGestureActiveChange?.(tableGestureId, true)}
+                showsHorizontalScrollIndicator={false}
+                style={styles.tableBlock}
+              >
+                <View style={{ minWidth: '100%' }}>
+                  {block.rows.map((row, rowIndex) => (
+                    <View key={`${key}-${rowIndex}`} style={[styles.tableRow, rowIndex === 0 && styles.tableHeaderRow]}>
+                      {row.map((cell, cellIndex) => (
+                        <Text
+                          key={`${key}-${rowIndex}-${cellIndex}`}
+                          style={[
+                            styles.tableCell,
+                            block.alignments[cellIndex] === 'center' && styles.tableCellCenter,
+                            block.alignments[cellIndex] === 'right' && styles.tableCellRight,
+                            rowIndex === 0 && styles.tableHeaderCell,
+                          ]}
+                        >
+                          {renderInlineText(cell, [styles.tableCell, rowIndex === 0 && styles.tableHeaderCell], openSafeLink, referenceLinks, footnotes)}
+                          {appendTrailingInline && rowIndex === block.rows.length - 1 && cellIndex === row.length - 1 ? trailingInline : null}
+                        </Text>
+                      ))}
+                    </View>
+                  ))}
+                </View>
+              </ScrollView>
             );
           }
           if (shouldRenderRichHtml(block.text)) {

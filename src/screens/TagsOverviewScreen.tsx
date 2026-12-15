@@ -7,6 +7,7 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   useWindowDimensions,
@@ -26,6 +27,19 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppActionSheet } from '../components/AppActionSheet';
 import { AppDialog } from '../components/AppDialog';
 import { FloatingFooterContext } from '../components/AppScreen';
+import {
+  GlassPanelSurface,
+  GlassPillOverlay,
+  glassPillStyles,
+  glassSurfaceColors,
+  glassTypographyShadow,
+  type GallerySurfaceTone,
+} from '../components/GlassPillSurface';
+import {
+  ImmersiveBottomGlassEdge,
+  ImmersiveGlassIconButton,
+  ImmersivePageBackdrop,
+} from '../components/ImmersiveIpGalleryChrome';
 import { TagSkeleton } from '../components/TagSkeleton';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { SearchBar } from '../components/SearchBar';
@@ -36,8 +50,10 @@ import { TAG_NAME_MAX_LENGTH } from '../constants/limits';
 import { runWithDatabaseSpace, tagRepository, type PixorySpace, type TagSortOrder, type TagUsageItem } from '../database';
 import { colors, metrics, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
 import { useGlobalTagCatalog } from '../hooks/taxonomy/useGlobalTagCatalog';
+import { useOrganizeBackdrop } from '../hooks/useOrganizeBackdrop';
 import { usePagedScreenLoad } from '../hooks/usePagedScreenLoad';
 import { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
+import { useOrganizePageStylePreference } from '../services/aiChatPreferences';
 import {
   buildTagCompletionCandidates,
   deleteUnusedTagsAndNotify,
@@ -90,6 +106,7 @@ const MemoTagCardItem = memo(function MemoTagCardItem({
   variant,
   selected,
   isSelectionMode,
+  tone = 'default',
   onPressTag,
   onLongPressTag,
 }: {
@@ -97,6 +114,7 @@ const MemoTagCardItem = memo(function MemoTagCardItem({
   variant: 'pill' | 'card';
   selected: boolean;
   isSelectionMode: boolean;
+  tone?: GallerySurfaceTone;
   onPressTag: (tag: TagUsageItem) => void;
   onLongPressTag: (tag: TagUsageItem) => void;
 }) {
@@ -110,6 +128,7 @@ const MemoTagCardItem = memo(function MemoTagCardItem({
       onLongPress={handleLongPress}
       onPress={handlePress}
       selected={selected}
+      tone={tone}
       variant={variant}
     />
   );
@@ -118,8 +137,14 @@ const MemoTagCardItem = memo(function MemoTagCardItem({
 export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshToken, footer, mode, onSelectMode, onOpenTag, onBack }: TagsOverviewScreenProps) {
   const { showToast } = useToast();
   const insets = useSafeAreaInsets();
+  const statusBarHeight = Platform.OS === 'android'
+    ? Math.max(StatusBar.currentHeight ?? 0, insets.top)
+    : insets.top;
   const floatingFooterHeight = useContext(FloatingFooterContext);
   const { width: windowWidth } = useWindowDimensions();
+  const [organizeStyleMode] = useOrganizePageStylePreference(space);
+  const isImmersive = organizeStyleMode === 'immersive';
+  const surfaceTone: GallerySurfaceTone = isImmersive ? 'glass' : 'default';
   const flatListRef = useRef<FlatList<TagUsageItem> | null>(null);
   const listViewportHeightRef = useRef(0);
   const [searchText, setSearchText] = useState('');
@@ -151,6 +176,15 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
   const tagPageSize = space === 'personal' ? PERSONAL_TAG_PAGE_SIZE : TAG_PAGE_SIZE;
+  const {
+    coverUri: backdropCoverUri,
+    coverBlurRadius: backdropCoverBlurRadius,
+    theme: backdropTheme,
+  } = useOrganizeBackdrop({
+    enabled: isImmersive && hasActivated,
+    refreshToken,
+    space,
+  });
 
   const { catalog: completionCatalog } = useGlobalTagCatalog(space, {
     enabled: isCreateDialogVisible || Boolean(renameTag),
@@ -584,56 +618,100 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
   const rightAction = useMemo(
     () => (
       <View style={styles.headerActions}>
-        <Pressable
-          accessibilityLabel={isSelectionMode ? '退出选择' : '选择标签'}
-          accessibilityRole="button"
-          accessibilityState={{ selected: isSelectionMode }}
-          hitSlop={8}
-          onPress={isSelectionMode ? clearSelectionMode : () => enterSelectionMode()}
-          style={({ pressed }) => [styles.headerAction, isSelectionMode ? styles.headerActionActive : null, pressed && styles.pressed]}
-        >
-          <Ionicons color={isSelectionMode ? protoColors.primary : protoColors.onSurface} name={isSelectionMode ? 'close' : 'checkmark-circle-outline'} size={18} />
-        </Pressable>
+        {isImmersive ? (
+          <ImmersiveGlassIconButton
+            accessibilityLabel={isSelectionMode ? '退出选择' : '选择标签'}
+            active={isSelectionMode}
+            compact
+            onPress={isSelectionMode ? clearSelectionMode : () => enterSelectionMode()}
+          >
+            <Ionicons
+              color={isSelectionMode ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon}
+              name={isSelectionMode ? 'close' : 'checkmark-circle-outline'}
+              size={17}
+            />
+          </ImmersiveGlassIconButton>
+        ) : (
+          <Pressable
+            accessibilityLabel={isSelectionMode ? '退出选择' : '选择标签'}
+            accessibilityRole="button"
+            accessibilityState={{ selected: isSelectionMode }}
+            hitSlop={8}
+            onPress={isSelectionMode ? clearSelectionMode : () => enterSelectionMode()}
+            style={({ pressed }) => [styles.headerAction, isSelectionMode ? styles.headerActionActive : null, pressed && styles.pressed]}
+          >
+            <Ionicons color={isSelectionMode ? protoColors.primary : protoColors.onSurface} name={isSelectionMode ? 'close' : 'checkmark-circle-outline'} size={18} />
+          </Pressable>
+        )}
         <Pressable
           accessibilityLabel="新增标签"
           accessibilityRole="button"
           hitSlop={8}
           onPress={() => setIsCreateDialogVisible(true)}
-          style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+          style={({ pressed }) => [
+            isImmersive ? [styles.newBtnGlass, glassPillStyles.idlePill] : styles.newBtn,
+            pressed && styles.pressed,
+          ]}
         >
-          <Ionicons color={protoColors.onPrimary} name="add" size={14} />
-          <Text style={styles.newBtnText}>新建</Text>
+          {isImmersive ? <GlassPillOverlay /> : null}
+          <Ionicons color={isImmersive ? glassSurfaceColors.idleIcon : protoColors.onPrimary} name="add" size={14} />
+          <Text style={[styles.newBtnText, isImmersive && [styles.newBtnTextGlass, glassTypographyShadow]]}>新建</Text>
         </Pressable>
       </View>
     ),
-    [isSelectionMode],
+    [isImmersive, isSelectionMode],
   );
 
   const compactRightAction = useMemo(
     () => (
       <View style={styles.headerActions}>
-        <Pressable
-          accessibilityLabel={isSelectionMode ? '退出选择' : '选择标签'}
-          accessibilityRole="button"
-          accessibilityState={{ selected: isSelectionMode }}
-          hitSlop={8}
-          onPress={isSelectionMode ? clearSelectionMode : () => enterSelectionMode()}
-          style={({ pressed }) => [styles.headerAction, isSelectionMode ? styles.headerActionActive : null, pressed && styles.pressed]}
-        >
-          <Ionicons color={isSelectionMode ? protoColors.primary : protoColors.onSurface} name={isSelectionMode ? 'close' : 'checkmark-circle-outline'} size={18} />
-        </Pressable>
-        <Pressable
-          accessibilityLabel="新增标签"
-          accessibilityRole="button"
-          hitSlop={8}
-          onPress={() => setIsCreateDialogVisible(true)}
-          style={({ pressed }) => [styles.newBtnCompact, pressed && styles.pressed]}
-        >
-          <Ionicons color={protoColors.onPrimary} name="add" size={14} />
-        </Pressable>
+        {isImmersive ? (
+          <ImmersiveGlassIconButton
+            accessibilityLabel={isSelectionMode ? '退出选择' : '选择标签'}
+            active={isSelectionMode}
+            compact
+            onPress={isSelectionMode ? clearSelectionMode : () => enterSelectionMode()}
+          >
+            <Ionicons
+              color={isSelectionMode ? glassSurfaceColors.activeText : glassSurfaceColors.idleIcon}
+              name={isSelectionMode ? 'close' : 'checkmark-circle-outline'}
+              size={17}
+            />
+          </ImmersiveGlassIconButton>
+        ) : (
+          <Pressable
+            accessibilityLabel={isSelectionMode ? '退出选择' : '选择标签'}
+            accessibilityRole="button"
+            accessibilityState={{ selected: isSelectionMode }}
+            hitSlop={8}
+            onPress={isSelectionMode ? clearSelectionMode : () => enterSelectionMode()}
+            style={({ pressed }) => [styles.headerAction, isSelectionMode ? styles.headerActionActive : null, pressed && styles.pressed]}
+          >
+            <Ionicons color={isSelectionMode ? protoColors.primary : protoColors.onSurface} name={isSelectionMode ? 'close' : 'checkmark-circle-outline'} size={18} />
+          </Pressable>
+        )}
+        {isImmersive ? (
+          <ImmersiveGlassIconButton
+            accessibilityLabel="新增标签"
+            compact
+            onPress={() => setIsCreateDialogVisible(true)}
+          >
+            <Ionicons color={glassSurfaceColors.idleIcon} name="add" size={16} />
+          </ImmersiveGlassIconButton>
+        ) : (
+          <Pressable
+            accessibilityLabel="新增标签"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => setIsCreateDialogVisible(true)}
+            style={({ pressed }) => [styles.newBtnCompact, pressed && styles.pressed]}
+          >
+            <Ionicons color={protoColors.onPrimary} name="add" size={14} />
+          </Pressable>
+        )}
       </View>
     ),
-    [isSelectionMode],
+    [isImmersive, isSelectionMode],
   );
 
   const tagColumnWidth = useMemo(
@@ -645,30 +723,58 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
     () => (
       <View style={styles.listHeader}>
         {mode && onSelectMode ? (
-          <Animated.View animatedProps={heroAnimatedProps} style={[styles.topSection, expandedHeaderStyle]}>
-            <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} rightAction={rightAction} />
+          <Animated.View
+            animatedProps={heroAnimatedProps}
+            style={[
+              styles.topSection,
+              isImmersive && !isSelectionMode && { paddingTop: statusBarHeight + spacing[2] },
+              expandedHeaderStyle,
+            ]}
+          >
+            <OrganizeSegmentedControl
+              mode={mode}
+              onSelect={onSelectMode}
+              rightAction={rightAction}
+              tone={surfaceTone}
+            />
           </Animated.View>
         ) : (
-          <Animated.View animatedProps={heroAnimatedProps} style={[styles.topSection, styles.standaloneHeaderRow, expandedHeaderStyle]}>
+          <Animated.View
+            animatedProps={heroAnimatedProps}
+            style={[
+              styles.topSection,
+              isImmersive && !isSelectionMode && { paddingTop: statusBarHeight + spacing[2] },
+              styles.standaloneHeaderRow,
+              expandedHeaderStyle,
+            ]}
+          >
             <View style={styles.standaloneHeaderLeft}>
               {onBack ? (
-                <Pressable
-                  accessibilityLabel="返回"
-                  accessibilityRole="button"
-                  hitSlop={10}
-                  onPress={onBack}
-                  style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}
-                >
-                  <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
-                </Pressable>
+                isImmersive ? (
+                  <ImmersiveGlassIconButton accessibilityLabel="返回" compact onPress={onBack}>
+                    <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={18} />
+                  </ImmersiveGlassIconButton>
+                ) : (
+                  <Pressable
+                    accessibilityLabel="返回"
+                    accessibilityRole="button"
+                    hitSlop={10}
+                    onPress={onBack}
+                    style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}
+                  >
+                    <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
+                  </Pressable>
+                )
               ) : null}
-              <Text style={styles.standaloneTitle}>标签</Text>
+              <Text style={[styles.standaloneTitle, isImmersive && [styles.standaloneTitleGlass, glassTypographyShadow]]}>
+                标签
+              </Text>
             </View>
             {rightAction}
           </Animated.View>
         )}
         <View style={styles.searchBlock}>
-          <SearchBar onChangeText={setSearchText} placeholder="搜索标签" value={searchText} />
+          <SearchBar onChangeText={setSearchText} placeholder="搜索标签" tone={surfaceTone} value={searchText} />
           <ScrollView
             contentContainerStyle={styles.filterToolbar}
             horizontal
@@ -690,11 +796,25 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
                   }}
                   style={({ pressed }) => [
                     styles.filterPill,
-                    active && styles.filterPillActive,
+                    isImmersive
+                      ? active
+                        ? glassPillStyles.activePill
+                        : glassPillStyles.idlePill
+                      : active && styles.filterPillActive,
                     pressed && styles.pressed,
                   ]}
                 >
-                  <Text style={[styles.filterPillText, active && styles.filterPillTextActive]}>
+                  {isImmersive ? <GlassPillOverlay active={active} /> : null}
+                  <Text
+                    style={[
+                      styles.filterPillText,
+                      isImmersive
+                        ? active
+                          ? styles.filterPillTextGlassActive
+                          : [styles.filterPillTextGlassIdle, glassTypographyShadow]
+                        : active && styles.filterPillTextActive,
+                    ]}
+                  >
                     {option.label}
                   </Text>
                 </Pressable>
@@ -708,11 +828,25 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
               onPress={() => setOnlyUnused((prev) => !prev)}
               style={({ pressed }) => [
                 styles.filterPill,
-                onlyUnused && styles.filterPillActive,
+                isImmersive
+                  ? onlyUnused
+                    ? glassPillStyles.activePill
+                    : glassPillStyles.idlePill
+                  : onlyUnused && styles.filterPillActive,
                 pressed && styles.pressed,
               ]}
             >
-              <Text style={[styles.filterPillText, onlyUnused && styles.filterPillTextActive]}>
+              {isImmersive ? <GlassPillOverlay active={onlyUnused} /> : null}
+              <Text
+                style={[
+                  styles.filterPillText,
+                  isImmersive
+                    ? onlyUnused
+                      ? styles.filterPillTextGlassActive
+                      : [styles.filterPillTextGlassIdle, glassTypographyShadow]
+                    : onlyUnused && styles.filterPillTextActive,
+                ]}
+              >
                 未使用 ({unusedCount})
               </Text>
             </Pressable>
@@ -724,20 +858,24 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
                 hitSlop={8}
                 onPress={() => setIsCleanUnusedDialogVisible(true)}
                 style={({ pressed }) => [
-                  styles.cleanUnusedPill,
+                  isImmersive ? styles.cleanUnusedGlassPill : styles.cleanUnusedPill,
                   isCleaningUnused && styles.disabled,
                   pressed && styles.pressed,
                 ]}
               >
-                <Ionicons color={colors.semantic.danger} name="trash-outline" size={12} />
-                <Text style={styles.cleanUnusedPillText}>清理空标签</Text>
+                <Ionicons color={isImmersive ? '#FCA5A5' : colors.semantic.danger} name="trash-outline" size={12} />
+                <Text style={[styles.cleanUnusedPillText, isImmersive && styles.cleanUnusedGlassPillText]}>
+                  清理空标签
+                </Text>
               </Pressable>
             ) : null}
           </ScrollView>
         </View>
         {shouldShowRecent ? (
           <View style={styles.section}>
-            <Text style={styles.sectionTitle}>最近使用</Text>
+            <Text style={[styles.sectionTitle, isImmersive && [styles.sectionTitleGlass, glassTypographyShadow]]}>
+              最近使用
+            </Text>
             <View style={styles.allTags}>
               {recentTags.map((tag) => (
                 <MemoTagCardItem
@@ -747,6 +885,7 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
                   onPressTag={handleTagPressStable}
                   selected={selectedTagIdSet.has(tag.id)}
                   tag={tag}
+                  tone={surfaceTone}
                   variant="pill"
                 />
               ))}
@@ -755,24 +894,43 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
         ) : null}
         {shouldShowPopular ? (
           <View style={styles.section}>
-            <Text style={styles.sectionTitle}>热门标签</Text>
-            <View style={styles.popularGrid}>
-              {popularTags.map((tag) => (
-                <View key={tag.id} style={styles.popularGridCell}>
+            <Text style={[styles.sectionTitle, isImmersive && [styles.sectionTitleGlass, glassTypographyShadow]]}>
+              热门标签
+            </Text>
+            {isImmersive ? (
+              <View style={styles.allTags}>
+                {popularTags.map((tag) => (
                   <MemoTagCardItem
+                    key={tag.id}
                     isSelectionMode={isSelectionMode}
                     onLongPressTag={handleTagLongPressStable}
                     onPressTag={handleTagPressStable}
                     selected={selectedTagIdSet.has(tag.id)}
                     tag={tag}
-                    variant="card"
+                    tone="glass"
+                    variant="pill"
                   />
-                </View>
-              ))}
-            </View>
+                ))}
+              </View>
+            ) : (
+              <View style={styles.popularGrid}>
+                {popularTags.map((tag) => (
+                  <View key={tag.id} style={styles.popularGridCell}>
+                    <MemoTagCardItem
+                      isSelectionMode={isSelectionMode}
+                      onLongPressTag={handleTagLongPressStable}
+                      onPressTag={handleTagPressStable}
+                      selected={selectedTagIdSet.has(tag.id)}
+                      tag={tag}
+                      variant="card"
+                    />
+                  </View>
+                ))}
+              </View>
+            )}
           </View>
         ) : null}
-        <Text style={styles.sectionTitle}>
+        <Text style={[styles.sectionTitle, isImmersive && [styles.sectionTitleGlass, glassTypographyShadow]]}>
           {debouncedSearchText.trim()
             ? '搜索结果'
             : onlyUnused
@@ -788,6 +946,7 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
       handleTagPressStable,
       heroAnimatedProps,
       isCleaningUnused,
+      isImmersive,
       isSelectionMode,
       mode,
       onBack,
@@ -801,29 +960,50 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
       shouldShowPopular,
       shouldShowRecent,
       sortBy,
+      statusBarHeight,
+      surfaceTone,
       unusedCount,
     ],
   );
 
   const compactHeader = (
-    <Animated.View style={[styles.headerContainer, compactHeaderStyle]} animatedProps={compactAnimatedProps}>
+    <Animated.View
+      style={[
+        styles.headerContainer,
+        isImmersive && {
+          backgroundColor: backdropTheme.stickyHeaderBg,
+          borderBottomColor: backdropTheme.stickyBorderColor,
+          paddingTop: statusBarHeight,
+        },
+        compactHeaderStyle,
+      ]}
+      animatedProps={compactAnimatedProps}
+    >
       <View pointerEvents="box-none" style={styles.topSectionCollapsed}>
         {mode && onSelectMode ? (
-          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} collapsed={true} />
+          <OrganizeSegmentedControl mode={mode} onSelect={onSelectMode} collapsed={true} scrollY={scrollY} tone={surfaceTone} />
         ) : (
           <View style={styles.standaloneHeaderLeft}>
             {onBack ? (
-              <Pressable
-                accessibilityLabel="返回"
-                accessibilityRole="button"
-                hitSlop={10}
-                onPress={onBack}
-                style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}
-              >
-                <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
-              </Pressable>
+              isImmersive ? (
+                <ImmersiveGlassIconButton accessibilityLabel="返回" compact onPress={onBack}>
+                  <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={18} />
+                </ImmersiveGlassIconButton>
+              ) : (
+                <Pressable
+                  accessibilityLabel="返回"
+                  accessibilityRole="button"
+                  hitSlop={10}
+                  onPress={onBack}
+                  style={({ pressed }) => [styles.headerAction, pressed && styles.pressed]}
+                >
+                  <Ionicons color={protoColors.onSurface} name="chevron-back" size={18} />
+                </Pressable>
+              )
             ) : null}
-            <Text style={styles.standaloneTitleCompact}>标签</Text>
+            <Text style={[styles.standaloneTitleCompact, isImmersive && [styles.standaloneTitleGlass, glassTypographyShadow]]}>
+              标签
+            </Text>
           </View>
         )}
         {compactRightAction}
@@ -841,81 +1021,89 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
           onPressTag={handleTagPressStable}
           selected={selectedTagIdSet.has(tag.id)}
           tag={tag}
+          tone={surfaceTone}
           variant="card"
         />
       </View>
     ),
-    [handleTagLongPressStable, handleTagPressStable, isSelectionMode, selectedTagIdSet, tagColumnWidth],
+    [handleTagLongPressStable, handleTagPressStable, isSelectionMode, selectedTagIdSet, surfaceTone, tagColumnWidth],
   );
 
   const trimmedQuery = debouncedSearchText.trim();
   const listEmptyComponent = useMemo(() => {
     if (isLoading) {
-      return <TagSkeleton active={isActive} />;
+      return <TagSkeleton active={isActive} tone={surfaceTone} />;
     }
     if (visibleTags.length > 0) {
       return null;
     }
-    if (trimmedQuery) {
+    const emptyConfig = trimmedQuery
+      ? {
+          icon: 'search-outline' as const,
+          title: '没有匹配的标签',
+          desc: `没有找到包含「${trimmedQuery}」的标签，可以尝试其他关键词。`,
+          actionLabel: '清空搜索',
+          onAction: () => {
+            setSearchText('');
+            setDebouncedSearchText('');
+          },
+        }
+      : onlyUnused
+        ? {
+            icon: 'checkmark-circle-outline' as const,
+            title: '没有未使用的标签',
+            desc: '当前所有标签都已关联到素材（含回收站内素材），无需清理。',
+            actionLabel: '查看全部标签',
+            onAction: () => setOnlyUnused(false),
+          }
+        : {
+            icon: 'pricetags-outline' as const,
+            title: '还没有标签',
+            desc: '给图片添加标签后，这里会展示标签名称、使用次数和结果入口。',
+            actionLabel: '新增标签',
+            onAction: () => setIsCreateDialogVisible(true),
+          };
+
+    if (isImmersive) {
       return (
-        <View style={styles.emptyInline}>
-          <Ionicons name="search-outline" size={32} color={protoColors.outlineVariant} />
-          <Text style={styles.emptyInlineTitle}>没有匹配的标签</Text>
-          <Text style={styles.emptyInlineDesc}>没有找到包含「{trimmedQuery}」的标签，可以尝试其他关键词。</Text>
+        <GlassPanelSurface panelRadius={radius.lg} style={styles.emptyGlassPanel}>
+          <Ionicons color={glassSurfaceColors.idleIcon} name={emptyConfig.icon} size={32} />
+          <Text style={[styles.emptyGlassTitle, glassTypographyShadow]}>{emptyConfig.title}</Text>
+          <Text style={styles.emptyGlassDesc}>{emptyConfig.desc}</Text>
           <Pressable
-            accessibilityLabel="清空标签搜索"
+            accessibilityLabel={emptyConfig.actionLabel}
             accessibilityRole="button"
             hitSlop={8}
-            onPress={() => {
-              setSearchText('');
-              setDebouncedSearchText('');
-            }}
-            style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
+            onPress={emptyConfig.onAction}
+            style={({ pressed }) => [styles.emptyGlassActionBtn, glassPillStyles.activePill, pressed && styles.pressed]}
           >
-            <Text style={styles.emptyActionBtnText}>清空搜索</Text>
+            <Text style={styles.emptyGlassActionText}>{emptyConfig.actionLabel}</Text>
           </Pressable>
-        </View>
+        </GlassPanelSurface>
       );
     }
-    if (onlyUnused) {
-      return (
-        <View style={styles.emptyInline}>
-          <Ionicons name="checkmark-circle-outline" size={32} color={protoColors.outlineVariant} />
-          <Text style={styles.emptyInlineTitle}>没有未使用的标签</Text>
-          <Text style={styles.emptyInlineDesc}>当前所有标签都已关联到素材（含回收站内素材），无需清理。</Text>
-          <Pressable
-            accessibilityLabel="查看全部标签"
-            accessibilityRole="button"
-            hitSlop={8}
-            onPress={() => setOnlyUnused(false)}
-            style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
-          >
-            <Text style={styles.emptyActionBtnText}>查看全部标签</Text>
-          </Pressable>
-        </View>
-      );
-    }
+
     return (
       <View style={styles.emptyInline}>
-        <Ionicons name="pricetags-outline" size={32} color={protoColors.outlineVariant} />
-        <Text style={styles.emptyInlineTitle}>还没有标签</Text>
-        <Text style={styles.emptyInlineDesc}>给图片添加标签后，这里会展示标签名称、使用次数和结果入口。</Text>
+        <Ionicons name={emptyConfig.icon} size={32} color={protoColors.outlineVariant} />
+        <Text style={styles.emptyInlineTitle}>{emptyConfig.title}</Text>
+        <Text style={styles.emptyInlineDesc}>{emptyConfig.desc}</Text>
         <Pressable
-          accessibilityLabel="新增标签"
+          accessibilityLabel={emptyConfig.actionLabel}
           accessibilityRole="button"
           hitSlop={8}
-          onPress={() => setIsCreateDialogVisible(true)}
+          onPress={emptyConfig.onAction}
           style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
         >
-          <Text style={styles.emptyActionBtnText}>新增标签</Text>
+          <Text style={styles.emptyActionBtnText}>{emptyConfig.actionLabel}</Text>
         </Pressable>
       </View>
     );
-  }, [isActive, isLoading, onlyUnused, trimmedQuery, visibleTags.length]);
+  }, [isActive, isImmersive, isLoading, onlyUnused, surfaceTone, trimmedQuery, visibleTags.length]);
 
   const listFooterComponent = useMemo(
-    () => (isLoadingMore ? <ActivityIndicator color={protoColors.primary} style={styles.loadingMore} /> : null),
-    [isLoadingMore],
+    () => (isLoadingMore ? <ActivityIndicator color={isImmersive ? glassSurfaceColors.idleText : protoColors.primary} style={styles.loadingMore} /> : null),
+    [isImmersive, isLoadingMore],
   );
 
   const tagListContentStyle = useMemo(
@@ -963,9 +1151,69 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
   );
 
   return (
-    <>
-    <ScreenScaffold showHeader={false} backgroundColor={protoColors.surface} contentContainerStyle={{ paddingHorizontal: spacing[4], gap: 0 }} decorativeTitle={undefined} footer={footer} title="">
+    <View style={styles.screenRoot}>
+    {isImmersive ? (
+      <ImmersivePageBackdrop
+        coverBlurRadius={backdropCoverBlurRadius}
+        coverUri={backdropCoverUri}
+        space={space}
+        theme={backdropTheme}
+      />
+    ) : null}
+    <ScreenScaffold
+      backgroundColor={isImmersive ? 'transparent' : protoColors.surface}
+      contentContainerStyle={{ paddingHorizontal: spacing[4], gap: 0 }}
+      decorativeTitle={undefined}
+      footer={footer}
+      fullScreen={isImmersive}
+      showHeader={false}
+      title=""
+    >
       {isSelectionMode ? (
+        isImmersive ? (
+          <GlassPanelSurface
+            panelRadius={radius.md}
+            style={[styles.selectionGlassPanel, { marginTop: statusBarHeight + spacing[2] }]}
+          >
+            <View style={styles.selectionCopy}>
+              <Text style={[styles.selectionTitleGlass, glassTypographyShadow]}>已选择 {selectedCount} 个标签</Text>
+              <Text style={styles.selectionMetaGlass}>支持合并同名/近义标签或批量删除（不会删除素材）。</Text>
+            </View>
+            <View style={styles.selectionActions}>
+              <Pressable
+                accessibilityLabel={allSelected ? '取消全选' : hasMore ? '全选已加载' : '全选'}
+                accessibilityRole="button"
+                disabled={visibleTags.length === 0}
+                hitSlop={8}
+                onPress={toggleSelectAll}
+                style={({ pressed }) => [styles.selectionGlassButton, glassPillStyles.idlePill, visibleTags.length === 0 ? styles.disabled : null, pressed && visibleTags.length > 0 ? styles.pressed : null]}
+              >
+                <GlassPillOverlay />
+                <Text style={styles.selectionGlassButtonText}>{allSelected ? '取消全选' : hasMore ? '全选已加载' : '全选'}</Text>
+              </Pressable>
+              <Pressable
+                accessibilityLabel="合并选中标签"
+                accessibilityRole="button"
+                disabled={selectedCount === 0}
+                hitSlop={8}
+                onPress={openBatchMergeDialog}
+                style={({ pressed }) => [styles.selectionGlassButton, glassPillStyles.activePill, selectedCount === 0 ? styles.disabled : null, pressed && selectedCount > 0 ? styles.pressed : null]}
+              >
+                <Text style={styles.selectionGlassButtonActiveText}>合并标签</Text>
+              </Pressable>
+              <Pressable
+                accessibilityLabel="批量删除选中标签"
+                accessibilityRole="button"
+                disabled={selectedCount === 0}
+                hitSlop={8}
+                onPress={() => setIsBatchDeleteDialogVisible(true)}
+                style={({ pressed }) => [styles.selectionGlassButtonDanger, selectedCount === 0 ? styles.disabled : null, pressed && selectedCount > 0 ? styles.pressed : null]}
+              >
+                <Text style={styles.selectionGlassButtonDangerText}>批量删除</Text>
+              </Pressable>
+            </View>
+          </GlassPanelSurface>
+        ) : (
         <View style={styles.selectionPanel}>
           <View style={styles.selectionCopy}>
             <Text style={styles.selectionTitle}>已选择 {selectedCount} 个标签</Text>
@@ -1004,6 +1252,7 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
             </Pressable>
           </View>
         </View>
+        )
       ) : null}
       <PageStateBlock
         emptyActionLabel={undefined}
@@ -1048,6 +1297,7 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
         />
       </PageStateBlock>
     </ScreenScaffold>
+    {isImmersive && !footer ? <ImmersiveBottomGlassEdge theme={backdropTheme} /> : null}
     <AppActionSheet
       items={actionSheetItems}
       onClose={() => setActionTag(null)}
@@ -1199,11 +1449,130 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
       title="批量删除标签"
       visible={isBatchDeleteDialogVisible}
     />
-    </>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  screenRoot: {
+    flex: 1,
+    position: 'relative',
+  },
+  standaloneTitleGlass: {
+    color: glassSurfaceColors.idleText,
+  },
+  newBtnGlass: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[1],
+    height: 28,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+  },
+  newBtnTextGlass: {
+    color: glassSurfaceColors.idleText,
+  },
+  filterPillTextGlassIdle: {
+    color: glassSurfaceColors.idleText,
+  },
+  filterPillTextGlassActive: {
+    color: glassSurfaceColors.activeText,
+  },
+  cleanUnusedGlassPill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(201, 111, 95, 0.28)',
+    borderColor: 'rgba(252, 165, 165, 0.45)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth * 1.5,
+    flexDirection: 'row',
+    gap: 4,
+    justifyContent: 'center',
+    minHeight: 28,
+    paddingHorizontal: spacing[3],
+  },
+  cleanUnusedGlassPillText: {
+    color: '#FEE2E2',
+  },
+  sectionTitleGlass: {
+    color: glassSurfaceColors.idleText,
+  },
+  selectionGlassPanel: {
+    gap: spacing[3],
+    marginBottom: spacing[2],
+    padding: spacing[3],
+  },
+  selectionTitleGlass: {
+    ...typography.textStyles.bodyStrong,
+    color: glassSurfaceColors.idleText,
+  },
+  selectionMetaGlass: {
+    ...typography.textStyles.caption,
+    color: glassSurfaceColors.idleSubtext,
+  },
+  selectionGlassButton: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 34,
+    paddingHorizontal: spacing[3],
+  },
+  selectionGlassButtonText: {
+    ...typography.textStyles.caption,
+    color: glassSurfaceColors.idleText,
+    fontWeight: '600',
+  },
+  selectionGlassButtonActiveText: {
+    ...typography.textStyles.caption,
+    color: glassSurfaceColors.activeText,
+    fontWeight: '700',
+  },
+  selectionGlassButtonDanger: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(201, 111, 95, 0.34)',
+    borderColor: 'rgba(252, 165, 165, 0.48)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth * 1.5,
+    justifyContent: 'center',
+    minHeight: 34,
+    paddingHorizontal: spacing[3],
+  },
+  selectionGlassButtonDangerText: {
+    ...typography.textStyles.caption,
+    color: '#FEE2E2',
+    fontWeight: '700',
+  },
+  emptyGlassPanel: {
+    alignItems: 'center',
+    gap: spacing[2],
+    marginTop: spacing[4],
+    paddingHorizontal: spacing[5],
+    paddingVertical: spacing[7],
+  },
+  emptyGlassTitle: {
+    color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.base,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  emptyGlassDesc: {
+    color: glassSurfaceColors.idleSubtext,
+    fontFamily: typography.family.base,
+    fontSize: 12,
+    lineHeight: 18,
+    textAlign: 'center',
+  },
+  emptyGlassActionBtn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: spacing[2],
+    paddingHorizontal: spacing[4],
+    paddingVertical: spacing[2],
+  },
+  emptyGlassActionText: {
+    color: glassSurfaceColors.activeText,
+    fontFamily: typography.family.base,
+    fontSize: 12,
+    fontWeight: '600',
+  },
   headerContainer: {
     position: 'absolute',
     top: 0,
@@ -1309,8 +1678,8 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(196,199,199,0.28)',
     borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
+    height: 30,
     justifyContent: 'center',
-    minHeight: 28,
     paddingHorizontal: spacing[3],
   },
   filterPillActive: {
@@ -1318,9 +1687,8 @@ const styles = StyleSheet.create({
     borderColor: protoColors.primary,
   },
   filterPillText: {
-    ...typography.textStyles.micro,
+    ...typography.createControlLabelStyle(11.5),
     color: protoColors.secondary,
-    fontWeight: '600',
   },
   filterPillTextActive: {
     color: protoColors.onPrimary,
@@ -1331,14 +1699,13 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     flexDirection: 'row',
     gap: 4,
+    height: 30,
     justifyContent: 'center',
-    minHeight: 28,
     paddingHorizontal: spacing[3],
   },
   cleanUnusedPillText: {
-    ...typography.textStyles.micro,
+    ...typography.createControlLabelStyle(11.5),
     color: colors.semantic.danger,
-    fontWeight: '600',
   },
   selectionPanel: {
     backgroundColor: colors.background.surface,
