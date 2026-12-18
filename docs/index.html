@@ -7,564 +7,138 @@
 
   <link rel="icon" type="image/png" href="assets/app-icon.png" />
   <link rel="apple-touch-icon" href="assets/app-icon.png" />
-  <meta name="description" content="Pixory — Android 本地陪伴式 AI 与私人策展画室。长久记忆与平行故事分岔、实体限定画册、策展展厅、色彩星盘与 100% 本地私密隔离。" />
-  <meta name="keywords" content="Pixory, AI陪伴, 私人画室, 实体画册, 策展展厅, 色彩星盘, 本地优先, Android" />
-  <meta property="og:title" content="Pixory — 为你偏爱的角色，留一间安静的画室" />
-  <meta property="og:description" content="本地优先的角色陪伴、策展展厅与私人画册。" />
-  <meta property="og:image" content="assets/og-cover.png" />
-  <meta name="theme-color" content="#F4F1EA" />
-
+  <meta name="description" content="Pixory — 为你偏爱的角色，留一间安静的画室。本地陪伴、私人画册、策展展厅与离线守护。" />
+  <meta name="theme-color" content="#F7F4ED" />
   <link rel="stylesheet" href="curatorial.css" />
 </head>
 <body>
 
-  <!-- 1. WHISPER-QUIET HEADER (Unobtrusive entry) -->
-  <header class="site-header" id="site-header">
-    <div class="container header-inner">
-      <a href="#top" class="brand-mark" aria-label="Pixory 首页">
+  <!-- Atmospheric Wall & Daylight -->
+  <div class="gallery-wall" aria-hidden="true"></div>
+  <div class="paper-grain" aria-hidden="true"></div>
+  <div class="daylight-beam" aria-hidden="true"></div>
+  <div class="edge-vignette" aria-hidden="true"></div>
+
+  <div class="studio-shell">
+    <!-- Top Header -->
+    <header class="studio-header">
+      <a href="https://mist01.com/" class="brand-mark">
         <span class="brand-word">Pixory</span>
         <span class="brand-ver" id="hero-ver-num">v2.9.7</span>
       </a>
 
-      <nav class="header-nav" aria-label="主导航">
-        <a href="#exhibition" class="nav-link nav-link--desktop">展厅</a>
-        <a href="#workbench" class="nav-link nav-link--desktop">画册工坊</a>
-        <a href="manual.html?doc=manual" class="nav-link">使用手记</a>
+      <nav class="header-nav" aria-label="导航">
+        <a href="manual.html?doc=manual" class="nav-link">手记</a>
         <a href="https://github.com/qinghe-zy/Pixory" target="_blank" rel="noopener noreferrer" class="nav-link nav-link--desktop">GitHub</a>
-
-        <button type="button" id="theme-toggle" class="theme-btn" aria-label="切换至深夜暗房模式" title="切入深夜暗房">
-          <svg id="icon-theme-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <button type="button" id="theme-toggle" class="icon-btn" aria-label="切换暗房模式" title="暗房 / 纸白">
+          <svg id="icon-theme-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
           </svg>
-          <svg id="icon-theme-sun" style="display:none" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg id="icon-theme-sun" style="display:none" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4" />
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
           </svg>
         </button>
-
-        <button type="button" class="btn-quiet-ink download-modal-trigger">获取 App</button>
+        <button type="button" class="btn-get download-modal-trigger">获取</button>
       </nav>
-    </div>
-  </header>
+    </header>
 
-  <main id="top">
+    <!-- Main Single-Screen Studio -->
+    <main class="studio-main">
+      <section class="studio-copy">
+        <h1 class="copy-title">
+          为你偏爱的角色，<br />
+          留一间安静的画室。
+        </h1>
+        <p class="copy-whisper">
+          会记事的长久陪伴，与只留在本机的私人画册。
+        </p>
+        <div class="copy-actions">
+          <button type="button" class="btn-primary-clean download-modal-trigger">下载 App</button>
+          <a href="manual.html?doc=manual" class="btn-ghost-clean">产品手记</a>
+        </div>
+      </section>
 
-    <!-- 2. HERO — SERENE STUDIO & INTERACTIVE MONOGRAPH PLATE -->
-    <section class="hero-section">
-      <div class="hero-daylight" aria-hidden="true"></div>
-      <div class="container hero-grid">
-        <div class="hero-copy">
-          <div class="hero-kicker">PRIVATE GALLERY · LOCAL FIRST</div>
-          <h1 class="hero-title">
-            为你偏爱的角色，<br />
-            留一间安静的画室。
-          </h1>
-          <p class="hero-lead">
-            在这里，你可以赋予角色长久的记忆与温柔的日常节律，随时拨动某句对白走向平行结局；也能将散落的原画、短片与设定收进专属画册与光学展厅。没有云端围观，一切只留在掌心。
-          </p>
+      <section class="gallery-stage" id="gallery-stage" aria-label="画廊展台">
+        <!-- Mode 1: 3D Depth Gallery Plates -->
+        <div class="stage-mode is-active" data-stage-mode="folio">
+          <div class="depth-carousel" id="depth-carousel"></div>
+        </div>
 
-          <div class="hero-actions">
-            <button type="button" class="btn-primary-editorial download-modal-trigger">
-              <span>下载 Android 版</span>
-              <span class="mono" style="font-size:11px;opacity:.72" id="page-dl-ver">v2.9.7</span>
-            </button>
-            <a href="manual.html?doc=manual" class="btn-secondary-editorial">翻阅产品手记</a>
-          </div>
-
-          <div class="hero-folio-rail" role="tablist" aria-label="画册章节">
-            <button type="button" class="folio-step is-active" data-plate="0">
-              <span class="folio-step-num">01</span>
-              <span class="folio-step-name">朝夕伴聊</span>
-            </button>
-            <button type="button" class="folio-step" data-plate="1">
-              <span class="folio-step-num">02</span>
-              <span class="folio-step-name">平行分岔</span>
-            </button>
-            <button type="button" class="folio-step" data-plate="2">
-              <span class="folio-step-num">03</span>
-              <span class="folio-step-name">展厅画册</span>
-            </button>
-            <button type="button" class="folio-step" data-plate="3">
-              <span class="folio-step-num">04</span>
-              <span class="folio-step-name">本地私藏</span>
-            </button>
+        <!-- Mode 2: 35mm Proof Sheet & Loupe -->
+        <div class="stage-mode" data-stage-mode="proof">
+          <div class="proof-sheet-wrap" id="proof-sheet-wrap">
+            <div class="sprockets-row" aria-hidden="true"></div>
+            <div class="proof-grid" id="proof-grid"></div>
+            <div class="optical-loupe" id="optical-loupe" aria-hidden="true">
+              <div class="optical-loupe-inner" id="optical-loupe-inner"></div>
+            </div>
           </div>
         </div>
 
-        <div class="hero-stage">
-          <div class="plate-scene">
-            <div class="plate-card" id="hero-plate-card" title="轻点翻面查看档案手记">
-              <!-- Front: Museum Mounted Plate -->
-              <div class="plate-face">
-                <div class="plate-head">
-                  <span id="plate-folio">卷一 · 朝夕伴聊</span>
-                  <span id="plate-index">01 / 04</span>
-                </div>
-                <div class="plate-mat">
-                  <img id="plate-img" class="plate-artwork" src="assets/images/gallery-plate-01.webp" alt="会记事的陪伴，也会写下悄悄话" />
-                </div>
-                <div class="plate-foot">
-                  <div>
-                    <h2 class="plate-caption-title" id="plate-title">会记事的陪伴，也会写下悄悄话</h2>
-                    <p class="plate-caption-sub" id="plate-sub">林汐的手札 · 第 128 天</p>
-                  </div>
-                  <div class="plate-swatches" id="plate-swatches" aria-hidden="true"></div>
-                </div>
+        <!-- Mode 3: Komorebi Light & Curtain -->
+        <div class="stage-mode" data-stage-mode="light">
+          <div class="light-frame-wrap">
+            <div class="light-curtain-box" id="light-curtain-box" style="--split: 62%">
+              <div class="light-layer">
+                <img id="light-img-a" src="assets/images/gallery-plate-01.webp" alt="展品原彩" />
               </div>
-
-              <!-- Back: Bedside Note & Circular Postmark -->
-              <div class="plate-face plate-face--back">
-                <div class="plate-back-top">
-                  <div>
-                    <div class="mono" style="font-size:10px;letter-spacing:.12em;opacity:.6" id="plate-back-folio">卷一 · ARCHIVE NOTE</div>
-                    <div class="mono" style="font-size:10.5px;margin-top:4px;opacity:.55" id="plate-back-date">2026.12.15 · 3:4</div>
-                  </div>
-                  <svg class="plate-postmark" viewBox="0 0 80 80" fill="none" stroke="currentColor" aria-hidden="true">
-                    <circle cx="40" cy="40" r="34" stroke-width="1" />
-                    <circle cx="40" cy="40" r="27" stroke-width="0.7" stroke-dasharray="2.5 2.5" />
-                    <line x1="15" y1="36" x2="65" y2="36" stroke-width="0.7" />
-                    <line x1="15" y1="44" x2="65" y2="44" stroke-width="0.7" />
-                    <text x="40" y="29" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="6.5" fill="currentColor" stroke="none" letter-spacing="1.4">PIXORY</text>
-                    <text x="40" y="42" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="5.5" fill="currentColor" stroke="none">LOCAL ARCHIVE</text>
-                    <text x="40" y="55" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="6" fill="currentColor" stroke="none">2026</text>
-                  </svg>
-                </div>
-
-                <blockquote class="plate-back-quote" id="plate-back-quote">
-                  “今天散步听见风铃响，忽然想起你上周说喜欢雨后的味道。这句话我悄悄记在心底了。”
-                </blockquote>
-
-                <div class="plate-back-meta">
-                  <div>
-                    <span>CURATION</span>
-                    <strong id="plate-back-meta-a" style="font-weight:500">伴聊手账 · 温柔平静</strong>
-                  </div>
-                  <div>
-                    <span>ARCHIVE</span>
-                    <strong id="plate-back-meta-b" style="font-weight:500">长期记忆 · 已自动归档</strong>
-                  </div>
-                </div>
+              <div class="light-layer light-layer--value">
+                <img id="light-img-b" src="assets/images/gallery-plate-01.webp" alt="展品素描明度" />
               </div>
+              <div class="komorebi-leaf-veil" aria-hidden="true"></div>
+              <div class="light-curtain-line" aria-hidden="true"></div>
             </div>
           </div>
+        </div>
+      </section>
+    </main>
 
-          <div class="plate-controls">
-            <div class="paper-dots" id="hero-paper-dots" aria-label="切换艺术纸色">
-              <button type="button" class="paper-dot is-active" data-paper="cotton" style="background:#F7F4EC" title="暖棉纸" aria-label="暖棉纸"></button>
-              <button type="button" class="paper-dot" data-paper="coldwhite" style="background:#F7F9FB" title="冷白卡" aria-label="冷白卡"></button>
-              <button type="button" class="paper-dot" data-paper="terracotta" style="background:#EFE2DD" title="陶粉纸" aria-label="陶粉纸"></button>
-              <button type="button" class="paper-dot" data-paper="darkroom" style="background:#16161A" title="暗房黑" aria-label="暗房黑"></button>
-            </div>
-            <button type="button" class="plate-flip-hint" id="plate-flip-btn">背面手记 ↻</button>
-          </div>
+    <!-- Bottom Minimal Index & Quiet Mode Switch -->
+    <footer class="studio-footer">
+      <div class="chapter-rail" role="tablist" aria-label="展品卷目">
+        <button type="button" class="chapter-tab is-active" data-plate="0">
+          <span class="chapter-tab-num">01</span>
+          <span class="chapter-tab-label">朝夕</span>
+        </button>
+        <button type="button" class="chapter-tab" data-plate="1">
+          <span class="chapter-tab-num">02</span>
+          <span class="chapter-tab-label">分岔</span>
+        </button>
+        <button type="button" class="chapter-tab" data-plate="2">
+          <span class="chapter-tab-num">03</span>
+          <span class="chapter-tab-label">画室</span>
+        </button>
+        <button type="button" class="chapter-tab" data-plate="3">
+          <span class="chapter-tab-num">04</span>
+          <span class="chapter-tab-label">私藏</span>
+        </button>
+      </div>
+
+      <div class="stage-quiet-dock">
+        <div class="paper-dots" id="paper-dots" aria-label="纸色">
+          <button type="button" class="paper-dot is-active" data-paper="cotton" style="background:#F7F4EC" title="暖棉纸"></button>
+          <button type="button" class="paper-dot" data-paper="coldwhite" style="background:#F7F9FB" title="冷白卡"></button>
+          <button type="button" class="paper-dot" data-paper="terracotta" style="background:#EFE2DD" title="陶粉纸"></button>
+          <button type="button" class="paper-dot" data-paper="darkroom" style="background:#151519" title="暗房黑"></button>
+        </div>
+
+        <div class="mode-switch" role="tablist" aria-label="展台">
+          <button type="button" class="mode-btn is-active" data-mode="folio">画册</button>
+          <button type="button" class="mode-btn" data-mode="proof">印相</button>
+          <button type="button" class="mode-btn" data-mode="light">光影</button>
         </div>
       </div>
-    </section>
+    </footer>
+  </div>
 
-    <!-- 3. WING I — INTERACTIVE CURATORIAL EXHIBITION HALL -->
-    <section class="curatorial-section" id="exhibition">
-      <div class="container">
-        <div class="section-header">
-          <div>
-            <div class="section-index">01 / EXHIBITION HALL</div>
-            <h2 class="section-title">把私人策展展厅，直接搬到桌面</h2>
-          </div>
-          <p class="section-desc">
-            Pixory 的图库不是冰冷的文件网格，而是一组可触摸的光学与物理空间。直接在下方切入四个展厅，体验真实阅片手感。
-          </p>
-        </div>
-
-        <div class="exhibition-tabs" role="tablist" aria-label="展厅模式">
-          <button type="button" class="ex-tab is-active" data-ex="komorebi" role="tab" aria-selected="true">
-            <span class="ex-tab-num">01</span><span>木漏日与桌搭时钟</span>
-          </button>
-          <button type="button" class="ex-tab" data-ex="contact" role="tab" aria-selected="false">
-            <span class="ex-tab-num">02</span><span>35mm 光学接触表</span>
-          </button>
-          <button type="button" class="ex-tab" data-ex="optical" role="tab" aria-selected="false">
-            <span class="ex-tab-num">03</span><span>暗房光学透视幕帘</span>
-          </button>
-          <button type="button" class="ex-tab" data-ex="tabletop" role="tab" aria-selected="false">
-            <span class="ex-tab-num">04</span><span>桌面散落相纸堆</span>
-          </button>
-        </div>
-
-        <div class="exhibition-stage">
-          <!-- Mode 1: Komorebi Frame & Desk Clock -->
-          <div class="ex-panel is-active" data-ex-panel="komorebi">
-            <div class="komorebi-canvas" id="komorebi-canvas" data-mood="blinds">
-              <div class="komorebi-frame">
-                <img id="komorebi-photo" class="komorebi-photo" src="assets/images/lake-sunset.jpg" alt="木漏日光影画框" />
-                <div class="komorebi-light komorebi-light--blinds" aria-hidden="true"></div>
-                <div class="komorebi-light komorebi-light--foliage" aria-hidden="true"></div>
-                <div class="komorebi-light komorebi-light--rain" aria-hidden="true"></div>
-                <div class="komorebi-clock-layer">
-                  <div class="desk-clock-top">
-                    <span>PIXORY AMBIENT FRAME</span>
-                    <span id="desk-clock-date">2026.12.15</span>
-                  </div>
-                  <div>
-                    <div class="desk-clock-time" id="desk-clock-time">16:00:00</div>
-                    <div class="desk-clock-sub mono">OKLAB TIME-OF-DAY CURATION · OLED SAFE</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div class="ex-toolbar">
-              <div class="seg-group" aria-label="切换光影模式">
-                <button type="button" class="seg-btn is-active" data-komorebi-mood="blinds">百叶窗斜阳</button>
-                <button type="button" class="seg-btn" data-komorebi-mood="foliage">树影婆娑</button>
-                <button type="button" class="seg-btn" data-komorebi-mood="rain">雨夜窗影</button>
-                <button type="button" class="seg-btn" data-komorebi-mood="clock">极简桌搭时钟</button>
-              </div>
-              <button type="button" class="seg-btn" id="komorebi-next-art" style="border:1px solid var(--hairline)">换一幅展品 →</button>
-            </div>
-          </div>
-
-          <!-- Mode 2: 35mm Optical Contact Sheet & Gliding Loupe -->
-          <div class="ex-panel" data-ex-panel="contact">
-            <div class="contact-sheet-stage" id="contact-sheet-stage">
-              <div class="contact-sheet-top">
-                <span>PIXORY 35MM CONTACT SHEET · PROOF 01–08</span>
-                <span id="contact-hud">移动指针或轻滑画面，以 2.2× 光学放大镜检视局部</span>
-              </div>
-              <div class="film-sprockets" aria-hidden="true"></div>
-              <div class="contact-grid" id="contact-grid"></div>
-              <div class="optical-loupe" id="optical-loupe" aria-hidden="true">
-                <div class="optical-loupe-inner" id="optical-loupe-inner">
-                  <div class="optical-loupe-crosshair"></div>
-                  <span class="optical-loupe-tag" id="optical-loupe-tag">01A · 2.2×</span>
-                </div>
-              </div>
-            </div>
-            <div class="ex-toolbar">
-              <span>在暗房胶片格上滑动即可触发双线光学放大镜，App 内支持长按即时读出高清原图与一键选片对比。</span>
-              <span class="mono">2.2× OPTICAL LOUPE</span>
-            </div>
-          </div>
-
-          <!-- Mode 3: Darkroom Optical Inspector & Curtain -->
-          <div class="ex-panel" data-ex-panel="optical">
-            <div class="optical-curtain-stage">
-              <div class="lightbox-frame" id="optical-lightbox" style="--split: 52%">
-                <div class="lightbox-layer">
-                  <img id="optical-img-color" src="assets/images/mountain-dawn.jpg" alt="原画色彩层" />
-                </div>
-                <div class="lightbox-layer lightbox-layer--inspect">
-                  <img id="optical-img-value" src="assets/images/mountain-dawn.jpg" alt="素描明度与构图网格层" />
-                  <svg class="lightbox-grid-svg" id="lightbox-grid-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"></svg>
-                </div>
-                <div class="curtain-divider" aria-hidden="true">
-                  <div class="curtain-knob">↔</div>
-                </div>
-                <span class="curtain-badge curtain-badge--left">ORIGINAL</span>
-                <span class="curtain-badge curtain-badge--right">VALUE + GRID</span>
-              </div>
-            </div>
-            <div class="ex-toolbar">
-              <div class="seg-group" aria-label="构图辅助网格">
-                <button type="button" class="seg-btn is-active" data-grid-mode="thirds">三分法</button>
-                <button type="button" class="seg-btn" data-grid-mode="golden">黄金比例</button>
-                <button type="button" class="seg-btn" data-grid-mode="cinema">2.35:1 遮幅</button>
-              </div>
-              <button type="button" class="seg-btn" id="optical-next-art" style="border:1px solid var(--hairline)">切换参考画作 →</button>
-            </div>
-          </div>
-
-          <!-- Mode 4: Physical Tabletop Scatter -->
-          <div class="ex-panel" data-ex-panel="tabletop">
-            <div class="tabletop-stage" id="tabletop-stage"></div>
-            <div class="ex-toolbar">
-              <span>任意拖拽摆弄桌面上的装裱相纸，点击自动浮至最顶层。</span>
-              <div class="seg-group">
-                <button type="button" class="seg-btn" id="tabletop-scatter-btn">摊开一桌</button>
-                <button type="button" class="seg-btn" id="tabletop-gather-btn">收拢成摞</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 4. WING II — CRAFT POSTCARD STUDIO + SWISS COLOR SLAB / STARBURST -->
-    <section class="curatorial-section" id="workbench">
-      <div class="container">
-        <div class="section-header">
-          <div>
-            <div class="section-index">02 / CURATORIAL WORKBENCH</div>
-            <h2 class="section-title">精工纸艺明信片，与感知色彩检索</h2>
-          </div>
-          <p class="section-desc">
-            画册每一页均按真实宽高比零裁切编排，可一键进入明信片工作台切出矢量齿孔与票根；所有收藏同时建立本地 OKLab 色域索引。
-          </p>
-        </div>
-
-        <div class="workbench-grid">
-          <!-- Left: Parametric Vector Postcard Studio -->
-          <article class="bench-card">
-            <div class="bench-head">
-              <h3 class="bench-title">纸艺明信片边框</h3>
-              <span class="mono" style="font-size:11px;color:var(--ink-muted)">PURE VECTOR SVG</span>
-            </div>
-            <div class="bench-body">
-              <div class="postcard-stage">
-                <div class="postcard-svg-wrap" id="postcard-svg-wrap"></div>
-              </div>
-              <div class="bench-controls-row">
-                <div class="seg-group" aria-label="选择纸艺边框">
-                  <button type="button" class="seg-btn is-active" data-craft-border="stamp">邮票齿孔</button>
-                  <button type="button" class="seg-btn" data-craft-border="ticket">美术馆票根</button>
-                  <button type="button" class="seg-btn" data-craft-border="film">35mm 胶片</button>
-                  <button type="button" class="seg-btn" data-craft-border="hangtag">收藏吊牌</button>
-                </div>
-                <div class="paper-dots" id="postcard-paper-dots" aria-label="选择明信片纸色">
-                  <button type="button" class="paper-dot is-active" data-paper="cotton" style="background:#F7F4EC" title="暖棉纸"></button>
-                  <button type="button" class="paper-dot" data-paper="coldwhite" style="background:#F7F9FB" title="冷白卡"></button>
-                  <button type="button" class="paper-dot" data-paper="terracotta" style="background:#EFE2DD" title="陶粉纸"></button>
-                  <button type="button" class="paper-dot" data-paper="darkroom" style="background:#16161A" title="暗房黑"></button>
-                </div>
-              </div>
-            </div>
-          </article>
-
-          <!-- Right: Swiss Color Slab Mixer & Chromatic Starburst -->
-          <article class="bench-card">
-            <div class="bench-head">
-              <h3 class="bench-title">感知色彩检索</h3>
-              <div class="seg-group" aria-label="切换色彩模式">
-                <button type="button" class="seg-btn is-active" data-color-lab="slab">瑞士色片台</button>
-                <button type="button" class="seg-btn" data-color-lab="star">色彩星盘</button>
-              </div>
-            </div>
-            <div class="bench-body">
-              <!-- Lab Mode A: Swiss Color Slab Mixer -->
-              <div class="color-lab-panel is-active" data-color-lab-panel="slab">
-                <div style="font-size:12.5px;color:var(--ink-muted)">
-                  拖动两条白色细线调整色片面积比例，下方藏品将按配色权重实时重排：
-                </div>
-                <div class="slab-bar" id="swiss-slab-bar">
-                  <div class="slab-segment" id="slab-seg-a" style="width:46%;background:#C58B4D"></div>
-                  <div class="slab-segment" id="slab-seg-b" style="width:32%;background:#4E6D8C"></div>
-                  <div class="slab-segment" id="slab-seg-c" style="width:22%;background:#5B7E6E"></div>
-                  <div class="slab-handle" id="slab-handle-a" style="left:46%" role="slider" aria-label="调整第一条色彩分界"></div>
-                  <div class="slab-handle" id="slab-handle-b" style="left:78%" role="slider" aria-label="调整第二条色彩分界"></div>
-                </div>
-                <div class="slab-results" id="slab-results"></div>
-              </div>
-
-              <!-- Lab Mode B: Chromatic Starburst Radar -->
-              <div class="color-lab-panel" data-color-lab-panel="star">
-                <div class="starburst-stage">
-                  <svg class="starburst-svg" id="starburst-svg" viewBox="0 0 240 240" aria-label="OKLab 色彩星盘"></svg>
-                  <div class="star-preview">
-                    <img id="star-preview-img" src="assets/images/lake-sunset.jpg" alt="星点选中作品" />
-                    <div class="star-preview-title" id="star-preview-title">01A · 暮湖残照</div>
-                    <div class="star-preview-meta" id="star-preview-meta">#C98A4E · OKLAB 32°</div>
-                  </div>
-                </div>
-                <div class="bench-controls-row">
-                  <div class="seg-group" aria-label="按色域筛选星盘">
-                    <button type="button" class="seg-btn is-active" data-star-zone="all">全星盘</button>
-                    <button type="button" class="seg-btn" data-star-zone="warm">暖色域</button>
-                    <button type="button" class="seg-btn" data-star-zone="cool">冷色域</button>
-                    <button type="button" class="seg-btn" data-star-zone="neutral">灰阶核</button>
-                  </div>
-                  <span class="mono" style="font-size:11px;color:var(--ink-muted)">点击星点定位作品</span>
-                </div>
-              </div>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <!-- 5. WING III — COMPANION MEMORY, BEDSIDE DIARY & STORY BRANCHES -->
-    <section class="curatorial-section" id="companion">
-      <div class="container companion-grid">
-        <div>
-          <div class="section-index">03 / COMPANIONSHIP</div>
-          <h2 class="section-title">有脾气、会记事，<br />也能重写的长期陪伴</h2>
-          <p class="section-desc" style="margin-top:16px">
-            Pixory 同时提供适合日常连发聊天的「伴聊」与深度推演的「长聊」。接入你自己的模型密钥，让角色记住共同约定，并在需要时引用你的本地设定资料。
-          </p>
-
-          <div class="companion-pillars">
-            <div class="pillar-row">
-              <div class="pillar-num">01</div>
-              <div>
-                <h3 class="pillar-title">可控的长期记忆与睡前手账</h3>
-                <p class="pillar-text">按角色、会话与主题分层沉淀记忆，可审阅、编辑或回退；白天聊过的点滴会在深夜凝结为第一人称手账日记。</p>
-              </div>
-            </div>
-            <div class="pillar-row">
-              <div class="pillar-num">02</div>
-              <div>
-                <h3 class="pillar-title">非破坏式树状分支剧情</h3>
-                <p class="pillar-text">重写回答或修改发言绝不覆盖旧历史，所有分支完整留存，随时像翻阅手稿一样切回任意时间线。</p>
-              </div>
-            </div>
-            <div class="pillar-row">
-              <div class="pillar-num">03</div>
-              <div>
-                <h3 class="pillar-title">角色卡、知识库与离线沙箱</h3>
-                <p class="pillar-text">原生兼容标准 PNG/JSON 角色卡导入与本地文档检索，回复正文可有序内嵌可交互 HTML 沙箱并支持独立导出。</p>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="manuscript-folio">
-          <div class="manuscript-head">
-            <span>MANUSCRIPT · BRANCH TREE</span>
-            <span>ACT 14 · 雨停后的月台</span>
-          </div>
-
-          <div class="branch-root">
-            <div class="branch-root-label">NODE #14 · 分岔起点</div>
-            <p class="branch-root-line">“雨终于停了。末班车还有三分钟进站，风衣口袋里那封写了三遍的信，你要现在拿出来吗？”</p>
-          </div>
-
-          <div class="branch-choices" role="tablist" aria-label="选择剧情分支">
-            <button type="button" class="branch-choice is-active" data-branch="a">
-              <span class="branch-choice-code">ROUTE A · MAIN</span>
-              <span class="branch-choice-text">├─ 递出那封信</span>
-            </button>
-            <button type="button" class="branch-choice" data-branch="b">
-              <span class="branch-choice-code">ROUTE B · ALT</span>
-              <span class="branch-choice-text">╰─ 藏回风衣口袋</span>
-            </button>
-          </div>
-
-          <div class="branch-outcome">
-            <p class="branch-reply" id="branch-reply"></p>
-            <div class="branch-diary" id="branch-diary"></div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 6. WING IV — SWISS ARCHIVAL PRIVACY & LOCAL SOVEREIGNTY GRID -->
-    <section class="curatorial-section" id="architecture">
-      <div class="container">
-        <div class="section-header">
-          <div>
-            <div class="section-index">04 / ARCHIVAL SPECS</div>
-            <h2 class="section-title">完全属于你的本地数据主权</h2>
-          </div>
-          <p class="section-desc">
-            无账号注册、无云端存储、无后台静默上传。像实体画册与私人日记本一样，所有资产留在你自己的 Android 设备中。
-          </p>
-        </div>
-
-        <div class="swiss-grid">
-          <div class="swiss-cell">
-            <div class="swiss-cell-code">SPEC 01 · STORAGE</div>
-            <h3 class="swiss-cell-metric">100% 本地 SQLite</h3>
-            <p class="swiss-cell-desc">对话记录、角色卡、记忆账本、分组与标签全部存放在本机数据库，断网环境下依旧完整浏览与检索。</p>
-          </div>
-          <div class="swiss-cell">
-            <div class="swiss-cell-code">SPEC 02 · ORIGINALS</div>
-            <h3 class="swiss-cell-metric">原文件零压缩留存</h3>
-            <p class="swiss-cell-desc">导入图片与视频完整拷贝至私有目录，绝不裁剪、压缩或转码原图，缩略图与预览始终独立存放。</p>
-          </div>
-          <div class="swiss-cell">
-            <div class="swiss-cell-code">SPEC 03 · PRIVACY</div>
-            <h3 class="swiss-cell-metric">双空间物理隔离</h3>
-            <p class="swiss-cell-desc">普通空间与私密空间拥有完全独立的数据库与文件目录，支持独立门禁锁与离场即时清空内存缓存。</p>
-          </div>
-          <div class="swiss-cell">
-            <div class="swiss-cell-code">SPEC 04 · SECRETS</div>
-            <h3 class="swiss-cell-metric">硬件安全区托管</h3>
-            <p class="swiss-cell-desc">模型服务商 API 密钥仅保存在系统 SecureStore，直连你配置的模型服务，不经任何中转代理，也不随备份导出。</p>
-          </div>
-          <div class="swiss-cell">
-            <div class="swiss-cell-code">SPEC 05 · BACKUP</div>
-            <h3 class="swiss-cell-metric">全量无损打包迁移</h3>
-            <p class="swiss-cell-desc">一键导出包含数据库、原图、视频、文档附件与角色头像的完整加密备份包，换机无损还原。</p>
-          </div>
-          <div class="swiss-cell">
-            <div class="swiss-cell-code">SPEC 06 · TRANSPARENCY</div>
-            <h3 class="swiss-cell-metric">纯净开源可审计</h3>
-            <p class="swiss-cell-desc">公开仓库仅保留纯净源码与正式文档，签名安装包同步公布 SHA-256 校验值，随时自行核验。</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 7. WING V — RELEASE ARCHIVE & UNIFIED DOWNLOAD -->
-    <section class="curatorial-section" id="download">
-      <div class="container release-grid" id="changelog">
-        <div class="changelog-box">
-          <div class="changelog-meta">
-            <span>LATEST RELEASE NOTES</span>
-            <span id="changelog-date">RELEASE · 2026-12-15</span>
-          </div>
-          <ul class="changelog-list" id="changelog-list">
-            <li>IP 画廊策展与展厅沉浸体验升级：新增统一「策展展厅」入口，汇集深夜聚光灯暗廊、木漏日自然光影画框与极简桌搭时钟、陀螺仪亚克力/烫金藏品把玩、桌面散落相纸堆与 35mm 光学接触表。</li>
-            <li>实体限定画册与明信片精工工作台：新增支持按时间分卷、多套典藏艺术纸与「彩色」随机模式的画册阅读器，明信片支持「排版 / 边框」双池蓝图速览、十余款矢量精工边框与正背双联高清导出。</li>
-            <li>色彩灵感检索与全域界面焕新：上线全屏暗房「色彩星盘」与瑞士色片比例台，IP 详情、整理页与伴聊/长聊全面采用柔和通透视觉。</li>
-            <li>体验与稳定性优化：优化了部分场景的使用体验，解决了一些已知问题。</li>
-          </ul>
-        </div>
-
-        <div class="download-card">
-          <div class="changelog-meta">
-            <span>ANDROID RELEASE</span>
-            <span>API 29+ · ARM64 / ARMv7</span>
-          </div>
-
-          <div class="dl-channel-grid">
-            <a id="page-dl-direct-btn" href="https://mist01.com/downloads/Pixory-v2.9.7.apk" class="dl-channel dl-channel--primary">
-              <div>
-                <div class="dl-channel-title">直接下载</div>
-                <div class="dl-channel-sub">最新版 Android APK · mist01.com</div>
-              </div>
-              <span class="mono" style="font-size:12px">↓ APK</span>
-            </a>
-
-            <a href="https://github.com/qinghe-zy/Pixory/releases" target="_blank" rel="noopener noreferrer" class="dl-channel">
-              <div>
-                <div class="dl-channel-title">GitHub 备用</div>
-                <div class="dl-channel-sub">历史版本与镜像 · github.com/qinghe-zy</div>
-              </div>
-              <span class="mono" style="font-size:12px">↗</span>
-            </a>
-          </div>
-
-          <div class="dl-sha-row">
-            <div class="dl-sha-text" id="page-dl-sha256">SHA-256 校验值载入中…</div>
-            <button type="button" class="copy-sha-btn" id="copy-sha-page">复制校验</button>
-          </div>
-
-          <div class="dl-sha-row" style="margin-top:10px;padding-top:10px">
-            <div class="dl-sha-text">手机浏览器访问 mist01.com 即可直接下载安装</div>
-            <button type="button" class="copy-sha-btn" id="copy-link-page">复制直链</button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-  </main>
-
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <div>Pixory · 本地优先的私人角色画室与策展图库</div>
-      <div class="footer-links">
-        <a href="manual.html?doc=manual">使用手记</a>
-        <a href="manual.html?doc=handbook">产品手册</a>
-        <a href="manual.html?doc=feature">功能清单</a>
-        <a href="https://github.com/qinghe-zy/Pixory" target="_blank" rel="noopener noreferrer">GitHub</a>
-      </div>
-    </div>
-  </footer>
-
-  <!-- UNIFIED PAPER / DARKROOM DOWNLOAD MODAL -->
+  <!-- Quiet Download Modal -->
   <div id="download-modal-overlay" class="modal-overlay" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="modal-dl-title">
     <div class="modal-sheet">
       <div class="modal-head">
-        <span class="modal-eyebrow">PIXORY · ANDROID RELEASE</span>
-        <button type="button" id="download-modal-close" class="modal-close" aria-label="关闭下载弹窗">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12" /></svg>
+        <span class="modal-eyebrow">PIXORY · ANDROID</span>
+        <button type="button" id="download-modal-close" class="modal-close" aria-label="关闭">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12" /></svg>
         </button>
       </div>
 
@@ -572,8 +146,8 @@
         <div class="modal-app-row">
           <img src="assets/app-icon.png" alt="Pixory" class="modal-app-icon" />
           <div>
-            <h2 id="modal-dl-title" class="modal-app-title">获取 Pixory</h2>
-            <p class="modal-app-sub" id="dl-version-subtitle">当前版本：<span class="mono" id="dl-ver-num">2.9.7</span> · Android 10.0+ 稳定签名包</p>
+            <h2 id="modal-dl-title" class="modal-app-title">Pixory</h2>
+            <p class="modal-app-sub" id="dl-version-subtitle">当前版本：<span class="mono" id="dl-ver-num">2.9.7</span> · Android 10+</p>
           </div>
         </div>
 
@@ -595,16 +169,6 @@
           </a>
         </div>
 
-        <div class="modal-notes">
-          <div class="modal-notes-title">本版更新亮点</div>
-          <ul id="modal-changelog-list">
-            <li>IP 画廊策展与展厅沉浸体验全面升级。</li>
-            <li>实体限定画册与精工纸艺明信片工作台。</li>
-            <li>全屏暗房色彩星盘与瑞士色片比例台。</li>
-            <li>体验与稳定性优化：优化了部分场景的使用体验，解决了一些已知问题。</li>
-          </ul>
-        </div>
-
         <div class="dl-sha-row">
           <div class="dl-sha-text" id="dl-sha256"></div>
           <button type="button" class="copy-sha-btn" id="copy-sha-modal">复制 SHA-256</button>
@@ -612,8 +176,8 @@
       </div>
 
       <div class="modal-foot">
-        <span>本地优先 · 零云端依赖</span>
-        <span>OPEN SOURCE · AUDITABLE</span>
+        <span>本地优先 · 零云端</span>
+        <span>AUDIT · OPEN SOURCE</span>
       </div>
     </div>
   </div>
