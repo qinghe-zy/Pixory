@@ -1,69 +1,54 @@
 /* ==========================================================================
-   Pixory — Silent Curatorial Gallery Controller
-   Minimal words · Atmospheric 3D plate depth · Proof loupe · Light curtain
+   Pixory — Quiet Studio Controller (Pure Manual Switching, No Auto-Play)
+   Zero jargon · Asymmetric Diptych · 32+32 Monospace SHA-256 formatting
    ========================================================================== */
 (function () {
   'use strict';
 
   var DEFAULT_VERSION = '2.9.7';
 
-  var ARTWORKS = [
+  var SCENES = [
     {
-      code: 'NO. 01',
-      label: '朝夕',
+      index: '01',
+      label: '沉浸对话',
       src: 'assets/images/gallery-plate-01.webp',
-      palette: ['#D7C3AA', '#8F7B66', '#465A6E', '#EAE3D6'],
-      quote: '“今天散步听见风铃响，忽然想起你上周说喜欢雨后的味道。”',
-      stamp: 'NO.01 · 伴聊记忆'
+      alt: 'Pixory 沉浸角色对话界面',
+      leftTag: '01 · 陪伴与记忆',
+      rightType: 'text',
+      rightText: '林汐 · 第 128 天',
+      overlay: 'bubble',
+      bubbleText: '“风铃响的时候，我记住了你说的话。”'
     },
     {
-      code: 'NO. 02',
-      label: '分岔',
-      src: 'assets/images/gallery-plate-02.webp',
-      palette: ['#C89A69', '#5E7C94', '#E1C8A8', '#25262B'],
-      quote: '“随时拨动某句对白，让故事长出另一条平行脉络，旧回忆依然完好。”',
-      stamp: 'NO.02 · 平行手稿'
-    },
-    {
-      code: 'NO. 03',
-      label: '画室',
-      src: 'assets/images/gallery-plate-03.webp',
-      palette: ['#8C7CA0', '#D9C8B6', '#564969', '#EAE6DE'],
-      quote: '“把偏爱的原画、短片与设定收进同一册画卷，在安静的光影里翻看。”',
-      stamp: 'NO.03 · 展厅画册'
-    },
-    {
-      code: 'NO. 04',
-      label: '私藏',
-      src: 'assets/images/gallery-plate-04.webp',
-      palette: ['#98AE9F', '#B68A52', '#5D7A6C', '#E4E2DC'],
-      quote: '“不经任何云端，不上传服务器。你的偏爱与软肋，只留在自己掌心。”',
-      stamp: 'NO.04 · 本地孤本'
-    },
-    {
-      code: 'NO. 05',
-      label: '晨间',
+      index: '02',
+      label: '角色画廊',
       src: 'assets/pixory-cultural-archive.png',
-      palette: ['#7D8B7E', '#C4AF8A', '#2F332E', '#E8E3D9'],
-      quote: '“窗影落在纸面色卡与底片袋上，每一张藏品都保留原始质地。”',
-      stamp: 'NO.05 · 档案案头'
+      alt: 'Pixory 角色画廊与画册桌台',
+      leftTag: '02 · 画册与图库',
+      rightType: 'palette',
+      palette: ['#7D8B7E', '#C4AF8A', '#39665F', '#D9CFC0', '#232624']
     },
     {
-      code: 'NO. 06',
-      label: '暗房',
+      index: '03',
+      label: '记忆分岔',
+      src: 'assets/images/gallery-plate-02.webp',
+      alt: 'Pixory 平行剧情分支与长期记忆',
+      leftTag: '03 · 平行分岔',
+      rightType: 'text',
+      rightText: '旧线完整留存',
+      overlay: 'branch',
+      branchText: '平行分岔 · 共 3 幕'
+    },
+    {
+      index: '04',
+      label: '本地私密',
       src: 'assets/pixory-dark-archive.png',
-      palette: ['#5D2224', '#B79B68', '#191D1C', '#D8D1C4'],
-      quote: '“关掉喧嚣后留在纯黑暗房里，借一枚光学放大镜慢慢挑片。”',
-      stamp: 'NO.06 · 深夜暗房'
+      alt: 'Pixory 本地双空间私密存储',
+      leftTag: '04 · 本地孤本',
+      rightType: 'text',
+      rightText: '纯本机离线 · 断网可用'
     }
   ];
-
-  var PAPER_PRESETS = {
-    cotton: { bg: '#F7F4EC', ink: '#1C1B18', line: 'rgba(28, 27, 24, 0.13)', mat: 'rgba(28, 27, 24, 0.035)', accent: '#8A6B47' },
-    coldwhite: { bg: '#F7F9FB', ink: '#1A1D22', line: 'rgba(26, 29, 34, 0.12)', mat: 'rgba(26, 29, 34, 0.03)', accent: '#4F667E' },
-    terracotta: { bg: '#EFE2DD', ink: '#291E1C', line: 'rgba(41, 30, 28, 0.14)', mat: 'rgba(41, 30, 28, 0.04)', accent: '#8E5748' },
-    darkroom: { bg: '#151519', ink: '#EEEAE1', line: 'rgba(238, 234, 225, 0.14)', mat: 'rgba(255, 255, 255, 0.035)', accent: '#C5A375' }
-  };
 
   function initTheme() {
     var root = document.documentElement;
@@ -75,7 +60,7 @@
     function apply(mode, persist) {
       var next = mode === 'darkroom' ? 'darkroom' : 'paper';
       root.setAttribute('data-theme', next);
-      if (metaTheme) metaTheme.setAttribute('content', next === 'darkroom' ? '#0C0C0F' : '#F7F4ED');
+      if (metaTheme) metaTheme.setAttribute('content', next === 'darkroom' ? '#0C0C0F' : '#F6F3EC');
       if (iconMoon && iconSun) {
         iconMoon.style.display = next === 'darkroom' ? 'none' : 'block';
         iconSun.style.display = next === 'darkroom' ? 'block' : 'none';
@@ -96,283 +81,173 @@
     }
   }
 
-  function initGallery() {
-    var carousel = document.getElementById('depth-carousel');
-    var chapterBtns = document.querySelectorAll('.chapter-tab');
-    var paperDots = document.querySelectorAll('#paper-dots .paper-dot');
-    var paperDotsWrap = document.getElementById('paper-dots');
-    var modeBtns = document.querySelectorAll('.mode-btn');
-    var stageModes = document.querySelectorAll('.stage-mode');
-    var lightImgA = document.getElementById('light-img-a');
-    var lightImgB = document.getElementById('light-img-b');
+  function buildOverlayHtml(scene) {
+    if (scene.overlay === 'bubble') {
+      return '<div class="plate-whisper-bubble">' + scene.bubbleText + '</div>';
+    }
+    if (scene.overlay === 'branch') {
+      return (
+        '<div class="plate-branch-overlay">' +
+          '<svg width="42" height="14" viewBox="0 0 42 14" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true">' +
+            '<circle cx="4" cy="7" r="2" fill="currentColor" />' +
+            '<path d="M6 7H18L26 3H38" />' +
+            '<path d="M18 7L26 11H38" opacity="0.45" />' +
+            '<circle cx="38" cy="3" r="1.8" fill="currentColor" />' +
+          '</svg>' +
+          '<span>' + scene.branchText + '</span>' +
+        '</div>'
+      );
+    }
+    return '';
+  }
+
+  function buildRightMetaHtml(scene) {
+    if (scene.rightType === 'palette' && Array.isArray(scene.palette)) {
+      return (
+        '<div class="plate-palette" aria-hidden="true">' +
+          scene.palette.map(function (hex) {
+            return '<span class="plate-dot" style="background:' + hex + '"></span>';
+          }).join('') +
+        '</div>'
+      );
+    }
+    return '<span>' + (scene.rightText || '') + '</span>';
+  }
+
+  function initDiptychStage() {
+    var stage = document.getElementById('diptych-stage');
+    var tabs = document.querySelectorAll('.chapter-tab');
+    if (!stage) return;
 
     var activeIdx = 0;
-    var activeMode = 'folio';
-    var activePaper = 'cotton';
     var pointerX = 0;
     var pointerY = 0;
-    var plateSlots = [];
+    var plateNodes = [];
 
-    if (carousel) {
-      ARTWORKS.forEach(function (art, i) {
-        var slot = document.createElement('div');
-        slot.className = 'depth-plate-slot';
-        slot.innerHTML =
-          '<div class="plate-flip-body">' +
-            '<div class="plate-face">' +
-              '<div class="plate-mat">' +
-                '<img src="' + art.src + '" alt="' + art.label + '" />' +
-              '</div>' +
-              '<div class="plate-min-foot">' +
-                '<span>' + art.code + '</span>' +
-                '<div class="plate-swatches">' +
-                  art.palette.map(function (c) {
-                    return '<span class="plate-swatch" style="background:' + c + '"></span>';
-                  }).join('') +
-                '</div>' +
-              '</div>' +
-            '</div>' +
-            '<div class="plate-face plate-face--back">' +
-              '<div class="mono" style="font-size:10px;opacity:.55;letter-spacing:.12em">' + art.stamp + '</div>' +
-              '<blockquote class="plate-back-quote">' + art.quote + '</blockquote>' +
-              '<svg class="plate-postmark" viewBox="0 0 80 80" fill="none" stroke="currentColor" aria-hidden="true">' +
-                '<circle cx="40" cy="40" r="32" stroke-width="1"/>' +
-                '<circle cx="40" cy="40" r="24" stroke-width="0.7" stroke-dasharray="2.5 2.5"/>' +
-                '<text x="40" y="42" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="7" fill="currentColor" stroke="none">PIXORY</text>' +
-              '</svg>' +
-            '</div>' +
-          '</div>';
+    SCENES.forEach(function (scene, i) {
+      var el = document.createElement('figure');
+      el.className = 'diptych-plate';
+      el.style.margin = '0';
+      el.innerHTML =
+        '<div class="plate-art-box">' +
+          '<img src="' + scene.src + '" alt="' + scene.alt + '" />' +
+          buildOverlayHtml(scene) +
+        '</div>' +
+        '<figcaption class="plate-meta-row">' +
+          '<span class="mono">' + scene.leftTag + '</span>' +
+          buildRightMetaHtml(scene) +
+        '</figcaption>';
 
-        slot.addEventListener('click', function () {
-          if (i === activeIdx) {
-            slot.classList.toggle('is-flipped');
-          } else {
-            setActive(i);
-          }
-        });
-
-        carousel.appendChild(slot);
-        plateSlots.push(slot);
+      el.addEventListener('click', function () {
+        if (i !== activeIdx) {
+          setActive(i);
+        }
       });
-    }
 
-    function applyPaper(key) {
-      activePaper = key;
-      var preset = PAPER_PRESETS[key] || PAPER_PRESETS.cotton;
-      plateSlots.forEach(function (slot) {
-        slot.style.setProperty('--plate-bg', preset.bg);
-        slot.style.setProperty('--plate-ink', preset.ink);
-        slot.style.setProperty('--plate-line', preset.line);
-        slot.style.setProperty('--plate-mat', preset.mat);
-        slot.style.setProperty('--plate-accent', preset.accent);
-      });
-      paperDots.forEach(function (d) {
-        d.classList.toggle('is-active', d.getAttribute('data-paper') === key);
-      });
-    }
+      stage.appendChild(el);
+      plateNodes.push(el);
+    });
 
     function layoutPlates() {
-      var n = plateSlots.length;
-      if (!n) return;
-      var isCompact = window.innerWidth < 640;
-      var stepX = isCompact ? 54 : 112;
-      var rx = pointerX * 5.5;
-      var ry = -pointerY * 4.0;
+      var n = plateNodes.length;
+      var compact = window.innerWidth < 640;
+      var offsetX = compact ? 42 : 96;
+      var offsetY = compact ? 14 : 26;
+      var rx = pointerX * 3.5;
+      var ry = -pointerY * 2.5;
 
-      plateSlots.forEach(function (slot, i) {
-        var rel = i - activeIdx;
-        if (rel > n / 2) rel -= n;
-        if (rel < -n / 2) rel += n;
+      plateNodes.forEach(function (node, i) {
+        var nextIdx = (activeIdx + 1) % n;
+        var prevIdx = (activeIdx - 1 + n) % n;
 
-        var attr = Math.abs(rel) <= 2 ? String(rel) : 'hidden';
-        slot.setAttribute('data-offset', attr);
-
-        if (rel === 0) {
-          slot.style.transform =
-            'translate3d(' + (pointerX * 8).toFixed(1) + 'px,' + (pointerY * 6).toFixed(1) + 'px,40px) ' +
-            'rotateX(' + ry.toFixed(2) + 'deg) rotateY(' + (-3 + rx).toFixed(2) + 'deg) scale(1)';
-        } else if (attr !== 'hidden') {
-          var tx = rel * stepX + (rel > 0 ? 18 : -18);
-          var tz = -Math.abs(rel) * 90;
-          var rotY = rel * -16;
-          var sc = Math.max(0.72, 1 - Math.abs(rel) * 0.13);
-          slot.style.transform =
-            'translate3d(' + tx + 'px,' + (Math.abs(rel) * 8) + 'px,' + tz + 'px) rotateY(' + rotY + 'deg) scale(' + sc.toFixed(2) + ')';
+        if (i === activeIdx) {
+          node.setAttribute('data-role', 'active');
+          node.style.transform =
+            'translate3d(' + (pointerX * 5).toFixed(1) + 'px,' + (pointerY * 4).toFixed(1) + 'px,24px) ' +
+            'rotateX(' + ry.toFixed(2) + 'deg) rotateY(' + (-1.5 + rx).toFixed(2) + 'deg) scale(1)';
+        } else if (i === nextIdx) {
+          node.setAttribute('data-role', 'next');
+          node.style.transform =
+            'translate3d(' + offsetX + 'px,' + offsetY + 'px,-90px) rotateY(-5deg) scale(0.86)';
+        } else if (i === prevIdx) {
+          node.setAttribute('data-role', 'prev');
+          node.style.transform = 'translate3d(-72px,-16px,-140px) scale(0.8)';
         } else {
-          slot.style.transform = 'translate3d(0,0,-240px) scale(0.66)';
+          node.setAttribute('data-role', 'hidden');
+          node.style.transform = 'translate3d(0,0,-180px) scale(0.76)';
         }
       });
     }
 
     function setActive(idx) {
-      activeIdx = (idx + ARTWORKS.length) % ARTWORKS.length;
-      plateSlots.forEach(function (s, i) {
-        if (i !== activeIdx) s.classList.remove('is-flipped');
+      activeIdx = (idx + SCENES.length) % SCENES.length;
+      tabs.forEach(function (tab, i) {
+        var active = i === activeIdx;
+        tab.classList.toggle('is-active', active);
+        tab.setAttribute('aria-selected', active ? 'true' : 'false');
       });
-      chapterBtns.forEach(function (b, i) {
-        b.classList.toggle('is-active', i === activeIdx % 4);
-      });
-      var art = ARTWORKS[activeIdx];
-      if (lightImgA) lightImgA.src = art.src;
-      if (lightImgB) lightImgB.src = art.src;
       layoutPlates();
     }
 
-    chapterBtns.forEach(function (b) {
-      b.addEventListener('click', function () {
-        var idx = parseInt(b.getAttribute('data-plate') || '0', 10);
+    tabs.forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        var idx = parseInt(tab.getAttribute('data-scene') || '0', 10);
         setActive(idx);
       });
     });
 
-    paperDots.forEach(function (d) {
-      d.addEventListener('click', function () {
-        applyPaper(d.getAttribute('data-paper') || 'cotton');
-      });
+    /* Subtle desktop mouse parallax */
+    window.addEventListener('mousemove', function (e) {
+      pointerX = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+      pointerY = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+      layoutPlates();
     });
 
-    modeBtns.forEach(function (b) {
-      b.addEventListener('click', function () {
-        activeMode = b.getAttribute('data-mode') || 'folio';
-        modeBtns.forEach(function (x) { x.classList.toggle('is-active', x === b); });
-        stageModes.forEach(function (m) {
-          m.classList.toggle('is-active', m.getAttribute('data-stage-mode') === activeMode);
-        });
-        if (paperDotsWrap) {
-          paperDotsWrap.classList.toggle('is-muted', activeMode !== 'folio');
-        }
-      });
+    /* Gentle horizontal swipe & keyboard arrows — strictly manual */
+    var swipeStartX = 0;
+    var swiping = false;
+    stage.addEventListener('pointerdown', function (e) {
+      swiping = true;
+      swipeStartX = e.clientX;
     });
-
-    var galleryStage = document.getElementById('gallery-stage');
-    if (galleryStage) {
-      window.addEventListener('mousemove', function (e) {
-        pointerX = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
-        pointerY = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
-        if (activeMode === 'folio') layoutPlates();
-      });
-
-      var swipeStartX = 0;
-      var swiping = false;
-      if (carousel) {
-        carousel.addEventListener('pointerdown', function (e) {
-          swiping = true;
-          swipeStartX = e.clientX;
-        });
-        carousel.addEventListener('pointerup', function (e) {
-          if (!swiping) return;
-          swiping = false;
-          var dx = e.clientX - swipeStartX;
-          if (Math.abs(dx) > 48) {
-            setActive(dx < 0 ? activeIdx + 1 : activeIdx - 1);
-          }
-        });
+    stage.addEventListener('pointerup', function (e) {
+      if (!swiping) return;
+      swiping = false;
+      var dx = e.clientX - swipeStartX;
+      if (Math.abs(dx) > 48) {
+        setActive(dx < 0 ? activeIdx + 1 : activeIdx - 1);
       }
+    });
 
-      var wheelLock = false;
-      galleryStage.addEventListener('wheel', function (e) {
-        if (activeMode !== 'folio' || wheelLock) return;
-        var d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-        if (Math.abs(d) > 20) {
-          wheelLock = true;
-          setActive(d > 0 ? activeIdx + 1 : activeIdx - 1);
-          setTimeout(function () { wheelLock = false; }, 480);
-        }
-      }, { passive: true });
-    }
+    var wheelLock = false;
+    stage.addEventListener('wheel', function (e) {
+      if (wheelLock) return;
+      var delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (Math.abs(delta) > 22) {
+        wheelLock = true;
+        setActive(delta > 0 ? activeIdx + 1 : activeIdx - 1);
+        setTimeout(function () { wheelLock = false; }, 460);
+      }
+    }, { passive: true });
+
+    document.addEventListener('keydown', function (e) {
+      var overlay = document.getElementById('download-modal-overlay');
+      if (overlay && overlay.classList.contains('is-open')) return;
+      if (e.key === 'ArrowRight') setActive(activeIdx + 1);
+      if (e.key === 'ArrowLeft') setActive(activeIdx - 1);
+    });
 
     window.addEventListener('resize', layoutPlates);
-
-    /* Mode 2: 35mm Proof Sheet & Loupe */
-    var proofStage = document.getElementById('proof-sheet-wrap');
-    var proofGrid = document.getElementById('proof-grid');
-    var loupeEl = document.getElementById('optical-loupe');
-    var loupeInner = document.getElementById('optical-loupe-inner');
-
-    if (proofGrid) {
-      proofGrid.innerHTML = ARTWORKS.map(function (art, i) {
-        return (
-          '<div class="proof-cell" data-proof-idx="' + i + '">' +
-            '<div class="proof-frame"><img src="' + art.src + '" alt="' + art.label + '" /></div>' +
-            '<div class="proof-num">0' + (i + 1) + 'A</div>' +
-          '</div>'
-        );
-      }).join('');
-    }
-
-    if (proofStage && loupeEl && loupeInner) {
-      var activeCell = null;
-      var ZOOM = 2.2;
-
-      function moveLoupe(cx, cy) {
-        var stageRect = proofStage.getBoundingClientRect();
-        var el = document.elementFromPoint(cx, cy);
-        var cell = el ? el.closest('.proof-cell') : null;
-        if (!cell) {
-          loupeEl.classList.remove('is-visible');
-          if (activeCell) { activeCell.classList.remove('is-louped'); activeCell = null; }
-          return;
-        }
-        if (activeCell !== cell) {
-          if (activeCell) activeCell.classList.remove('is-louped');
-          activeCell = cell;
-          activeCell.classList.add('is-louped');
-        }
-        var idx = parseInt(cell.getAttribute('data-proof-idx') || '0', 10);
-        var art = ARTWORKS[idx];
-        var box = cell.querySelector('.proof-frame');
-        if (!box || !art) return;
-
-        var br = box.getBoundingClientRect();
-        var u = Math.max(0, Math.min(1, (cx - br.left) / Math.max(1, br.width)));
-        var v = Math.max(0, Math.min(1, (cy - br.top) / Math.max(1, br.height)));
-        var lw = loupeEl.offsetWidth || 138;
-        var lh = loupeEl.offsetHeight || 138;
-        var lx = Math.max(8, Math.min(stageRect.width - lw - 8, cx - stageRect.left - lw * 0.5));
-        var ly = cx ? Math.max(8, Math.min(stageRect.height - lh - 8, cy - stageRect.top - lh - 14)) : 8;
-        if (cy - stageRect.top - lh - 14 < 8) {
-          ly = Math.min(stageRect.height - lh - 8, cy - stageRect.top + 18);
-        }
-
-        loupeEl.style.transform = 'translate3d(' + lx.toFixed(1) + 'px,' + ly.toFixed(1) + 'px,0)';
-        loupeEl.classList.add('is-visible');
-
-        var bgW = br.width * ZOOM;
-        var bgH = br.height * ZOOM;
-        loupeInner.style.backgroundImage = 'url("' + art.src + '")';
-        loupeInner.style.backgroundSize = bgW.toFixed(1) + 'px ' + bgH.toFixed(1) + 'px';
-        loupeInner.style.backgroundPosition = (-(u * bgW - lw * 0.5)).toFixed(1) + 'px ' + (-(v * bgH - lh * 0.5)).toFixed(1) + 'px';
-      }
-
-      proofStage.addEventListener('pointermove', function (e) { moveLoupe(e.clientX, e.clientY); });
-      proofStage.addEventListener('pointerdown', function (e) { moveLoupe(e.clientX, e.clientY); });
-      proofStage.addEventListener('pointerleave', function () {
-        loupeEl.classList.remove('is-visible');
-        if (activeCell) { activeCell.classList.remove('is-louped'); activeCell = null; }
-      });
-    }
-
-    /* Mode 3: Silent Komorebi & Value Curtain */
-    var curtainBox = document.getElementById('light-curtain-box');
-    if (curtainBox) {
-      var dragging = false;
-      function updateSplit(cx) {
-        var r = curtainBox.getBoundingClientRect();
-        var pct = Math.max(8, Math.min(92, ((cx - r.left) / Math.max(1, r.width)) * 100));
-        curtainBox.style.setProperty('--split', pct.toFixed(2) + '%');
-      }
-      curtainBox.addEventListener('pointerdown', function (e) {
-        dragging = true;
-        if (curtainBox.setPointerCapture) curtainBox.setPointerCapture(e.pointerId);
-        updateSplit(e.clientX);
-      });
-      curtainBox.addEventListener('pointermove', function (e) { if (dragging) updateSplit(e.clientX); });
-      curtainBox.addEventListener('pointerup', function () { dragging = false; });
-      curtainBox.addEventListener('pointercancel', function () { dragging = false; });
-    }
-
-    applyPaper('cotton');
     setActive(0);
+  }
+
+  function formatShaTwoLines(sha) {
+    if (!sha) return '';
+    var clean = String(sha).trim();
+    if (clean.length === 64) {
+      return clean.slice(0, 32) + '\n' + clean.slice(32);
+    }
+    return clean;
   }
 
   function initDownloadModal() {
@@ -440,7 +315,9 @@
       if (heroVer) heroVer.textContent = 'v' + ver;
       if (dlVer) dlVer.textContent = ver;
       if (dlBtn) dlBtn.href = apkUrl;
-      if (dlSha) dlSha.textContent = currentSha ? 'SHA-256: ' + currentSha : '';
+      if (dlSha) {
+        dlSha.textContent = currentSha ? 'SHA-256\n' + formatShaTwoLines(currentSha) : '';
+      }
     }
 
     fetch('update-version.json?v=' + Date.now())
@@ -456,7 +333,7 @@
 
   document.addEventListener('DOMContentLoaded', function () {
     initTheme();
-    initGallery();
+    initDiptychStage();
     initDownloadModal();
   });
 })();

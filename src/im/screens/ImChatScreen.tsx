@@ -23,6 +23,8 @@ import { exportDocumentToShare } from '../utils/documentExport';
 import { useImChatSession } from '../hooks/useImChatSession';
 import { AppDialog } from '../../components/AppDialog';
 import { resolveAttachmentKind } from '../../utils/attachmentKind';
+import type { ChatImageViewerState } from '../../utils/chatImageGallery';
+import { buildImImageViewerState } from '../utils/imImageGallery';
 import type { ImMessage } from '../types';
 
 export interface ImChatScreenProps {
@@ -57,7 +59,7 @@ export function ImChatScreen({
   const [searchOpen, setSearchOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [diaryOpen, setDiaryOpen] = useState(false);
-  const [viewerImageUri, setViewerImageUri] = useState<string | null>(null);
+  const [viewerState, setViewerState] = useState<ChatImageViewerState | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [ipTarget, setIpTarget] = useState<'chat' | 'avatar' | 'background' | null>(null);
   const [activeSandbox, setActiveSandbox] = useState<{ code: string; language?: string; title?: string } | null>(null);
@@ -122,11 +124,11 @@ export function ImChatScreen({
       >
         <View style={styles.screen}>
           <ImChatHeader onBack={onBack} onOpenDetails={() => setRightOpen(true)} subText={subText || (livingState?.statusText ? `• ${livingState.statusText}` : null)} title={companionName} />
-          <ImChatList backgroundImageUri={threadSettings.backgroundImageUri} bubbleSkinPreset={threadSettings.personalization?.bubbleSkinPreset || undefined} companionAvatarUri={companionAvatarUri} companionName={companionName} highlightedMessageId={highlightedMessageId} isGenerating={Boolean(subText)} isInitialLoading={isInitialLoading} messages={messages} showThoughtBubble={threadSettings.showThoughtBubble !== false} onLongPressMessage={(m, px, py) => handleLongPress(m, px, py)} onNudge={handleNudge} onNudgeSelf={handleNudgeSelf} onOpenDiary={() => setDiaryOpen(true)} onOpenDocument={(doc) => { if (doc.uri && resolveAttachmentKind(undefined, doc.title ?? '', doc.uri, { includeSvg: true }) === 'image') { setViewerImageUri(doc.uri); return; } setActiveDocument(doc); }} onOpenSandbox={(s) => setActiveSandbox(s)} onPressBackground={handleDismissPanels} onPressMessage={(m) => { if (m.type === 'image' && m.imageUri) setViewerImageUri(m.imageUri); }} onQuickIcebreak={(prompt) => { chatListRef.current?.scrollToBottom(true); void handleSend(prompt); }} onRetryMessage={handleRetryMessage} ref={chatListRef} space={space} unreadCount={initialUnreadCount} userAvatarUri={userAvatarUri} />
+          <ImChatList backgroundImageUri={threadSettings.backgroundImageUri} bubbleSkinPreset={threadSettings.personalization?.bubbleSkinPreset || undefined} companionAvatarUri={companionAvatarUri} companionName={companionName} highlightedMessageId={highlightedMessageId} isGenerating={Boolean(subText)} isInitialLoading={isInitialLoading} messages={messages} showThoughtBubble={threadSettings.showThoughtBubble !== false} onLongPressMessage={(m, px, py) => handleLongPress(m, px, py)} onNudge={handleNudge} onNudgeSelf={handleNudgeSelf} onOpenDiary={() => setDiaryOpen(true)} onOpenDocument={(doc) => { if (doc.uri && resolveAttachmentKind(undefined, doc.title ?? '', doc.uri, { includeSvg: true }) === 'image') { setViewerState(buildImImageViewerState(messages, { uri: doc.uri, title: doc.title })); return; } setActiveDocument(doc); }} onOpenSandbox={(s) => setActiveSandbox(s)} onPressBackground={handleDismissPanels} onPressMessage={(m) => { if (m.type === 'image' && m.imageUri) setViewerState(buildImImageViewerState(messages, { messageId: m.id, uri: m.imageUri })); }} onQuickIcebreak={(prompt) => { chatListRef.current?.scrollToBottom(true); void handleSend(prompt); }} onRetryMessage={handleRetryMessage} ref={chatListRef} space={space} unreadCount={initialUnreadCount} userAvatarUri={userAvatarUri} />
           <ImInputBar fillDraftText={fillDraftText} onCameraPress={() => void handleCamera()} onInputGestureActiveChange={handleInputGestureActiveChange} onSelectFile={() => void handleFile()} onSelectImage={() => void handlePhoto()} onSelectIp={() => setIpTarget('chat')} onSend={(text) => { chatListRef.current?.scrollToBottom(true); void handleSend(text); }} onSendVoice={(voice) => { chatListRef.current?.scrollToBottom(true); void handleSendVoice(voice); }} onSendSticker={(sticker) => void handleSendSticker(sticker)} onTextChange={handleDraftChange} ref={inputBarRef} space={space} />
         </View>
       </ImPushScaleDrawerStage>
-      <ImImageViewerModal imageUri={viewerImageUri} onClose={() => setViewerImageUri(null)} space={space} visible={Boolean(viewerImageUri)} />
+      <ImImageViewerModal images={viewerState?.images} initialIndex={viewerState?.initialIndex} onClose={() => setViewerState(null)} space={space} visible={Boolean(viewerState)} />
       <ImDiaryBookModal companionAvatarUri={companionAvatarUri} companionName={companionName} onChatWithDiary={handleStartDiaryResonance} onClose={() => { setDiaryOpen(false); void reloadMessages(); }} onDiaryGenerated={reloadMessages} roleCardId={roleCardId} space={space} threadId={threadId} visible={diaryOpen} />
       <ImIpAssetPickerModal onClose={() => setIpTarget(null)} onConfirmSend={(asset) => { if (ipTarget === 'chat') void handleIpSend(asset); else if (ipTarget === 'avatar') void handleSetAvatarUri(asset.images[0]?.uri || null); else if (ipTarget === 'background') void handleSetBackgroundUri(asset.images[0]?.uri || null); setIpTarget(null); }} space={space} visible={Boolean(ipTarget)} />
       <ImModelPickerModal currentModelId={threadSettings.modelId} currentProviderId={threadSettings.providerId} onClose={() => setModelOpen(false)} onSelect={(pId, mId) => { void handleUpdateSettings({ providerId: pId, modelId: mId }); setModelOpen(false); }} space={space} visible={modelOpen} />

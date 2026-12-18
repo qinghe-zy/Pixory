@@ -113,9 +113,18 @@ test('ViewerHorizontalPager preserves in-flight springs and coordinates gesture 
     path.join(rootDir, 'src/components/viewer/ViewerActionPopover.tsx'),
     'utf8',
   );
+  const canvasSrc = fs.readFileSync(
+    path.join(rootDir, 'src/components/viewer/ZoomableImageCanvas.tsx'),
+    'utf8',
+  );
   // Must return early when clampedActive === prev without cancelling in-flight release spring
   assert.match(pagerSrc, /if \(clampedActive === prev\)/);
   assert.match(pagerSrc, /renderPage\(id, slotIdx, slotIdx === clampedActive, pagerPanGesture\)/);
   // Popover maxHeight must be derived from clampedBottom to prevent short-screen clipping
   assert.match(popoverSrc, /screenHeight - topSafeLimit - clampedBottom/);
+  // Pinch & loupePan must NOT call blocksExternalGesture(pagerNativeGesture), otherwise Android
+  // PinchGestureHandler stays in STATE_BEGAN until ACTION_UP and permanently deadlocks horizontal paging.
+  assert.doesNotMatch(canvasSrc, /pinch\s*=\s*pinch\.blocksExternalGesture/);
+  assert.doesNotMatch(canvasSrc, /loupePan\s*=\s*loupePan\.blocksExternalGesture/);
+  assert.match(canvasSrc, /pan\s*=\s*pan\.blocksExternalGesture\(pagerNativeGesture\)/);
 });

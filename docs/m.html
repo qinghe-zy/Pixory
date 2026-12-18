@@ -7,121 +7,70 @@
 
   <link rel="icon" type="image/png" href="assets/app-icon.png" />
   <link rel="apple-touch-icon" href="assets/app-icon.png" />
-  <meta name="description" content="Pixory — 为你偏爱的角色，留一间安静的画室。本地陪伴、私人画册、策展展厅与离线守护。" />
-  <meta name="theme-color" content="#F7F4ED" />
+  <meta name="description" content="Pixory — 本地 AI 陪伴与角色视觉资料库，数据仅存本机。" />
+  <meta name="theme-color" content="#F6F3EC" />
   <link rel="canonical" href="https://mist01.com/" />
   <link rel="stylesheet" href="curatorial.css" />
 </head>
 <body>
 
   <div class="gallery-wall" aria-hidden="true"></div>
-  <div class="paper-grain" aria-hidden="true"></div>
   <div class="daylight-beam" aria-hidden="true"></div>
-  <div class="edge-vignette" aria-hidden="true"></div>
 
   <div class="studio-shell">
     <header class="studio-header">
-      <a href="https://mist01.com/" class="brand-mark">
-        <span class="brand-word">Pixory</span>
-        <span class="brand-ver" id="hero-ver-num">v2.9.7</span>
-      </a>
+      <a href="https://mist01.com/" class="brand-word">Pixory</a>
 
       <nav class="header-nav" aria-label="导航">
         <a href="manual.html?doc=manual" class="nav-link">手记</a>
-        <a href="https://github.com/qinghe-zy/Pixory" target="_blank" rel="noopener noreferrer" class="nav-link nav-link--desktop">GitHub</a>
-        <button type="button" id="theme-toggle" class="icon-btn" aria-label="切换暗房模式" title="暗房 / 纸白">
-          <svg id="icon-theme-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <a href="https://github.com/qinghe-zy/Pixory" target="_blank" rel="noopener noreferrer" class="nav-link">GitHub</a>
+        <button type="button" id="theme-toggle" class="icon-btn" aria-label="切换暗房模式" title="纸白 / 暗房">
+          <svg id="icon-theme-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
           </svg>
-          <svg id="icon-theme-sun" style="display:none" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg id="icon-theme-sun" style="display:none" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4" />
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
           </svg>
         </button>
-        <button type="button" class="btn-get download-modal-trigger">获取</button>
       </nav>
     </header>
 
     <main class="studio-main">
       <section class="studio-copy">
         <h1 class="copy-title">
-          为你偏爱的角色，<br />
-          留一间安静的画室。
+          <span class="title-line">为你偏爱的角色，</span>
+          <span class="title-line">留一间安静的画室。</span>
         </h1>
-        <p class="copy-whisper">
-          会记事的长久陪伴，与只留在本机的私人画册。
-        </p>
+        <p class="copy-anchor">本地 AI 陪伴与角色视觉资料库 · 数据仅存本机</p>
+
         <div class="copy-actions">
-          <button type="button" class="btn-primary-clean download-modal-trigger">下载 App</button>
-          <a href="manual.html?doc=manual" class="btn-ghost-clean">产品手记</a>
+          <button type="button" class="btn-primary-pill download-modal-trigger">
+            <span>下载 Android</span>
+            <span aria-hidden="true">·</span>
+            <span class="mono cta-ver" id="hero-ver-num">v2.9.7</span>
+          </button>
+          <a href="manual.html?doc=feature" class="link-quiet">了解功能 →</a>
         </div>
       </section>
 
-      <section class="gallery-stage" id="gallery-stage" aria-label="画廊展台">
-        <div class="stage-mode is-active" data-stage-mode="folio">
-          <div class="depth-carousel" id="depth-carousel"></div>
-        </div>
-
-        <div class="stage-mode" data-stage-mode="proof">
-          <div class="proof-sheet-wrap" id="proof-sheet-wrap">
-            <div class="sprockets-row" aria-hidden="true"></div>
-            <div class="proof-grid" id="proof-grid"></div>
-            <div class="optical-loupe" id="optical-loupe" aria-hidden="true">
-              <div class="optical-loupe-inner" id="optical-loupe-inner"></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="stage-mode" data-stage-mode="light">
-          <div class="light-frame-wrap">
-            <div class="light-curtain-box" id="light-curtain-box" style="--split: 62%">
-              <div class="light-layer">
-                <img id="light-img-a" src="assets/images/gallery-plate-01.webp" alt="展品原彩" />
-              </div>
-              <div class="light-layer light-layer--value">
-                <img id="light-img-b" src="assets/images/gallery-plate-01.webp" alt="展品素描明度" />
-              </div>
-              <div class="komorebi-leaf-veil" aria-hidden="true"></div>
-              <div class="light-curtain-line" aria-hidden="true"></div>
-            </div>
-          </div>
-        </div>
-      </section>
+      <section class="diptych-stage" id="diptych-stage" aria-label="产品精选预览"></section>
     </main>
 
     <footer class="studio-footer">
-      <div class="chapter-rail" role="tablist" aria-label="展品卷目">
-        <button type="button" class="chapter-tab is-active" data-plate="0">
-          <span class="chapter-tab-num">01</span>
-          <span class="chapter-tab-label">朝夕</span>
+      <div class="chapter-rail" role="tablist" aria-label="功能展幕">
+        <button type="button" class="chapter-tab is-active" data-scene="0" role="tab" aria-selected="true">
+          <span class="chapter-num">01</span><span class="chapter-label">沉浸对话</span>
         </button>
-        <button type="button" class="chapter-tab" data-plate="1">
-          <span class="chapter-tab-num">02</span>
-          <span class="chapter-tab-label">分岔</span>
+        <button type="button" class="chapter-tab" data-scene="1" role="tab" aria-selected="false">
+          <span class="chapter-num">02</span><span class="chapter-label">角色画廊</span>
         </button>
-        <button type="button" class="chapter-tab" data-plate="2">
-          <span class="chapter-tab-num">03</span>
-          <span class="chapter-tab-label">画室</span>
+        <button type="button" class="chapter-tab" data-scene="2" role="tab" aria-selected="false">
+          <span class="chapter-num">03</span><span class="chapter-label">记忆分岔</span>
         </button>
-        <button type="button" class="chapter-tab" data-plate="3">
-          <span class="chapter-tab-num">04</span>
-          <span class="chapter-tab-label">私藏</span>
+        <button type="button" class="chapter-tab" data-scene="3" role="tab" aria-selected="false">
+          <span class="chapter-num">04</span><span class="chapter-label">本地私密</span>
         </button>
-      </div>
-
-      <div class="stage-quiet-dock">
-        <div class="paper-dots" id="paper-dots" aria-label="纸色">
-          <button type="button" class="paper-dot is-active" data-paper="cotton" style="background:#F7F4EC" title="暖棉纸"></button>
-          <button type="button" class="paper-dot" data-paper="coldwhite" style="background:#F7F9FB" title="冷白卡"></button>
-          <button type="button" class="paper-dot" data-paper="terracotta" style="background:#EFE2DD" title="陶粉纸"></button>
-          <button type="button" class="paper-dot" data-paper="darkroom" style="background:#151519" title="暗房黑"></button>
-        </div>
-
-        <div class="mode-switch" role="tablist" aria-label="展台">
-          <button type="button" class="mode-btn is-active" data-mode="folio">画册</button>
-          <button type="button" class="mode-btn" data-mode="proof">印相</button>
-          <button type="button" class="mode-btn" data-mode="light">光影</button>
-        </div>
       </div>
     </footer>
   </div>
@@ -164,13 +113,13 @@
 
         <div class="dl-sha-row">
           <div class="dl-sha-text" id="dl-sha256"></div>
-          <button type="button" class="copy-sha-btn" id="copy-sha-modal">复制 SHA-256</button>
+          <button type="button" class="copy-sha-btn" id="copy-sha-modal">复制校验码</button>
         </div>
       </div>
 
       <div class="modal-foot">
-        <span>本地优先 · 零云端</span>
-        <span>AUDIT · OPEN SOURCE</span>
+        <span>纯本机存储 · 零云端</span>
+        <span>OPEN SOURCE · AUDITABLE</span>
       </div>
     </div>
   </div>

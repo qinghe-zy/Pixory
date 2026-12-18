@@ -44,7 +44,6 @@ import {
   Dimensions,
   Image,
 } from 'react-native';
-import { InWindowModal as Modal } from "../components/InWindowModal";
 import * as Haptics from 'expo-haptics';
 import { asrService } from '../voice/asrService';
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -124,7 +123,7 @@ import { mergeBufferedStreamingPatchIntoContextMenuTarget } from "../components/
 import { AiStreamingTailSpacer } from "../components/ai/AiStreamingTailSpacer";
 import { AiStreamingTailContinuationBubble } from "../components/ai/AiStreamingTailContinuationBubble";
 import { AiStreamingTailMessageSegment } from "../components/ai/AiStreamingTailMessageSegment";
-import { SecureImage } from "../components/SecureImage";
+import { ChatImageGalleryModal } from "../components/common/ChatImageGalleryModal";
 import { AiScrollToLatestButton } from "../components/ai/AiScrollToLatestButton";
 import { AiSandboxViewerModal } from "../components/common/AiSandboxViewerModal";
 import {
@@ -395,6 +394,11 @@ import {
   normalizeImageMimeType,
   resolveAttachmentKind,
 } from "../utils/attachmentKind";
+import {
+  collectAiChatGalleryImages,
+  resolveChatGalleryState,
+  type ChatImageViewerState,
+} from "../utils/chatImageGallery";
 import {
   copyCachedImageDimensions,
   rememberImageDimensions,
@@ -2588,7 +2592,7 @@ export function AiChatScreen({
   const [messageTextSelectionContent, setMessageTextSelectionContent] = useState<{
     messageId: string; content: string; role: string;
   } | null>(null);
-  const [previewImageUri, setPreviewImageUri] = useState<string | null>(null);
+  const [previewImageState, setPreviewImageState] = useState<ChatImageViewerState | null>(null);
   const [favoritePendingByKey, setFavoritePendingByKey] = useState<
     Record<string, boolean>
   >({});
@@ -9315,7 +9319,13 @@ export function AiChatScreen({
           includeSvg: true,
         }) === "image"
       ) {
-        setPreviewImageUri(target.uri);
+        const collected = collectAiChatGalleryImages(visibleMessagesRef.current);
+        setPreviewImageState(
+          resolveChatGalleryState(collected, {
+            uri: target.uri,
+            title: target.title,
+          }),
+        );
         return;
       }
       setDocViewerState({
@@ -9341,7 +9351,14 @@ export function AiChatScreen({
             { includeSvg: true },
           ) === "image")
       ) {
-        setPreviewImageUri(attachment.localUri);
+        const collected = collectAiChatGalleryImages(visibleMessagesRef.current);
+        setPreviewImageState(
+          resolveChatGalleryState(collected, {
+            idSuffix: attachment.id ? `:${attachment.id}` : undefined,
+            uri: attachment.localUri,
+            title: attachment.name,
+          }),
+        );
         return;
       }
       if (attachment.kind === "document") {
@@ -10854,39 +10871,13 @@ export function AiChatScreen({
         }}
         visible={messageTextSelectionContent !== null}
       />
-      <Modal
-        animationType="fade"
-        onRequestClose={() => setPreviewImageUri(null)}
-        transparent
-        visible={Boolean(previewImageUri)}
-      >
-        <View style={StyleSheet.absoluteFill}>
-          <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.9)" }}>
-            {previewImageUri ? (
-              <SecureImage
-                contentFit="contain"
-                space={space}
-                style={{ flex: 1 }}
-                uri={previewImageUri}
-              />
-            ) : null}
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setPreviewImageUri(null)}
-              style={{
-                position: "absolute",
-                top: Math.max(statusBarHeight, 20) + 20,
-                right: 20,
-                padding: 10,
-                backgroundColor: "rgba(255,255,255,0.2)",
-                borderRadius: 30,
-              }}
-            >
-              <Ionicons color="#fff" name="close" size={24} />
-            </Pressable>
-          </View>
-        </View>
-      </Modal>
+      <ChatImageGalleryModal
+        images={previewImageState?.images}
+        initialIndex={previewImageState?.initialIndex}
+        onClose={() => setPreviewImageState(null)}
+        space={space}
+        visible={Boolean(previewImageState)}
+      />
       <AiSandboxViewerModal
         artifactId={sandboxViewerState?.artifactId}
         code={sandboxViewerState?.code || ''}

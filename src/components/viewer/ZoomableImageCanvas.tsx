@@ -472,7 +472,7 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
       return zoomed;
     };
 
-    let pinch = Gesture.Pinch()
+    const pinch = Gesture.Pinch()
       .enabled(!isVerticalFlow && isActive && hasImage && !isReferenceLocked)
       .onTouchesDown((e) => {
         'worklet';
@@ -550,9 +550,10 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
         runOnJS(onPinchStateChange)(false);
       });
 
-    if (pagerNativeGesture) {
-      pinch = pinch.blocksExternalGesture(pagerNativeGesture);
-    }
+    // Do NOT call pinch.blocksExternalGesture(pagerNativeGesture): Android PinchGestureHandler
+    // stays in STATE_BEGAN during 1-finger moves and only fails on ACTION_UP, which would
+    // permanently deadlock ViewerHorizontalPager's 1-finger Pan from activating mid-drag.
+    // 2-finger pinches are already excluded by pagerPanGesture.maxPointers(1) + isPinchingShared.
 
     let pan = Gesture.Pan()
       .enabled(!isVerticalFlow && isActive && hasImage && !isReferenceLocked)
@@ -603,9 +604,9 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
         const zoomed = scale.value > ZOOM_ACTIVE_EPSILON;
 
         if (zoomed) {
+          const canMoveRight = dx > 0 && !atLeftBoundary.value;
+          const canMoveLeft = dx < 0 && !atRightBoundary.value;
           if (absDx > 8 && absDx > absDy * 1.15) {
-            const canMoveRight = dx > 0 && !atLeftBoundary.value;
-            const canMoveLeft = dx < 0 && !atRightBoundary.value;
             if (canMoveRight || canMoveLeft) {
               state.activate();
             } else {
@@ -614,7 +615,8 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
             }
             return;
           }
-          if (absDx > 6 || absDy > 6) {
+          // Do not prematurely latch pan on 6..8dp horizontal outward drags before edge-handoff check runs
+          if (absDy > 6 || (absDx > 6 && (canMoveRight || canMoveLeft))) {
             state.activate();
           }
           return;
@@ -751,7 +753,7 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
         runOnJS(handleSingleTapJS)(e.x);
       });
 
-    let loupePan = Gesture.Pan()
+    const loupePan = Gesture.Pan()
       .enabled(!isVerticalFlow && isActive && hasImage && !isReferenceLocked)
       .activateAfterLongPress(260)
       .maxPointers(1)
@@ -885,9 +887,9 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
         );
       });
 
-    if (pagerNativeGesture) {
-      loupePan = loupePan.blocksExternalGesture(pagerNativeGesture);
-    }
+    // Do NOT call loupePan.blocksExternalGesture(pagerNativeGesture): loupe requires 260ms
+    // long-press and sets isLoupeActiveShared on start, whereas blocking before activation
+    // stalls 1-finger horizontal paging until scaledTouchSlop is exceeded.
 
     const taps = Gesture.Exclusive(doubleTap, singleTap);
     return Gesture.Race(Gesture.Simultaneous(pinch, pan), loupePan, taps);
