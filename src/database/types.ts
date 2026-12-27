@@ -174,6 +174,9 @@ export interface IpDetailRecord extends IpRecord {
   recentUpdatedAt: string;
   coverThumbnailFileUri: string | null;
   coverSource: 'custom' | 'default';
+  coverResolvedImageAssetId?: number | null;
+  coverDominantHex?: string | null;
+  coverPaletteJson?: string | null;
 }
 
 export interface ImageListItem extends ImageAssetRecord {
@@ -278,6 +281,9 @@ export interface ImageAssetRecord {
   visualFeaturesVersion?: number | null;
   stackId?: number | null;
   stackOrder?: number;
+  sourceVideoAssetId?: number | null;
+  sourceVideoTimestampMs?: number | null;
+  videoBarcodeJson?: string | null;
 }
 
 export interface AssetStackRecord {
@@ -345,6 +351,9 @@ export interface CreateImageAssetInput {
   visualMiniEhd?: string | null;
   visualFeaturesVersion?: number | null;
   paletteSlots?: PaletteSlotInput[];
+  sourceVideoAssetId?: number | null;
+  sourceVideoTimestampMs?: number | null;
+  videoBarcodeJson?: string | null;
 }
 
 export interface UpdateImageAssetInput {
@@ -386,6 +395,9 @@ export interface UpdateImageAssetInput {
   visualMiniEhd?: string | null;
   visualFeaturesVersion?: number | null;
   paletteSlots?: PaletteSlotInput[];
+  sourceVideoAssetId?: number | null;
+  sourceVideoTimestampMs?: number | null;
+  videoBarcodeJson?: string | null;
 }
 
 export interface TagRecord {
@@ -495,6 +507,7 @@ export interface ImageListQueryOptions extends ImageAssetQueryOptions {
   maxFileSize?: number;
   searchText?: string;
   orderBy?: ImageSortOrder;
+  limit?: number;
 }
 
 export interface VisualSimilarityMatch {
@@ -513,9 +526,12 @@ export interface DuplicateImageGroup {
   images: ImageListItem[];
 }
 
+export type NeedsOrganizingMode = 'ungrouped' | 'untagged' | 'all-incomplete';
+
 export interface NeedsOrganizingScope {
   ipId?: number;
   importBatchId?: number | null;
+  mode?: NeedsOrganizingMode;
 }
 
 export interface GlobalSearchResult {
@@ -729,4 +745,46 @@ export interface UpdateBackgroundTaskInput {
   errorMessage?: string | null;
   resultJson?: string | null;
   completedAt?: string | null;
+}
+
+export type ZineEditionScopeType = 'ip' | 'global';
+
+export interface ZineEditionRecord {
+  id: number;
+  scopeType: ZineEditionScopeType;
+  ipId: number | null;
+  title: string;
+  dedication: string | null;
+  coverAssetId: number | null;
+  assetIds: number[];
+  craftConfigJson: string | null;
+  paperSelection: string;
+  layoutSeed: number;
+  pageEditsJson?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateZineEditionInput {
+  scopeType: ZineEditionScopeType;
+  ipId?: number | null;
+  title: string;
+  dedication?: string | null;
+  coverAssetId?: number | null;
+  assetIds: readonly number[];
+  craftConfigJson?: string | null;
+  paperSelection?: string;
+  layoutSeed?: number;
+  pageEditsJson?: string | null;
+}
+
+export interface UpdateZineEditionInput {
+  title?: string;
+  dedication?: string | null;
+  coverAssetId?: number | null;
+  assetIds?: readonly number[];
+  craftConfigJson?: string | null;
+  paperSelection?: string;
+  layoutSeed?: number;
+  pageEditsJson?: string | null;
 }

@@ -10,6 +10,11 @@ import {
 } from '../../utils/viewerLoupeMath';
 import { SecureImage } from '../SecureImage';
 
+export interface ViewerLoupeEyedropperReadout {
+  hex: string;
+  pigmentName: string | null;
+}
+
 export interface ViewerPrecisionLoupeProps {
   visible: boolean;
   imageUri: string;
@@ -27,6 +32,7 @@ export interface ViewerPrecisionLoupeProps {
   canvasScale: SharedValue<number>;
   mirrorXShared: SharedValue<boolean>;
   magnificationLabel: string;
+  eyedropperReadout?: ViewerLoupeEyedropperReadout | null;
 }
 
 /**
@@ -55,6 +61,7 @@ export const ViewerPrecisionLoupe = memo(function ViewerPrecisionLoupe({
   canvasScale,
   mirrorXShared,
   magnificationLabel,
+  eyedropperReadout,
 }: ViewerPrecisionLoupeProps) {
   const scrimAnimStyle = useAnimatedStyle(() => ({
     opacity: loupeOpacity.value,
@@ -126,6 +133,16 @@ export const ViewerPrecisionLoupe = memo(function ViewerPrecisionLoupe({
           <View style={styles.magTag}>
             <Text style={styles.magText}>{magnificationLabel}</Text>
           </View>
+
+          {eyedropperReadout ? (
+            <View style={styles.eyedropperTag}>
+              <View style={[styles.eyedropperDot, { backgroundColor: eyedropperReadout.hex }]} />
+              <Text style={styles.eyedropperHex}>{eyedropperReadout.hex}</Text>
+              {eyedropperReadout.pigmentName ? (
+                <Text style={styles.eyedropperName}>{eyedropperReadout.pigmentName}</Text>
+              ) : null}
+            </View>
+          ) : null}
 
           {/* Overlay frames stacked above artwork to guarantee highlight legibility with 0px offset */}
           <View pointerEvents="none" style={styles.innerDarkRim} />
@@ -202,6 +219,39 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
     fontWeight: '600',
     letterSpacing: 0.3,
+  },
+  eyedropperTag: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(8, 9, 11, 0.86)',
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    borderRadius: 3,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 4,
+    left: 5,
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    position: 'absolute',
+    top: 5,
+  },
+  eyedropperDot: {
+    borderColor: 'rgba(255, 255, 255, 0.45)',
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 8,
+    width: 8,
+  },
+  eyedropperHex: {
+    color: colors.gallery.darkroomInk,
+    fontFamily: typography.family.mono,
+    fontSize: 9,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '600',
+  },
+  eyedropperName: {
+    color: 'rgba(244, 244, 242, 0.72)',
+    fontFamily: typography.family.base,
+    fontSize: 9,
   },
   innerDarkRim: {
     position: 'absolute',

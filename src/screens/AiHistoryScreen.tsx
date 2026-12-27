@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Animated, FlatList, PanResponder, Platform, Pressable, StyleSheet, Text, TextInput, ToastAndroid, View } from 'react-native';
+import { Alert, Animated, FlatList, PanResponder, Platform, Pressable, StyleSheet, Text, TextInput, ToastAndroid, View } from 'react-native';
 
 import { AnchoredContextMenu } from '../components/AnchoredContextMenu';
 import { AppDialog } from '../components/AppDialog';
@@ -18,7 +18,8 @@ import { GalleryNormalHeader, GalleryCompactHeader, GalleryStatusBarShield, useC
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { prefetchThreadMessages } from '../ai/aiThreadMessagePrefetch';
 import { globalScrollState, createScrollHandlers } from '../utils/scrollState';
-import { PersonalCredentialPrompt } from '../components/PersonalCredentialPrompt';
+import { PersonalUnlockModal } from '../components/PersonalUnlockModal';
+import { getPersonalCredentialConfig } from '../services/personalSystemService';
 import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
 
 interface AiHistoryScreenProps {
@@ -93,10 +94,9 @@ export function AiHistoryScreen({
   const [deleteThread, setDeleteThread] = useState<AiThreadHistoryItem | null>(null);
   const [moveThread, setMoveThread] = useState<AiThreadHistoryItem | null>(null);
   const [swipedThreadId, setSwipedThreadId] = useState<string | null>(null);
-  const [personalPassword, setPersonalPassword] = useState('');
+  const [moveVerifyVisible, setMoveVerifyVisible] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [authMethod, setAuthMethod] = useState<'password' | 'pattern'>('pattern');
-  const [patternError, setPatternError] = useState(false);
+  const moveRequestIdRef = useRef(0);
   const swipeAnimatedValuesRef = useRef(new Map<string, Animated.Value>());
   const historyRequestGenerationRef = useRef(0);
   const historyPageRequestInFlightRef = useRef(false);
@@ -195,9 +195,10 @@ export function AiHistoryScreen({
   }, [searchText]);
 
   useEffect(() => {
+    moveRequestIdRef.current += 1;
     setSelectedIds([]);
     setPendingAction(null);
-    setPersonalPassword('');
+    setMoveVerifyVisible(false);
     setSwipedThreadId(null);
     setActionMenuState(null);
     setDeleteThread(null);
@@ -365,11 +366,37 @@ export function AiHistoryScreen({
     }
   }
 
-  async function confirmMoveSelected(overrideSecret?: string) {
+  async function handleStartMoveVerify() {
+    if (busy) return;
+    if (targetSpace === 'personal') {
+      const requestId = ++moveRequestIdRef.current;
+      try {
+        const cfg = await getPersonalCredentialConfig();
+        if (requestId !== moveRequestIdRef.current) return;
+        if (!cfg.hasCredential) {
+          const msg = '请先前往「设置 → 密码与安全」创建隐私密码';
+          if (Platform.OS === 'android') {
+            ToastAndroid.show(msg, ToastAndroid.SHORT);
+          } else {
+            Alert.alert('提示', msg);
+          }
+          return;
+        }
+        setMoveVerifyVisible(true);
+      } catch {
+        if (requestId === moveRequestIdRef.current && Platform.OS === 'android') {
+          ToastAndroid.show('读取隐私密码配置失败，请重试', ToastAndroid.SHORT);
+        }
+      }
+      return;
+    }
+    await confirmMoveSelected('');
+  }
+
+  async function confirmMoveSelected(secretToUse = '') {
     const threadIds = moveThread ? [moveThread.id] : selectedIds;
     setBusy(true);
     try {
-      const secretToUse = overrideSecret ?? personalPassword;
       const count = await moveAiThreadsBetweenSpaces({
         personalPassword: secretToUse,
         sourceSpace: space,
@@ -377,15 +404,16 @@ export function AiHistoryScreen({
         threadIds,
       });
       setStatus(`已移动 ${count} 条。`);
+      setMoveVerifyVisible(false);
       setSelectedIds([]);
       setMoveThread(null);
       setPendingAction(null);
-      setPersonalPassword('');
       await reload();
       onChanged?.();
     } catch (error) {
-      setPatternError(true);
-      setTimeout(() => setPatternError(false), 800);
+      if (targetSpace === 'personal') {
+        throw error;
+      }
       const msg = error instanceof Error ? error.message : '移动失败';
       setStatus(msg);
       if (Platform.OS === 'android') {
@@ -669,52 +697,49 @@ export function AiHistoryScreen({
 
       <AppDialog
         accent="ai"
-        message={`${space === 'normal' ? '移入' : '移出'}隐私空间：${moveThread ? 1 : selectedIds.length} 条。移动会保留聊天、角色卡及头像、角色与线程记忆、附件、收藏和摘要；仍处于续聊导入回退窗口的会话，移动后会结束该回退窗口。IP/知识库绑定会话暂不支持跨空间移动。`}
+        message={`${space === 'normal' ? '移入' : '移出'}隐私空间：${moveThread ? 1 : selectedIds.length} 条。移动会保留聊天、角色卡及头像、角色与线程记忆、附件、收藏和摘要；仍处于续聊导入回退窗口的会话，移动后会结束该回退窗口。IP/知识库绑定会话暂不支持跨空间移动。${space === 'normal' ? '\n下一步需验证隐私密码。' : '\n移出后普通空间下任何人可见，无需密码即可查看。'}`}
         onClose={() => {
           if (!busy) {
+            moveRequestIdRef.current += 1;
             setPendingAction(null);
-            setPersonalPassword('');
-            setPatternError(false);
+            setMoveVerifyVisible(false);
           }
         }}
-        onPrimary={() => void confirmMoveSelected()}
-        primaryDisabled={
-          busy ||
-          (targetSpace === 'personal' &&
-            (authMethod === 'pattern' ? true : !personalPassword.trim()))
-        }
+        onPrimary={() => void handleStartMoveVerify()}
+        primaryDisabled={busy}
         primaryLabel={
           busy
             ? '正在移动'
-            : targetSpace === 'personal' && authMethod === 'pattern'
-            ? '请绘制图案'
             : space === 'normal'
-            ? '移入隐私空间'
+            ? '验证并移入'
             : '移出隐私空间'
         }
         space={space}
         title={space === 'normal' ? '移入隐私空间' : '移出隐私空间'}
-        visible={pendingAction === 'move'}
-      >
-        {targetSpace === 'personal' ? (
-          <PersonalCredentialPrompt
-            disabled={busy}
-            isError={patternError}
-            onAuthMethodChange={setAuthMethod}
-            onBiometricSuccess={() => {
-              void confirmMoveSelected('__BIOMETRIC_PASSTHROUGH__');
-            }}
-            onPasswordChange={setPersonalPassword}
-            onPatternSubmit={(pattern) => {
-              void confirmMoveSelected(pattern);
-            }}
-            passwordValue={personalPassword}
-            theme="ai"
-          />
-        ) : (
-          <Text style={{ color: aiLightColors.mutedReadable, marginTop: 8, fontSize: 14 }}>移出后，普通空间下任何人可见，无需密码即可查看，确定要移出吗？</Text>
-        )}
-      </AppDialog>
+        visible={pendingAction === 'move' && !moveVerifyVisible}
+      />
+
+      <PersonalUnlockModal
+        biometricPromptTitle="验证指纹以移入隐私空间"
+        description={`将 ${moveThread ? 1 : selectedIds.length} 条对话移入隐私空间。`}
+        hasCredential={true}
+        hideActions={true}
+        loading={busy}
+        onChangePassword={async () => {}}
+        onClose={() => {
+          if (!busy) {
+            setMoveVerifyVisible(false);
+            setPendingAction(null);
+          }
+        }}
+        onResetPersonalData={async () => {}}
+        onSetup={async () => {}}
+        onUnlock={async (secret) => {
+          await confirmMoveSelected(secret);
+        }}
+        title="验证隐私密码"
+        visible={moveVerifyVisible}
+      />
 
             <AnchoredContextMenu
         actions={actionMenuState ? [

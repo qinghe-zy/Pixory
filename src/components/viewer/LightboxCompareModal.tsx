@@ -28,7 +28,12 @@ import {
   type PixorySpace,
 } from '../../database';
 import { colors, radius, spacing, typography } from '../../design/tokens';
-import { emitAssetDeleted, emitAssetPatched } from '../../services/assetMutationEvents';
+import {
+  emitAssetDeleted,
+  emitAssetPatched,
+  emitAssetRestored,
+  getAssetMutationVersion,
+} from '../../services/assetMutationEvents';
 import { saveImageToSystemAlbum } from '../../services/mediaLibraryService';
 import { clampViewerBoxToBudget } from '../../utils/imageViewerMath';
 import {
@@ -241,7 +246,7 @@ export const LightboxCompareModal = memo(function LightboxCompareModal({
   }, [clearStackUndoSnapshot, space]);
 
   // Initialize session state STRICTLY on `visible: false -> true` transition so parent re-renders
-  // (e.g. after culling an image triggers `onMutated`) never wipe `culledHistory`, `pinnedId`, or zoom.
+  // (e.g. after stack merge/rollback triggers `onMutated`) never wipe `culledHistory`, `pinnedId`, or zoom.
   useEffect(() => {
     if (!visible) {
       wasVisibleRef.current = false;
@@ -359,9 +364,13 @@ export const LightboxCompareModal = memo(function LightboxCompareModal({
     }
   }, [onClose, onToast, pinnedId, pool, resetTransformsImmediate, slotAId, slotBId, space]);
 
-  useOnRouteResume(visible, () => {
-    void reconcileOnResume();
-  });
+  useOnRouteResume(
+    visible,
+    () => {
+      void reconcileOnResume();
+    },
+    () => getAssetMutationVersion(space),
+  );
 
   const poolById = useMemo(() => {
     const map = new Map<number, ImageListItem>();
@@ -719,7 +728,6 @@ export const LightboxCompareModal = memo(function LightboxCompareModal({
         imageRepository.update(db, target.id, { isFavorite: nextFav, mediaType: target.mediaType }),
       );
       emitAssetPatched(space, target.id, { isFavorite: nextFav });
-      onMutated?.();
       onToast?.(nextFav ? `已收藏 ${target.originalFilename}` : '已取消收藏');
     } catch {
       setFavMap((prev) => ({ ...prev, [target.id]: !nextFav }));
@@ -756,7 +764,6 @@ export const LightboxCompareModal = memo(function LightboxCompareModal({
       await runWithDatabaseSpace(space, (db) => imageRepository.softDelete(db, target.id));
       emitAssetDeleted(space, target.id);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
-      onMutated?.();
 
       const transition = resolveLightboxAfterCull(
         pool.map((item) => item.id),
@@ -824,7 +831,7 @@ export const LightboxCompareModal = memo(function LightboxCompareModal({
         setSlotAId(last.image.id);
       }
       resetTransformsImmediate();
-      onMutated?.();
+      emitAssetRestored(space, last.image.id);
       onToast?.(`已撤回淘汰：${last.image.originalFilename}`);
     } catch {
       onToast?.('撤回淘汰失败');

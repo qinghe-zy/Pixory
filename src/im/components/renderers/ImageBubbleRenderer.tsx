@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useImTheme } from '../../theme/ImThemeProvider';
 import type { BubbleRendererProps } from '../../registry/bubbleRegistry';
 import { useProportionalImageDimensions } from '../../../components/ProportionalSecureImage';
+import { CompanionAvatarPlaceholder } from '../../../components/common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../../../components/SecureImage';
 
 const IM_IMAGE_BOUNDS = {
@@ -68,9 +69,12 @@ export function ImageBubbleRenderer({
             {userAvatarUri ? (
               <SecureImage space={space} style={[styles.avatarImage, { borderRadius: theme.radii.avatarRadius }]} uri={userAvatarUri} />
             ) : (
-              <View style={[styles.userDefaultAvatar, { borderRadius: theme.radii.avatarRadius }]}>
-                <Text style={styles.userDefaultAvatarText}>我</Text>
-              </View>
+              <CompanionAvatarPlaceholder
+                iconSize={18}
+                kind="user"
+                style={{ borderRadius: theme.radii.avatarRadius }}
+                tone="slate"
+              />
             )}
           </Pressable>
         ) : (
@@ -78,9 +82,12 @@ export function ImageBubbleRenderer({
             {companionAvatarUri ? (
               <SecureImage space={space} style={[styles.avatarImage, { borderRadius: theme.radii.avatarRadius }]} uri={companionAvatarUri} />
             ) : (
-              <View style={[styles.companionDefaultAvatar, { borderRadius: theme.radii.avatarRadius }]}>
-                <Text style={styles.companionDefaultAvatarText}>{companionName.slice(0, 1)}</Text>
-              </View>
+              <CompanionAvatarPlaceholder
+                iconSize={20}
+                seed={companionName}
+                style={{ borderRadius: theme.radii.avatarRadius }}
+                tone="emerald"
+              />
             )}
           </Pressable>
         )}

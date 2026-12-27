@@ -689,7 +689,7 @@ const styles = StyleSheet.create({
   },
   sourceText: {
     color: '#1F2937',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: typography.family.mono,
     fontSize: 12,
     lineHeight: 18,
   },
@@ -769,13 +769,13 @@ const styles = StyleSheet.create({
   },
   consoleEventMessage: {
     color: '#DC2626',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: typography.family.mono,
     fontSize: 11,
     lineHeight: 16,
   },
   consoleEventStack: {
     color: '#6B7280',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: typography.family.mono,
     fontSize: 10,
     marginTop: 2,
   },

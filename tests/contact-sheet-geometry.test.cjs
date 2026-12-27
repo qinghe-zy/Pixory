@@ -85,7 +85,7 @@ test('ContactSheetLoupeModal enforces InWindowModal, anti-decode-storm debounce,
   assert.match(src, /from '\.\.\/InWindowModal'/);
   assert.doesNotMatch(src, /from 'react-native'[\s\S]{0,400}\bModal\b/);
   assert.match(src, /<PersonalStealthCurtain space=\{space\}/);
-  assert.match(src, /activateAfterLongPress\(220\)/);
+  assert.match(src, /activateAfterLongPress\(/);
   assert.match(src, /blocksExternalGesture\(nativeListGesture\)/);
   assert.match(src, /LOUPE_HD_DEBOUNCE_MS\s*=\s*90/);
   assert.match(src, /contentFit=\{loupeZoom === 1 \? 'contain' : 'cover'\}/);

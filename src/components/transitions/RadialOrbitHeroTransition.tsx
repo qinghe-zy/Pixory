@@ -47,6 +47,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { CompanionAvatarPlaceholder } from '../common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../SecureImage';
 import { imDarkFloorColors } from '../../im/theme/imDarkFloorColors';
 import { radius, spacing, typography } from '../../design/tokens';
@@ -223,9 +224,12 @@ const PhysicalDeckCard = memo(function PhysicalDeckCard<T extends RadialOrbitIte
             uri={item.avatarUri}
           />
         ) : (
-          <View style={[StyleSheet.absoluteFill, styles.cardFallbackArea]}>
-            <Text style={styles.cardFallbackLetter}>{item.name.slice(0, 1)}</Text>
-          </View>
+          <CompanionAvatarPlaceholder
+            poster
+            seed={item.id}
+            style={StyleSheet.absoluteFill}
+            tone="dark"
+          />
         )}
 
         {/* 底部 48% 高度多层阶梯暮色渐变舱 */}
@@ -296,21 +300,19 @@ const PhysicalDeckCard = memo(function PhysicalDeckCard<T extends RadialOrbitIte
             uri={item.avatarUri}
           />
         ) : (
-          <View
-            style={[
-              styles.cardFallbackArea,
-              {
-                position: 'absolute',
-                bottom: 0,
-                width: cardWidth,
-                height: cardHeight,
-                transform: [{ scaleY: -1 }],
-                opacity: 0.32,
-              },
-            ]}
-          >
-            <Text style={styles.cardFallbackLetter}>{item.name.slice(0, 1)}</Text>
-          </View>
+          <CompanionAvatarPlaceholder
+            poster
+            seed={item.id}
+            style={{
+              position: 'absolute',
+              bottom: 0,
+              width: cardWidth,
+              height: cardHeight,
+              transform: [{ scaleY: -1 }],
+              opacity: 0.32,
+            }}
+            tone="dark"
+          />
         )}
 
         {/* 深水消隐遮罩：从顶部 rgba(19, 18, 29, 0.15) 平滑过渡，在倒影盒 80% 高度处达到 100% #13121D */}
@@ -1048,9 +1050,12 @@ export const RadialOrbitHeroTransition = memo(function RadialOrbitHeroTransition
                 uri={currentFocusedItem.avatarUri}
               />
             ) : (
-              <View style={styles.cardFallbackArea}>
-                <Text style={styles.cardFallbackLetter}>{currentFocusedItem.name.slice(0, 1)}</Text>
-              </View>
+              <CompanionAvatarPlaceholder
+                poster
+                seed={currentFocusedItem.id}
+                style={StyleSheet.absoluteFill}
+                tone="dark"
+              />
             )}
 
             {/* 45° 冰晶流光 */}

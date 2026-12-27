@@ -58,7 +58,12 @@ export function PrimaryButton({
         variant === 'outline' && tone === 'dark' ? styles.darkOutline : null,
         isDisabled && styles.disabled,
         fullWidth && styles.fullWidth,
-        pressed && !isDisabled && styles.pressed,
+        pressed && !isDisabled && styles.pressedScale,
+        pressed && !isDisabled && variant === 'solid' && tone === 'default' && styles.pressedSolid,
+        pressed && !isDisabled && variant === 'solid' && tone === 'dark' && styles.pressedDarkSolid,
+        pressed && !isDisabled && variant === 'solid' && tone === 'ai' && styles.pressedAiSolid,
+        pressed && !isDisabled && variant === 'solid' && tone === 'danger' && styles.pressedDangerSolid,
+        pressed && !isDisabled && variant !== 'solid' && styles.pressedLightSurface,
       ]}
     >
       <View style={styles.content}>
@@ -131,8 +136,23 @@ const styles = StyleSheet.create({
   disabled: {
     opacity: 0.52,
   },
-  pressed: {
-    opacity: 0.84,
+  pressedScale: {
+    transform: [{ scale: 0.985 }],
+  },
+  pressedSolid: {
+    backgroundColor: '#24272C',
+  },
+  pressedDarkSolid: {
+    backgroundColor: '#26292E',
+  },
+  pressedAiSolid: {
+    backgroundColor: aiLightColors.primaryActive,
+  },
+  pressedDangerSolid: {
+    backgroundColor: '#B55D4E',
+  },
+  pressedLightSurface: {
+    backgroundColor: '#F3F4F6',
   },
   content: {
     alignItems: 'center',

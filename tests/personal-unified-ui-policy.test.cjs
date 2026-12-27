@@ -14,7 +14,7 @@ test('personal image rendering goes through the secure image wrapper and require
   assert.doesNotMatch(packageSource, /"expo-screen-capture"/);
   assert.match(secureImageSource, /from 'expo-image'/);
   assert.match(secureImageSource, /space:\s*PixorySpace/);
-  assert.match(secureImageSource, /cachePolicy=\{space === 'personal' \? 'memory' : 'disk'\}/);
+  assert.match(secureImageSource, /cachePolicy=\{space === 'personal' \? 'memory' : 'memory-disk'\}/);
   assert.match(secureImageSource, /clearPersonalImageCache/);
   assert.doesNotMatch(secureImageSource, /Image\.clearDiskCache\(\)/);
   assert.match(appSource, /clearPersonalImageCache/);

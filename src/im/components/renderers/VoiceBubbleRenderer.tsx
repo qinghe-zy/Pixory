@@ -13,6 +13,7 @@ import Svg, { Path } from 'react-native-svg';
 import { useImTheme } from '../../theme/ImThemeProvider';
 import type { BubbleRendererProps } from '../../registry/bubbleRegistry';
 import { ImBubbleBeak } from '../common/ImBubbleBeak';
+import { CompanionAvatarPlaceholder } from '../../../components/common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../../../components/SecureImage';
 import { voiceService } from '../../../voice/voiceService';
 import { runWithDatabaseSpace } from '../../../database';
@@ -339,22 +340,13 @@ export const VoiceBubbleRenderer = React.memo(function VoiceBubbleRenderer({
                 uri={(isUser ? userAvatarUri : companionAvatarUri)!}
               />
             ) : (
-              <View
-                style={[
-                  isUser ? styles.userDefaultAvatar : styles.companionDefaultAvatar,
-                  { borderRadius: theme.radii.avatarRadius },
-                ]}
-              >
-                <Text
-                  style={
-                    isUser
-                      ? styles.userDefaultAvatarText
-                      : styles.companionDefaultAvatarText
-                  }
-                >
-                  {isUser ? '我' : companionName.slice(0, 1)}
-                </Text>
-              </View>
+              <CompanionAvatarPlaceholder
+                iconSize={isUser ? 18 : 20}
+                kind={isUser ? 'user' : 'companion'}
+                seed={isUser ? undefined : companionName}
+                style={{ borderRadius: theme.radii.avatarRadius }}
+                tone={isUser ? 'slate' : 'emerald'}
+              />
             )}
           </Pressable>
         </Animated.View>

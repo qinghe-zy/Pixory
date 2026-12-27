@@ -1,6 +1,8 @@
 import { InteractionManager } from 'react-native';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { registerPersonalSessionCleanup } from '../services/personalSessionCleanup';
+import { perfRecordBackNavQuery, perfRecordBackNavSkeleton } from '../utils/perfMetrics';
 import { createPagedRequestGate } from './pagedRequestGate';
 
 export interface PagedLoadResult<TItem, TMeta> {
@@ -19,7 +21,11 @@ interface UsePagedScreenLoadOptions<TItem, TMeta> {
   deferUntilInteractions?: boolean;
   deferDelayMs?: number;
   minSkeletonDurationMs?: number;
+  /** Delays showing skeleton on cold loads so fast queries (<= delay) never flash grey placeholders. */
+  skeletonShowDelayMs?: number;
   enabled?: boolean;
+  /** Optional external mutation version; cache hits silently revalidate only when this version changes. */
+  cacheVersion?: number;
 }
 
 export function computeRemainingSkeletonMs(
@@ -40,6 +46,7 @@ interface PagedScreenData<TItem, TMeta> {
   hasMore: boolean;
   meta: TMeta;
   totalCount?: number;
+  cacheVersion?: number;
 }
 
 const MAX_PAGED_SCREEN_CACHE_ENTRIES = 24;
@@ -89,6 +96,10 @@ export function clearPagedScreenCache(predicate?: (key: string) => boolean): voi
   }
 }
 
+registerPersonalSessionCleanup('pagedScreenCache', () => {
+  clearPagedScreenCache((key) => key.startsWith('personal::') || key.includes('"personal"'));
+});
+
 export function usePagedScreenLoad<TItem, TMeta>(
   loader: (offset: number, meta: TMeta) => Promise<PagedLoadResult<TItem, TMeta>>,
   options: UsePagedScreenLoadOptions<TItem, TMeta>
@@ -100,6 +111,7 @@ export function usePagedScreenLoad<TItem, TMeta>(
   const loadingMoreRef = useRef(false);
   const enabled = options.enabled ?? true;
   const [reloadKey, setReloadKey] = useState(0);
+  const lastReloadKeyRef = useRef(0);
   // peek without LRU-touch on render; touch in effect only
   const [data, setData] = useState<PagedScreenData<TItem, TMeta>>(() => {
     const cached = peekPagedScreenCacheEntry<TItem, TMeta>(options.requestKey);
@@ -118,6 +130,9 @@ export function usePagedScreenLoad<TItem, TMeta>(
   const [isLoading, setIsLoading] = useState(!peekPagedScreenCacheEntry(options.requestKey));
   const isLoadingRef = useRef(isLoading);
   isLoadingRef.current = isLoading;
+  const [skeletonRevealed, setSkeletonRevealed] = useState(
+    () => !peekPagedScreenCacheEntry(options.requestKey) && !(options.skeletonShowDelayMs && options.skeletonShowDelayMs > 0),
+  );
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pageZeroVersion, setPageZeroVersion] = useState(0);
@@ -154,21 +169,53 @@ export function usePagedScreenLoad<TItem, TMeta>(
       return;
     }
     const request = gate.beginRequest();
+    const isExplicitReload = reloadKey !== lastReloadKeyRef.current;
+    lastReloadKeyRef.current = reloadKey;
     loadingMoreRef.current = false;
     setIsLoadingMore(false);
-    setIsLoading(true);
     setErrorMessage(null);
     const currentCached = getPagedScreenCacheEntry<TItem, TMeta>(options.requestKey);
-    const resetData: PagedScreenData<TItem, TMeta> = currentCached || {
-      requestKey: options.requestKey,
-      items: [],
-      hasMore: false,
-      meta: optionsRef.current.initialMeta,
-    };
-    dataRef.current = resetData;
-    setData(resetData);
+    const skeletonShowDelayMs = Math.max(0, optionsRef.current.skeletonShowDelayMs ?? 0);
+    let skeletonRevealTimer: ReturnType<typeof setTimeout> | null = null;
     if (currentCached) {
+      if (dataRef.current !== currentCached) {
+        dataRef.current = currentCached;
+        setData(currentCached);
+      }
       setIsLoading(false);
+      setSkeletonRevealed(false);
+      // Skip redundant page-0 SQLite reload on cache hit when cacheVersion is unchanged and not explicitly reloaded.
+      const currentVersion = optionsRef.current.cacheVersion;
+      const isVersionFresh =
+        currentVersion === undefined || currentCached.cacheVersion === currentVersion;
+      if (!isExplicitReload && isVersionFresh) {
+        return () => {
+          gate.invalidate();
+        };
+      }
+    } else {
+      setIsLoading(true);
+      if (skeletonShowDelayMs > 0) {
+        setSkeletonRevealed(false);
+        skeletonRevealTimer = setTimeout(() => {
+          skeletonRevealTimer = null;
+          if (isMountedRef.current && gate.isCurrent(request)) {
+            perfRecordBackNavSkeleton(options.requestKey);
+            setSkeletonRevealed(true);
+          }
+        }, skeletonShowDelayMs);
+      } else {
+        perfRecordBackNavSkeleton(options.requestKey);
+        setSkeletonRevealed(true);
+      }
+      const resetData: PagedScreenData<TItem, TMeta> = {
+        requestKey: options.requestKey,
+        items: [],
+        hasMore: false,
+        meta: optionsRef.current.initialMeta,
+      };
+      dataRef.current = resetData;
+      setData(resetData);
     }
 
     let interactionHandle: ReturnType<typeof InteractionManager.runAfterInteractions> | null = null;
@@ -182,6 +229,7 @@ export function usePagedScreenLoad<TItem, TMeta>(
 
     const run = async () => {
       try {
+        perfRecordBackNavQuery(`paged:${options.requestKey.slice(0, 48)}`);
         let next: PagedLoadResult<TItem, TMeta>;
         if (optionsRef.current.deferUntilInteractions) {
           next = await new Promise<PagedLoadResult<TItem, TMeta>>((resolve, reject) => {
@@ -251,6 +299,7 @@ export function usePagedScreenLoad<TItem, TMeta>(
           hasMore: next.hasMore,
           meta: next.meta ?? optionsRef.current.initialMeta,
           totalCount: next.totalCount,
+          cacheVersion: optionsRef.current.cacheVersion,
         };
         dataRef.current = nextData;
         setPagedScreenCacheEntry(request.requestKey, nextData);
@@ -273,8 +322,13 @@ export function usePagedScreenLoad<TItem, TMeta>(
               : '未知错误'
         );
       } finally {
+        if (skeletonRevealTimer !== null) {
+          clearTimeout(skeletonRevealTimer);
+          skeletonRevealTimer = null;
+        }
         if (isMountedRef.current && gate.isCurrent(request)) {
           setIsLoading(false);
+          setSkeletonRevealed(false);
         }
       }
     };
@@ -287,6 +341,9 @@ export function usePagedScreenLoad<TItem, TMeta>(
       }
       if (skeletonTimer !== null) {
         clearTimeout(skeletonTimer);
+      }
+      if (skeletonRevealTimer !== null) {
+        clearTimeout(skeletonRevealTimer);
       }
       if (cancelPendingWait) {
         const cancel = cancelPendingWait;
@@ -332,6 +389,7 @@ export function usePagedScreenLoad<TItem, TMeta>(
             items: [...latest.items, ...appended],
             hasMore: next.hasMore,
             meta: next.meta ?? latest.meta,
+            cacheVersion: optionsRef.current.cacheVersion,
           };
           dataRef.current = merged;
           setPagedScreenCacheEntry(request.requestKey, merged);
@@ -357,12 +415,17 @@ export function usePagedScreenLoad<TItem, TMeta>(
   }, []);
 
   const isCurrentRequest = data.requestKey === options.requestKey;
+  const effectiveLoading = !enabled || isCurrentRequest ? isLoading : true;
+  const effectiveShowSkeleton =
+    effectiveLoading &&
+    (options.skeletonShowDelayMs && options.skeletonShowDelayMs > 0 ? skeletonRevealed : true);
   return {
     items: isCurrentRequest ? data.items : [],
     hasMore: isCurrentRequest ? data.hasMore : false,
     meta: isCurrentRequest ? data.meta : options.initialMeta,
     totalCount: isCurrentRequest ? data.totalCount : undefined,
-    isLoading: !enabled || isCurrentRequest ? isLoading : true,
+    isLoading: effectiveLoading,
+    showSkeleton: effectiveShowSkeleton,
     isLoadingMore: isCurrentRequest ? isLoadingMore : false,
     errorMessage: !enabled ? null : isCurrentRequest ? errorMessage : null,
     pageZeroVersion,

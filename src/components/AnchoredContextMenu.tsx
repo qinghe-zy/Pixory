@@ -40,7 +40,7 @@ export type AnchoredContextMenuProps = {
   anchorX: number;
   anchorY: number;
   dismissAccessibilityLabel: string;
-  layout?: 'list' | 'grid';
+  layout?: 'list' | 'grid' | 'wechat';
   onClose: () => void;
   presentation?: 'modal' | 'portal';
   space?: PixorySpace;
@@ -55,6 +55,18 @@ type MenuSize = {
 };
 
 const GRID_COLUMNS = 4;
+const WECHAT_ARROW_SIZE = 7;
+const WECHAT_COLORS = {
+  surface: '#2C2C2E',
+  border: 'rgba(255, 255, 255, 0.08)',
+  icon: '#F5F5F7',
+  label: 'rgba(255, 255, 255, 0.92)',
+  danger: '#FF6B6B',
+  selected: '#FBBF24',
+  divider: 'rgba(255, 255, 255, 0.08)',
+  time: 'rgba(255, 255, 255, 0.52)',
+  pressed: 'rgba(255, 255, 255, 0.12)',
+} as const;
 
 function chunkGridActions(
   actions: AnchoredContextMenuAction[],
@@ -86,8 +98,22 @@ export function AnchoredContextMenu({
   const [menuSize, setMenuSize] = useState<MenuSize>({ height: 0, width: 0 });
   const deferredActionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isGrid = layout === 'grid';
+  const isWechat = layout === 'wechat';
   const isPortal = presentation === 'portal';
   const gridMenuWidth = Math.min(256, Math.max(224, viewport.width - spacing[4] * 2));
+  const wechatColumns = useMemo(() => {
+    if (!isWechat) return 0;
+    const count = actions.length;
+    if (count <= 5) return Math.max(1, count);
+    return Math.min(6, Math.ceil(count / 2));
+  }, [actions.length, isWechat]);
+  const wechatMenuWidth = useMemo(() => {
+    if (!isWechat) return 0;
+    const maxAllowed = Math.max(240, viewport.width - spacing[3] * 2);
+    const idealCellWidth = wechatColumns >= 6 ? 56 : 62;
+    const idealWidth = wechatColumns * idealCellWidth + spacing[2] * 2;
+    return Math.min(maxAllowed, Math.max(200, idealWidth));
+  }, [isWechat, viewport.width, wechatColumns]);
 
   useEffect(() => {
     if (visible) {
@@ -110,10 +136,10 @@ export function AnchoredContextMenu({
         anchorX,
         anchorY,
         bottomInset: insets.bottom,
-        gap: isGrid ? spacing[1.5] : undefined,
-        horizontalMargin: isGrid ? spacing[3] : spacing[2],
+        gap: isWechat ? spacing[2] : isGrid ? spacing[1.5] : undefined,
+        horizontalMargin: isGrid || isWechat ? spacing[3] : spacing[2],
         menuHeight: menuSize.height,
-        menuWidth: isGrid ? gridMenuWidth : menuSize.width,
+        menuWidth: isWechat ? wechatMenuWidth : isGrid ? gridMenuWidth : menuSize.width,
         topInset: insets.top,
         viewportHeight: viewport.height,
         viewportWidth: viewport.width,
@@ -125,17 +151,34 @@ export function AnchoredContextMenu({
       insets.bottom,
       insets.top,
       isGrid,
+      isWechat,
       menuSize.height,
       menuSize.width,
       viewport.height,
       viewport.width,
+      wechatMenuWidth,
     ],
   );
-  const actionListMaxHeight = Math.max(0, position.maxHeight - (timeLabel ? spacing[8] : 0));
-  const gridRows = useMemo(
-    () => (isGrid ? chunkGridActions(actions, GRID_COLUMNS) : []),
-    [actions, isGrid],
+  const actionListMaxHeight = Math.max(
+    0,
+    position.maxHeight - (!isWechat && timeLabel ? spacing[8] : 0),
   );
+  const gridRows = useMemo(
+    () =>
+      isWechat
+        ? chunkGridActions(actions, wechatColumns)
+        : isGrid
+          ? chunkGridActions(actions, GRID_COLUMNS)
+          : [],
+    [actions, isGrid, isWechat, wechatColumns],
+  );
+  const wechatArrowAbove = isWechat && position.top >= anchorY;
+  const wechatArrowLeft = useMemo(() => {
+    if (!isWechat || wechatMenuWidth <= 0) return 0;
+    const rawLeft = anchorX - position.left - WECHAT_ARROW_SIZE;
+    return Math.max(18, Math.min(wechatMenuWidth - 18 - WECHAT_ARROW_SIZE * 2, rawLeft));
+  }, [anchorX, isWechat, position.left, wechatMenuWidth]);
+  const wechatArrowOnRight = isWechat && wechatArrowLeft > wechatMenuWidth / 2;
 
   const handleActionPress = (action: AnchoredContextMenuAction) => {
     onClose();
@@ -151,6 +194,64 @@ export function AnchoredContextMenu({
   };
 
   const renderMenuBody = () => {
+    if (isWechat) {
+      const cellWidthPercent = `${100 / Math.max(1, wechatColumns)}%` as const;
+      return (
+        <View style={styles.wechatBody}>
+          {gridRows.map((row, rowIndex) => (
+            <View key={`wechat-row-${rowIndex}`} style={styles.wechatRow}>
+              {row.map((action) => {
+                const iconColor = action.danger
+                  ? WECHAT_COLORS.danger
+                  : action.selected
+                    ? WECHAT_COLORS.selected
+                    : WECHAT_COLORS.icon;
+                return (
+                  <Pressable
+                    accessibilityLabel={action.label}
+                    accessibilityRole="menuitem"
+                    accessibilityState={{
+                      disabled: Boolean(action.disabled),
+                      selected: Boolean(action.selected),
+                    }}
+                    disabled={action.disabled}
+                    key={action.key}
+                    onPress={() => handleActionPress(action)}
+                    style={({ pressed }) => [
+                      styles.wechatItem,
+                      { width: cellWidthPercent },
+                      action.disabled && styles.disabled,
+                      pressed && !action.disabled && styles.wechatItemPressed,
+                    ]}
+                  >
+                    <View style={styles.wechatIconSlot}>
+                      {action.renderIcon ? (
+                        action.renderIcon({ color: iconColor, size: 19 })
+                      ) : action.icon ? (
+                        <Ionicons color={iconColor} name={action.icon} size={19} />
+                      ) : null}
+                    </View>
+                    <Text
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.85}
+                      numberOfLines={1}
+                      style={[
+                        styles.wechatLabel,
+                        action.selected && styles.wechatLabelSelected,
+                        action.danger && styles.wechatLabelDanger,
+                      ]}
+                    >
+                      {action.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ))}
+        </View>
+      );
+    }
+
     if (isGrid) {
       return (
         <ScrollView
@@ -296,7 +397,13 @@ export function AnchoredContextMenu({
     <View
       style={[
         styles.overlay,
-        isGlass ? glassMenuStyles.scrim : isGrid ? styles.gridOverlayScrim : styles.listOverlayScrim,
+        isWechat
+          ? styles.wechatOverlayScrim
+          : isGlass
+            ? glassMenuStyles.scrim
+            : isGrid
+              ? styles.gridOverlayScrim
+              : styles.listOverlayScrim,
       ]}
     >
       <Pressable
@@ -318,6 +425,7 @@ export function AnchoredContextMenu({
           styles.menu,
           isGlass && glassMenuStyles.menu,
           isGrid && [styles.gridMenu, isGlass && styles.gridMenuGlass, { width: gridMenuWidth }],
+          isWechat && [styles.wechatMenu, { width: wechatMenuWidth }],
           {
             left: position.left,
             maxHeight: position.maxHeight,
@@ -326,12 +434,75 @@ export function AnchoredContextMenu({
           },
         ]}
       >
+        {isWechat && wechatArrowAbove ? (
+          <>
+            <View
+              pointerEvents="none"
+              style={[styles.wechatArrowTop, { left: wechatArrowLeft }]}
+            />
+            {timeLabel ? (
+              <Text
+                allowFontScaling={false}
+                maxFontSizeMultiplier={1}
+                numberOfLines={1}
+                pointerEvents="none"
+                style={[
+                  styles.wechatTimeBesideArrow,
+                  styles.wechatTimeBesideArrowTop,
+                  wechatArrowOnRight
+                    ? { right: wechatMenuWidth - wechatArrowLeft + 6, textAlign: 'right' }
+                    : { left: wechatArrowLeft + WECHAT_ARROW_SIZE * 2 + 6, textAlign: 'left' },
+                ]}
+              >
+                {timeLabel}
+              </Text>
+            ) : null}
+          </>
+        ) : null}
         {isGlass ? <GlassMenuOverlay /> : null}
         {renderMenuBody()}
-        {timeLabel ? (
-          <View accessibilityRole="text" style={[styles.timeRow, isGlass ? glassMenuStyles.divider : styles.divider]}>
-            <Text style={[styles.timeText, isGlass && styles.timeTextGlass]}>{timeLabel}</Text>
+        {!isWechat && timeLabel ? (
+          <View
+            accessibilityRole="text"
+            style={[
+              styles.timeRow,
+              isGlass ? glassMenuStyles.divider : styles.divider,
+            ]}
+          >
+            <Text
+              style={[
+                styles.timeText,
+                isGlass && styles.timeTextGlass,
+              ]}
+            >
+              {timeLabel}
+            </Text>
           </View>
+        ) : null}
+        {isWechat && !wechatArrowAbove ? (
+          <>
+            <View
+              pointerEvents="none"
+              style={[styles.wechatArrowBottom, { left: wechatArrowLeft }]}
+            />
+            {timeLabel ? (
+              <Text
+                allowFontScaling={false}
+                maxFontSizeMultiplier={1}
+                numberOfLines={1}
+                pointerEvents="none"
+                style={[
+                  styles.wechatTimeBesideArrow,
+                  styles.wechatTimeBesideArrowBottom,
+                  wechatArrowOnRight
+                    ? { right: wechatMenuWidth - wechatArrowLeft + 6, textAlign: 'right' }
+                    : { left: wechatArrowLeft + WECHAT_ARROW_SIZE * 2 + 6, textAlign: 'left' },
+                ]}
+              >
+                {timeLabel}
+              </Text>
+            ) : null}
+          </>
         ) : null}
       </View>
       <PersonalStealthCurtain space={space} />
@@ -377,6 +548,9 @@ const styles = StyleSheet.create({
   gridOverlayScrim: {
     // Softer than colors.overlay.scrim so underlying IP cards stay clear while elevating the menu.
     backgroundColor: 'rgba(26, 28, 28, 0.10)',
+  },
+  wechatOverlayScrim: {
+    backgroundColor: 'transparent',
   },
   menu: {
     backgroundColor: colors.background.surface,
@@ -451,6 +625,110 @@ const styles = StyleSheet.create({
   gridLabelSelected: {
     color: colors.text.gold,
     fontWeight: '600',
+  },
+  wechatMenu: {
+    backgroundColor: WECHAT_COLORS.surface,
+    borderColor: WECHAT_COLORS.border,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    elevation: 6,
+    minWidth: 0,
+    overflow: 'visible',
+    paddingHorizontal: spacing[2],
+    paddingTop: spacing[2],
+    paddingBottom: spacing[2],
+    ...(Platform.OS === 'ios'
+      ? {
+          shadowColor: '#000000',
+          shadowOffset: { width: 0, height: 8 },
+          shadowOpacity: 0.24,
+          shadowRadius: 16,
+        }
+      : null),
+  },
+  wechatBody: {
+    gap: spacing[1],
+  },
+  wechatRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  wechatItem: {
+    alignItems: 'center',
+    borderRadius: radius.sm,
+    gap: 5,
+    justifyContent: 'center',
+    minHeight: 54,
+    paddingHorizontal: 3,
+    paddingVertical: spacing[1.5],
+  },
+  wechatItemPressed: {
+    backgroundColor: WECHAT_COLORS.pressed,
+  },
+  wechatIconSlot: {
+    alignItems: 'center',
+    height: 22,
+    justifyContent: 'center',
+    width: 22,
+  },
+  wechatLabel: {
+    color: WECHAT_COLORS.label,
+    fontFamily: typography.family.base,
+    fontSize: 11,
+    fontWeight: '400',
+    lineHeight: 14,
+    textAlign: 'center',
+  },
+  wechatLabelSelected: {
+    color: WECHAT_COLORS.selected,
+    fontWeight: '500',
+  },
+  wechatLabelDanger: {
+    color: WECHAT_COLORS.danger,
+  },
+  wechatTimeBesideArrow: {
+    color: 'rgba(28, 28, 30, 0.58)',
+    fontFamily: typography.family.base,
+    fontSize: 10,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '500',
+    includeFontPadding: false,
+    lineHeight: 12,
+    position: 'absolute',
+    // Invisible on white canvas; keeps text crisp if it happens to cross dark body copy.
+    textShadowColor: 'rgba(255, 255, 255, 0.92)',
+    textShadowOffset: { width: 0, height: 0 },
+    textShadowRadius: 2,
+  },
+  wechatTimeBesideArrowTop: {
+    top: -12,
+  },
+  wechatTimeBesideArrowBottom: {
+    bottom: -12,
+  },
+  wechatArrowTop: {
+    borderBottomColor: WECHAT_COLORS.surface,
+    borderBottomWidth: WECHAT_ARROW_SIZE,
+    borderLeftColor: 'transparent',
+    borderLeftWidth: WECHAT_ARROW_SIZE,
+    borderRightColor: 'transparent',
+    borderRightWidth: WECHAT_ARROW_SIZE,
+    height: 0,
+    position: 'absolute',
+    top: -WECHAT_ARROW_SIZE + 1,
+    width: 0,
+  },
+  wechatArrowBottom: {
+    borderLeftColor: 'transparent',
+    borderLeftWidth: WECHAT_ARROW_SIZE,
+    borderRightColor: 'transparent',
+    borderRightWidth: WECHAT_ARROW_SIZE,
+    borderTopColor: WECHAT_COLORS.surface,
+    borderTopWidth: WECHAT_ARROW_SIZE,
+    bottom: -WECHAT_ARROW_SIZE + 1,
+    height: 0,
+    position: 'absolute',
+    width: 0,
   },
   actionRow: {
     alignItems: 'center',

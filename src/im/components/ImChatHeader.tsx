@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useImTheme } from '../theme/ImThemeProvider';
 import { ImMarqueeText } from './common/ImMarqueeText';
+import { typography } from '../../design/tokens';
 
 export interface ImChatHeaderProps {
   title: string;
@@ -112,10 +113,12 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   titleText: {
+    fontFamily: typography.family.sansMedium,
     fontWeight: '500',
     textAlign: 'left',
   },
   subText: {
+    fontFamily: typography.family.sans,
     marginTop: 1,
     fontWeight: '400',
     textAlign: 'left',

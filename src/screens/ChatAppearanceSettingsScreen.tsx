@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { ScreenScaffold } from '../components/ScreenScaffold';
+import { SettingsScaffold } from '../components/settings/SettingsScaffold';
 import { RegenerateIcon } from '../components/ai/AiMessageActionIcons';
 import type {
   PixorySpace,
@@ -224,6 +224,7 @@ export function ChatAppearanceSettingsScreen({
   const [customAiHexInput, setCustomAiHexInput] = useState(assistantBubbleColor || '#FFFFFF');
   const [isAppearanceExpanded, setIsAppearanceExpanded] = useState(true);
   const [isFineTuneExpanded, setIsFineTuneExpanded] = useState(false);
+  const [previewStageMode, setPreviewStageMode] = useState<'companion' | 'workbench'>('companion');
 
   useEffect(() => {
     setCustomHexInput(userBubbleColor);
@@ -275,140 +276,218 @@ export function ChatAppearanceSettingsScreen({
   };
 
   return (
-    <ScreenScaffold
-      backgroundColor="#F9F9F9"
-      contentContainerStyle={styles.scrollContent}
-      fullScreen
+    <SettingsScaffold
+      alwaysShowHeaderSurface
+      backgroundColor={colors.list.paperCanvas}
+      bodyStyle={styles.scrollContent}
       onBack={onBack}
-      scrollable
-      showHeader={false}
+      scrollable={false}
+      space={space}
+      title="对话气泡与排版"
     >
-      {/* 紧凑型内联导航栏（与状态栏同色一体，收窄高度） */}
-      <View style={[styles.compactHeader, { paddingTop: insets.top + 4 }]}>
-        <Pressable
-          accessibilityLabel="返回"
-          accessibilityRole="button"
-          hitSlop={12}
-          onPress={onBack}
-          style={styles.compactBackBtn}
-        >
-          <Ionicons color={colors.text.primary} name="chevron-back" size={24} />
-        </Pressable>
-        <Text style={styles.compactHeaderTitle}>聊天视觉定制</Text>
-        <View style={styles.compactHeaderSpacer} />
-      </View>
-
-      <View style={styles.container}>
-        {/* 顶部自适应纯白拟真聊天视口（用户在上、AI在下，免滚动看全） */}
+      {/* 吸顶实时双模预览舞台：滚动下方滑块时始终可见，实时响应圆角、配色与段间距 */}
+      <View style={styles.stickyPreviewHost}>
         <View style={styles.previewSection}>
           <View style={styles.previewHeaderRow}>
             <Text style={styles.sectionHeader}>拟真聊天预览视口</Text>
-            <Text style={styles.previewSubtitle}>实时反映气泡颜色、圆角与排版尺寸</Text>
-          </View>
-          <View style={styles.previewCard}>
-            {/* 消息 1：用户在上（只发 1 行，右侧展示用户真实头像） */}
-            <View style={styles.previewUserRow}>
-              <View style={styles.previewBubbleWrap}>
-                {bubbleRadius <= 12 ? (
-                  <View
-                    style={[
-                      styles.previewRightBeak,
-                      {
-                        borderLeftColor: userBubbleColor,
-                      },
-                    ]}
-                  />
-                ) : null}
-                <View
+            <View style={styles.previewModeSwitch}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setPreviewStageMode('companion')}
+                style={[
+                  styles.previewModePill,
+                  previewStageMode === 'companion' && styles.previewModePillActive,
+                ]}
+              >
+                <Text
                   style={[
-                    styles.previewUserBubble,
-                    {
-                      backgroundColor: userBubbleColor,
-                      borderRadius: bubbleRadius,
-                    },
+                    styles.previewModePillText,
+                    previewStageMode === 'companion' && styles.previewModePillTextActive,
                   ]}
                 >
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.previewUserText,
-                      {
-                        fontSize,
-                        lineHeight,
-                        letterSpacing,
-                        color: calculateContrastingTextColor(userBubbleColor),
-                      },
-                    ]}
-                  >
-                    帮我整理今天新导入的照片素材。
-                  </Text>
-                </View>
-              </View>
-              <View style={[styles.previewUserAvatar, { borderRadius: avatarRadius }]}>
-                {profileAvatarUri ? (
-                  <Image
-                    source={{ uri: profileAvatarUri }}
-                    style={[styles.previewAvatarImage, { borderRadius: avatarRadius }]}
-                  />
-                ) : (
-                  <Ionicons color="#FFFFFF" name="person" size={17} />
-                )}
-              </View>
-            </View>
-
-            {/* 消息 2：伴聊AI在下（回复 2 行，展示伴聊气泡颜色与圆角） */}
-            <View style={styles.previewAssistantRow}>
-              <Image
-                source={require('../../assets/ai_system_avatar.png')}
+                  伴聊气泡
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setPreviewStageMode('workbench')}
                 style={[
-                  styles.previewAvatar,
-                  { borderRadius: avatarRadius },
+                  styles.previewModePill,
+                  previewStageMode === 'workbench' && styles.previewModePillActive,
                 ]}
-              />
-              <View style={styles.previewAssistantBody}>
-                <Text style={styles.previewSenderName}>伴聊小依 (伴聊演示)</Text>
-                <View style={styles.previewBubbleWrapLeft}>
+              >
+                <Text
+                  style={[
+                    styles.previewModePillText,
+                    previewStageMode === 'workbench' && styles.previewModePillTextActive,
+                  ]}
+                >
+                  长聊工作台
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {previewStageMode === 'companion' ? (
+            <View style={styles.previewCard}>
+              {/* 消息 1：用户在上（右侧展示用户真实头像） */}
+              <View style={styles.previewUserRow}>
+                <View style={styles.previewBubbleWrap}>
                   {bubbleRadius <= 12 ? (
                     <View
                       style={[
-                        styles.previewLeftBeak,
+                        styles.previewRightBeak,
                         {
-                          borderRightColor: assistantBubbleColor || '#FFFFFF',
+                          borderLeftColor: userBubbleColor,
                         },
                       ]}
                     />
                   ) : null}
                   <View
                     style={[
-                      styles.previewAssistantBubble,
+                      styles.previewUserBubble,
                       {
-                        backgroundColor: assistantBubbleColor || '#FFFFFF',
+                        backgroundColor: userBubbleColor,
                         borderRadius: bubbleRadius,
-                        borderColor: (assistantBubbleColor || '#FFFFFF').toLowerCase() === '#ffffff' ? '#E2E8F0' : 'transparent',
                       },
                     ]}
                   >
                     <Text
-                      numberOfLines={2}
+                      numberOfLines={1}
                       style={[
-                        styles.previewAssistantText,
+                        styles.previewUserText,
                         {
                           fontSize,
                           lineHeight,
                           letterSpacing,
-                          color: calculateContrastingTextColor(assistantBubbleColor || '#FFFFFF'),
+                          color: calculateContrastingTextColor(userBubbleColor),
                         },
                       ]}
                     >
-                      {"已为你按拍摄时间整理完毕，\n你可以随时在画板中查看或引用。"}
+                      帮我整理今天新导入的照片素材。
                     </Text>
+                  </View>
+                </View>
+                <View style={[styles.previewUserAvatar, { borderRadius: avatarRadius }]}>
+                  {profileAvatarUri ? (
+                    <Image
+                      source={{ uri: profileAvatarUri }}
+                      style={[styles.previewAvatarImage, { borderRadius: avatarRadius }]}
+                    />
+                  ) : (
+                    <Ionicons color="#FFFFFF" name="person" size={17} />
+                  )}
+                </View>
+              </View>
+
+              {/* 消息 2：伴聊AI在下（回复 2 行，展示伴聊气泡颜色与圆角） */}
+              <View style={styles.previewAssistantRow}>
+                <Image
+                  source={require('../../assets/ai_system_avatar.png')}
+                  style={[
+                    styles.previewAvatar,
+                    { borderRadius: avatarRadius },
+                  ]}
+                />
+                <View style={styles.previewAssistantBody}>
+                  <Text style={styles.previewSenderName}>伴聊小依 (伴聊演示)</Text>
+                  <View style={styles.previewBubbleWrapLeft}>
+                    {bubbleRadius <= 12 ? (
+                      <View
+                        style={[
+                          styles.previewLeftBeak,
+                          {
+                            borderRightColor: assistantBubbleColor || '#FFFFFF',
+                          },
+                        ]}
+                      />
+                    ) : null}
+                    <View
+                      style={[
+                        styles.previewAssistantBubble,
+                        {
+                          backgroundColor: assistantBubbleColor || '#FFFFFF',
+                          borderRadius: bubbleRadius,
+                          borderColor:
+                            (assistantBubbleColor || '#FFFFFF').toLowerCase() === '#ffffff'
+                              ? colors.list.borderSubtle
+                              : 'transparent',
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={2}
+                        style={[
+                          styles.previewAssistantText,
+                          {
+                            fontSize,
+                            lineHeight,
+                            letterSpacing,
+                            color: calculateContrastingTextColor(assistantBubbleColor || '#FFFFFF'),
+                          },
+                        ]}
+                      >
+                        {"已为你按拍摄时间整理完毕，\n你可以随时在画板中查看或引用。"}
+                      </Text>
+                    </View>
                   </View>
                 </View>
               </View>
             </View>
-          </View>
+          ) : (
+            <View style={styles.previewCard}>
+              <View style={styles.workbenchPreviewPromptPill}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: Math.max(12, fontSize - 1),
+                    letterSpacing,
+                    color: colors.list.inkBody,
+                  }}
+                >
+                  提炼这组设定图的核心色彩层次与叙事线索
+                </Text>
+              </View>
+              <View style={styles.workbenchPreviewDocBody}>
+                <Text
+                  numberOfLines={2}
+                  style={{
+                    fontSize,
+                    lineHeight,
+                    letterSpacing,
+                    color: colors.list.inkPrimary,
+                  }}
+                >
+                  第一段：画面以低饱和暖石灰铺底，局部暖陶色形成明确视觉焦点。
+                </Text>
+                <Text
+                  numberOfLines={2}
+                  style={{
+                    fontSize,
+                    lineHeight,
+                    letterSpacing,
+                    marginTop: paragraphSpacing,
+                    color: colors.list.inkPrimary,
+                  }}
+                >
+                  第二段：调节下方段间距、行高与字距时，此处双段排版将实时同步伸缩。
+                </Text>
+              </View>
+            </View>
+          )}
         </View>
+      </View>
 
+      <ScrollView
+        contentContainerStyle={[
+          styles.controlsScrollContent,
+          { paddingBottom: Math.max(32, insets.bottom + 24) },
+        ]}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        style={styles.controlsScroll}
+      >
+      <View style={styles.container}>
         {/* 气泡与头像风格定制（支持一键整体收起/展开） */}
         <View style={styles.categorySection}>
           <View style={styles.rowBetween}>
@@ -422,7 +501,7 @@ export function ChatAppearanceSettingsScreen({
                 {isAppearanceExpanded ? '收起外观' : '展开外观'}
               </Text>
               <Ionicons
-                color="#2563EB"
+                color={colors.list.inkPrimary}
                 name={isAppearanceExpanded ? 'chevron-up' : 'chevron-down'}
                 size={14}
               />
@@ -858,49 +937,38 @@ export function ChatAppearanceSettingsScreen({
           </View>
         </View>
       </View>
-    </ScreenScaffold>
+      </ScrollView>
+    </SettingsScaffold>
   );
 }
 
 const styles = StyleSheet.create({
   scrollContent: {
+    flex: 1,
     paddingHorizontal: 0,
   },
-  // ── 紧凑型顶部导航栏 ──
-  compactHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 12,
-    paddingBottom: 6,
-    backgroundColor: '#F9F9F9',
+  stickyPreviewHost: {
+    backgroundColor: colors.list.paperCanvas,
+    borderBottomColor: colors.list.hairline,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#E2E8F0',
+    paddingBottom: 10,
+    paddingTop: 8,
   },
-  compactBackBtn: {
-    width: 36,
-    height: 36,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: 8,
+  controlsScroll: {
+    flex: 1,
   },
-  compactHeaderTitle: {
-    fontSize: 17,
-    fontWeight: '700',
-    color: colors.text.primary,
-  },
-  compactHeaderSpacer: {
-    width: 36,
+  controlsScrollContent: {
+    paddingBottom: 32,
   },
   container: {
     paddingVertical: 10,
-    backgroundColor: '#F9F9F9',
+    backgroundColor: colors.list.paperCanvas,
     gap: rhythm.listCardGap,
   },
   sectionHeader: {
     ...typography.textStyles.caption,
     fontWeight: '600',
-    color: colors.text.secondary,
+    color: colors.list.inkSecondary,
     paddingHorizontal: spacing[3],
   },
   rowBetween: {
@@ -918,21 +986,25 @@ const styles = StyleSheet.create({
   },
   expandToggleText: {
     fontSize: 12,
-    color: '#2563EB',
+    color: colors.list.inkPrimary,
     fontWeight: '600',
   },
   currentSpecValue: {
     ...typography.textStyles.caption,
     fontSize: 12,
     fontWeight: '600',
-    color: '#2563EB',
+    color: colors.list.inkPrimary,
+    fontFamily: typography.family.mono,
+    includeFontPadding: false,
   },
   categorySection: {
     gap: 6,
   },
   insetCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 10,
+    backgroundColor: '#FCFBF8',
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
     marginHorizontal: 8,
     padding: spacing[3],
     gap: spacing[2],
@@ -947,19 +1019,59 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingRight: spacing[3],
   },
+  previewModeSwitch: {
+    flexDirection: 'row',
+    backgroundColor: colors.list.paperPlate,
+    borderRadius: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
+    padding: 2,
+    gap: 2,
+  },
+  previewModePill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 5,
+  },
+  previewModePillActive: {
+    backgroundColor: '#FFFFFF',
+  },
+  previewModePillText: {
+    fontSize: 11,
+    color: colors.list.inkSecondary,
+    fontWeight: '500',
+  },
+  previewModePillTextActive: {
+    color: colors.list.inkPrimary,
+    fontWeight: '600',
+  },
   previewSubtitle: {
     ...typography.textStyles.micro,
     fontSize: 11,
     color: colors.text.tertiary,
   },
   previewCard: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: '#FCFBF8',
     borderRadius: 12,
     marginHorizontal: 8,
     padding: 12,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
     overflow: 'hidden',
+  },
+  workbenchPreviewPromptPill: {
+    alignSelf: 'flex-end',
+    backgroundColor: colors.list.paperPlate,
+    borderColor: colors.list.borderSubtle,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 10,
+    maxWidth: '86%',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  workbenchPreviewDocBody: {
+    paddingHorizontal: 2,
   },
   previewUserRow: {
     flexDirection: 'row',
@@ -1203,7 +1315,7 @@ const styles = StyleSheet.create({
   },
   sliderFill: {
     height: 28,
-    backgroundColor: '#DBEAFE',
+    backgroundColor: colors.list.paperStamp,
     borderRadius: 14,
     position: 'absolute',
     left: 0,
@@ -1214,12 +1326,12 @@ const styles = StyleSheet.create({
     width: 24,
     height: 24,
     borderRadius: 12,
-    backgroundColor: '#2563EB',
+    backgroundColor: colors.list.inkPrimary,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.2,
+    shadowOpacity: 0.16,
     shadowRadius: 3,
-    elevation: 3,
+    elevation: 2,
   },
   landmarkRow: {
     flexDirection: 'row',
@@ -1231,23 +1343,23 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 5,
     borderRadius: 6,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   landmarkPillActive: {
-    backgroundColor: '#EEF2FF',
-    borderColor: '#3B82F6',
+    backgroundColor: colors.list.inkPrimary,
+    borderColor: colors.list.inkPrimary,
   },
   landmarkPillInactive: {
-    backgroundColor: '#F8FAFC',
-    borderColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF',
+    borderColor: colors.list.borderSubtle,
   },
   landmarkPillText: {
     ...typography.textStyles.micro,
     fontSize: 10.5,
-    color: colors.text.secondary,
+    color: colors.list.inkSecondary,
   },
   landmarkPillTextActive: {
-    color: '#2563EB',
+    color: '#FFFFFF',
     fontWeight: '600',
   },
   // ── 排版 5 档与联动 ──
@@ -1259,7 +1371,7 @@ const styles = StyleSheet.create({
   resetButtonText: {
     ...typography.textStyles.caption,
     fontSize: 12,
-    color: '#3B82F6',
+    color: colors.list.inkSecondary,
     fontWeight: '500',
   },
   globalGearRow: {
@@ -1271,30 +1383,31 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 8,
     borderRadius: 8,
-    borderWidth: 1.5,
+    borderWidth: 1,
     gap: 2,
   },
   globalGearTileActive: {
-    backgroundColor: '#EEF2FF',
-    borderColor: '#3B82F6',
+    backgroundColor: '#FFFFFF',
+    borderColor: colors.list.inkPrimary,
+    borderWidth: 1.5,
   },
   globalGearTileInactive: {
-    backgroundColor: '#F8FAFC',
-    borderColor: '#E2E8F0',
+    backgroundColor: colors.list.paperPlate,
+    borderColor: colors.list.borderSubtle,
   },
   globalGearLabel: {
     ...typography.textStyles.body,
     fontSize: 12.5,
     fontWeight: '600',
-    color: colors.text.primary,
+    color: colors.list.inkPrimary,
   },
   globalGearSub: {
     ...typography.textStyles.micro,
     fontSize: 9.5,
-    color: colors.text.tertiary,
+    color: colors.list.inkMuted,
   },
   globalGearTextActive: {
-    color: '#2563EB',
+    color: colors.list.inkPrimary,
   },
   fineTuneExpandRow: {
     flexDirection: 'row',
@@ -1302,13 +1415,13 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingTop: 8,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: '#F1F5F9',
+    borderTopColor: colors.list.hairline,
     marginTop: 4,
   },
   fineTuneExpandTitle: {
     ...typography.textStyles.caption,
     fontSize: 12,
-    color: '#64748B',
+    color: colors.list.inkSecondary,
   },
   fineTuneDetails: {
     gap: 12,
@@ -1325,13 +1438,15 @@ const styles = StyleSheet.create({
   dimensionTitle: {
     ...typography.textStyles.caption,
     fontSize: 12,
-    color: colors.text.primary,
+    color: colors.list.inkPrimary,
     fontWeight: '500',
   },
   dimensionCurrent: {
     ...typography.textStyles.caption,
     fontSize: 12,
-    color: '#3B82F6',
+    color: colors.list.inkPrimary,
+    fontFamily: typography.family.mono,
+    includeFontPadding: false,
     fontWeight: '600',
   },
   gearPillRow: {
@@ -1343,20 +1458,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 6,
     borderRadius: 6,
-    backgroundColor: '#F8FAFC',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
   },
   subGearPillActive: {
-    backgroundColor: '#DBEAFE',
-    borderColor: '#2563EB',
+    backgroundColor: colors.list.inkPrimary,
+    borderColor: colors.list.inkPrimary,
   },
   subGearPillText: {
     fontSize: 10.5,
-    color: colors.text.secondary,
+    color: colors.list.inkSecondary,
   },
   subGearPillTextActive: {
-    color: '#1E40AF',
+    color: '#FFFFFF',
     fontWeight: '700',
   },
 });

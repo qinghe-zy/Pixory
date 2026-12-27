@@ -25,7 +25,7 @@ test('IM entry scheme 1 and role card linkage policy verification', async (t) =>
   await t.test('BottomTabBar and ImHomeScreen provide dedicated companion chat tab and clean header', () => {
     assert.match(bottomTabContent, /'im',\s*label:\s*'伴聊'/);
     assert.match(bottomTabContent, /'ai',\s*label:\s*'长聊'/);
-    assert.match(imHomeContent, /export function ImHomeScreen/);
+    assert.match(imHomeContent, /export (?:function|const) ImHomeScreen/);
     assert.match(imHomeContent, /ImThreadList/);
     assert.match(imHomeContent, /添加/);
     assert.match(imHomeContent, /导入/);
@@ -39,7 +39,8 @@ test('IM entry scheme 1 and role card linkage policy verification', async (t) =>
     assert.match(threadListContent, /export function ImThreadList/);
     assert.match(threadListContent, /(?:listImThreads|useImThreadFeed)/);
     assert.match(threadListContent, /avatarImage/);
-    assert.match(threadListContent, /livingIndicator/);
+    assert.match(threadListContent, /semanticStatusDot/);
+    assert.doesNotMatch(threadListContent, /#10B981/);
     assert.match(threadListContent, /formatWeChatTime/);
     assert.match(threadListContent, /挑选角色/);
     assert.match(threadListContent, /color=(?:"#A1A1AA"|\{colors\.text\.(?:secondary|tertiary)\})/);

@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ImageListItem, MediaCursorPageRequest, MediaPageCursor, PixorySpace } from '../database';
 import { imageRepository, runWithDatabaseSpace } from '../database';
-import { subscribeAssetMutations, type AssetMutationPatch } from '../services/assetMutationEvents';
+import {
+  getAssetMutationVersion,
+  subscribeAssetMutations,
+  type AssetMutationPatch,
+} from '../services/assetMutationEvents';
 import { usePagedScreenLoad } from './usePagedScreenLoad';
 
 interface UseMediaCursorCollectionOptions {
@@ -16,6 +20,7 @@ interface UseMediaCursorCollectionOptions {
   includeMediaTypeBreakdown?: boolean;
   deferDelayMs?: number;
   minSkeletonDurationMs?: number;
+  skeletonShowDelayMs?: number;
 }
 
 interface MediaCursorCollectionMeta {
@@ -39,6 +44,7 @@ export function useMediaCursorCollection({
   includeMediaTypeBreakdown = false,
   deferDelayMs = 0,
   minSkeletonDurationMs = 0,
+  skeletonShowDelayMs = 0,
 }: UseMediaCursorCollectionOptions) {
   const effectiveRequestKey = `${space}::${includeMediaTypeBreakdown ? `${requestKey}::breakdown` : requestKey}`;
   const result = usePagedScreenLoad<ImageListItem, MediaCursorCollectionMeta>(
@@ -88,12 +94,14 @@ export function useMediaCursorCollection({
       deferUntilInteractions: true,
       deferDelayMs,
       minSkeletonDurationMs,
+      skeletonShowDelayMs,
       enabled,
       formatError,
       getItemKey: (item) => item.id,
       initialMeta: INITIAL_MEDIA_CURSOR_META,
       onLoadMoreError,
       requestKey: effectiveRequestKey,
+      cacheVersion: getAssetMutationVersion(space),
     }
   );
 
@@ -137,6 +145,17 @@ export function useMediaCursorCollection({
             requestKey: effectiveRequestKey,
             patches: prev.requestKey === effectiveRequestKey ? prev.patches : {},
             deletedIds: [...baseDeleted, event.imageId],
+          };
+        });
+      } else if (event.type === 'restored') {
+        setMutationState((prev) => {
+          if (prev.requestKey !== effectiveRequestKey || !prev.deletedIds.includes(event.imageId)) {
+            return prev;
+          }
+          return {
+            requestKey: effectiveRequestKey,
+            patches: prev.patches,
+            deletedIds: prev.deletedIds.filter((id) => id !== event.imageId),
           };
         });
       }

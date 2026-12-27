@@ -1,4 +1,4 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { BlurView } from 'expo-blur';
 
 import { colors, componentTokens, shadows, spacing, typography } from '../design/tokens';
@@ -63,9 +63,13 @@ export function FilterChip({ label, active, onPress, dense = false, withMagnet =
 
 const styles = StyleSheet.create({
   wrapper: {
-    ...shadows.sm,
-    shadowColor: '#3A2E1D',
-    shadowOpacity: 0.05,
+    ...(Platform.OS === 'ios'
+      ? {
+          ...shadows.sm,
+          shadowColor: '#3A2E1D',
+          shadowOpacity: 0.05,
+        }
+      : { elevation: 0 }),
     borderRadius: componentTokens.filterChip.radius,
   },
   wrapperActive: {

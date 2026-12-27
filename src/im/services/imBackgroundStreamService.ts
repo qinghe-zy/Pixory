@@ -10,6 +10,7 @@
  */
 
 import { initDatabase, type PixorySpace } from '../../database';
+import { markImThreadsMutated } from '../../services/aiHomeMutationEvents';
 import { streamClient, isNativeReasoningModelId } from '../../core/llm-transport/streamClient';
 import { getActiveProviderConfig } from '../../core/llm-transport/secureApiKey';
 import type { CompanionMemoryRecord, MemoryRecallCandidate } from '../../core/memory/memoryTypes';
@@ -276,7 +277,7 @@ export async function recoverInterruptedUserReply(
     const m = dialogueOnly[i];
     if (m.role === 'user') {
       if (m.type === 'sticker') {
-        const label = resolveStickerLabel(m.content, m.metadata?.sticker);
+        const label = resolveStickerLabel(m.content, m.metadata?.sticker, space);
         trailingUserTexts.unshift(`（对方发来「${label}」表情贴纸）`);
       } else if (m.content) {
         trailingUserTexts.unshift(m.content);
@@ -633,6 +634,7 @@ export async function recoverInterruptedUserReply(
        WHERE id = ?;`,
       [unreadDelta, new Date(baseMsgTime).toISOString(), threadId]
     );
+    markImThreadsMutated(space);
   }
 
   // 自动接力预约主动闹钟（模型显式 [PING] 或兜底退避闹钟）

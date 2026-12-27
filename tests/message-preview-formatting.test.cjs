@@ -212,3 +212,64 @@ test('Message Preview Formatting: 向后兼容 formatImPreviewText 导出', () =
     '[图片]'
   );
 });
+
+test('Message Preview Formatting: Markdown 纯文本摘要清洗（含截断未闭合与负/小数保护）', () => {
+  const { formatMessagePreview, stripMarkdownForPreview } = loadModule('../src/utils/formatMessagePreview.ts');
+
+  // 1. 常见富文本 Markdown 符号剥离
+  assert.equal(
+    stripMarkdownForPreview('### 今日复盘\n> **核心结论**：查看 [设计规范](https://pixory.app/spec) 并运行 `npm test`'),
+    '今日复盘 核心结论：查看 设计规范 并运行 npm test'
+  );
+  assert.equal(
+    formatMessagePreview('**重点** 与 _斜体_ 以及 ~~废弃项~~ 和 ***三阶强调***'),
+    '重点 与 斜体 以及 废弃项 和 三阶强调'
+  );
+
+  // 2. 图片、围栏代码块与列表项前缀
+  assert.equal(stripMarkdownForPreview('![月光画册](https://example.com/a.png)'), '月光画册');
+  assert.equal(stripMarkdownForPreview('![](https://example.com/a.png)'), '[图片]');
+  assert.equal(stripMarkdownForPreview('```ts\nconst x = 1;\n```'), 'const x = 1;');
+  assert.equal(stripMarkdownForPreview('```\n\n```'), '[代码]');
+  assert.equal(
+    stripMarkdownForPreview('- 第一项\n* 第二项\n+ 第三项\n1. 第四项'),
+    '第一项 第二项 第三项 第四项'
+  );
+
+  // 3. 边界保护：负数、小数、算式与 snake_case 标识符不得误伤
+  assert.equal(
+    stripMarkdownForPreview('气温 -5 度，涨幅 -0.3%，圆周率 3.14，算式 3 * 4 * 5 = 60，字段 user_id_name'),
+    '气温 -5 度，涨幅 -0.3%，圆周率 3.14，算式 3 * 4 * 5 = 60，字段 user_id_name'
+  );
+
+  // 4. SQLite 80 字截断导致的未闭合 Markdown 链接、加粗、斜体与反引号兜底
+  assert.equal(
+    formatMessagePreview('请阅读 [架构说明](https://example.com/docs/very-long-url-truncated'),
+    '请阅读 架构说明'
+  );
+  assert.equal(
+    formatMessagePreview('![参考封面](https://example.com/img-truncated'),
+    '参考封面'
+  );
+  assert.equal(
+    formatMessagePreview('**重点提醒：明天上午十点前完成归档'),
+    '重点提醒：明天上午十点前完成归档'
+  );
+  assert.equal(
+    formatMessagePreview('*A languid evening hung over the entire city...'),
+    'A languid evening hung over the entire city...'
+  );
+  assert.equal(
+    formatMessagePreview('运行 `npm run typecheck'),
+    '运行 npm run typecheck'
+  );
+  // 5. 中文标点后截断未闭合 ** 与幂运算 2**8 保护
+  assert.equal(
+    formatMessagePreview('你好，**重点提醒：明天上午十点前完成归档'),
+    '你好，重点提醒：明天上午十点前完成归档'
+  );
+  assert.equal(
+    formatMessagePreview('计算结果 2**8 = 256，保留原始表达'),
+    '计算结果 2**8 = 256，保留原始表达'
+  );
+});

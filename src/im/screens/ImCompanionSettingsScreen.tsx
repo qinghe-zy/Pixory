@@ -1,6 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
-  ScrollView,
   StyleSheet,
   Switch,
   Text,
@@ -9,19 +8,23 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { PixorySpace } from '../../database';
+import { runWithDatabaseSpace } from '../../database/db';
+import { settingsRepository } from '../../database/repositories/settingsRepository';
 import { useImGlobalSettings } from '../services/imCompanionPreferences';
 import type { ImIntervalMode, ImCharSpeedGear } from '../config/pacingProfile';
 import { getMemoryModelProviderConfig } from '../../core/llm-transport/secureApiKey';
 import { AppDialog } from '../../components/AppDialog';
+import { useRouteFocus } from '../../components/RootOverlayPortal';
+import { SettingsScaffold } from '../../components/settings/SettingsScaffold';
+import { ImPacingLiveSkeletonPreview } from '../components/ImPacingLiveSkeletonPreview';
 import { setVoiceReplyEnabledForAll } from '../repository/imSettingsRepository';
 import { colors } from '../../design/tokens/colors';
-import { rhythm } from '../../design/tokens/rhythm';
 import { spacing } from '../../design/tokens/spacing';
 import { metrics } from '../../design/tokens/metrics';
 import { radius } from '../../design/tokens/radius';
 import { shadows } from '../../design/tokens/shadows';
+import { typography } from '../../design/tokens/typography';
 
 export interface ImCompanionSettingsScreenProps {
   space: PixorySpace;
@@ -32,9 +35,39 @@ export function ImCompanionSettingsScreen({
   space,
   onBack,
 }: ImCompanionSettingsScreenProps) {
-  const insets = useSafeAreaInsets();
-  const { settings, update } = useImGlobalSettings(space);
+  const isFocused = useRouteFocus();
+  const { settings, update, reload } = useImGlobalSettings(space);
   const [memoryModelDesc, setMemoryModelDesc] = useState<string>('探测中...');
+  const dndWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    if (isFocused) {
+      void reload();
+    }
+  }, [isFocused, reload]);
+
+  const updateDndSynced = (patch: {
+    globalDndEnabled?: boolean;
+    globalDndStartTime?: string;
+    globalDndEndTime?: string;
+  }) => {
+    const targetSpace = space;
+    const effectiveEnabled = patch.globalDndEnabled ?? (settings.globalDndEnabled !== false);
+    const task = dndWriteQueueRef.current.then(async () => {
+      await update(patch);
+      try {
+        await runWithDatabaseSpace(targetSpace, (db) =>
+          settingsRepository.saveNotificationSettings(db, {
+            dndEnabled: effectiveEnabled,
+            ...(patch.globalDndStartTime !== undefined ? { dndStart: patch.globalDndStartTime } : {}),
+            ...(patch.globalDndEndTime !== undefined ? { dndEnd: patch.globalDndEndTime } : {}),
+          }),
+        );
+      } catch {}
+    });
+    dndWriteQueueRef.current = task.catch(() => {});
+    return task;
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -75,9 +108,10 @@ export function ImCompanionSettingsScreen({
   ];
 
   const dndPresets = [
-    { label: '标准 (23:00~07:30)', start: '23:00', end: '07:30' },
-    { label: '夜猫 (01:00~09:00)', start: '01:00', end: '09:00' },
     { label: '早睡 (22:00~06:30)', start: '22:00', end: '06:30' },
+    { label: '标准 (23:00~07:30)', start: '23:00', end: '07:30' },
+    { label: '宽松 (23:00~08:00)', start: '23:00', end: '08:00' },
+    { label: '夜猫 (01:00~09:00)', start: '01:00', end: '09:00' },
   ];
 
   const currentDndStart = settings.globalDndStartTime || '23:00';
@@ -133,21 +167,22 @@ export function ImCompanionSettingsScreen({
   };
 
   return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top, 16) }]}>
-      <View style={styles.header}>
-        <Pressable
-          accessibilityLabel="返回"
-          accessibilityRole="button"
-          onPress={onBack}
-          style={styles.backBtn}
-        >
-          <Ionicons name="chevron-back" size={24} color={colors.text.title} />
-        </Pressable>
-        <Text style={styles.headerTitle}>聊天设置</Text>
-        <View style={styles.headerPlaceholder} />
-      </View>
+    <View style={styles.container}>
+      <SettingsScaffold
+        contentContainerStyle={styles.scrollContent}
+        onBack={onBack}
+        space={space}
+        title="伴聊设置"
+      >
+        {/* 实时动态微缩节律舞台：调任何间隔、按字延时、防抖秒数或语音开关即刻重置演示 */}
+        <ImPacingLiveSkeletonPreview
+          charDelayEnabled={Boolean(settings.charDelayEnabled)}
+          charSpeedGear={settings.charSpeedGear}
+          debounceWaitSec={settings.debounceWaitSec}
+          intervalMode={settings.intervalMode}
+          voiceReplyEnabled={settings.globalVoiceReplyEnabled !== false}
+        />
 
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         {/* 全局生命周期总控 */}
         <Text style={styles.sectionHeader}>全局总控</Text>
         <View style={styles.card}>
@@ -225,7 +260,7 @@ export function ImCompanionSettingsScreen({
             <Switch
               accessibilityLabel="夜间免打扰守卫"
               value={settings.globalDndEnabled !== false}
-              onValueChange={(val) => void update({ globalDndEnabled: val })}
+              onValueChange={(val) => void updateDndSynced({ globalDndEnabled: val })}
               trackColor={{ true: colors.primary.default, false: colors.border.strong }}
             />
           </View>
@@ -241,7 +276,7 @@ export function ImCompanionSettingsScreen({
                     <Pressable
                       key={preset.label}
                       onPress={() =>
-                        void update({
+                        void updateDndSynced({
                           globalDndStartTime: preset.start,
                           globalDndEndTime: preset.end,
                         })
@@ -352,7 +387,7 @@ export function ImCompanionSettingsScreen({
             ))}
           </View>
         </View>
-      </ScrollView>
+      </SettingsScaffold>
 
       <AppDialog
         visible={Boolean(confirmDialog?.visible)}
@@ -376,7 +411,7 @@ export function ImCompanionSettingsScreen({
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: colors.background.page },
+  container: { flex: 1, backgroundColor: colors.list.paperCanvas },
   bulkVoiceRow: {
     flexDirection: 'row',
     gap: 10,
@@ -391,52 +426,40 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     paddingHorizontal: 12,
     borderRadius: radius.sm,
-    backgroundColor: colors.background.tag,
-    borderWidth: 1,
-    borderColor: colors.border.subtle,
+    backgroundColor: colors.list.paperPlate,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
   },
   bulkVoiceBtnDestructive: {
-    backgroundColor: '#FEF2F2',
-    borderColor: '#FEE2E2',
+    backgroundColor: colors.list.terracottaSoft,
+    borderColor: colors.list.terracottaSoft,
   },
   bulkVoiceBtnText: {
     fontSize: 13,
     fontWeight: '600',
-    color: colors.primary.default,
+    color: colors.list.inkPrimary,
   },
   btnPressed: {
-    opacity: 0.7,
+    opacity: 0.72,
   },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing[3],
-    paddingVertical: spacing[2],
-    backgroundColor: colors.background.surface,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.border.default,
+  scrollContent: {
+    paddingHorizontal: spacing[4],
+    paddingTop: spacing[2],
+    paddingBottom: 40,
   },
-  backBtn: {
-    width: metrics.minTouchSize,
-    height: metrics.minTouchSize,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  headerTitle: { fontSize: 17, fontWeight: '700', color: colors.text.title },
-  headerPlaceholder: { width: metrics.minTouchSize },
-  scrollContent: { padding: spacing[3], paddingBottom: 40 },
   sectionHeader: {
-    fontSize: 13,
+    fontSize: 11,
     fontWeight: '600',
-    color: colors.text.secondary,
+    letterSpacing: 1.0,
+    color: colors.list.inkMuted,
     marginBottom: spacing[2],
-    marginLeft: 4,
-    marginTop: spacing[3],
+    marginTop: spacing[5],
   },
   card: {
-    backgroundColor: colors.background.surface,
-    borderRadius: radius.md,
+    backgroundColor: '#FCFBF8',
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
     padding: metrics.cardPadding,
     ...shadows.xs,
   },
@@ -481,16 +504,16 @@ const styles = StyleSheet.create({
   segmentActive: { backgroundColor: colors.background.surface, ...shadows.xs },
   segmentLabel: { fontSize: 13, fontWeight: '600', color: colors.text.secondary },
   segmentLabelActive: { color: colors.text.title, fontWeight: '700' },
-  segmentSub: { fontSize: 10, color: colors.text.tertiary, marginTop: 1 },
+  segmentSub: { fontSize: 10, color: colors.text.tertiary, marginTop: 1, fontFamily: typography.family.mono, includeFontPadding: false },
   segmentSubActive: { color: colors.text.title },
   subSegmentWrap: { flexDirection: 'row', gap: 6, marginTop: 10 },
-  gearBtn: { flex: 1, alignItems: 'center', paddingVertical: 7, borderRadius: radius.xs, backgroundColor: colors.background.tag },
+  gearBtn: { flex: 1, alignItems: 'center', paddingVertical: 7, borderRadius: radius.xs, backgroundColor: colors.list.paperPlate },
   gearBtnActive: { backgroundColor: colors.border.default },
   gearLabel: { fontSize: 12, color: colors.text.secondary },
   gearLabelActive: { color: colors.text.title, fontWeight: '700' },
   sliderRow: { flexDirection: 'row', gap: 8, marginTop: 10, flexWrap: 'wrap' },
-  secPill: { paddingVertical: 6, paddingHorizontal: 12, borderRadius: radius.xs, backgroundColor: colors.background.tag },
-  secPillActive: { backgroundColor: colors.primary.default },
-  secPillText: { fontSize: 13, fontWeight: '600', color: colors.text.secondary },
+  secPill: { paddingVertical: 6, paddingHorizontal: 12, borderRadius: radius.xs, backgroundColor: colors.list.paperPlate },
+  secPillActive: { backgroundColor: colors.list.inkPrimary },
+  secPillText: { fontSize: 12, fontWeight: '600', color: colors.text.secondary, fontFamily: typography.family.mono, includeFontPadding: false },
   secPillTextActive: { color: colors.text.inverse },
 });

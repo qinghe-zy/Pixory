@@ -10,17 +10,41 @@
 
 import * as SecureStore from 'expo-secure-store';
 import type { AnyEmojiItem, AnimatedEmojiItem, StaticEmojiItem } from './types';
-import { ANIMATED_EMOJIS, STATIC_EMOJIS } from './emojiCatalog';
+import { SUPER_STICKERS, STATIC_EMOJIS } from './emojiCatalog';
 
-const RECENT_STORAGE_KEY = 'pixory_recent_emojis_lru_v2';
+type RecentEmojiSpace = 'normal' | 'personal';
+
+const RECENT_STORAGE_KEYS: Record<RecentEmojiSpace, string> = {
+  normal: 'pixory_recent_emojis_lru_v2',
+  personal: 'pixory_recent_emojis_lru_personal_v2',
+};
 export const MAX_RECENT_COUNT = 14;
 
-let memoryCache: AnyEmojiItem[] | null = null;
-let isHydrated = false;
+const memoryCacheBySpace: Record<RecentEmojiSpace, AnyEmojiItem[] | null> = {
+  normal: null,
+  personal: null,
+};
+const hydratedSpaces = new Set<RecentEmojiSpace>();
 
-// O(1) 索引映射表，避免高频数组遍历 (js-index-maps)
-const ANIMATED_MAP = new Map<string, AnyEmojiItem>(ANIMATED_EMOJIS.map((a) => [a.id, a]));
+// O(1) 索引映射表，避免高频数组遍历 (js-index-maps)，覆盖全部 49 款内置超级表情
+const ANIMATED_MAP = new Map<string, AnyEmojiItem>(SUPER_STICKERS.map((a) => [a.id, a]));
 const STATIC_MAP = new Map<string, AnyEmojiItem>(STATIC_EMOJIS.map((s) => [s.id, s]));
+
+function normalizeSpace(space?: RecentEmojiSpace): RecentEmojiSpace {
+  return space === 'personal' ? 'personal' : 'normal';
+}
+
+export function clearRecentEmojiMemoryCache(space?: RecentEmojiSpace): void {
+  if (space) {
+    const key = normalizeSpace(space);
+    memoryCacheBySpace[key] = null;
+    hydratedSpaces.delete(key);
+    return;
+  }
+  memoryCacheBySpace.normal = null;
+  memoryCacheBySpace.personal = null;
+  hydratedSpaces.clear();
+}
 
 interface SerializedRecentItem {
   id: string;
@@ -91,17 +115,18 @@ function deserializeItem(raw: SerializedRecentItem): AnyEmojiItem | null {
 
 export const EmojiRecentService = {
   /**
-   * 获取最近使用的 14 个表情（支持内存缓存与本地冷启动水合）
+   * 获取指定空间最近使用的 14 个表情（按 normal / personal 严格隔离）
    */
-  async getRecentEmojis(): Promise<AnyEmojiItem[]> {
-    if (isHydrated && memoryCache) {
-      return memoryCache;
+  async getRecentEmojis(space: RecentEmojiSpace = 'normal'): Promise<AnyEmojiItem[]> {
+    const targetSpace = normalizeSpace(space);
+    if (hydratedSpaces.has(targetSpace) && memoryCacheBySpace[targetSpace]) {
+      return memoryCacheBySpace[targetSpace]!;
     }
 
     try {
-      const stored = await SecureStore.getItemAsync(RECENT_STORAGE_KEY);
+      const stored = await SecureStore.getItemAsync(RECENT_STORAGE_KEYS[targetSpace]);
       if (stored) {
-        const parsed = JSON.parse(stored) as { id: string; type: string }[];
+        const parsed = JSON.parse(stored) as SerializedRecentItem[];
         const restored: AnyEmojiItem[] = [];
         for (const item of parsed) {
           const match = deserializeItem(item);
@@ -110,34 +135,44 @@ export const EmojiRecentService = {
           }
         }
         // 实事求是：真实发送了几个就展示几个，最多 14 个 (2 行)，绝不用假数据强行填满
-        memoryCache = restored.slice(0, MAX_RECENT_COUNT);
-        isHydrated = true;
-        return memoryCache;
+        const clamped = restored.slice(0, MAX_RECENT_COUNT);
+        memoryCacheBySpace[targetSpace] = clamped;
+        hydratedSpaces.add(targetSpace);
+        return clamped;
       }
     } catch {
       // 容错保护
     }
 
     // 初始状态下未发过任何表情，返回空列表，完全不渲染最近使用
-    memoryCache = [];
-    isHydrated = true;
-    return memoryCache;
+    memoryCacheBySpace[targetSpace] = [];
+    hydratedSpaces.add(targetSpace);
+    return memoryCacheBySpace[targetSpace]!;
   },
 
   /**
-   * 记录使用表情（LRU 置顶并淘汰末尾）
+   * 记录使用表情（LRU 置顶并淘汰末尾，按空间隔离持久化）
    */
-  async recordRecent(item: AnyEmojiItem): Promise<AnyEmojiItem[]> {
-    const current = await this.getRecentEmojis();
+  async recordRecent(
+    item: AnyEmojiItem,
+    space: RecentEmojiSpace = 'normal'
+  ): Promise<AnyEmojiItem[]> {
+    const targetSpace = normalizeSpace(space);
+    const current = await this.getRecentEmojis(targetSpace);
+    const canonicalItem =
+      item.type === 'animated' ? (ANIMATED_MAP.get(item.id) ?? item) : item;
     // 过滤掉已有项（若存在则置顶）
-    const filtered = current.filter((r) => r.id !== item.id);
-    const updated = [item, ...filtered].slice(0, MAX_RECENT_COUNT);
+    const filtered = current.filter((r) => r.id !== canonicalItem.id);
+    const updated = [canonicalItem, ...filtered].slice(0, MAX_RECENT_COUNT);
 
-    memoryCache = updated;
+    memoryCacheBySpace[targetSpace] = updated;
 
     try {
       const serialized = updated.map(serializeItem);
-      await SecureStore.setItemAsync(RECENT_STORAGE_KEY, JSON.stringify(serialized));
+      await SecureStore.setItemAsync(
+        RECENT_STORAGE_KEYS[targetSpace],
+        JSON.stringify(serialized)
+      );
     } catch {
       // 容错保护
     }
@@ -146,13 +181,40 @@ export const EmojiRecentService = {
   },
 
   /**
-   * 清空最近使用
+   * 删除自定义表情时同步从指定空间的最近使用中移除
    */
-  async resetRecent(): Promise<AnyEmojiItem[]> {
-    memoryCache = [];
+  async removeRecent(
+    itemId: string,
+    space: RecentEmojiSpace = 'normal'
+  ): Promise<AnyEmojiItem[]> {
+    const targetSpace = normalizeSpace(space);
+    const current = await this.getRecentEmojis(targetSpace);
+    const updated = current.filter((r) => r.id !== itemId);
+    if (updated.length === current.length) return current;
+
+    memoryCacheBySpace[targetSpace] = updated;
     try {
-      await SecureStore.deleteItemAsync(RECENT_STORAGE_KEY);
+      const serialized = updated.map(serializeItem);
+      await SecureStore.setItemAsync(
+        RECENT_STORAGE_KEYS[targetSpace],
+        JSON.stringify(serialized)
+      );
+    } catch {
+      // 容错保护
+    }
+    return updated;
+  },
+
+  /**
+   * 清空指定空间的最近使用
+   */
+  async resetRecent(space: RecentEmojiSpace = 'normal'): Promise<AnyEmojiItem[]> {
+    const targetSpace = normalizeSpace(space);
+    memoryCacheBySpace[targetSpace] = [];
+    hydratedSpaces.add(targetSpace);
+    try {
+      await SecureStore.deleteItemAsync(RECENT_STORAGE_KEYS[targetSpace]);
     } catch {}
-    return memoryCache;
+    return memoryCacheBySpace[targetSpace]!;
   },
 };

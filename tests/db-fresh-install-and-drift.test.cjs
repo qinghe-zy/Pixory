@@ -68,6 +68,13 @@ test('FRESH: 全新用户空库一次性完整建库且 user_version 到最新�
   assert.equal(v, schema.DATABASE_VERSION);
   const snap = snapshot(db);
   assert.ok(snap.ai_agent_runs.includes('versionIndex'));
+  assert.ok(snap.image_assets.includes('sourceVideoAssetId'));
+  assert.ok(snap.image_assets.includes('sourceVideoTimestampMs'));
+  assert.ok(snap.image_assets.includes('videoBarcodeJson'));
+  const sourceVideoIdx = db.db
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_image_assets_source_video'")
+    .get();
+  assert.ok(sourceVideoIdx, 'V86 idx_image_assets_source_video 索引应存在');
   assert.ok(Object.keys(snap).length > 30, '表数量应完整');
   await dbModule.runMigrations(db, 'normal');
   assert.deepEqual(snapshot(db), snap, '重复迁移不得改变结构');

@@ -1,40 +1,50 @@
 /**
- * Centralized, configurable typography registry for Pixory.
+ * Centralized, configurable typography registry for Pixory (v2 Three-Domain Architecture).
  *
  * Design principles:
- * 1. Global UI copy, headings, pills, buttons, and small labels use a bundled modern
- *    CJK sans-serif (`NotoSansSC_400Regular` + `NotoSansSC_500Medium`) so Android
- *    user-installed custom system fonts never bleed into the app.
- * 2. All numeric readouts, counts, dates, dimensions, ratios, codes, and HEX values
- *    use `JetBrainsMono` with tabular-nums.
- * 3. `editorialAccent` (`ZCOOLXiaoWei_400Regular`) is STRICTLY reserved for Zine
- *    monograph covers, colophons, and large ceremonial display accents — NEVER UI
- *    controls, buttons, filter pills, or small body copy.
- * 4. To switch the app's entire font family later, update `ACTIVE_FONT_PRESET_ID` or
- *    add a new entry to `FONT_PRESETS` here without editing individual screens.
+ * 1. Global CJK UI copy, Companion Chat (IM), Long Chat (AI), tool headings, pills, and
+ *    buttons follow the device's native system font (`undefined`) with real OS weights
+ *    ('400' / '500' / '600' / '700') — eliminating 20.6 MB of startup CJK font loading
+ *    while honoring the user's preferred reading typeface.
+ * 2. Pure-ASCII/numeric readouts, counts, dimensions, ratios, HEX codes, keys, and code
+ *    blocks use `JetBrainsMono` with tabular-nums (NEVER apply to strings containing CJK).
+ * 3. `brandDisplay` (`PlayfairDisplay_400Regular_Italic`) and `latinSerif`
+ *    (`PlayfairDisplay_400Regular`) load on frame 1 (362 KB total) for the "Pixory"
+ *    wordmark, editorial watermarks, and pure-Latin gallery titles.
+ * 4. `galleryDisplay` / `editorialAccent` (`ZCOOLXiaoWei_400Regular`) is lazy-loaded and
+ *    STRICTLY reserved for >= 18dp CJK gallery display titles and Zine covers/colophons —
+ *    NEVER UI controls, buttons, filter pills, or small body copy.
  */
 
 export type AppFontPresetId = 'modern-editorial' | 'system-fallback';
 
 export interface AppFontRoleMap {
-  /** Regular body copy, captions, labels, and form text (400 weight). */
-  readonly sans: string;
-  /** Titles, headings, buttons, and emphasized pills (500 weight; avoids Android synthetic bold fallback). */
-  readonly sansMedium: string;
-  /** Tabular monospace for numbers, dates, pixel dimensions, ratios, and HEX codes. */
+  /** Regular CJK body copy, captions, labels, and form text (`undefined` = system font). */
+  readonly sans: string | undefined;
+  /** Emphasized CJK titles, headings, buttons, and pills (`undefined` = system font with weight '500'/'600'). */
+  readonly sansMedium: string | undefined;
+  /** Tabular monospace for pure numbers, dimensions, ratios, code, and HEX values (never CJK). */
   readonly numeric: string;
-  /** Bold tabular monospace for count badges and emphasized readouts. */
+  /** Bold tabular monospace for count badges and emphasized numeric readouts. */
   readonly numericBold: string;
   /**
-   * Ceremonial CJK display serif accent ONLY for Zine monograph cover / colophon titles.
+   * Ceremonial CJK display serif accent ONLY for >= 18dp Zine cover/colophon & gallery titles.
    * NEVER use in navigation bars, buttons, filter capsules, or body copy.
    */
   readonly editorialAccent: string;
-  /** Latin editorial serif for subtle volume/plate labels. */
+  /** Latin editorial serif for subtle volume/plate labels and pure-Latin gallery titles. */
   readonly latinSerif: string;
   /** Italic Latin editorial serif accent. */
   readonly latinSerifItalic: string;
-  /** Single-point vertical optical nudge (dp) for Android CJK control labels inside fixed-height pills. */
+  /** Pure-Latin brand wordmark ("Pixory"). */
+  readonly brandDisplay: string;
+  /** Large gallery/exhibition CJK display serif (>= 18dp ONLY; never controls/pills/Kana). */
+  readonly galleryDisplay: string;
+  /** Reading & companion chat body font (`undefined` = system font). */
+  readonly chatBody: string | undefined;
+  /** Intimate brush handwriting for diary/colophon signatures. */
+  readonly handwriting: string;
+  /** Single-point vertical optical nudge (dp) for Android CJK control labels (0 on system font). */
   readonly labelOffsetY: number;
 }
 
@@ -48,17 +58,21 @@ export interface AppFontPresetSpec {
 export const FONT_PRESETS: Readonly<Record<AppFontPresetId, AppFontPresetSpec>> = {
   'modern-editorial': {
     id: 'modern-editorial',
-    label: '现代黑体 · 策展等宽',
-    description: '内置思源黑体（Regular/Medium）+ JetBrainsMono 数字，小薇体仅作画册扉页点缀。',
+    label: '三域分治 · 系统阅读 + 策展精粹',
+    description: '常规界面与伴聊/长聊顺应系统字体，品牌字标 PlayfairDisplay、画廊大标题站酷小薇、纯数字代码 JetBrainsMono。',
     roles: {
-      sans: 'NotoSansSC_400Regular',
-      sansMedium: 'NotoSansSC_500Medium',
+      sans: undefined,
+      sansMedium: undefined,
       numeric: 'JetBrainsMono_400Regular',
       numericBold: 'JetBrainsMono_700Bold',
       editorialAccent: 'ZCOOLXiaoWei_400Regular',
       latinSerif: 'PlayfairDisplay_400Regular',
       latinSerifItalic: 'PlayfairDisplay_400Regular_Italic',
-      labelOffsetY: -0.5,
+      brandDisplay: 'PlayfairDisplay_400Regular_Italic',
+      galleryDisplay: 'ZCOOLXiaoWei_400Regular',
+      chatBody: undefined,
+      handwriting: 'MaShanZheng_400Regular',
+      labelOffsetY: 0,
     },
   },
   'system-fallback': {
@@ -66,13 +80,17 @@ export const FONT_PRESETS: Readonly<Record<AppFontPresetId, AppFontPresetSpec>> 
     label: '系统回退预设',
     description: '紧急调试回退预设，非生产默认。',
     roles: {
-      sans: 'sans-serif',
-      sansMedium: 'sans-serif-medium',
+      sans: undefined,
+      sansMedium: undefined,
       numeric: 'JetBrainsMono_400Regular',
       numericBold: 'JetBrainsMono_700Bold',
       editorialAccent: 'ZCOOLXiaoWei_400Regular',
       latinSerif: 'PlayfairDisplay_400Regular',
       latinSerifItalic: 'PlayfairDisplay_400Regular_Italic',
+      brandDisplay: 'PlayfairDisplay_400Regular_Italic',
+      galleryDisplay: 'ZCOOLXiaoWei_400Regular',
+      chatBody: undefined,
+      handwriting: 'MaShanZheng_400Regular',
       labelOffsetY: 0,
     },
   },
@@ -119,4 +137,32 @@ export function subscribeFontPresetChange(listener: (presetId: AppFontPresetId) 
 
 export function listFontPresets(): ReadonlyArray<AppFontPresetSpec> {
   return Object.values(FONT_PRESETS);
+}
+
+let galleryDisplayReady = false;
+const galleryFontListeners = new Set<() => void>();
+
+export function isGalleryDisplayFontReady(): boolean {
+  return galleryDisplayReady;
+}
+
+export function markGalleryDisplayFontLoaded(): void {
+  if (galleryDisplayReady) {
+    return;
+  }
+  galleryDisplayReady = true;
+  galleryFontListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+export function subscribeGalleryDisplayFontReady(listener: () => void): () => void {
+  galleryFontListeners.add(listener);
+  return () => {
+    galleryFontListeners.delete(listener);
+  };
 }

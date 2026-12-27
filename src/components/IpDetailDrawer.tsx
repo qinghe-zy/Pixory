@@ -11,6 +11,7 @@ import { colors, radius, shadows, spacing, typography } from '../design/tokens';
 import type { ImmersiveBackdropTheme } from '../services/imagePaletteService';
 import { InWindowModal as Modal } from './InWindowModal';
 import { PersonalStealthCurtain } from './PersonalStealthCurtain';
+import { UnprintedPlatePlaceholder } from './gallery/UnprintedPlatePlaceholder';
 import { SecureImage } from './SecureImage';
 
 const SMOKED_PROGRESS_FALLBACK_HEX = '#E8E8E4';
@@ -155,9 +156,11 @@ export function IpDetailDrawer({
                 </View>
               ) : headerInitials ? (
                 <View style={[styles.headerThumbFallback, isGlass && styles.headerThumbWrapGlass]}>
-                  <Text style={[styles.headerThumbInitials, isGlass && styles.glassTitleText]}>
-                    {headerInitials}
-                  </Text>
+                  <UnprintedPlatePlaceholder
+                    micro
+                    tone={isGlass ? 'glass' : 'paper'}
+                    variantSeed={headerInitials}
+                  />
                 </View>
               ) : null}
               <View style={styles.headerTitleBlock}>
@@ -359,6 +362,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255, 255, 255, 0.12)',
     borderColor: 'rgba(255, 255, 255, 0.18)',
     borderWidth: StyleSheet.hairlineWidth,
+    elevation: 0,
     shadowOpacity: 0,
   },
   footerBtnText: {

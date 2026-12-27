@@ -3,10 +3,20 @@ import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PanResponder, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
-import Animated, { useAnimatedScrollHandler, useSharedValue } from 'react-native-reanimated';
+import Animated, {
+  Easing,
+  cancelAnimation,
+  useAnimatedScrollHandler,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withDelay,
+  withTiming,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppActionSheet } from '../components/AppActionSheet';
+import { ArchivalMetaText } from '../components/ArchivalMetaText';
 import { AppDialog } from '../components/AppDialog';
 import { AssetPeekModal } from '../components/AssetPeekModal';
 import {
@@ -17,6 +27,10 @@ import {
   glassSurfaceColors,
   glassTypographyShadow,
 } from '../components/GlassPillSurface';
+import {
+  GalleryFramesIcon,
+  MonographFolioIcon,
+} from '../components/icons/GalleryArchitecturalIcons';
 import { GroupRenameDialog } from '../components/GroupRenameDialog';
 import {
   ImmersiveBottomGlassEdge,
@@ -25,15 +39,18 @@ import {
   ImmersivePageBackdrop,
 } from '../components/ImmersiveIpGalleryChrome';
 import { IpDetailDrawer, resolveSmokedProgressFillColor } from '../components/IpDetailDrawer';
+import { ChromaticConstellationModal } from '../components/gallery/ChromaticConstellationModal';
+import { ChromaticHarpModal } from '../components/gallery/ChromaticHarpModal';
 import { ContactSheetLoupeModal } from '../components/gallery/ContactSheetLoupeModal';
 import { DarkroomGalleryWalkModal } from '../components/gallery/DarkroomGalleryWalkModal';
 import { DiptychReaderModal } from '../components/gallery/DiptychReaderModal';
 import { ExhibitionHubSheet } from '../components/gallery/ExhibitionHubSheet';
+import { PhotomosaicZoomModal } from '../components/gallery/PhotomosaicZoomModal';
 import { TabletopScatterModal } from '../components/gallery/TabletopScatterModal';
-import { TactileArtifactModal } from '../components/gallery/TactileArtifactModal';
 import { ZineMonographReaderModal } from '../components/gallery/ZineMonographReaderModal';
 import { AmbientExhibitionModal } from '../components/viewer/AmbientExhibitionModal';
 import { IpChaptersRail } from '../components/gallery/IpChaptersRail';
+import { UnprintedPlatePlaceholder } from '../components/gallery/UnprintedPlatePlaceholder';
 import { IpColorSpectrumBar } from '../components/gallery/IpColorSpectrumBar';
 import { IpDetailMonographSkeleton } from '../components/gallery/IpDetailMonographSkeleton';
 import { MediaCountMeta } from '../components/MediaCountMeta';
@@ -52,17 +69,33 @@ import { useIpImmersiveBackdrop } from '../hooks/useIpImmersiveBackdrop';
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { useStableTopInset } from '../hooks/useStableTopInset';
 import { useToast } from '../components/AppToast';
+import { LazyMountedOverlay } from '../components/LazyMountedOverlay';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
-import { emitAssetPatched, subscribeAssetMutations } from '../services/assetMutationEvents';
+import {
+  IP_HERO_CONTENT_STAGGER_MS,
+  IP_HERO_FOCAL_POSITION,
+  cancelIpHeroTransition,
+  getActiveIpHeroTransition,
+  getIpHeroPreview,
+  notifyIpHeroTargetReady,
+  registerIpHeroDetailRect,
+  registerIpHeroDetailScrollReader,
+  updateIpHeroCoverAspect,
+  updateIpHeroCoverUri,
+} from '../navigation/ipHeroCoordinator';
+import type { OpenImageViewerFn } from '../navigation/openViewerFromGallery';
+import { perfMarkViewerOpenStart } from '../utils/perfMetrics';
+import {
+  emitAssetPatched,
+  getAssetMutationVersion,
+  subscribeAssetMutations,
+} from '../services/assetMutationEvents';
 import {
   loadZineExportPreferences,
   saveZineExportPreferences,
 } from '../services/mediaExperiencePreferences';
 import { emitTaxonomyChanged } from '../taxonomy';
-import {
-  resolveInitialTactileImageId,
-  type ExhibitionHubModeId,
-} from '../utils/exhibitionHubRegistry';
+import type { ExhibitionHubModeId } from '../utils/exhibitionHubRegistry';
 import { formatDateTime, getIpInitials } from '../utils/formatters';
 import type { ImageColorHueBucket } from '../utils/colorSpectrum';
 import type { GalleryDensityTokens } from '../utils/galleryDensityPolicy';
@@ -80,13 +113,14 @@ interface IpDetailScreenProps {
   onOpenGroup: (groupId: number) => void;
   onOpenGroupCoverPicker: (groupId: number) => void;
   onOpenAllImages: () => void;
+  onOpenFavorites?: () => void;
   onOpenAllImagesByColor?: (hueBucket: ImageColorHueBucket) => void;
   onOpenDiptych?: () => void;
-  onOpenBatchManagement: (imageId?: number) => void;
+  onEnterGalleryMultiSelect?: (imageId: number) => void;
   onOpenImportBatches: () => void;
   onOpenNeedsOrganizing: () => void;
   onOpenCoverPicker: () => void;
-  onOpenImage: (imageId: number, context: ImageViewerContext) => void;
+  onOpenImage: OpenImageViewerFn;
   onOpenImageDetail: (imageId: number) => void;
   onChanged: () => void;
 }
@@ -133,9 +167,10 @@ export function IpDetailScreen({
   onOpenGroup,
   onOpenGroupCoverPicker,
   onOpenAllImages,
+  onOpenFavorites,
   onOpenAllImagesByColor,
   onOpenDiptych,
-  onOpenBatchManagement,
+  onEnterGalleryMultiSelect,
   onOpenImportBatches,
   onOpenNeedsOrganizing,
   onOpenCoverPicker,
@@ -147,6 +182,83 @@ export function IpDetailScreen({
   const insets = useSafeAreaInsets();
   const statusBarHeight = useStableTopInset();
   const scrollY = useSharedValue(0);
+  const reducedMotion = useReducedMotion();
+  const enteredViaHeroRef = useRef(
+    (() => {
+      const flight = getActiveIpHeroTransition();
+      return Boolean(flight && flight.direction === 'open' && flight.ipId === ipId && flight.space === space);
+    })(),
+  );
+  // Unified continuous entrance wave (0ms -> ~255ms, zero pause, zero post-landing pop-in):
+  // - Screen backdrop dissolves in continuously during cover expansion (0..150ms)
+  // - Lower bodyStack rises continuously right alongside the expanding cover (55..225ms)
+  // - Top controls glide down (105..225ms) & hero title/actions float up (115..255ms) right as overlay cross-dissolves
+  const heroScreenOpacitySV = useSharedValue(enteredViaHeroRef.current ? 0.01 : 1);
+  const bodyStackRevealSV = useSharedValue(enteredViaHeroRef.current ? 0 : 1);
+  const heroTopRevealSV = useSharedValue(enteredViaHeroRef.current ? 0 : 1);
+  const heroBottomRevealSV = useSharedValue(enteredViaHeroRef.current ? 0 : 1);
+
+  useEffect(() => {
+    cancelAnimation(heroScreenOpacitySV);
+    cancelAnimation(bodyStackRevealSV);
+    cancelAnimation(heroTopRevealSV);
+    cancelAnimation(heroBottomRevealSV);
+    if (!enteredViaHeroRef.current || reducedMotion) {
+      heroScreenOpacitySV.value = 1;
+      bodyStackRevealSV.value = 1;
+      heroTopRevealSV.value = 1;
+      heroBottomRevealSV.value = 1;
+      return;
+    }
+    heroScreenOpacitySV.value = 0.01;
+    heroScreenOpacitySV.value = withTiming(1, {
+      duration: 145,
+      easing: Easing.out(Easing.cubic),
+    });
+    bodyStackRevealSV.value = 0;
+    bodyStackRevealSV.value = withDelay(
+      45,
+      withTiming(1, { duration: 170, easing: Easing.out(Easing.cubic) }),
+    );
+    heroTopRevealSV.value = 0;
+    heroTopRevealSV.value = withDelay(
+      IP_HERO_CONTENT_STAGGER_MS + 30,
+      withTiming(1, { duration: 110, easing: Easing.out(Easing.cubic) }),
+    );
+    heroBottomRevealSV.value = 0;
+    heroBottomRevealSV.value = withDelay(
+      IP_HERO_CONTENT_STAGGER_MS + 35,
+      withTiming(1, { duration: 125, easing: Easing.out(Easing.cubic) }),
+    );
+    return () => {
+      cancelAnimation(heroScreenOpacitySV);
+      cancelAnimation(bodyStackRevealSV);
+      cancelAnimation(heroTopRevealSV);
+      cancelAnimation(heroBottomRevealSV);
+    };
+  }, [bodyStackRevealSV, heroBottomRevealSV, heroScreenOpacitySV, heroTopRevealSV, reducedMotion]);
+
+  const heroScreenRevealStyle = useAnimatedStyle(() => ({
+    opacity: heroScreenOpacitySV.value,
+  }));
+
+  const bodyStackStaggerStyle = useAnimatedStyle(() => ({
+    opacity: bodyStackRevealSV.value,
+    transform: [{ translateY: (1 - bodyStackRevealSV.value) * 20 }],
+  }));
+
+  const heroBottomStaggerStyle = useAnimatedStyle(() => ({
+    opacity: heroBottomRevealSV.value,
+    transform: [{ translateY: (1 - heroBottomRevealSV.value) * 14 }],
+  }));
+
+  const heroTopStaggerStyle = useAnimatedStyle(() => ({
+    opacity: heroTopRevealSV.value,
+    transform: [
+      { translateY: (1 - heroTopRevealSV.value) * -8 },
+      { scale: 0.96 + heroTopRevealSV.value * 0.04 },
+    ],
+  }));
   const { compactHeaderStyle, compactAnimatedProps } = useCompactHeaderAnimation(scrollY, {
     threshold: [130, 195],
     translateYRange: [-12, 0],
@@ -165,7 +277,6 @@ export function IpDetailScreen({
   const [isHubSheetVisible, setIsHubSheetVisible] = useState(false);
   const [activeHubMode, setActiveHubMode] = useState<ExhibitionHubModeId | null>(null);
   const [lastExhibitionMode, setLastExhibitionMode] = useState<ExhibitionHubModeId | null>(null);
-  const [overlayTactileImageId, setOverlayTactileImageId] = useState<number | null>(null);
   const [hubStaticImages, setHubStaticImages] = useState<ImageListItem[]>([]);
   const [isLoadingHubStaticImages, setIsLoadingHubStaticImages] = useState(false);
   const [isZineVisible, setIsZineVisible] = useState(false);
@@ -179,17 +290,15 @@ export function IpDetailScreen({
   }, []);
 
   const isContactSheetVisible = activeHubMode === 'contact-sheet';
+  const isConstellationVisible = activeHubMode === 'chromatic-constellation';
   const isDiptychVisible = activeHubMode === 'diptych-reader';
   const isExhibitionVisible = activeHubMode === 'ambient-frame';
   const isSpotlightCorridorVisible = activeHubMode === 'spotlight-corridor';
-  const isTactileHubVisible = activeHubMode === 'tactile-artifact';
   const isTabletopScatterVisible = activeHubMode === 'tabletop-scatter';
   const needsFullStaticPool =
     isExhibitionVisible ||
     isSpotlightCorridorVisible ||
-    isTactileHubVisible ||
-    isTabletopScatterVisible ||
-    overlayTactileImageId != null;
+    isTabletopScatterVisible;
 
   const contactSheetMedia = useMediaCursorCollection({
     enabled: isContactSheetVisible,
@@ -223,7 +332,7 @@ export function IpDetailScreen({
     setHubStaticImages([]);
   }, [ipId, space]);
 
-  // WP1 Guardrail #1: Load the COMPLETE SQLite static image set for this IP (never truncated by pagination)
+  // Bound static image pool for Exhibition Hub modes to protect memory on massive (10k+) IPs
   useEffect(() => {
     if (!needsFullStaticPool) {
       return;
@@ -234,6 +343,7 @@ export function IpDetailScreen({
       imageRepository.findByIpId(db, ipId, {
         mediaType: 'image',
         orderBy: 'createdAtDesc',
+        limit: 500,
       }),
     )
       .then((rows) => {
@@ -287,13 +397,11 @@ export function IpDetailScreen({
     paletteHexes: string[];
   }>(
     async () => {
-      const [ip, ipCover, groups, recentImages, recentImportBatches, needsOrganizingCount, organizationProgress, exhibitionMeta] = await runWithDatabaseSpace(space, (db) => Promise.all([
+      const [ip, groups, recentImages, recentImportBatches, organizationProgress, exhibitionMeta] = await runWithDatabaseSpace(space, (db) => Promise.all([
         ipRepository.findDetailById(db, ipId),
-        ipRepository.findCoverContextById(db, ipId),
         groupRepository.findOverviewPreviewByIpId(db, ipId, 8),
         imageRepository.findRecentByIpId(db, ipId, RECENT_GRID_MAX_ITEMS, { mediaType: 'all' }),
         importBatchRepository.findByIpId(db, ipId, 3),
-        imageRepository.countNeedsOrganizing(db, ipId),
         imageRepository.getOrganizationProgress(db, ipId),
         ipRepository.findExhibitionMetaByIpIds(db, [ipId]),
       ]));
@@ -302,11 +410,19 @@ export function IpDetailScreen({
         throw new Error('没有找到这个 IP。');
       }
 
+      const ipCover: IpCoverContext = {
+        ip,
+        coverImageAssetId: ip.coverResolvedImageAssetId ?? null,
+        coverThumbnailFileUri: ip.coverThumbnailFileUri,
+        coverDominantHex: ip.coverDominantHex ?? null,
+        coverPaletteJson: ip.coverPaletteJson ?? null,
+      };
+
       return {
         groups,
         ip,
         ipCover,
-        needsOrganizingCount,
+        needsOrganizingCount: organizationProgress.ungroupedCount,
         organizationProgress,
         paletteHexes: exhibitionMeta[ipId]?.paletteHexes ?? [],
         recentImages,
@@ -315,6 +431,10 @@ export function IpDetailScreen({
     },
     ['IpDetailScreen', ipId, refreshToken, space],
     {
+      deferUntilInteractions: true,
+      keepPreviousData: true,
+      scopeKey: `${space}:${ipId}`,
+      cacheVersion: getAssetMutationVersion(space),
       formatError: (error) => {
         const message = error instanceof Error ? error.message : '未知错误';
         return message === '没有找到这个 IP。' ? message : `读取详情失败：${message}`;
@@ -322,15 +442,35 @@ export function IpDetailScreen({
     }
   );
 
+  const deletedRecentSnapshotsRef = useRef<Map<number, { item: ImageListItem; index: number }>>(new Map());
+  useEffect(() => {
+    deletedRecentSnapshotsRef.current.clear();
+  }, [ipId, refreshToken, space]);
+
   useEffect(() => {
     return subscribeAssetMutations(space, (event) => {
       setData((current) => {
         if (!current) return current;
         if (event.type === 'deleted') {
+          const idx = current.recentImages.findIndex((item) => item.id === event.imageId);
+          if (idx === -1) return current;
+          const snapshots = deletedRecentSnapshotsRef.current;
+          if (snapshots.size >= 24) {
+            const oldestKey = snapshots.keys().next().value;
+            if (oldestKey !== undefined) snapshots.delete(oldestKey);
+          }
+          snapshots.set(event.imageId, { item: current.recentImages[idx], index: idx });
           const nextRecent = current.recentImages.filter((item) => item.id !== event.imageId);
-          return nextRecent.length === current.recentImages.length
-            ? current
-            : { ...current, recentImages: nextRecent };
+          return { ...current, recentImages: nextRecent };
+        }
+        if (event.type === 'restored') {
+          const snapshot = deletedRecentSnapshotsRef.current.get(event.imageId);
+          if (!snapshot) return current;
+          deletedRecentSnapshotsRef.current.delete(event.imageId);
+          if (current.recentImages.some((item) => item.id === event.imageId)) return current;
+          const nextRecent = [...current.recentImages];
+          nextRecent.splice(Math.min(snapshot.index, nextRecent.length), 0, snapshot.item);
+          return { ...current, recentImages: nextRecent.slice(0, RECENT_GRID_MAX_ITEMS) };
         }
         let changed = false;
         const nextRecent = current.recentImages.map((item) => {
@@ -358,8 +498,47 @@ export function IpDetailScreen({
     []
   );
 
-  const ip = data?.ip;
-  const ipCover = data?.ipCover ?? null;
+  // Frame-0 Hero preview seed: eliminates cold-open skeleton flash so real Hero cover,
+  // title, icons, and dominant-color backdrop animate continuously from Frame 0.
+  const heroPreview = useMemo(() => getIpHeroPreview(space, ipId), [ipId, space]);
+  const fallbackPreviewIp = useMemo<IpDetailRecord | undefined>(() => {
+    if (!heroPreview) return undefined;
+    return {
+      id: heroPreview.id,
+      name: heroPreview.name,
+      description: heroPreview.description,
+      isFavorite: heroPreview.isFavorite,
+      isPinned: false,
+      sortOrder: 0,
+      coverImageAssetId: null,
+      coverBlurEnabled: heroPreview.coverBlurEnabled ?? true,
+      coverBlurRadius: heroPreview.coverBlurRadius ?? null,
+      deletedAt: null,
+      createdAt: '',
+      updatedAt: '',
+      imageCount: heroPreview.imageCount,
+      videoCount: heroPreview.videoCount,
+      groupCount: heroPreview.groupCount,
+      tagCount: 0,
+      totalBytes: 0,
+      recentUpdatedAt: '',
+      coverThumbnailFileUri: heroPreview.coverThumbnailFileUri,
+      coverSource: 'default',
+    };
+  }, [heroPreview]);
+  const fallbackPreviewCover = useMemo<IpCoverContext | null>(() => {
+    if (!fallbackPreviewIp) return null;
+    return {
+      ip: fallbackPreviewIp,
+      coverImageAssetId: null,
+      coverThumbnailFileUri: fallbackPreviewIp.coverThumbnailFileUri,
+      coverDominantHex: heroPreview?.accentColor ?? null,
+      coverPaletteJson: null,
+    };
+  }, [fallbackPreviewIp, heroPreview?.accentColor]);
+
+  const ip = data?.ip ?? fallbackPreviewIp;
+  const ipCover = data?.ipCover ?? fallbackPreviewCover;
   const { coverUri: backdropCoverUri, theme: backdropTheme } = useIpImmersiveBackdrop(ipCover, space);
   const totalMaterialCount = ip ? (ip.imageCount ?? 0) + (ip.videoCount ?? 0) : 0;
   const groups = data?.groups ?? [];
@@ -427,7 +606,14 @@ export function IpDetailScreen({
       return;
     }
 
-    onOpenImage(imageId, { type: 'ip-all', ipId, filter: { type: 'all' }, orderBy: 'createdAtDesc', space });
+    perfMarkViewerOpenStart(imageId, false);
+    onOpenImage(
+      imageId,
+      { type: 'ip-all', ipId, filter: { type: 'all' }, orderBy: 'createdAtDesc', space },
+      null,
+      undefined,
+      image ?? null,
+    );
   }, [ipId, onOpenImage, onOpenImageDetail, space]);
 
   async function handleCoverPlayPress() {
@@ -488,7 +674,6 @@ export function IpDetailScreen({
         );
         setPeekImage((prev) => (prev && prev.id === image.id ? { ...prev, isFavorite: nextFav } : prev));
         emitAssetPatched(space, image.id, { isFavorite: nextFav });
-        onChanged();
         showToast(nextFav ? '已收藏' : '已取消收藏');
       } catch (error) {
         showToast(error instanceof Error ? `收藏状态更新失败：${error.message}` : '收藏状态更新失败');
@@ -522,10 +707,31 @@ export function IpDetailScreen({
     })();
   }
 
+  useEffect(() => {
+    const unregisterScroll = registerIpHeroDetailScrollReader(space, ipId, () => scrollY.value);
+    return () => {
+      unregisterScroll();
+      const active = getActiveIpHeroTransition();
+      // Only cancel an interrupted OPEN flight — never abort a freshly triggered reverse CLOSE flight
+      if (active && active.direction === 'open' && active.ipId === ipId && active.space === space) {
+        cancelIpHeroTransition(active.flightId);
+      }
+    };
+  }, [ipId, scrollY, space]);
+
   const isVideoOnlyCover = Boolean(ip && ip.videoCount > 0 && ip.imageCount === 0);
 
+  // Sync latest cover URI back to Hero coordinator & release overlay immediately if cover was removed
+  useEffect(() => {
+    if (!ip) return;
+    updateIpHeroCoverUri(space, ipId, ip.coverThumbnailFileUri ?? null);
+    if (!ip.coverThumbnailFileUri) {
+      notifyIpHeroTargetReady(space, ipId);
+    }
+  }, [ip, ipId, space]);
+
   return (
-    <View style={styles.screenRoot} {...panResponder.panHandlers}>
+    <Animated.View style={[styles.screenRoot, heroScreenRevealStyle]} {...panResponder.panHandlers}>
       <ImmersivePageBackdrop
         coverUri={backdropCoverUri ?? ip?.coverThumbnailFileUri ?? null}
         space={space}
@@ -584,7 +790,7 @@ export function IpDetailScreen({
           errorMessage={errorMessage}
           errorTitle="IP详情不可用"
           isEmpty={false}
-          loading={isLoading}
+          loading={isLoading && !ip}
           loadingComponent={<IpDetailMonographSkeleton heroMinHeight={statusBarHeight + 244} />}
           loadingDescription="本地 IP 详情读取完成后，这里会展示图片、分组和标签概览。"
           loadingTitle="正在读取 IP 详情"
@@ -593,7 +799,15 @@ export function IpDetailScreen({
           {ip ? (
             <>
               {/* Full-bleed edge-to-edge immersive IP hero cover */}
-              <View style={[styles.heroStage, { minHeight: statusBarHeight + 244 }]}>
+              <View
+                onLayout={(e) => {
+                  const { width, height } = e.nativeEvent.layout;
+                  if (width >= 240 && height >= 120) {
+                    registerIpHeroDetailRect(space, ipId, { x: 0, y: 0, width, height });
+                  }
+                }}
+                style={[styles.heroStage, { minHeight: statusBarHeight + 244 }]}
+              >
                 <Pressable
                   accessibilityLabel={isVideoOnlyCover ? `播放 ${ip.name} 封面视频` : `更换 ${ip.name} 封面`}
                   accessibilityRole="button"
@@ -603,17 +817,24 @@ export function IpDetailScreen({
                   {ip.coverThumbnailFileUri ? (
                     <SecureImage
                       contentFit="cover"
+                      contentPosition={IP_HERO_FOCAL_POSITION}
+                      onDisplay={() => notifyIpHeroTargetReady(space, ipId)}
+                      onLoad={(event) => {
+                        const w = event?.source?.width;
+                        const h = event?.source?.height;
+                        if (w && h && w > 0 && h > 0) {
+                          updateIpHeroCoverAspect(space, ipId, w / h);
+                        }
+                        notifyIpHeroTargetReady(space, ipId);
+                      }}
                       priority="high"
                       space={space}
                       style={StyleSheet.absoluteFill}
+                      transition={0}
                       uri={ip.coverThumbnailFileUri}
                     />
                   ) : (
-                    <View style={styles.coverFallback}>
-                      <Text style={[styles.coverInitials, glassTypographyShadow]}>
-                        {getIpInitials(ip.name)}
-                      </Text>
-                    </View>
+                    <UnprintedPlatePlaceholder tone="glass" variantSeed={ip.id} />
                   )}
 
                   {isVideoOnlyCover ? (
@@ -642,8 +863,11 @@ export function IpDetailScreen({
                   style={StyleSheet.absoluteFill}
                 />
 
-                {/* Top navigation controls */}
-                <View pointerEvents="box-none" style={[styles.heroTopRow, { paddingTop: statusBarHeight + spacing[2] }]}>
+                {/* Top navigation controls (gentle reveal synced with Hero settle) */}
+                <Animated.View
+                  pointerEvents="box-none"
+                  style={[styles.heroTopRow, { paddingTop: statusBarHeight + spacing[2] }, heroTopStaggerStyle]}
+                >
                   <ImmersiveGlassIconButton accessibilityLabel="返回" onPress={onBack}>
                     <Ionicons color={glassSurfaceColors.idleIcon} name="chevron-back" size={19} />
                   </ImmersiveGlassIconButton>
@@ -662,23 +886,31 @@ export function IpDetailScreen({
                       <MaterialIcons color={glassSurfaceColors.idleIcon} name="more-vert" size={19} />
                     </ImmersiveGlassIconButton>
                   </View>
-                </View>
+                </Animated.View>
 
-                {/* Bottom hero title + metadata + cover action pill */}
-                <View pointerEvents="box-none" style={styles.heroBottomBar}>
+                {/* Bottom hero title + metadata + cover action pill (95ms staggered micro-rise after Hero) */}
+                <Animated.View pointerEvents="box-none" style={[styles.heroBottomBar, heroBottomStaggerStyle]}>
                   <View pointerEvents="none" style={styles.heroTitleColumn}>
                     <View style={styles.heroTitleRow}>
                       <Text
                         adjustsFontSizeToFit
                         minimumFontScale={0.82}
                         numberOfLines={1}
-                        style={[styles.heroTitle, glassTypographyShadow]}
+                        style={[
+                          styles.heroTitle,
+                          typography.resolveGalleryTitleFontStyle(ip.name, 24, { allowLatinSerif: true }),
+                          glassTypographyShadow,
+                        ]}
                       >
                         {ip.name}
                       </Text>
                       <View style={[styles.heroCountBadge, glassPillStyles.idlePill]}>
                         <GlassPillOverlay />
-                        <Text style={styles.heroCountBadgeText}>{totalMaterialCount} 项</Text>
+                        <ArchivalMetaText
+                          monoStyle={styles.heroCountBadgeMono}
+                          style={styles.heroCountBadgeText}
+                          text={`${totalMaterialCount} 项`}
+                        />
                       </View>
                     </View>
                     {ip.description ? (
@@ -687,9 +919,14 @@ export function IpDetailScreen({
                       </Text>
                     ) : null}
                     <View style={styles.heroMetaChips}>
-                      <Text style={[styles.heroMetaText, glassTypographyShadow]}>
-                        {ip.groupCount} 个分组 · {ip.tagCount} 个标签
-                      </Text>
+                      <ArchivalMetaText
+                        style={[styles.heroMetaText, glassTypographyShadow]}
+                        text={
+                          data?.ip
+                            ? `${ip.groupCount} 个分组 · ${ip.tagCount} 个标签`
+                            : `${ip.groupCount} 个分组`
+                        }
+                      />
                     </View>
                   </View>
 
@@ -715,32 +952,11 @@ export function IpDetailScreen({
                         {isVideoOnlyCover ? '播放' : '换封面'}
                       </Text>
                     </Pressable>
-
-                    {(ip.imageCount ?? 0) > 0 ? (
-                      <Pressable
-                        accessibilityLabel="打开实体画册阅读器"
-                        accessibilityRole="button"
-                        hitSlop={8}
-                        onPress={() => {
-                          void Haptics.selectionAsync().catch(() => undefined);
-                          setIsZineVisible(true);
-                        }}
-                        style={({ pressed }) => [
-                          styles.coverActionPill,
-                          glassPillStyles.idlePill,
-                          pressed && styles.pressed,
-                        ]}
-                      >
-                        <GlassPillOverlay />
-                        <Ionicons color={glassSurfaceColors.idleIcon} name="book-outline" size={13} />
-                        <Text style={[styles.coverActionPillText, glassTypographyShadow]}>画册</Text>
-                      </Pressable>
-                    ) : null}
                   </View>
-                </View>
+                </Animated.View>
               </View>
 
-              <View style={styles.bodyStack}>
+              <Animated.View style={[styles.bodyStack, bodyStackStaggerStyle]}>
                 {/* Personal space unified smoked-glass privacy blur controller */}
                 {space === 'personal' ? (
                   <View style={styles.pageInset}>
@@ -807,7 +1023,7 @@ export function IpDetailScreen({
                   </View>
                 ) : null}
 
-                {/* Compact single-row optical action bar (replaces heavy 2x2 utility blocks) */}
+                {/* Compact single-row optical action bar: Import · Gallery · Exhibition · Folio */}
                 <View style={[styles.monographActionRow, styles.pageInset]}>
                   <Pressable
                     accessibilityLabel="导入素材"
@@ -820,13 +1036,13 @@ export function IpDetailScreen({
                     <Text style={[styles.monographActionText, glassTypographyShadow]}>导入</Text>
                   </Pressable>
                   <Pressable
-                    accessibilityLabel="全部素材"
+                    accessibilityLabel="进入完整画廊"
                     accessibilityRole="button"
                     onPress={onOpenAllImages}
                     style={({ pressed }) => [styles.monographActionBtn, glassPillStyles.idlePill, pressed && styles.pressed]}
                   >
                     <GlassPillOverlay />
-                    <Ionicons color={glassSurfaceColors.idleIcon} name="grid-outline" size={14} />
+                    <GalleryFramesIcon color={glassSurfaceColors.idleIcon} size={15} />
                     <Text style={[styles.monographActionText, glassTypographyShadow]}>画廊</Text>
                   </Pressable>
                   <Pressable
@@ -847,14 +1063,26 @@ export function IpDetailScreen({
                     <Text style={[styles.monographActionText, glassTypographyShadow]}>展厅</Text>
                   </Pressable>
                   <Pressable
-                    accessibilityLabel="批量管理"
+                    accessibilityLabel="打开实体画册阅读器"
                     accessibilityRole="button"
-                    onPress={() => onOpenBatchManagement()}
-                    style={({ pressed }) => [styles.monographActionBtn, glassPillStyles.idlePill, pressed && styles.pressed]}
+                    onPress={() => {
+                      void Haptics.selectionAsync().catch(() => undefined);
+                      if ((ip.imageCount ?? 0) <= 0) {
+                        showToast('当前 IP 暂无可装帧的静态图片');
+                        return;
+                      }
+                      setIsZineVisible(true);
+                    }}
+                    style={({ pressed }) => [
+                      styles.monographActionBtn,
+                      glassPillStyles.idlePill,
+                      (ip.imageCount ?? 0) <= 0 && styles.monographActionDisabled,
+                      pressed && styles.pressed,
+                    ]}
                   >
                     <GlassPillOverlay />
-                    <Ionicons color={glassSurfaceColors.idleIcon} name="layers-outline" size={14} />
-                    <Text style={[styles.monographActionText, glassTypographyShadow]}>批量</Text>
+                    <MonographFolioIcon color={glassSurfaceColors.idleIcon} size={15} />
+                    <Text style={[styles.monographActionText, glassTypographyShadow]}>画册</Text>
                   </Pressable>
                 </View>
 
@@ -863,6 +1091,10 @@ export function IpDetailScreen({
                   <View style={styles.pageInset}>
                     <IpColorSpectrumBar
                       hexes={ipPaletteHexes}
+                      onOpenConstellation={() => {
+                        returnToHubOnCloseRef.current = false;
+                        setActiveHubMode('chromatic-constellation');
+                      }}
                       onSelectColor={onOpenAllImagesByColor ? (bucket) => onOpenAllImagesByColor(bucket) : undefined}
                       tone="darkroom"
                     />
@@ -872,12 +1104,19 @@ export function IpDetailScreen({
                 {/* Liberated Exhibition Chapters Rail (groups moved onto main monograph canvas) */}
                 <IpChaptersRail
                   groups={groups}
+                  needsOrganizingCount={needsOrganizingCount}
                   onCreateGroup={onCreateGroup}
                   onLongPressGroup={(group) => setActionGroup(group)}
                   onOpenAllGroups={onOpenGroups}
+                  onOpenAllImages={onOpenAllImages}
+                  onOpenFavorites={onOpenFavorites}
                   onOpenGroup={onOpenGroup}
+                  onOpenNeedsOrganizing={onOpenNeedsOrganizing}
+                  onOpenRecentImports={onOpenImportBatches}
+                  recentImportCount={recentImportBatches.length}
                   space={space}
                   totalGroupCount={ip.groupCount}
+                  totalMaterialCount={totalMaterialCount}
                 />
 
                 {/* Editorial Highlights stream respecting natural aspect ratios */}
@@ -896,14 +1135,12 @@ export function IpDetailScreen({
                         hitSlop={8}
                         onPress={onOpenAllImages}
                         style={({ pressed }) => [
-                          styles.recentSectionActionPill,
-                          glassPillStyles.idlePill,
+                          styles.recentSectionTextLink,
                           pressed && styles.pressed,
                         ]}
                       >
-                        <GlassPillOverlay />
-                        <Text style={[styles.recentSectionActionText, glassTypographyShadow]}>全部素材</Text>
-                        <MaterialIcons color={glassSurfaceColors.idleIcon} name="chevron-right" size={14} />
+                        <Text style={[styles.recentSectionLinkText, glassTypographyShadow]}>全部</Text>
+                        <Ionicons color="rgba(255, 255, 255, 0.72)" name="chevron-forward" size={13} />
                       </Pressable>
                     ) : null}
                   </View>
@@ -979,27 +1216,37 @@ export function IpDetailScreen({
                       {recentImages.length > 0 ? (
                         <View style={[styles.recentViewAllDivider, styles.pageInset]}>
                           <Pressable
-                            accessibilityLabel={`查看全部 ${totalMaterialCount} 项素材`}
+                            accessibilityLabel={`进入完整画廊，共 ${totalMaterialCount} 项`}
                             accessibilityRole="button"
                             onPress={onOpenAllImages}
                             style={({ pressed }) => [
-                              styles.viewAllGlassPill,
-                              glassPillStyles.idlePill,
-                              pressed && styles.pressed,
+                              styles.galleryIndexPlaque,
+                              pressed && styles.galleryIndexPlaquePressed,
                             ]}
                           >
-                            <GlassPillOverlay />
-                            <Text style={[styles.viewAllPromptText, glassTypographyShadow]}>
-                              进入完整画廊 · {totalMaterialCount} 项
-                            </Text>
-                            <MaterialIcons color={glassSurfaceColors.idleIcon} name="arrow-forward" size={15} />
+                            <View style={styles.galleryIndexLeft}>
+                              <View style={styles.galleryIndexIconWell}>
+                                <GalleryFramesIcon color={glassSurfaceColors.idleIcon} size={16} />
+                              </View>
+                              <View style={styles.galleryIndexCopy}>
+                                <Text style={styles.galleryIndexEyebrow}>
+                                  {`ARCHIVE · 01—${String(totalMaterialCount).padStart(2, '0')}`}
+                                </Text>
+                                <Text style={[styles.galleryIndexTitle, glassTypographyShadow]}>
+                                  进入完整画廊
+                                </Text>
+                              </View>
+                            </View>
+                            <View style={styles.galleryIndexArrow}>
+                              <MaterialIcons color={glassSurfaceColors.idleIcon} name="arrow-forward" size={16} />
+                            </View>
                           </Pressable>
                         </View>
                       ) : null}
                     </View>
                   </PageStateBlock>
                 </View>
-              </View>
+              </Animated.View>
             </>
           ) : null}
         </PageStateBlock>
@@ -1027,157 +1274,220 @@ export function IpDetailScreen({
           setIsHubSheetVisible(false);
           setActiveHubMode(mode);
         }}
+        paletteHexes={ipPaletteHexes}
         staticImageCount={ip?.imageCount ?? 0}
         visible={isHubSheetVisible}
       />
 
-      <DarkroomGalleryWalkModal
-        images={hubStaticImages}
-        ipName={ip?.name}
-        onClose={handleCloseHubStage}
-        onOpenTactile={(img) => setOverlayTactileImageId(img.id)}
-        onOpenViewer={(img) =>
-          onOpenImage(img.id, {
-            type: 'ip-all',
-            ipId,
-            filter: { type: 'all' },
-            orderBy: 'createdAtDesc',
-            space,
-          })
-        }
-        space={space}
-        visible={isSpotlightCorridorVisible}
-      />
-
-      <TabletopScatterModal
-        images={hubStaticImages}
-        ipName={ip?.name}
-        onClose={handleCloseHubStage}
-        onOpenTactile={(img) => setOverlayTactileImageId(img.id)}
-        onOpenViewer={(img) =>
-          onOpenImage(img.id, {
-            type: 'ip-all',
-            ipId,
-            filter: { type: 'all' },
-            orderBy: 'createdAtDesc',
-            space,
-          })
-        }
-        space={space}
-        visible={isTabletopScatterVisible}
-      />
-
-      <TactileArtifactModal
-        images={hubStaticImages}
-        initialImageId={
-          overlayTactileImageId ??
-          resolveInitialTactileImageId(hubStaticImages, ip?.coverImageAssetId ?? null)
-        }
-        ipName={ip?.name}
-        onClose={() => {
-          if (overlayTactileImageId != null) {
-            setOverlayTactileImageId(null);
-          } else {
-            handleCloseHubStage();
+      <LazyMountedOverlay visible={isConstellationVisible}>
+        <ChromaticConstellationModal
+          ipId={ipId}
+          onClose={handleCloseHubStage}
+          onOpenImage={(point) =>
+            onOpenImage(
+              point.id,
+              {
+                type: 'ip-all',
+                ipId: point.ipId,
+                filter: { type: 'all' },
+                orderBy: 'createdAtDesc',
+                space,
+              },
+              null,
+            )
           }
-        }}
-        onNoteUpdated={(imageId, nextNote) => {
-          setHubStaticImages((prev) =>
-            prev.map((it) => (it.id === imageId ? { ...it, note: nextNote } : it)),
-          );
-          emitAssetPatched(space, imageId, { note: nextNote });
-        }}
-        onOpenViewer={(img) =>
-          onOpenImage(img.id, {
-            type: 'ip-all',
-            ipId,
-            filter: { type: 'all' },
-            orderBy: 'createdAtDesc',
-            space,
-          })
-        }
-        onToast={showToast}
-        space={space}
-        visible={isTactileHubVisible || overlayTactileImageId != null}
-      />
+          onToast={showToast}
+          space={space}
+          title={ip ? `${ip.name} · 色彩星图` : '色彩星图'}
+          visible={isConstellationVisible}
+        />
+      </LazyMountedOverlay>
 
-      <DiptychReaderModal
-        ipId={ipId}
-        onClose={handleCloseHubStage}
-        onMutated={() => {
-          reload();
-          onChanged();
-        }}
-        onOpenImage={(img) =>
-          onOpenImage(img.id, {
-            type: 'ip-all',
-            ipId,
-            filter: { type: 'all' },
-            orderBy: 'createdAtDesc',
-            space,
-          })
-        }
-        onToast={showToast}
-        space={space}
-        visible={isDiptychVisible}
-      />
+      <LazyMountedOverlay visible={activeHubMode === 'chromatic-harp'}>
+        <ChromaticHarpModal
+          ipId={ipId}
+          onClose={handleCloseHubStage}
+          onOpenImage={(item) =>
+            onOpenImage(
+              item.id,
+              {
+                type: 'ip-all',
+                ipId: item.ipId,
+                filter: { type: 'all' },
+                orderBy: 'createdAtDesc',
+                space,
+              },
+              null,
+            )
+          }
+          onToast={showToast}
+          space={space}
+          title={ip ? `${ip.name} · 色带琴弦` : '色带琴弦'}
+          visible={activeHubMode === 'chromatic-harp'}
+        />
+      </LazyMountedOverlay>
 
-      <ContactSheetLoupeModal
-        hasMore={contactSheetMedia.hasMore}
-        images={contactSheetMedia.items}
-        isLoadingMore={contactSheetMedia.isLoadingMore}
-        onChanged={() => {
-          reload();
-          onChanged();
-        }}
-        onClose={handleCloseHubStage}
-        onLoadMore={contactSheetMedia.loadMore}
-        onSelectImage={(targetId) =>
-          onOpenImage(targetId, {
-            type: 'ip-all',
-            ipId,
-            filter: { type: 'all' },
-            orderBy: 'createdAtDesc',
-            space,
-          })
-        }
-        onToast={showToast}
-        space={space}
-        title={ip ? `${ip.name} · 35MM 接触表` : '35MM 接触表'}
-        visible={isContactSheetVisible}
-      />
+      <LazyMountedOverlay visible={activeHubMode === 'photomosaic-zoom'}>
+        <PhotomosaicZoomModal
+          initialTargetAssetId={ip?.coverResolvedImageAssetId ?? null}
+          ipId={ipId}
+          onClose={handleCloseHubStage}
+          onOpenImage={(item) =>
+            onOpenImage(
+              item.id,
+              {
+                type: 'ip-all',
+                ipId: item.ipId,
+                filter: { type: 'all' },
+                orderBy: 'createdAtDesc',
+                space,
+              },
+              null,
+            )
+          }
+          onToast={showToast}
+          space={space}
+          title={ip ? `${ip.name} · 千图马赛克` : '千图马赛克'}
+          visible={activeHubMode === 'photomosaic-zoom'}
+        />
+      </LazyMountedOverlay>
 
-      <AmbientExhibitionModal
-        images={hubStaticImages}
-        isLoading={isLoadingHubStaticImages}
-        onClose={handleCloseHubStage}
-        space={space}
-        title={ip?.name}
-        visible={isExhibitionVisible}
-      />
+      <LazyMountedOverlay visible={isSpotlightCorridorVisible}>
+        <DarkroomGalleryWalkModal
+          images={hubStaticImages}
+          ipName={ip?.name}
+          onClose={handleCloseHubStage}
+          onOpenViewer={(img) =>
+            onOpenImage(img.id, {
+              type: 'ip-all',
+              ipId,
+              filter: { type: 'all' },
+              orderBy: 'createdAtDesc',
+              space,
+            }, null, undefined, img)
+          }
+          space={space}
+          visible={isSpotlightCorridorVisible}
+        />
+      </LazyMountedOverlay>
 
-      <ZineMonographReaderModal
-        coverImageId={ip?.coverImageAssetId ?? null}
-        ipId={ipId}
-        ipName={ip?.name ?? 'IP 画册'}
-        onClose={() => setIsZineVisible(false)}
-        onMutated={() => {
-          reload();
-          onChanged();
-        }}
-        onOpenImage={(img) =>
-          onOpenImage(img.id, {
-            type: 'ip-all',
-            ipId,
-            filter: { type: 'all' },
-            orderBy: 'createdAtDesc',
-            space,
-          })
-        }
-        onToast={showToast}
-        space={space}
-        visible={isZineVisible}
-      />
+      <LazyMountedOverlay visible={isTabletopScatterVisible}>
+        <TabletopScatterModal
+          images={hubStaticImages}
+          ipId={ipId}
+          ipName={ip?.name}
+          onClose={handleCloseHubStage}
+          onMutated={() => {
+            reload();
+            onChanged();
+          }}
+          onOpenViewer={(img) =>
+            onOpenImage(img.id, {
+              type: 'ip-all',
+              ipId,
+              filter: { type: 'all' },
+              orderBy: 'createdAtDesc',
+              space,
+            }, null, undefined, img)
+          }
+          onToast={showToast}
+          space={space}
+          visible={isTabletopScatterVisible}
+        />
+      </LazyMountedOverlay>
+
+      <LazyMountedOverlay visible={isDiptychVisible}>
+        <DiptychReaderModal
+          ipId={ipId}
+          onClose={handleCloseHubStage}
+          onMutated={() => {
+            reload();
+            onChanged();
+          }}
+          onOpenImage={(img) =>
+            onOpenImage(img.id, {
+              type: 'ip-all',
+              ipId,
+              filter: { type: 'all' },
+              orderBy: 'createdAtDesc',
+              space,
+            }, null, undefined, img)
+          }
+          onToast={showToast}
+          space={space}
+          visible={isDiptychVisible}
+        />
+      </LazyMountedOverlay>
+
+      <LazyMountedOverlay visible={isContactSheetVisible}>
+        <ContactSheetLoupeModal
+          enableBatchManagement
+          hasMore={contactSheetMedia.hasMore}
+          images={contactSheetMedia.items}
+          ipId={ipId}
+          isLoadingMore={contactSheetMedia.isLoadingMore}
+          onChanged={() => {
+            reload();
+            onChanged();
+          }}
+          onClose={handleCloseHubStage}
+          onDeleted={() => {
+            reload();
+            onChanged();
+          }}
+          onLoadMore={contactSheetMedia.loadMore}
+          onSelectImage={(targetId) => {
+            const targetAsset = contactSheetMedia.items.find((it) => it.id === targetId) ?? null;
+            onOpenImage(targetId, {
+              type: 'ip-all',
+              ipId,
+              filter: { type: 'all' },
+              orderBy: 'createdAtDesc',
+              space,
+            }, null, undefined, targetAsset);
+          }}
+          onToast={showToast}
+          space={space}
+          title={ip ? `${ip.name} · 35MM 接触表` : '35MM 接触表'}
+          visible={isContactSheetVisible}
+        />
+      </LazyMountedOverlay>
+
+      <LazyMountedOverlay visible={isExhibitionVisible}>
+        <AmbientExhibitionModal
+          images={hubStaticImages}
+          isLoading={isLoadingHubStaticImages}
+          onClose={handleCloseHubStage}
+          space={space}
+          title={ip?.name}
+          visible={isExhibitionVisible}
+        />
+      </LazyMountedOverlay>
+
+      <LazyMountedOverlay visible={isZineVisible}>
+        <ZineMonographReaderModal
+          coverImageId={ip?.coverImageAssetId ?? null}
+          ipId={ipId}
+          ipName={ip?.name ?? 'IP 画册'}
+          onClose={() => setIsZineVisible(false)}
+          onMutated={() => {
+            reload();
+            onChanged();
+          }}
+          onOpenImage={(img) =>
+            onOpenImage(img.id, {
+              type: 'ip-all',
+              ipId,
+              filter: { type: 'all' },
+              orderBy: 'createdAtDesc',
+              space,
+            }, null)
+          }
+          onToast={showToast}
+          space={space}
+          visible={isZineVisible}
+        />
+      </LazyMountedOverlay>
 
       <IpDetailDrawer
         headerInitials={ip ? getIpInitials(ip.name) : undefined}
@@ -1453,7 +1763,9 @@ export function IpDetailScreen({
     <AssetPeekModal
       image={peekImage}
       onClose={() => setPeekImage(null)}
-      onEnterMultiSelect={(item) => onOpenBatchManagement(item.id)}
+      onEnterMultiSelect={(item) =>
+        onEnterGalleryMultiSelect ? onEnterGalleryMultiSelect(item.id) : onOpenAllImages()
+      }
       onOpenDetail={(item) => onOpenImageDetail(item.id)}
       onOpenViewer={(item) => handleOpenRecentImage(item.id)}
       onToggleFavorite={handleTogglePeekFavorite}
@@ -1472,7 +1784,7 @@ export function IpDetailScreen({
       visible={Boolean(deleteGroup)}
     />
     <PersonalStealthCurtain space={space} />
-    </View>
+    </Animated.View>
   );
 }
 
@@ -1597,6 +1909,7 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     fontFamily: typography.family.sansMedium,
     fontSize: 25,
+    fontWeight: '600',
     letterSpacing: -0.4,
     lineHeight: 31,
   },
@@ -1607,9 +1920,12 @@ const styles = StyleSheet.create({
   },
   heroCountBadgeText: {
     color: glassSurfaceColors.idleText,
+    fontSize: 11,
+  },
+  heroCountBadgeMono: {
+    color: glassSurfaceColors.idleText,
     fontFamily: typography.family.numericBold,
     fontSize: 11,
-    fontVariant: ['tabular-nums'],
   },
   heroDescription: {
     color: 'rgba(255, 255, 255, 0.86)',
@@ -1685,6 +2001,7 @@ const styles = StyleSheet.create({
     color: glassSurfaceColors.idleText,
     fontFamily: typography.family.sansMedium,
     fontSize: 14,
+    fontWeight: '500',
   },
   privacyBlurHint: {
     color: glassSurfaceColors.idleSubtext,
@@ -1754,6 +2071,9 @@ const styles = StyleSheet.create({
     ...typography.createControlLabelStyle(12.5),
     color: glassSurfaceColors.idleText,
   },
+  monographActionDisabled: {
+    opacity: 0.56,
+  },
   editorialHighlightsWrap: {
     gap: spacing[2],
   },
@@ -1793,6 +2113,7 @@ const styles = StyleSheet.create({
     color: glassSurfaceColors.idleText,
     fontFamily: typography.family.sansMedium,
     fontSize: 17,
+    fontWeight: '600',
     letterSpacing: -0.2,
   },
   recentSectionSubtitle: {
@@ -1802,33 +2123,78 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
     textTransform: 'uppercase',
   },
-  recentSectionActionPill: {
+  recentSectionTextLink: {
     alignItems: 'center',
     flexDirection: 'row',
     gap: 2,
-    height: 28,
-    paddingLeft: spacing[3],
-    paddingRight: spacing[2],
+    paddingHorizontal: spacing[1],
+    paddingVertical: spacing[1],
   },
-  recentSectionActionText: {
-    ...typography.createControlLabelStyle(11.5),
-    color: glassSurfaceColors.idleText,
+  recentSectionLinkText: {
+    color: 'rgba(255, 255, 255, 0.78)',
+    fontFamily: typography.family.sansMedium,
+    fontSize: 12.5,
+    fontWeight: '500',
   },
   recentViewAllDivider: {
-    alignItems: 'center',
+    paddingTop: spacing[1],
   },
-  viewAllGlassPill: {
+  galleryIndexPlaque: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(16, 19, 26, 0.62)',
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    minHeight: 54,
+    paddingHorizontal: spacing[3],
+    paddingVertical: spacing[2],
+  },
+  galleryIndexPlaquePressed: {
+    backgroundColor: 'rgba(16, 19, 26, 0.78)',
+  },
+  galleryIndexLeft: {
     alignItems: 'center',
     flexDirection: 'row',
-    gap: spacing[1.5],
-    height: 40,
-    justifyContent: 'center',
-    paddingHorizontal: spacing[5],
+    gap: spacing[3],
   },
-  viewAllPromptText: {
-    ...typography.createControlLabelStyle(13),
+  galleryIndexIconWell: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 34,
+    justifyContent: 'center',
+    width: 34,
+  },
+  galleryIndexCopy: {
+    gap: 2,
+  },
+  galleryIndexEyebrow: {
+    color: 'rgba(255, 255, 255, 0.56)',
+    fontFamily: typography.family.mono,
+    fontSize: 9.5,
+    fontVariant: ['tabular-nums'],
+    letterSpacing: 0.9,
+  },
+  galleryIndexTitle: {
     color: glassSurfaceColors.idleText,
-    letterSpacing: -0.06,
+    fontFamily: typography.family.sansMedium,
+    fontSize: 14,
+    fontWeight: '500',
+    letterSpacing: 0.1,
+  },
+  galleryIndexArrow: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 30,
+    justifyContent: 'center',
+    width: 30,
   },
   // ── Smoked-Glass Drawer Inner Styles ──
   statsStrip: {

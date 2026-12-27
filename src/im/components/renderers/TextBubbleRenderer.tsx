@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useImTheme } from '../../theme/ImThemeProvider';
 import type { BubbleRendererProps } from '../../registry/bubbleRegistry';
 import { ImBubbleBeak } from '../common/ImBubbleBeak';
+import { CompanionAvatarPlaceholder } from '../../../components/common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../../../components/SecureImage';
 import { extractSandboxExecutableCode } from '../../../services/sandbox/sandboxDetector';
 import { parseStreamingArtifactSegments } from '../../../services/sandbox/streamingArtifactSplitter';
@@ -11,6 +12,7 @@ import { AiSandboxArtifactViewfinder } from '../../../components/ai/AiSandboxArt
 import { AiSandboxArtifactCard } from '../../../components/ai/AiSandboxArtifactCard';
 import { stripMetaTags } from '../../engine/tagAwareStreamParser';
 import { sanitizeCompanionBubble } from '../../engine/humanizeOutputGate';
+import { typography } from '../../../design/tokens';
 
 // 辅助纯函数：识别正文与括号心理/动作描写，分层赋予淡雅灰字阶
 function parseThoughtSegments(raw: string) {
@@ -138,9 +140,12 @@ export const TextBubbleRenderer = React.memo(function TextBubbleRenderer({
               {userAvatarUri ? (
                 <SecureImage space={space} style={[styles.avatarImage, { borderRadius: theme.radii.avatarRadius }]} uri={userAvatarUri} />
               ) : (
-                <View style={[styles.userDefaultAvatar, { borderRadius: theme.radii.avatarRadius }]}>
-                  <Text style={styles.userDefaultAvatarText}>我</Text>
-                </View>
+                <CompanionAvatarPlaceholder
+                  iconSize={18}
+                  kind="user"
+                  style={{ borderRadius: theme.radii.avatarRadius }}
+                  tone="slate"
+                />
               )}
             </Pressable>
           </Animated.View>
@@ -150,9 +155,12 @@ export const TextBubbleRenderer = React.memo(function TextBubbleRenderer({
               {companionAvatarUri ? (
                 <SecureImage space={space} style={[styles.avatarImage, { borderRadius: theme.radii.avatarRadius }]} uri={companionAvatarUri} />
               ) : (
-                <View style={[styles.companionDefaultAvatar, { borderRadius: theme.radii.avatarRadius }]}>
-                  <Text style={styles.companionDefaultAvatarText}>{companionName.slice(0, 1)}</Text>
-                </View>
+                <CompanionAvatarPlaceholder
+                  iconSize={20}
+                  seed={companionName}
+                  style={{ borderRadius: theme.radii.avatarRadius }}
+                  tone="emerald"
+                />
               )}
             </Pressable>
           </Animated.View>
@@ -436,7 +444,12 @@ const styles = StyleSheet.create({
   bubbleWrap: { position: 'relative', justifyContent: 'flex-start' },
   bubbleBox: { elevation: 0 },
   bubblePressed: { opacity: 0.88 },
-  bubbleText: { textAlign: 'left' },
+  bubbleText: {
+    fontFamily: typography.family.chatBody,
+    letterSpacing: 0.2,
+    includeFontPadding: false,
+    textAlign: 'left',
+  },
   thoughtText: { fontStyle: 'italic', opacity: 0.9 },
   artifactBubbleColumn: {
     width: '100%',

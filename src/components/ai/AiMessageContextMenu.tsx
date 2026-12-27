@@ -12,6 +12,7 @@ export function AiMessageContextMenu(
 ) {
   return (
     <AnchoredContextMenu
+      layout="wechat"
       {...props}
       dismissAccessibilityLabel="关闭消息操作菜单"
     />

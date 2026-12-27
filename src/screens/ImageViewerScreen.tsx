@@ -1,5 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { VolumeManager } from 'react-native-volume-manager';
+import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import { Image as ExpoImage } from 'expo-image';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
@@ -28,12 +29,19 @@ import {
 import { useReducedMotion, useSharedValue } from 'react-native-reanimated';
 
 import { AppDialog } from '../components/AppDialog';
+import { LazyMountedOverlay } from '../components/LazyMountedOverlay';
 import { useToast } from '../components/AppToast';
 import {
   SharedAssetHeroOverlay,
   type HeroSourceRect,
 } from '../components/SharedAssetHeroOverlay';
 import { ViewerActionPopover } from '../components/viewer/ViewerActionPopover';
+import { WallpaperStudioModal } from '../components/viewer/WallpaperStudioModal';
+import { useLivePixelEyedropper } from '../hooks/useLivePixelEyedropper';
+import {
+  DEFAULT_OPTICAL_XRAY_CONFIG,
+  type OpticalXRayConfig,
+} from '../utils/opticalXRayShaders';
 import { ViewerAmbientBackdrop } from '../components/viewer/ViewerAmbientBackdrop';
 import { ViewerCurationSheet } from '../components/viewer/ViewerCurationSheet';
 import {
@@ -50,7 +58,6 @@ import {
   DarkroomOpticalToolbar,
   ReferenceLockPill,
 } from '../components/viewer/DarkroomOpticalToolbar';
-import { TactileArtifactModal } from '../components/gallery/TactileArtifactModal';
 import { AmbientExhibitionModal } from '../components/viewer/AmbientExhibitionModal';
 import { LightboxCompareModal } from '../components/viewer/LightboxCompareModal';
 import { ViewerMuseumFrameOverlay } from '../components/viewer/ViewerMuseumFrameOverlay';
@@ -81,17 +88,19 @@ import {
   setViewerShellOrigin,
 } from '../navigation/galleryHeroCoordinator';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
-import { emitAssetDeleted, emitAssetPatched } from '../services/assetMutationEvents';
+import { emitAssetDeleted, emitAssetPatched, emitAssetRestored } from '../services/assetMutationEvents';
 import { setLastViewedAssetId } from '../services/globalViewState';
 import type { PaletteSwatch } from '../services/imagePaletteService';
 import type { ImageColorHueBucket } from '../utils/colorSpectrum';
 import type { PaletteToneVariant, VisualSimilarityMode } from '../utils/visualSimilarity';
 import {
+  getCachedImageViewerPreferencesSync,
   loadImageViewerPreferences,
   saveImageViewerPreferences,
   type ImageFitMode,
   type ImageReaderMode,
 } from '../services/mediaExperiencePreferences';
+import { perfMarkViewerCanvasMount, perfMarkViewerFirstFrame } from '../utils/perfMetrics';
 import { saveImageToSystemAlbum } from '../services/mediaLibraryService';
 import {
   clampViewerBoxToBudget,
@@ -120,6 +129,7 @@ interface ImageViewerScreenProps {
   isFocused?: boolean;
   heroOriginRect?: HeroSourceRect | null;
   heroScopeKey?: string;
+  initialImage?: ImageListItem | null;
   sessionMode?: 'primary' | 'similar';
   sessionLabel?: string;
   onBack: () => void;
@@ -127,6 +137,7 @@ interface ImageViewerScreenProps {
   onOpenIp?: (ipId: number) => void;
   onOpenGroup?: (ipId: number, groupId: number) => void;
   onOpenTag?: (tagId: number) => void;
+  onOpenSourceVideo?: (videoId: number, timestampMs: number) => void;
   onSendToAi?: (image: ImageListItem) => void;
   onOpenSimilarSession?: (targetImageId: number, similarIds: number[], label?: string) => void;
   onExploreSimilarInGallery?: (
@@ -149,6 +160,7 @@ export function ImageViewerScreen({
   isFocused = true,
   heroOriginRect = null,
   heroScopeKey,
+  initialImage = null,
   sessionMode = 'primary',
   sessionLabel,
   onBack,
@@ -156,6 +168,7 @@ export function ImageViewerScreen({
   onOpenIp,
   onOpenGroup,
   onOpenTag,
+  onOpenSourceVideo,
   onSendToAi,
   onOpenSimilarSession,
   onExploreSimilarInGallery,
@@ -208,18 +221,18 @@ export function ImageViewerScreen({
   const [pendingDeleteImage, setPendingDeleteImage] = useState<ImageListItem | null>(null);
   const [isDeletingImage, setIsDeletingImage] = useState(false);
   const [isSavingToAlbum, setIsSavingToAlbum] = useState(false);
-  const [readerMode, setReaderMode] = useState<ImageReaderMode>('horizontal-ltr');
-  const [fitMode, setFitMode] = useState<ImageFitMode>('contain');
-  const [showFilmstrip, setShowFilmstrip] = useState(false);
-  const [backlitSlideGlow, setBacklitSlideGlow] = useState(true);
-  const [tapEdgeToPage, setTapEdgeToPage] = useState(true);
+  const cachedViewerPrefs = getCachedImageViewerPreferencesSync();
+  const [readerMode, setReaderMode] = useState<ImageReaderMode>(cachedViewerPrefs.readerMode);
+  const [fitMode, setFitMode] = useState<ImageFitMode>(cachedViewerPrefs.fitMode);
+  const [showFilmstrip, setShowFilmstrip] = useState(cachedViewerPrefs.showFilmstrip);
+  const [backlitSlideGlow, setBacklitSlideGlow] = useState(cachedViewerPrefs.backlitSlideGlow !== false);
+  const [tapEdgeToPage, setTapEdgeToPage] = useState(cachedViewerPrefs.tapEdgeToPage !== false);
   const [isOrderReversed, setIsOrderReversed] = useState(false);
   const [measuredBottomBarHeight, setMeasuredBottomBarHeight] = useState(0);
   const [readerSettingsVisible, setReaderSettingsVisible] = useState(false);
   const [curationSheetVisible, setCurationSheetVisible] = useState(false);
   const [museumFrameVisible, setMuseumFrameVisible] = useState(false);
   const [exhibitionVisible, setExhibitionVisible] = useState(false);
-  const [tactileArtifactImageId, setTactileArtifactImageId] = useState<number | null>(null);
   const [comparePair, setComparePair] = useState<{
     a: ImageListItem;
     b: ImageListItem;
@@ -229,6 +242,10 @@ export function ImageViewerScreen({
   const [opticalState, setOpticalState] = useState<DarkroomOpticalState>(
     DEFAULT_DARKROOM_OPTICAL_STATE,
   );
+  const [xRayConfig, setXRayConfig] = useState<OpticalXRayConfig>(DEFAULT_OPTICAL_XRAY_CONFIG);
+  const [eyedropperEnabled, setEyedropperEnabled] = useState(false);
+  const [histogramVisible, setHistogramVisible] = useState(false);
+  const [wallpaperImage, setWallpaperImage] = useState<ImageListItem | null>(null);
   const lastLockedBackPressAtRef = useRef(0);
   const referenceLockedRef = useRef(false);
   referenceLockedRef.current = opticalState.referenceLocked;
@@ -254,6 +271,7 @@ export function ImageViewerScreen({
   const handleEntryFirstFramePainted = useCallback(
     (paintedId: number) => {
       if (paintedId === imageId) {
+        perfMarkViewerFirstFrame(paintedId);
         setEntryFirstFramePainted(true);
       }
     },
@@ -269,7 +287,6 @@ export function ImageViewerScreen({
   const entryOrientationIsLandscapeRef = useRef(width > height);
   const isFocusedRef = useRef(isFocused);
   isFocusedRef.current = isFocused;
-  const hasDeletedInSessionRef = useRef(false);
   const isMountedRef = useRef(true);
   const isExitingRef = useRef(false);
   const portraitWaitCancelRef = useRef<(() => void) | null>(null);
@@ -298,6 +315,8 @@ export function ImageViewerScreen({
   const isResizingRef = useRef(false);
   const expectedLandscapeRef = useRef<boolean | null>(null);
   const orientationAnchorIndexRef = useRef<number | null>(null);
+  const orientationAnchorImageIdRef = useRef<number | null>(null);
+  const hasCompletedInitialLoadRef = useRef(false);
   const suppressViewableUntilRef = useRef(0);
   const resizeUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const realignRafRef = useRef<number | null>(null);
@@ -389,25 +408,17 @@ export function ImageViewerScreen({
           // Ignore orientation lock failures on unsupported platforms
         }
         await waitForPortraitDimensions(280);
-        if (hasDeletedInSessionRef.current) {
-          hasDeletedInSessionRef.current = false;
-          onRefreshed();
-        }
         if (isMountedRef.current) {
           onBack();
         }
       })();
       return;
     }
-    if (hasDeletedInSessionRef.current) {
-      hasDeletedInSessionRef.current = false;
-      onRefreshed();
-    }
     if (shouldRestorePortrait) {
       restorePortraitOrientation();
     }
     onBack();
-  }, [context.space, heroScopeKey, onBack, onRefreshed, restorePortraitOrientation, sessionMode, waitForPortraitDimensions]);
+  }, [context.space, heroScopeKey, onBack, restorePortraitOrientation, sessionMode, waitForPortraitDimensions]);
 
   // Never pop an underlying buried viewer route when its remaining images become empty;
   // also cancel pending close if undo/restore repopulates items before viewer regains focus.
@@ -435,10 +446,17 @@ export function ImageViewerScreen({
   } = useImageReaderData({
     context,
     initialImageId: imageId,
+    initialImage,
     anchorImageIdRef: activeImageIdRef,
     refreshToken,
     onEmptyClose: handleEmptyCloseSafe,
   });
+
+  useEffect(() => {
+    if (orderedIds.length > 0 && itemsById.has(imageId)) {
+      perfMarkViewerCanvasMount(imageId);
+    }
+  }, [imageId, itemsById, orderedIds.length]);
 
   const orderedIdsRef = useRef(orderedIds);
   orderedIdsRef.current = orderedIds;
@@ -446,6 +464,7 @@ export function ImageViewerScreen({
   itemsByIdRef.current = itemsById;
   const orderedIdsLengthRef = useRef(orderedIds.length);
   orderedIdsLengthRef.current = orderedIds.length;
+  hasCompletedInitialLoadRef.current = hasCompletedInitialLoad;
 
   useEffect(() => {
     if (orderedIds.length > 0) {
@@ -478,19 +497,41 @@ export function ImageViewerScreen({
   useEffect(() => {
     if (!hasCompletedInitialLoad) {
       hasInitializedIndexRef.current = false;
+      orientationAnchorImageIdRef.current = null;
+      orientationAnchorIndexRef.current = null;
       setOverrideScrollIndex(null);
-      return;
+      return undefined;
     }
+    let pendingRafId: number | null = null;
     if (!hasInitializedIndexRef.current) {
       hasInitializedIndexRef.current = true;
       setActiveIndex(initialIndex);
       setOverrideScrollIndex(null);
       suppressViewableUntilRef.current = Date.now() + 260;
+      if (readerMode === 'vertical-continuous' && initialIndex > 0) {
+        pendingRafId = requestAnimationFrame(() => {
+          pendingRafId = null;
+          verticalRetryCountRef.current = 0;
+          try {
+            verticalListRef.current?.scrollToIndex({
+              index: initialIndex,
+              animated: false,
+              viewPosition: 0,
+            });
+          } catch {
+            verticalListRef.current?.scrollToOffset({
+              offset: Math.max(0, initialIndex * Math.max(1, pageHeight)),
+              animated: false,
+            });
+          }
+        });
+      }
     } else if (orderedIds.length > 0 && activeIndex >= orderedIds.length) {
       const clamped = orderedIds.length - 1;
       setActiveIndex(clamped);
       suppressViewableUntilRef.current = Date.now() + 260;
-      requestAnimationFrame(() => {
+      pendingRafId = requestAnimationFrame(() => {
+        pendingRafId = null;
         if (readerMode === 'vertical-continuous') {
           verticalListRef.current?.scrollToOffset({
             offset: Math.max(0, clamped * pageHeight),
@@ -501,6 +542,11 @@ export function ImageViewerScreen({
         }
       });
     }
+    return () => {
+      if (pendingRafId != null) {
+        cancelAnimationFrame(pendingRafId);
+      }
+    };
   }, [activeIndex, hasCompletedInitialLoad, initialIndex, orderedIds.length, pageHeight, pageSize, readerMode]);
 
   const effectiveActiveIndex = hasInitializedIndexRef.current ? activeIndex : initialIndex;
@@ -510,6 +556,25 @@ export function ImageViewerScreen({
   const activeImageId = orderedIds[clampedActiveIndex] ?? null;
   activeImageIdRef.current = activeImageId;
   const activeImage = activeImageId != null ? itemsById.get(activeImageId) : undefined;
+  const eyedropper = useLivePixelEyedropper(
+    activeImage?.thumbnailFileUri || activeImage?.originalFileUri || null,
+    (eyedropperEnabled || histogramVisible) && activeImage?.mediaType !== 'video',
+    context.space,
+  );
+  const sampleAtNormalizedStable = eyedropper.sampleAtNormalized;
+  const eyedropperHex = eyedropper.currentSample?.hex ?? null;
+  const eyedropperPigment = eyedropper.currentSample?.pigmentName ?? null;
+  const eyedropperReadoutMemo = useMemo(
+    () => (eyedropperHex ? { hex: eyedropperHex, pigmentName: eyedropperPigment } : null),
+    [eyedropperHex, eyedropperPigment],
+  );
+
+  useEffect(() => {
+    setXRayConfig(DEFAULT_OPTICAL_XRAY_CONFIG);
+    setEyedropperEnabled(false);
+    setHistogramVisible(false);
+    setWallpaperImage(null);
+  }, [context.space]);
   const isVerticalContinuous = readerMode === 'vertical-continuous';
   const isViewingDeletedOnly =
     context.type === 'media-query' && Boolean(context.request.deletedOnly);
@@ -622,10 +687,6 @@ export function ImageViewerScreen({
       if (verticalRetryTimerRef.current) {
         clearTimeout(verticalRetryTimerRef.current);
       }
-      if (hasDeletedInSessionRef.current) {
-        hasDeletedInSessionRef.current = false;
-        latest.onRefreshed();
-      }
       if (latest.sessionMode !== 'similar' || !entryOrientationIsLandscapeRef.current) {
         latest.restorePortraitOrientation();
       }
@@ -650,11 +711,13 @@ export function ImageViewerScreen({
 
     void loadImageViewerPreferences().then((prefs) => {
       if (!active) return;
-      setReaderMode(prefs.readerMode);
-      setFitMode(prefs.fitMode);
-      setShowFilmstrip(prefs.showFilmstrip);
-      setBacklitSlideGlow(prefs.backlitSlideGlow !== false);
-      setTapEdgeToPage(Boolean(prefs.tapEdgeToPage));
+      setReaderMode((prev) => (prev === prefs.readerMode ? prev : prefs.readerMode));
+      setFitMode((prev) => (prev === prefs.fitMode ? prev : prefs.fitMode));
+      setShowFilmstrip((prev) => (prev === prefs.showFilmstrip ? prev : prefs.showFilmstrip));
+      const nextGlow = prefs.backlitSlideGlow !== false;
+      setBacklitSlideGlow((prev) => (prev === nextGlow ? prev : nextGlow));
+      const nextTapEdge = Boolean(prefs.tapEdgeToPage);
+      setTapEdgeToPage((prev) => (prev === nextTapEdge ? prev : nextTapEdge));
 
       const seenCount = prefs.immersiveHintSeenCount ?? 0;
       if (seenCount < 2) {
@@ -803,6 +866,7 @@ export function ImageViewerScreen({
     }
     expectedLandscapeRef.current = null;
     orientationAnchorIndexRef.current = null;
+    orientationAnchorImageIdRef.current = null;
     isResizingRef.current = false;
   }, []);
 
@@ -822,7 +886,14 @@ export function ImageViewerScreen({
         releaseResizeLock();
         return;
       }
-      const anchor = orientationAnchorIndexRef.current ?? activeIndexRef.current;
+      // Resolve anchor by stable imageId first so initial seed-list expansion never snaps back to index 0
+      const anchorId = orientationAnchorImageIdRef.current;
+      const resolvedIdIndex =
+        anchorId != null ? orderedIdsRef.current.indexOf(anchorId) : -1;
+      const anchor =
+        resolvedIdIndex >= 0
+          ? resolvedIdIndex
+          : (orientationAnchorIndexRef.current ?? activeIndexRef.current);
       const targetIndex = Math.min(count - 1, Math.max(0, anchor));
       setActiveIndex(targetIndex);
       suppressViewableUntilRef.current = Date.now() + 180;
@@ -860,6 +931,17 @@ export function ImageViewerScreen({
     if (!changed || orderedIdsLengthRef.current === 0) {
       return undefined;
     }
+    // Never capture a transient seed-array index (0) before the full orderedIds list has settled
+    if (!hasCompletedInitialLoadRef.current) {
+      lastAlignedMetricsRef.current = { width, height };
+      return undefined;
+    }
+    // Pure safe-area / statusbar height adjustment in horizontal pager mode does not alter page stride
+    const isSameOrientation = (prev.width > prev.height) === (width > height);
+    if (!isVerticalContinuous && isSameOrientation && Math.abs(prev.width - width) <= 2 && !isResizingRef.current) {
+      lastAlignedMetricsRef.current = { width, height };
+      return undefined;
+    }
     // Skip re-locking if handlePagerContainerLayout already aligned to these exact dimensions
     if (
       Math.abs(lastAlignedMetricsRef.current.width - width) <= 2 &&
@@ -869,6 +951,8 @@ export function ImageViewerScreen({
       return undefined;
     }
     isResizingRef.current = true;
+    orientationAnchorImageIdRef.current =
+      orientationAnchorImageIdRef.current ?? activeImageIdRef.current ?? imageId;
     orientationAnchorIndexRef.current = orientationAnchorIndexRef.current ?? activeIndexRef.current;
     suppressViewableUntilRef.current = Date.now() + 360;
     setIsZoomed(false);
@@ -882,7 +966,7 @@ export function ImageViewerScreen({
     }, RESIZE_UNLOCK_FALLBACK_MS);
 
     return undefined;
-  }, [height, performResizeRealign, width]);
+  }, [height, imageId, isVerticalContinuous, performResizeRealign, width]);
 
   const handleShellLayout = useCallback(
     (event: LayoutChangeEvent) => {
@@ -939,6 +1023,7 @@ export function ImageViewerScreen({
       }
       isResizingRef.current = true;
       expectedLandscapeRef.current = nextLandscape;
+      orientationAnchorImageIdRef.current = activeImageIdRef.current ?? imageId;
       orientationAnchorIndexRef.current = activeIndexRef.current;
       suppressViewableUntilRef.current = Date.now() + 450;
       if (resizeUnlockTimerRef.current) {
@@ -1086,6 +1171,17 @@ export function ImageViewerScreen({
       onOpenDetail(targetId);
     },
     [onOpenDetail, prepareOutboundNavigation],
+  );
+
+  const handleOpenSourceVideoSafe = useMemo(
+    () =>
+      onOpenSourceVideo
+        ? (videoId: number, timestampMs: number) => {
+            prepareOutboundNavigation();
+            onOpenSourceVideo(videoId, timestampMs);
+          }
+        : undefined,
+    [onOpenSourceVideo, prepareOutboundNavigation],
   );
 
   const handleOpenIpSafe = useMemo(
@@ -1394,6 +1490,10 @@ export function ImageViewerScreen({
         backlitGlowEnabled={backlitSlideGlow}
         compositionGrid={opticalState.compositionGrid}
         dismissProgress={dismissProgress}
+        eyedropperEnabled={eyedropperEnabled}
+        eyedropperReadout={eyedropperReadoutMemo}
+        onLoupeSampleUV={sampleAtNormalizedStable}
+        xRayConfig={xRayConfig}
         fallbackDominantHex={
           id === imageId && !hasSwitchedAssetRef.current
             ? (heroOriginRect?.dominantHex ?? null)
@@ -1436,7 +1536,10 @@ export function ImageViewerScreen({
       backlitSlideGlow,
       context.space,
       dismissProgress,
+      eyedropperEnabled,
+      eyedropperReadoutMemo,
       fitMode,
+      sampleAtNormalizedStable,
       handleDoubleTapFavorite,
       handleEntryFirstFramePainted,
       handleImageLongPress,
@@ -1463,6 +1566,7 @@ export function ImageViewerScreen({
       pageSize,
       stageScaleShared,
       tapEdgeToPage,
+      xRayConfig,
     ],
   );
 
@@ -1483,7 +1587,11 @@ export function ImageViewerScreen({
         atTopBoundary={atTopBoundary}
         backlitGlowEnabled={backlitSlideGlow}
         compositionGrid={opticalState.compositionGrid}
+        eyedropperEnabled={false}
+        eyedropperReadout={null}
         fitMode={fitMode}
+        onLoupeSampleUV={undefined}
+        xRayConfig={xRayConfig}
         height={pageHeight}
         heroPlaceholderUri={id === imageId ? (heroOriginRect?.thumbnailUri ?? null) : null}
         image={itemsById.get(id)}
@@ -1511,7 +1619,10 @@ export function ImageViewerScreen({
       backlitSlideGlow,
       clampedActiveIndex,
       context.space,
+      eyedropperEnabled,
+      eyedropperReadoutMemo,
       fitMode,
+      sampleAtNormalizedStable,
       handleDoubleTapFavorite,
       handleEntryFirstFramePainted,
       handleImageLongPress,
@@ -1529,6 +1640,8 @@ export function ImageViewerScreen({
       opticalState.valueCheckMode,
       pageHeight,
       pageSize,
+      tapEdgeToPage,
+      xRayConfig,
     ],
   );
 
@@ -1650,7 +1763,7 @@ export function ImageViewerScreen({
       if (deletedCount === 0) {
         throw new Error('没有可删除的图片。');
       }
-      hasDeletedInSessionRef.current = true;
+      // Soft delete already propagates via emitAssetDeleted without invalidating every mounted list's refreshToken.
       if (isMountedRef.current) {
         setPendingDeleteImage(null);
       }
@@ -1662,19 +1775,17 @@ export function ImageViewerScreen({
             await runWithDatabaseSpace(context.space, (db) =>
               imageRepository.restoreMany(db, [target.id]),
             );
+            emitAssetRestored(context.space, target.id);
             if (isMountedRef.current) {
               const restoredIdx = restoreDeletedItem(
                 target,
                 deletedIndex >= 0 ? deletedIndex : activeIndexRef.current,
               );
-              hasDeletedInSessionRef.current = true;
               requestAnimationFrame(() => {
                 if (isMountedRef.current) {
                   jumpToImageIndex(restoredIdx, false);
                 }
               });
-            } else {
-              onRefreshed();
             }
             showToast('已恢复');
           })().catch((undoError) => {
@@ -1795,7 +1906,7 @@ export function ImageViewerScreen({
   }, []);
 
   const exhibitionImages = useMemo(() => {
-    if (!exhibitionVisible && tactileArtifactImageId == null) {
+    if (!exhibitionVisible) {
       return [] as ImageListItem[];
     }
     const list: ImageListItem[] = [];
@@ -1806,7 +1917,7 @@ export function ImageViewerScreen({
       }
     }
     return list;
-  }, [exhibitionVisible, itemsById, orderedIds, tactileArtifactImageId]);
+  }, [exhibitionVisible, itemsById, orderedIds]);
 
   const toggleTapEdgeToPage = useCallback(
     (next: boolean) => {
@@ -1959,7 +2070,7 @@ export function ImageViewerScreen({
           space={context.space}
           targetHeight={pageHeight}
           targetWidth={pageSize}
-          underlyingReady={entryFirstFramePainted && hasCompletedInitialLoad && activeImageId === imageId}
+          underlyingReady={entryFirstFramePainted && activeImageId === imageId}
           uri={heroOriginRect.thumbnailUri}
         />
       ) : null}
@@ -2020,7 +2131,7 @@ export function ImageViewerScreen({
                 </Pressable>
               </View>
             </View>
-          ) : !hasCompletedInitialLoad ? (
+          ) : !hasCompletedInitialLoad && orderedIds.length === 0 ? (
             <View style={styles.stateWrap}>
               {showDelayedLoading ? (
                 <ActivityIndicator color={colors.text.inverse} size="small" />
@@ -2063,6 +2174,7 @@ export function ImageViewerScreen({
               activeIndex={clampedActiveIndex}
               atLeftBoundary={atLeftBoundary}
               atRightBoundary={atRightBoundary}
+              deferNeighbors={!entryHeroArrived && !entryFirstFramePainted}
               enabled={!opticalState.referenceLocked}
               isLoupeActiveShared={isLoupeActiveShared}
               isPinchingShared={isPinchingShared}
@@ -2108,8 +2220,20 @@ export function ImageViewerScreen({
           setMuseumFrameVisible(false);
           setOpticalToolbarVisible((v) => !v);
         }}
-        opticalInspectorActive={opticalToolbarVisible || hasActiveOpticalTools(opticalState)}
-        opticalToolsLatched={!opticalToolbarVisible && hasActiveOpticalTools(opticalState)}
+        opticalInspectorActive={
+          opticalToolbarVisible ||
+          hasActiveOpticalTools(opticalState) ||
+          xRayConfig.mode !== 'off' ||
+          eyedropperEnabled ||
+          histogramVisible
+        }
+        opticalToolsLatched={
+          !opticalToolbarVisible &&
+          (hasActiveOpticalTools(opticalState) ||
+            xRayConfig.mode !== 'off' ||
+            eyedropperEnabled ||
+            histogramVisible)
+        }
         referenceLocked={opticalState.referenceLocked}
         onToggleMuseumFrame={() => {
           setReaderSettingsVisible(false);
@@ -2135,43 +2259,7 @@ export function ImageViewerScreen({
       ) : null}
 
       {/* Layer 4b: Darkroom Optical Inspector Toolbar & Reference Focus Lock Unlock Pill */}
-      <DarkroomOpticalToolbar
-        bottomOffset={
-          controlsVisible
-            ? insets.bottom + (showFilmstrip ? 148 : 88)
-            : Math.max(insets.bottom + spacing[4], spacing[6])
-        }
-        isVerticalContinuous={isVerticalContinuous}
-        onChangeGrid={(mode: CompositionGridMode) =>
-          setOpticalState((prev) => ({ ...prev, compositionGrid: mode }))
-        }
-        onCycleSpiralOrientation={() =>
-          setOpticalState((prev) => ({
-            ...prev,
-            spiralOrientation: cycleSpiralOrientation(prev.spiralOrientation),
-          }))
-        }
-        onCycleValueCheck={() =>
-          setOpticalState((prev) => ({
-            ...prev,
-            valueCheckMode: cycleValueCheckMode(prev.valueCheckMode),
-          }))
-        }
-        onEnableReferenceLock={() => {
-          setControlsVisible(false);
-          setOpticalToolbarVisible(false);
-          setReaderSettingsVisible(false);
-          setCurationSheetVisible(false);
-          setOpticalState((prev) => ({ ...prev, referenceLocked: true }));
-          showToast('已开启临摹专注锁（屏幕常亮 · 长按右上角解锁）');
-        }}
-        onResetAll={() => {
-          setOpticalState(DEFAULT_DARKROOM_OPTICAL_STATE);
-        }}
-        onToggleMirrorX={() =>
-          setOpticalState((prev) => ({ ...prev, mirrorX: !prev.mirrorX }))
-        }
-        state={opticalState}
+      <LazyMountedOverlay
         visible={
           opticalToolbarVisible &&
           !curationSheetVisible &&
@@ -2179,187 +2267,281 @@ export function ImageViewerScreen({
           !museumFrameVisible &&
           !comparePair
         }
-      />
+      >
+        <DarkroomOpticalToolbar
+          bottomOffset={
+            controlsVisible
+              ? insets.bottom + (showFilmstrip ? 148 : 88)
+              : Math.max(insets.bottom + spacing[4], spacing[6])
+          }
+          eyedropperEnabled={eyedropperEnabled}
+          eyedropperSample={eyedropper.currentSample}
+          histogram={eyedropper.histogram}
+          histogramVisible={histogramVisible}
+          isVerticalContinuous={isVerticalContinuous}
+          onChangeGrid={(mode: CompositionGridMode) =>
+            setOpticalState((prev) => ({ ...prev, compositionGrid: mode }))
+          }
+          onChangeXRayConfig={(patch) =>
+            setXRayConfig((prev) => ({ ...prev, ...patch }))
+          }
+          onCopyPinnedSwatches={() => {
+            const hexes = eyedropper.pinnedSwatches.map((s) => s.hex).join(', ');
+            if (hexes) {
+              void Clipboard.setStringAsync(hexes).catch(() => undefined);
+              showToast(`已复制 ${eyedropper.pinnedSwatches.length} 枚色板`);
+            }
+          }}
+          onCycleSpiralOrientation={() =>
+            setOpticalState((prev) => ({
+              ...prev,
+              spiralOrientation: cycleSpiralOrientation(prev.spiralOrientation),
+            }))
+          }
+          onCycleValueCheck={() =>
+            setOpticalState((prev) => ({
+              ...prev,
+              valueCheckMode: cycleValueCheckMode(prev.valueCheckMode),
+            }))
+          }
+          onEnableReferenceLock={() => {
+            setControlsVisible(false);
+            setOpticalToolbarVisible(false);
+            setReaderSettingsVisible(false);
+            setCurationSheetVisible(false);
+            setOpticalState((prev) => ({ ...prev, referenceLocked: true }));
+            showToast('已开启临摹专注锁（屏幕常亮 · 长按右上角解锁）');
+          }}
+          onPinEyedropperSwatch={() => {
+            eyedropper.pinCurrentSwatch();
+            if (eyedropper.currentSample) {
+              showToast(`已采集 ${eyedropper.currentSample.hex}`);
+            }
+          }}
+          onRemovePinnedSwatch={eyedropper.removePinnedSwatch}
+          onResetAll={() => {
+            setOpticalState(DEFAULT_DARKROOM_OPTICAL_STATE);
+            setXRayConfig(DEFAULT_OPTICAL_XRAY_CONFIG);
+            setEyedropperEnabled(false);
+            setHistogramVisible(false);
+            eyedropper.clearPinnedSwatches();
+          }}
+          onToggleEyedropper={() => setEyedropperEnabled((v) => !v)}
+          onToggleHistogram={() => setHistogramVisible((v) => !v)}
+          onToggleMirrorX={() =>
+            setOpticalState((prev) => ({ ...prev, mirrorX: !prev.mirrorX }))
+          }
+          pinnedSwatches={eyedropper.pinnedSwatches}
+          state={opticalState}
+          xRayConfig={xRayConfig}
+          visible={
+            opticalToolbarVisible &&
+            !curationSheetVisible &&
+            !readerSettingsVisible &&
+            !museumFrameVisible &&
+            !comparePair
+          }
+        />
+      </LazyMountedOverlay>
 
-      <ReferenceLockPill
-        onUnlock={() => {
-          setOpticalState((prev) => ({ ...prev, referenceLocked: false }));
-          showToast('已解除临摹专注锁');
-        }}
-        visible={opticalState.referenceLocked}
-      />
+      <LazyMountedOverlay visible={opticalState.referenceLocked}>
+        <ReferenceLockPill
+          onUnlock={() => {
+            setOpticalState((prev) => ({ ...prev, referenceLocked: false }));
+            showToast('已解除临摹专注锁');
+          }}
+          visible={opticalState.referenceLocked}
+        />
+      </LazyMountedOverlay>
 
       {/* Layer 5: Swipe-Up Deep Curation Sheet (5-color palette + space-isolated similar strip) */}
-      <ViewerCurationSheet
-        effectiveLandscape={effectiveLandscape}
-        image={activeImage}
-        isRouteFocused={isFocused}
-        isSavingToAlbum={isSavingToAlbum}
-        onClose={handleCloseCurationSheet}
-        onCompareImages={(imageA, imageB) => setComparePair({ a: imageA, b: imageB })}
-        onExploreColorInGallery={handleExploreColorSafe}
-        onExploreRecipeInGallery={handleExploreRecipeSafe}
-        onExploreSimilarInGallery={handleExploreSimilarSafe}
-        onOpenDetail={handleOpenDetailSafe}
-        onOpenGroup={handleOpenGroupSafe}
-        onOpenIp={handleOpenIpSafe}
-        onOpenSimilarSession={handleOpenSimilarSession}
-        onOpenTag={handleOpenTagSafe}
-        onSaveToAlbum={handleSaveToAlbum}
-        onSendToAi={handleSendToAiSafe}
-        onToast={showToast}
-        space={context.space}
-        visible={curationSheetVisible}
-      />
+      <LazyMountedOverlay visible={curationSheetVisible}>
+        <ViewerCurationSheet
+          effectiveLandscape={effectiveLandscape}
+          image={activeImage}
+          isRouteFocused={isFocused}
+          isSavingToAlbum={isSavingToAlbum}
+          onClose={handleCloseCurationSheet}
+          onCompareImages={(imageA, imageB) => setComparePair({ a: imageA, b: imageB })}
+          onExploreColorInGallery={handleExploreColorSafe}
+          onExploreRecipeInGallery={handleExploreRecipeSafe}
+          onExploreSimilarInGallery={handleExploreSimilarSafe}
+          onOpenDetail={handleOpenDetailSafe}
+          onOpenGroup={handleOpenGroupSafe}
+          onOpenIp={handleOpenIpSafe}
+          onOpenSimilarSession={handleOpenSimilarSession}
+          onOpenSourceVideo={handleOpenSourceVideoSafe}
+          onOpenTag={handleOpenTagSafe}
+          onSaveToAlbum={handleSaveToAlbum}
+          onSendToAi={handleSendToAiSafe}
+          onToast={showToast}
+          space={context.space}
+          visible={curationSheetVisible}
+        />
+      </LazyMountedOverlay>
 
       {/* Layer 5b: Physical Optical Museum Frame & Archival Placard */}
-      <ViewerMuseumFrameOverlay
-        image={activeImage}
-        onClose={() => setMuseumFrameVisible(false)}
-        onExploreColor={handleExploreColorSafe}
-        onToast={showToast}
-        space={context.space}
-        visible={museumFrameVisible}
-      />
+      <LazyMountedOverlay visible={museumFrameVisible}>
+        <ViewerMuseumFrameOverlay
+          image={activeImage}
+          onClose={() => setMuseumFrameVisible(false)}
+          onExploreColor={handleExploreColorSafe}
+          onToast={showToast}
+          space={context.space}
+          visible={museumFrameVisible}
+        />
+      </LazyMountedOverlay>
 
       {/* Layer 5c: Dual-Image Lightbox Cull & Align Studio */}
-      <LightboxCompareModal
-        candidates={comparePair?.candidates}
-        imageA={comparePair?.a ?? null}
-        imageB={comparePair?.b ?? null}
-        onClose={() => setComparePair(null)}
-        onMutated={onRefreshed}
-        onToast={showToast}
-        space={context.space}
-        visible={Boolean(comparePair)}
-      />
+      <LazyMountedOverlay visible={Boolean(comparePair)}>
+        <LightboxCompareModal
+          candidates={comparePair?.candidates}
+          imageA={comparePair?.a ?? null}
+          imageB={comparePair?.b ?? null}
+          onClose={() => setComparePair(null)}
+          onMutated={onRefreshed}
+          onToast={showToast}
+          space={context.space}
+          visible={Boolean(comparePair)}
+        />
+      </LazyMountedOverlay>
 
       {/* Layer 5d: Ambient Exhibition Mode (Desktop Electronic Art Frame) */}
-      <AmbientExhibitionModal
-        images={exhibitionImages}
-        initialImageId={activeImageId}
-        onClose={() => setExhibitionVisible(false)}
-        onRestoreOrientation={handleRestoreOrientationAfterExhibition}
-        restoreStatusBarOnClose={false}
-        space={context.space}
-        title={sessionLabel}
-        visible={exhibitionVisible}
-      />
-
-      {/* Layer 5e: Tactile Artifact Stage (Acrylic Block / Foil Specimen Card) */}
-      <TactileArtifactModal
-        images={exhibitionImages}
-        initialImageId={tactileArtifactImageId}
-        ipName={sessionLabel}
-        onClose={() => setTactileArtifactImageId(null)}
-        onToast={showToast}
-        preserveStatusBar
-        space={context.space}
-        visible={tactileArtifactImageId != null}
-      />
+      <LazyMountedOverlay visible={exhibitionVisible}>
+        <AmbientExhibitionModal
+          images={exhibitionImages}
+          initialImageId={activeImageId}
+          onClose={() => setExhibitionVisible(false)}
+          onRestoreOrientation={handleRestoreOrientationAfterExhibition}
+          restoreStatusBarOnClose={false}
+          space={context.space}
+          title={sessionLabel}
+          visible={exhibitionVisible}
+        />
+      </LazyMountedOverlay>
 
       {/* Layer 6: Compact Floating Darkroom Settings Card */}
-      <ViewerSettingsSheet
-        backlitSlideGlow={backlitSlideGlow}
-        canReverseOrder={orderedIds.length > 1}
-        canStartExhibition={orderedIds.length > 0}
-        effectiveLandscape={effectiveLandscape}
-        fitMode={fitMode}
-        isOrderReversed={isOrderReversed}
-        onChangeFitMode={updateFitMode}
-        onChangeOrientation={handleChangeOrientationFromSettings}
-        onChangeReaderMode={updateReaderMode}
-        onClose={handleCloseSettings}
-        onReverseOrder={handleReverseOrder}
-        onStartExhibition={handleStartExhibition}
-        onToggleBacklitSlideGlow={toggleBacklitSlideGlow}
-        onToggleFilmstrip={toggleFilmstrip}
-        onToggleTapEdgeToPage={toggleTapEdgeToPage}
-        readerMode={readerMode}
-        showFilmstrip={showFilmstrip}
-        tapEdgeToPage={tapEdgeToPage}
-        visible={readerSettingsVisible}
-      />
+      <LazyMountedOverlay visible={readerSettingsVisible}>
+        <ViewerSettingsSheet
+          backlitSlideGlow={backlitSlideGlow}
+          canReverseOrder={orderedIds.length > 1}
+          canStartExhibition={orderedIds.length > 0}
+          effectiveLandscape={effectiveLandscape}
+          fitMode={fitMode}
+          isOrderReversed={isOrderReversed}
+          onChangeFitMode={updateFitMode}
+          onChangeOrientation={handleChangeOrientationFromSettings}
+          onChangeReaderMode={updateReaderMode}
+          onClose={handleCloseSettings}
+          onReverseOrder={handleReverseOrder}
+          onStartExhibition={handleStartExhibition}
+          onToggleBacklitSlideGlow={toggleBacklitSlideGlow}
+          onToggleFilmstrip={toggleFilmstrip}
+          onToggleTapEdgeToPage={toggleTapEdgeToPage}
+          readerMode={readerMode}
+          showFilmstrip={showFilmstrip}
+          tapEdgeToPage={tapEdgeToPage}
+          visible={readerSettingsVisible}
+        />
+      </LazyMountedOverlay>
 
       {/* Layer 7: Compact Bottom-Right Anchored Darkroom Action Popover */}
-      <ViewerActionPopover
-        canDelete={!isViewingDeletedOnly}
-        canLightboxCompare={Boolean(actionImage && orderedIds.length >= 2 && actionImage.mediaType !== 'video')}
-        canSendToAi={Boolean(handleSendToAiSafe)}
-        canTactileInspect={Boolean(actionImage && actionImage.mediaType !== 'video')}
-        isDeletingImage={isDeletingImage}
-        isSavingToAlbum={isSavingToAlbum}
-        measuredBottomBarHeight={measuredBottomBarHeight}
-        onClose={() => setActionImage(null)}
-        onOpenCurationSheet={() => {
-          if (!isMountedRef.current) return;
-          handleOpenCurationSheet();
-        }}
-        onOpenDetail={() => {
-          if (!isMountedRef.current || !actionImage) return;
-          handleOpenDetailSafe(actionImage.id);
-        }}
-        onOpenTactileArtifact={() => {
-          if (!isMountedRef.current || !actionImage) return;
-          setTactileArtifactImageId(actionImage.id);
-        }}
-        onOpenLightboxCompare={() => {
-          if (!isMountedRef.current || !actionImage) return;
-          const loadedPhotos = orderedIds
-            .map((id) => itemsByIdRef.current.get(id))
-            .filter(
-              (item): item is ImageListItem =>
-                item != null && item.mediaType !== 'video',
-            );
-          const current = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
-          const curIdx = loadedPhotos.findIndex((p) => p.id === current.id);
-          const partner =
-            curIdx >= 0
-              ? (loadedPhotos[curIdx + 1] ?? loadedPhotos[curIdx - 1])
-              : loadedPhotos.find((p) => p.id !== current.id);
-          if (!partner) {
-            showToast('当前至少需要 2 张静态图片才可进入灯箱对比');
-            return;
+      <LazyMountedOverlay visible={Boolean(actionImage)}>
+        <ViewerActionPopover
+          canDelete={!isViewingDeletedOnly}
+          canLightboxCompare={Boolean(actionImage && orderedIds.length >= 2 && actionImage.mediaType !== 'video')}
+          canSendToAi={Boolean(handleSendToAiSafe)}
+          isDeletingImage={isDeletingImage}
+          isSavingToAlbum={isSavingToAlbum}
+          measuredBottomBarHeight={measuredBottomBarHeight}
+          onClose={() => setActionImage(null)}
+          onOpenCurationSheet={() => {
+            if (!isMountedRef.current) return;
+            handleOpenCurationSheet();
+          }}
+          onOpenWallpaperStudio={
+            actionImage && actionImage.mediaType !== 'video'
+              ? () => {
+                  if (!isMountedRef.current || !actionImage) return;
+                  const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+                  setWallpaperImage(target);
+                }
+              : undefined
           }
-          setComparePair({ a: current, b: partner, candidates: loadedPhotos });
-        }}
-        onRequestDelete={() => {
-          if (!isMountedRef.current || !actionImage) return;
-          const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
-          setPendingDeleteImage(target);
-        }}
-        onSaveToAlbum={() => {
-          if (!isMountedRef.current || !actionImage) return;
-          const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
-          void handleSaveToAlbum(target);
-        }}
-        onSendToAi={
-          handleSendToAiSafe
-            ? () => {
-                if (!isMountedRef.current || !actionImage) return;
-                const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
-                handleSendToAiSafe(target);
-              }
-            : undefined
-        }
-        visible={Boolean(actionImage)}
-      />
+          onOpenDetail={() => {
+            if (!isMountedRef.current || !actionImage) return;
+            handleOpenDetailSafe(actionImage.id);
+          }}
+          onOpenLightboxCompare={() => {
+            if (!isMountedRef.current || !actionImage) return;
+            const loadedPhotos = orderedIds
+              .map((id) => itemsByIdRef.current.get(id))
+              .filter(
+                (item): item is ImageListItem =>
+                  item != null && item.mediaType !== 'video',
+              );
+            const current = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+            const curIdx = loadedPhotos.findIndex((p) => p.id === current.id);
+            const partner =
+              curIdx >= 0
+                ? (loadedPhotos[curIdx + 1] ?? loadedPhotos[curIdx - 1])
+                : loadedPhotos.find((p) => p.id !== current.id);
+            if (!partner) {
+              showToast('当前至少需要 2 张静态图片才可进入灯箱对比');
+              return;
+            }
+            setComparePair({ a: current, b: partner, candidates: loadedPhotos });
+          }}
+          onRequestDelete={() => {
+            if (!isMountedRef.current || !actionImage) return;
+            const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+            setPendingDeleteImage(target);
+          }}
+          onSaveToAlbum={() => {
+            if (!isMountedRef.current || !actionImage) return;
+            const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+            void handleSaveToAlbum(target);
+          }}
+          onSendToAi={
+            handleSendToAiSafe
+              ? () => {
+                  if (!isMountedRef.current || !actionImage) return;
+                  const target = itemsByIdRef.current.get(actionImage.id) ?? actionImage;
+                  handleSendToAiSafe(target);
+                }
+              : undefined
+          }
+          visible={Boolean(actionImage)}
+        />
+      </LazyMountedOverlay>
 
-      <AppDialog
-        danger
-        dismissible={!isDeletingImage}
-        message="删除后会进入回收站状态，原图和缩略图文件仍会保留在本地。"
-        onClose={() => setPendingDeleteImage(null)}
-        onPrimary={() => {
-          void confirmDeleteImage();
-        }}
-        primaryDisabled={isDeletingImage}
-        primaryLabel={isDeletingImage ? '删除中…' : '确认删除'}
-        space={context.space}
-        title="确认删除到回收站"
-        tone="dark"
-        visible={Boolean(pendingDeleteImage)}
-      />
+      <LazyMountedOverlay visible={Boolean(wallpaperImage)}>
+        <WallpaperStudioModal
+          image={wallpaperImage}
+          onClose={() => setWallpaperImage(null)}
+          onToast={showToast}
+          space={context.space}
+          visible={Boolean(wallpaperImage)}
+        />
+      </LazyMountedOverlay>
+
+      <LazyMountedOverlay visible={Boolean(pendingDeleteImage)}>
+        <AppDialog
+          danger
+          dismissible={!isDeletingImage}
+          message="删除后会进入回收站状态，原图和缩略图文件仍会保留在本地。"
+          onClose={() => setPendingDeleteImage(null)}
+          onPrimary={() => {
+            void confirmDeleteImage();
+          }}
+          primaryDisabled={isDeletingImage}
+          primaryLabel={isDeletingImage ? '删除中…' : '确认删除'}
+          space={context.space}
+          title="确认删除到回收站"
+          tone="dark"
+          visible={Boolean(pendingDeleteImage)}
+        />
+      </LazyMountedOverlay>
     </View>
   );
 }

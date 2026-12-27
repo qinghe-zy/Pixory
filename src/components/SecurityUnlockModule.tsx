@@ -1,365 +1,673 @@
-import React, { useEffect, useState, useRef } from 'react';
-import { View, StyleSheet, PanResponder, Pressable, Text, Animated } from 'react-native';
-import Svg, { Circle, Line } from 'react-native-svg';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  runOnJS,
+  useAnimatedProps,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
+import Svg, { Line } from 'react-native-svg';
+import * as Haptics from 'expo-haptics';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { Ionicons } from '@expo/vector-icons';
+
 import { colors, radius, spacing, typography } from '../design/tokens';
 import { authenticatePersonalBiometric } from '../services/personalSystemService';
+import {
+  appendPatternNode,
+  computeResponsivePatternSize,
+  getPatternNodeCoords,
+  PATTERN_DRAG_HIT_RATIO,
+  PATTERN_GRID_SIZE,
+  PATTERN_MIN_NODES,
+  PATTERN_NODE_COUNT,
+  PATTERN_START_HIT_RATIO,
+} from './personal-auth/patternLockGeometry';
+import { useAuthShellScrollLock } from './personal-auth/PersonalAuthFullscreenShell';
 
-const GRID_SIZE = 3;
-const DOT_RADIUS = 6;
-const DOT_ACTIVE_RADIUS = 12;
+const AnimatedLine = Animated.createAnimatedComponent(Line);
 
-interface Point {
-  x: number;
-  y: number;
-}
+const ERROR_CLEAR_DELAY_MS = 620;
+const IDLE_CLEAR_DELAY_MS = 520;
+const BIOMETRIC_SUCCESS_DELAY_MS = 220;
+const BIOMETRIC_RESET_DELAY_MS = 1600;
+const LINE_STROKE_WIDTH = 3.5;
+
+const ACTIVE_HALO_COLOR = 'rgba(26, 28, 28, 0.09)'; // translucent halo derived from colors.primary.default
+const IDLE_RING_COLOR = 'rgba(26, 28, 28, 0.045)'; // faint paper-ink guide ring for visual rhythm
+const SUCCESS_HALO_COLOR = 'rgba(54, 131, 103, 0.14)'; // translucent halo derived from colors.semantic.taskSuccess
 
 export type BiometricState = 'idle' | 'scanning' | 'success' | 'failed';
+export type PatternUnlockStatus = 'idle' | 'verifying' | 'success' | 'error';
 
 export interface SecurityUnlockModuleProps {
   onUnlockAttempt: (patternStr: string) => void;
-  onBiometricSuccess: () => void;
+  onBiometricSuccess?: () => void;
   onBiometricError?: (error: string) => void;
   onUnlockErrorHint?: (msg: string) => void;
+  onDrawStart?: () => void;
   size?: number;
   isError?: boolean;
+  status?: PatternUnlockStatus;
   disableBiometric?: boolean;
   disabled?: boolean;
+  biometricLabel?: string;
 }
+
+interface PatternNodeViewProps {
+  x: number;
+  y: number;
+  active: boolean;
+  tone: 'idle' | 'active' | 'error' | 'success';
+  reducedMotion: boolean;
+}
+
+const NODE_HALO_SIZE = 44;
+const NODE_IDLE_RING_SIZE = 28;
+const NODE_CORE_BASE_SIZE = 11;
+
+const PatternNodeView = React.memo(function PatternNodeView({
+  x,
+  y,
+  active,
+  tone,
+  reducedMotion,
+}: PatternNodeViewProps) {
+  const progress = useSharedValue(active ? 1 : 0);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      progress.value = active ? 1 : 0;
+      return;
+    }
+    progress.value = active
+      ? withSpring(1, { damping: 15, stiffness: 340, mass: 0.7 })
+      : withTiming(0, { duration: 180 });
+  }, [active, progress, reducedMotion]);
+
+  const haloStyle = useAnimatedStyle(() => ({
+    opacity: progress.value,
+    transform: [{ scale: 0.52 + progress.value * 0.48 }],
+  }));
+
+  const coreStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 + progress.value * 0.36 }],
+  }));
+
+  const coreColor =
+    tone === 'error'
+      ? colors.semantic.danger
+      : tone === 'success'
+      ? colors.semantic.taskSuccess
+      : tone === 'active'
+      ? colors.primary.default
+      : colors.border.strong;
+
+  const haloColor =
+    tone === 'error'
+      ? colors.semantic.dangerBackground
+      : tone === 'success'
+      ? SUCCESS_HALO_COLOR
+      : ACTIVE_HALO_COLOR;
+
+  return (
+    <View
+      pointerEvents="none"
+      style={[
+        styles.nodeAnchor,
+        {
+          left: x,
+          top: y,
+        },
+      ]}
+    >
+      <View
+        style={[
+          styles.idleRing,
+          {
+            width: NODE_IDLE_RING_SIZE,
+            height: NODE_IDLE_RING_SIZE,
+            marginLeft: -NODE_IDLE_RING_SIZE / 2,
+            marginTop: -NODE_IDLE_RING_SIZE / 2,
+          },
+        ]}
+      />
+      <Animated.View
+        style={[
+          styles.activeHalo,
+          {
+            backgroundColor: haloColor,
+            width: NODE_HALO_SIZE,
+            height: NODE_HALO_SIZE,
+            marginLeft: -NODE_HALO_SIZE / 2,
+            marginTop: -NODE_HALO_SIZE / 2,
+          },
+          haloStyle,
+        ]}
+      />
+      <Animated.View
+        style={[
+          styles.nodeCore,
+          {
+            backgroundColor: coreColor,
+            width: NODE_CORE_BASE_SIZE,
+            height: NODE_CORE_BASE_SIZE,
+            marginLeft: -NODE_CORE_BASE_SIZE / 2,
+            marginTop: -NODE_CORE_BASE_SIZE / 2,
+          },
+          coreStyle,
+        ]}
+      />
+    </View>
+  );
+});
 
 export function SecurityUnlockModule({
   onUnlockAttempt,
   onBiometricSuccess,
   onBiometricError,
   onUnlockErrorHint,
-  size = 280,
+  onDrawStart,
+  size: sizeProp,
   isError = false,
+  status = 'idle',
   disableBiometric = false,
   disabled = false,
+  biometricLabel = '点击使用指纹/面容解锁',
 }: SecurityUnlockModuleProps) {
+  const { width: windowWidth } = useWindowDimensions();
+  const size = sizeProp ?? computeResponsivePatternSize(windowWidth);
+  const reducedMotion = useReducedMotion();
+  const shellScrollLock = useAuthShellScrollLock();
+
   const [activeNodes, setActiveNodes] = useState<number[]>([]);
-  const [currentPoint, setCurrentPoint] = useState<Point | null>(null);
   const [localError, setLocalError] = useState(false);
   const [biometricAvailable, setBiometricAvailable] = useState(false);
   const [biometricState, setBiometricState] = useState<BiometricState>('idle');
   const [biometricFeedbackMsg, setBiometricFeedbackMsg] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
   const activeNodesRef = useRef<number[]>([]);
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const biometricTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const biometricAnim = useRef(new Animated.Value(1)).current;
-  const shakeAnim = useRef(new Animated.Value(0)).current;
+  const prevErrorRef = useRef(false);
 
-  // Nodes coordinates inside the SVG
-  const nodeOffset = size / (GRID_SIZE + 1);
-  const hitSlop = nodeOffset * 0.4;
+  const onUnlockAttemptRef = useRef(onUnlockAttempt);
+  const onUnlockErrorHintRef = useRef(onUnlockErrorHint);
+  const onDrawStartRef = useRef(onDrawStart);
+  const isErrorRef = useRef(isError);
+  const statusRef = useRef(status);
 
-  const cancelPendingClear = () => {
+  onUnlockAttemptRef.current = onUnlockAttempt;
+  onUnlockErrorHintRef.current = onUnlockErrorHint;
+  onDrawStartRef.current = onDrawStart;
+  isErrorRef.current = isError;
+  statusRef.current = status;
+
+  const interactionDisabled = disabled || status === 'verifying' || status === 'success';
+  const hasError = isError || status === 'error' || localError;
+  const isSuccess = status === 'success';
+
+  // UI-thread shared values for silky 60/120fps trailing line and whole-board shake
+  const fingerX = useSharedValue(0);
+  const fingerY = useSharedValue(0);
+  const lastNodeX = useSharedValue(0);
+  const lastNodeY = useSharedValue(0);
+  const isDragging = useSharedValue(0);
+  const didEndGesture = useSharedValue(0);
+  const lastLatchedNode = useSharedValue(-1);
+  const boardShakeX = useSharedValue(0);
+  const biometricScale = useSharedValue(1);
+
+  const nodeOffset = size / (PATTERN_GRID_SIZE + 1);
+  const nodeCoords = useMemo(
+    () => Array.from({ length: PATTERN_NODE_COUNT }, (_, i) => getPatternNodeCoords(i, size)),
+    [size]
+  );
+
+  const cancelPendingClear = useCallback(() => {
     if (clearTimerRef.current) {
       clearTimeout(clearTimerRef.current);
       clearTimerRef.current = null;
     }
-  };
+  }, []);
 
-  const cancelBiometricTimer = () => {
+  const cancelBiometricTimer = useCallback(() => {
     if (biometricTimerRef.current) {
       clearTimeout(biometricTimerRef.current);
       biometricTimerRef.current = null;
     }
-  };
+  }, []);
+
+  const resetPattern = useCallback(() => {
+    cancelPendingClear();
+    activeNodesRef.current = [];
+    setActiveNodes([]);
+    setLocalError(false);
+    isDragging.value = 0;
+    lastLatchedNode.value = -1;
+  }, [cancelPendingClear, isDragging, lastLatchedNode]);
+
+  const triggerBoardShake = useCallback(() => {
+    if (reducedMotion) {
+      return;
+    }
+    boardShakeX.value = withSequence(
+      withTiming(-9, { duration: 48 }),
+      withTiming(9, { duration: 52 }),
+      withTiming(-6, { duration: 48 }),
+      withTiming(5, { duration: 48 }),
+      withTiming(-2, { duration: 42 }),
+      withTiming(0, { duration: 42 })
+    );
+  }, [boardShakeX, reducedMotion]);
+
+  const triggerBiometricPulse = useCallback(
+    (active: boolean) => {
+      if (reducedMotion || !active) {
+        biometricScale.value = 1;
+        return;
+      }
+      biometricScale.value = withSequence(
+        withTiming(1.12, { duration: 360 }),
+        withTiming(1, { duration: 360 })
+      );
+    },
+    [biometricScale, reducedMotion]
+  );
 
   useEffect(() => {
-    void checkBiometric();
+    mountedRef.current = true;
+    void (async () => {
+      try {
+        const hasHardware = await LocalAuthentication.hasHardwareAsync();
+        const isEnrolled = await LocalAuthentication.isEnrolledAsync();
+        if (mountedRef.current) {
+          setBiometricAvailable(hasHardware && isEnrolled);
+        }
+      } catch {
+        // ignore biometric capability probe errors
+      }
+    })();
     return () => {
+      mountedRef.current = false;
+      shellScrollLock?.setScrollEnabled(true);
       cancelPendingClear();
       cancelBiometricTimer();
     };
-  }, []);
+  }, [cancelBiometricTimer, cancelPendingClear, shellScrollLock]);
 
-  const checkBiometric = async () => {
-    try {
-      const hasHardware = await LocalAuthentication.hasHardwareAsync();
-      const isEnrolled = await LocalAuthentication.isEnrolledAsync();
-      setBiometricAvailable(hasHardware && isEnrolled);
-    } catch (e) {
-      console.log('Biometric check error:', e);
-    }
-  };
-
-  const onUnlockAttemptRef = useRef(onUnlockAttempt);
-  const isErrorRef = useRef(isError);
-  const disabledRef = useRef(disabled);
-
+  // Handle external error state transitions (shake whole board + haptic + auto-clear)
   useEffect(() => {
-    onUnlockAttemptRef.current = onUnlockAttempt;
-    isErrorRef.current = isError;
-    disabledRef.current = disabled;
-  }, [onUnlockAttempt, isError, disabled]);
-
-  // Handle external isError changes
-  useEffect(() => {
-    if (isError) {
+    const externalError = isError || status === 'error';
+    if (externalError && !prevErrorRef.current) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
+      triggerBoardShake();
       cancelPendingClear();
       clearTimerRef.current = setTimeout(() => {
-        setActiveNodes([]);
-        activeNodesRef.current = [];
-      }, 800);
+        resetPattern();
+      }, ERROR_CLEAR_DELAY_MS);
     }
-  }, [isError]);
+    prevErrorRef.current = externalError;
+  }, [cancelPendingClear, isError, resetPattern, status, triggerBoardShake]);
 
-  const triggerShake = () => {
-    shakeAnim.setValue(0);
-    Animated.sequence([
-      Animated.timing(shakeAnim, { toValue: -8, duration: 60, useNativeDriver: true }),
-      Animated.timing(shakeAnim, { toValue: 8, duration: 60, useNativeDriver: true }),
-      Animated.timing(shakeAnim, { toValue: -6, duration: 60, useNativeDriver: true }),
-      Animated.timing(shakeAnim, { toValue: 6, duration: 60, useNativeDriver: true }),
-      Animated.timing(shakeAnim, { toValue: 0, duration: 60, useNativeDriver: true }),
-    ]).start();
-  };
+  // Handle success visual state (caller fires Success haptic immediately on resolve to prevent unmount drop)
+  useEffect(() => {
+    if (status === 'success') {
+      cancelPendingClear();
+      isDragging.value = 0;
+    }
+  }, [cancelPendingClear, isDragging, status]);
 
-  const triggerBiometric = async () => {
+  const triggerBiometric = useCallback(async () => {
+    if (interactionDisabled || biometricState === 'scanning') {
+      return;
+    }
     setBiometricState('scanning');
     setBiometricFeedbackMsg('正在等待验证...');
-
-    // Pulse animation
-    const pulseLoop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(biometricAnim, { toValue: 1.15, duration: 500, useNativeDriver: true }),
-        Animated.timing(biometricAnim, { toValue: 1, duration: 500, useNativeDriver: true }),
-      ])
-    );
-    pulseLoop.start();
+    triggerBiometricPulse(true);
 
     try {
       const result = await authenticatePersonalBiometric('验证指纹进入隐私空间');
-
-      pulseLoop.stop();
-      biometricAnim.setValue(1);
+      if (!mountedRef.current) {
+        return;
+      }
+      triggerBiometricPulse(false);
 
       if (result.ok) {
         setBiometricState('success');
         setBiometricFeedbackMsg('指纹验证成功');
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
         cancelBiometricTimer();
         biometricTimerRef.current = setTimeout(() => {
-          onBiometricSuccess();
-        }, 320);
+          if (mountedRef.current) {
+            onBiometricSuccess?.();
+          }
+        }, BIOMETRIC_SUCCESS_DELAY_MS);
       } else {
         setBiometricState('failed');
         setBiometricFeedbackMsg(result.message || '指纹不匹配，请重试');
-        triggerShake();
         if (result.errorCode && result.errorCode !== 'user_cancel') {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
           onBiometricError?.(result.message || result.errorCode);
         }
         cancelBiometricTimer();
         biometricTimerRef.current = setTimeout(() => {
-          setBiometricState('idle');
-          setBiometricFeedbackMsg(null);
-        }, 1600);
+          if (mountedRef.current) {
+            setBiometricState('idle');
+            setBiometricFeedbackMsg(null);
+          }
+        }, BIOMETRIC_RESET_DELAY_MS);
       }
-    } catch (e) {
-      pulseLoop.stop();
-      biometricAnim.setValue(1);
+    } catch {
+      if (!mountedRef.current) {
+        return;
+      }
+      triggerBiometricPulse(false);
       setBiometricState('failed');
       setBiometricFeedbackMsg('指纹识别异常');
-      triggerShake();
-      console.log('Biometric auth error:', e);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
       cancelBiometricTimer();
       biometricTimerRef.current = setTimeout(() => {
-        setBiometricState('idle');
-        setBiometricFeedbackMsg(null);
-      }, 1600);
+        if (mountedRef.current) {
+          setBiometricState('idle');
+          setBiometricFeedbackMsg(null);
+        }
+      }, BIOMETRIC_RESET_DELAY_MS);
     }
-  };
+  }, [
+    biometricState,
+    cancelBiometricTimer,
+    interactionDisabled,
+    onBiometricError,
+    onBiometricSuccess,
+    triggerBiometricPulse,
+  ]);
 
-  const getNodeIndex = (x: number, y: number): number | null => {
-    for (let row = 0; row < GRID_SIZE; row++) {
-      for (let col = 0; col < GRID_SIZE; col++) {
-        const cx = (col + 1) * nodeOffset;
-        const cy = (row + 1) * nodeOffset;
-        const dist = Math.sqrt(Math.pow(x - cx, 2) + Math.pow(y - cy, 2));
-        if (dist <= hitSlop) {
-          return row * GRID_SIZE + col;
+  const handleGestureStart = useCallback(
+    (initialNode: number) => {
+      shellScrollLock?.setScrollEnabled(false);
+      // Cancel any lingering error/clear timer immediately so retrying feels instant
+      cancelPendingClear();
+      setLocalError(false);
+      onDrawStartRef.current?.();
+
+      if (initialNode >= 0) {
+        const nextNodes = [initialNode];
+        activeNodesRef.current = nextNodes;
+        setActiveNodes(nextNodes);
+        void Haptics.selectionAsync().catch(() => undefined);
+      } else {
+        activeNodesRef.current = [];
+        setActiveNodes([]);
+      }
+    },
+    [cancelPendingClear, shellScrollLock]
+  );
+
+  const handleLatchNode = useCallback((nodeIndex: number) => {
+    const prevNodes = activeNodesRef.current;
+    if (prevNodes.includes(nodeIndex)) {
+      return;
+    }
+    const nextNodes = appendPatternNode(prevNodes, nodeIndex);
+    activeNodesRef.current = nextNodes;
+    setActiveNodes(nextNodes);
+    void Haptics.selectionAsync().catch(() => undefined);
+  }, []);
+
+  const handleGestureComplete = useCallback(() => {
+    shellScrollLock?.setScrollEnabled(true);
+    const nodes = activeNodesRef.current;
+    if (nodes.length === 0) {
+      return;
+    }
+
+    if (nodes.length < PATTERN_MIN_NODES) {
+      setLocalError(true);
+      onUnlockErrorHintRef.current?.(`至少连接 ${PATTERN_MIN_NODES} 个点`);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
+      triggerBoardShake();
+      cancelPendingClear();
+      clearTimerRef.current = setTimeout(() => {
+        resetPattern();
+      }, ERROR_CLEAR_DELAY_MS);
+      return;
+    }
+
+    const patternStr = nodes.join('');
+    onUnlockAttemptRef.current(patternStr);
+
+    cancelPendingClear();
+    clearTimerRef.current = setTimeout(() => {
+      if (!isErrorRef.current && statusRef.current === 'idle') {
+        resetPattern();
+      }
+    }, IDLE_CLEAR_DELAY_MS);
+  }, [cancelPendingClear, resetPattern, shellScrollLock, triggerBoardShake]);
+
+  const handleGestureAbort = useCallback(() => {
+    shellScrollLock?.setScrollEnabled(true);
+    resetPattern();
+  }, [resetPattern, shellScrollLock]);
+
+  const panGesture = useMemo(() => {
+    const startHitRadiusSq = Math.pow(nodeOffset * PATTERN_START_HIT_RATIO, 2);
+    const dragHitRadiusSq = Math.pow(nodeOffset * PATTERN_DRAG_HIT_RATIO, 2);
+
+    const findNodeWorklet = (px: number, py: number, radiusSq: number): number => {
+      'worklet';
+      let best = -1;
+      let bestDist = 1e9;
+      for (let r = 0; r < PATTERN_GRID_SIZE; r += 1) {
+        for (let c = 0; c < PATTERN_GRID_SIZE; c += 1) {
+          const cx = (c + 1) * nodeOffset;
+          const cy = (r + 1) * nodeOffset;
+          const dx = px - cx;
+          const dy = py - cy;
+          const d = dx * dx + dy * dy;
+          if (d <= radiusSq && d < bestDist) {
+            bestDist = d;
+            best = r * PATTERN_GRID_SIZE + c;
+          }
         }
       }
-    }
-    return null;
-  };
-
-  const getNodeCoords = (index: number): Point => {
-    const row = Math.floor(index / GRID_SIZE);
-    const col = index % GRID_SIZE;
-    return {
-      x: (col + 1) * nodeOffset,
-      y: (row + 1) * nodeOffset,
+      return best;
     };
-  };
 
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => !disabledRef.current,
-      onStartShouldSetPanResponderCapture: () => !disabledRef.current,
-      onMoveShouldSetPanResponder: () => !disabledRef.current,
-      onMoveShouldSetPanResponderCapture: () => !disabledRef.current,
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: (evt) => {
-        cancelPendingClear();
-        setLocalError(false);
+    const getCenterX = (idx: number): number => {
+      'worklet';
+      const col = idx % PATTERN_GRID_SIZE;
+      return (col + 1) * nodeOffset;
+    };
 
-        const { locationX, locationY } = evt.nativeEvent;
-        const node = getNodeIndex(locationX, locationY);
-        if (node !== null) {
-          setActiveNodes([node]);
-          activeNodesRef.current = [node];
+    const getCenterY = (idx: number): number => {
+      'worklet';
+      const row = Math.floor(idx / PATTERN_GRID_SIZE);
+      return (row + 1) * nodeOffset;
+    };
+
+    return Gesture.Pan()
+      .enabled(!interactionDisabled)
+      .minDistance(0)
+      .shouldCancelWhenOutside(false)
+      .onBegin((event) => {
+        didEndGesture.value = 0;
+        const cx = Math.max(0, Math.min(size, event.x));
+        const cy = Math.max(0, Math.min(size, event.y));
+        fingerX.value = cx;
+        fingerY.value = cy;
+
+        const hit = findNodeWorklet(cx, cy, startHitRadiusSq);
+        lastLatchedNode.value = hit;
+        if (hit >= 0) {
+          lastNodeX.value = getCenterX(hit);
+          lastNodeY.value = getCenterY(hit);
+          isDragging.value = 1;
         } else {
-          setActiveNodes([]);
-          activeNodesRef.current = [];
+          isDragging.value = 0;
         }
-        setCurrentPoint({ x: locationX, y: locationY });
-      },
-      onPanResponderMove: (evt) => {
-        const { locationX, locationY } = evt.nativeEvent;
-        setCurrentPoint({ x: locationX, y: locationY });
-        const node = getNodeIndex(locationX, locationY);
-        
-        if (node !== null) {
-          const nodes = activeNodesRef.current;
-          if (!nodes.includes(node)) {
-            // Check for intermediate node
-            const lastNode = nodes[nodes.length - 1];
-            if (lastNode !== undefined) {
-              const row1 = Math.floor(lastNode / GRID_SIZE);
-              const col1 = lastNode % GRID_SIZE;
-              const row2 = Math.floor(node / GRID_SIZE);
-              const col2 = node % GRID_SIZE;
-              
-              if ((row1 === row2 && Math.abs(col1 - col2) === 2) || 
-                  (col1 === col2 && Math.abs(row1 - row2) === 2) ||
-                  (Math.abs(row1 - row2) === 2 && Math.abs(col1 - col2) === 2)) {
-                const midNode = ((row1 + row2) / 2) * GRID_SIZE + (col1 + col2) / 2;
-                if (!nodes.includes(midNode)) {
-                  nodes.push(midNode);
-                }
-              }
-            }
-            
-            nodes.push(node);
-            activeNodesRef.current = [...nodes];
-            setActiveNodes([...nodes]);
+        runOnJS(handleGestureStart)(hit);
+      })
+      .onUpdate((event) => {
+        const cx = Math.max(0, Math.min(size, event.x));
+        const cy = Math.max(0, Math.min(size, event.y));
+        fingerX.value = cx;
+        fingerY.value = cy;
+
+        const isFirstHit = isDragging.value === 0;
+        const hit = findNodeWorklet(cx, cy, isFirstHit ? startHitRadiusSq : dragHitRadiusSq);
+        if (hit >= 0 && hit !== lastLatchedNode.value) {
+          lastLatchedNode.value = hit;
+          lastNodeX.value = getCenterX(hit);
+          lastNodeY.value = getCenterY(hit);
+          isDragging.value = 1;
+          runOnJS(handleLatchNode)(hit);
+        }
+      })
+      .onEnd(() => {
+        didEndGesture.value = 1;
+        isDragging.value = 0;
+        lastLatchedNode.value = -1;
+        runOnJS(handleGestureComplete)();
+      })
+      .onFinalize((_event, success) => {
+        const endedCleanly = didEndGesture.value === 1;
+        isDragging.value = 0;
+        lastLatchedNode.value = -1;
+        if (!endedCleanly || !success) {
+          if (!endedCleanly) {
+            runOnJS(handleGestureAbort)();
           }
         }
-      },
-      onPanResponderRelease: () => {
-        setCurrentPoint(null);
-        const nodes = activeNodesRef.current;
+      });
+  }, [
+    didEndGesture,
+    fingerX,
+    fingerY,
+    handleGestureAbort,
+    handleGestureComplete,
+    handleGestureStart,
+    handleLatchNode,
+    interactionDisabled,
+    isDragging,
+    lastLatchedNode,
+    lastNodeX,
+    lastNodeY,
+    nodeOffset,
+    size,
+  ]);
 
-        if (nodes.length > 0) {
-          if (nodes.length < 4) {
-            setLocalError(true);
-            onUnlockErrorHint?.('至少连接 4 个点');
-            cancelPendingClear();
-            clearTimerRef.current = setTimeout(() => {
-              setLocalError(false);
-              setActiveNodes([]);
-              activeNodesRef.current = [];
-            }, 700);
-            return;
-          }
+  const boardAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: boardShakeX.value }],
+  }));
 
-          const patternStr = nodes.join('');
-          onUnlockAttemptRef.current(patternStr);
-        }
+  const biometricAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: biometricScale.value }],
+  }));
 
-        cancelPendingClear();
-        clearTimerRef.current = setTimeout(() => {
-          if (!isErrorRef.current) {
-            setActiveNodes([]);
-            activeNodesRef.current = [];
-          }
-        }, 800);
-      },
-      onPanResponderTerminate: () => {
-        setCurrentPoint(null);
-        cancelPendingClear();
-        setLocalError(false);
-        setActiveNodes([]);
-        activeNodesRef.current = [];
-      },
-    })
-  ).current;
+  const trailingLineProps = useAnimatedProps(() => ({
+    x1: lastNodeX.value,
+    y1: lastNodeY.value,
+    x2: fingerX.value,
+    y2: fingerY.value,
+    opacity: isDragging.value === 1 ? 0.38 : 0,
+  }));
 
-  const hasError = isError || localError;
+  const activeStrokeColor = hasError
+    ? colors.semantic.danger
+    : isSuccess
+    ? colors.semantic.taskSuccess
+    : colors.primary.default;
 
   return (
     <View style={styles.container}>
-      <View style={[styles.patternContainer, { width: size, height: size }]} {...panResponder.panHandlers}>
-        <Svg height={size} pointerEvents="none" width={size}>
-          {/* Draw lines */}
-          {activeNodes.map((node, i) => {
-            if (i === 0) return null;
-            const prevNode = activeNodes[i - 1];
-            const p1 = getNodeCoords(prevNode);
-            const p2 = getNodeCoords(node);
-            return (
-              <Line
-                key={`line-${i}`}
-                x1={p1.x}
-                y1={p1.y}
-                x2={p2.x}
-                y2={p2.y}
-                stroke={hasError ? colors.semantic.danger : colors.primary.default}
-                strokeWidth={4}
-                strokeLinecap="round"
-              />
-            );
-          })}
-          {/* Draw current moving line */}
-          {currentPoint && activeNodes.length > 0 && (
-            <Line
-              x1={getNodeCoords(activeNodes[activeNodes.length - 1]).x}
-              y1={getNodeCoords(activeNodes[activeNodes.length - 1]).y}
-              x2={currentPoint.x}
-              y2={currentPoint.y}
-              stroke={colors.primary.default}
-              strokeWidth={4}
+      <GestureDetector gesture={panGesture}>
+        <Animated.View
+          accessibilityLabel="手势图案密码输入区域"
+          collapsable={false}
+          style={[
+            styles.patternContainer,
+            { width: size, height: size },
+            disabled && styles.boardDisabled,
+            boardAnimatedStyle,
+          ]}
+        >
+          <Svg height={size} pointerEvents="none" style={StyleSheet.absoluteFill} width={size}>
+            {activeNodes.map((node, i) => {
+              if (i === 0) return null;
+              const p1 = nodeCoords[activeNodes[i - 1]];
+              const p2 = nodeCoords[node];
+              return (
+                <Line
+                  key={`line-${activeNodes[i - 1]}-${node}`}
+                  stroke={activeStrokeColor}
+                  strokeLinecap="round"
+                  strokeWidth={LINE_STROKE_WIDTH}
+                  x1={p1.x}
+                  x2={p2.x}
+                  y1={p1.y}
+                  y2={p2.y}
+                />
+              );
+            })}
+            <AnimatedLine
+              animatedProps={trailingLineProps}
+              stroke={hasError ? colors.semantic.danger : colors.primary.default}
               strokeLinecap="round"
-              opacity={0.5}
+              strokeWidth={LINE_STROKE_WIDTH}
             />
-          )}
-          {/* Draw nodes */}
-          {Array.from({ length: GRID_SIZE * GRID_SIZE }).map((_, i) => {
-            const { x, y } = getNodeCoords(i);
+          </Svg>
+
+          {nodeCoords.map((coord, i) => {
             const isActive = activeNodes.includes(i);
+            const tone: PatternNodeViewProps['tone'] = !isActive
+              ? 'idle'
+              : hasError
+              ? 'error'
+              : isSuccess
+              ? 'success'
+              : 'active';
             return (
-              <Circle
+              <PatternNodeView
+                active={isActive}
                 key={`node-${i}`}
-                cx={x}
-                cy={y}
-                r={isActive ? DOT_ACTIVE_RADIUS : DOT_RADIUS}
-                fill={isActive ? (hasError ? colors.semantic.danger : colors.primary.default) : colors.border.default}
+                reducedMotion={Boolean(reducedMotion)}
+                tone={tone}
+                x={coord.x}
+                y={coord.y}
               />
             );
           })}
-        </Svg>
-      </View>
-      
-      {!disableBiometric && biometricAvailable && (
-        <Animated.View style={{ transform: [{ scale: biometricAnim }, { translateX: shakeAnim }], alignItems: 'center' }}>
+        </Animated.View>
+      </GestureDetector>
+
+      {!disableBiometric && biometricAvailable ? (
+        <Animated.View style={[styles.biometricWrap, biometricAnimatedStyle]}>
           <Pressable
-            onPress={triggerBiometric}
-            disabled={disabled || biometricState === 'scanning'}
-            style={({pressed}) => [styles.biometricButton, (disabled || pressed) && styles.pressed]}
+            accessibilityLabel={biometricFeedbackMsg || biometricLabel}
+            accessibilityRole="button"
+            disabled={interactionDisabled || biometricState === 'scanning'}
+            onPress={() => void triggerBiometric()}
+            style={({ pressed }) => [
+              styles.biometricButton,
+              (interactionDisabled || pressed) && styles.pressed,
+            ]}
           >
-            <View style={[
-              styles.biometricIconWrapper,
-              biometricState === 'scanning' && styles.biometricScanning,
-              biometricState === 'success' && styles.biometricSuccess,
-              biometricState === 'failed' && styles.biometricFailed,
-            ]}>
+            <View
+              style={[
+                styles.biometricIconWrapper,
+                biometricState === 'scanning' && styles.biometricScanning,
+                biometricState === 'success' && styles.biometricSuccess,
+                biometricState === 'failed' && styles.biometricFailed,
+              ]}
+            >
               <Ionicons
-                name={biometricState === 'success' ? 'checkmark-circle' : 'finger-print'}
-                size={36}
                 color={
                   biometricState === 'success'
                     ? colors.semantic.taskSuccess
@@ -369,18 +677,22 @@ export function SecurityUnlockModule({
                     ? colors.primary.active
                     : colors.primary.default
                 }
+                name={biometricState === 'success' ? 'checkmark-circle' : 'finger-print'}
+                size={28}
               />
             </View>
-            <Text style={[
-              styles.biometricText,
-              biometricState === 'success' && { color: colors.semantic.taskSuccess, fontWeight: '600' },
-              biometricState === 'failed' && { color: colors.semantic.danger, fontWeight: '600' },
-            ]}>
-              {biometricFeedbackMsg || '点击使用指纹/面容解锁'}
+            <Text
+              style={[
+                styles.biometricText,
+                biometricState === 'success' && styles.biometricTextSuccess,
+                biometricState === 'failed' && styles.biometricTextFailed,
+              ]}
+            >
+              {biometricFeedbackMsg || biometricLabel}
             </Text>
           </Pressable>
         </Animated.View>
-      )}
+      ) : null}
     </View>
   );
 }
@@ -394,40 +706,73 @@ const styles = StyleSheet.create({
   patternContainer: {
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'visible',
+  },
+  boardDisabled: {
+    opacity: 0.45,
+  },
+  nodeAnchor: {
+    height: 0,
+    position: 'absolute',
+    width: 0,
+  },
+  idleRing: {
+    backgroundColor: IDLE_RING_COLOR,
+    borderRadius: radius.pill,
+    position: 'absolute',
+  },
+  activeHalo: {
+    borderRadius: radius.pill,
+    position: 'absolute',
+  },
+  nodeCore: {
+    borderRadius: radius.pill,
+    position: 'absolute',
+  },
+  biometricWrap: {
+    alignItems: 'center',
   },
   biometricButton: {
     alignItems: 'center',
     gap: spacing[2],
     paddingHorizontal: spacing[4],
-    paddingVertical: spacing[2],
+    paddingVertical: spacing[1.5],
   },
   biometricIconWrapper: {
     alignItems: 'center',
-    backgroundColor: colors.background.secondary,
+    backgroundColor: colors.background.surface,
     borderColor: colors.border.default,
     borderRadius: radius.pill,
-    borderWidth: 1,
-    height: 56,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 52,
     justifyContent: 'center',
-    width: 56,
+    width: 52,
   },
   biometricScanning: {
-    borderColor: colors.primary.active,
     backgroundColor: colors.primary.weak,
+    borderColor: colors.primary.active,
   },
   biometricSuccess: {
+    backgroundColor: SUCCESS_HALO_COLOR,
     borderColor: colors.semantic.taskSuccess,
-    backgroundColor: colors.semantic.successBackground,
   },
   biometricFailed: {
-    borderColor: colors.semantic.danger,
     backgroundColor: colors.semantic.dangerBackground,
+    borderColor: colors.semantic.danger,
   },
   biometricText: {
     ...typography.textStyles.caption,
     color: colors.text.secondary,
   },
+  biometricTextSuccess: {
+    color: colors.semantic.taskSuccess,
+    fontWeight: '600',
+  },
+  biometricTextFailed: {
+    color: colors.semantic.danger,
+    fontWeight: '600',
+  },
   pressed: {
     opacity: 0.7,
-  }
+  },
 });

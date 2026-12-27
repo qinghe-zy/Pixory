@@ -13,6 +13,7 @@ import type { PixorySpace } from '../../../database';
 import type { ImThreadListItem } from '../../types';
 import { listImThreads, markImThreadRead } from '../../repository/imThreadRepository';
 import { GlobalHeartbeatEngine } from '../../heartbeat/globalHeartbeatEngine';
+import { CompanionAvatarPlaceholder } from '../../../components/common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../../../components/SecureImage';
 import { formatImPreviewText } from '../../utils/formatImPreviewText';
 import { formatWeChatTime } from '../../utils/formatWeChatTime';
@@ -94,9 +95,11 @@ export function ImContactDrawer({
             {item.avatarUri ? (
               <SecureImage space={space} style={styles.avatarImg} uri={item.avatarUri} />
             ) : (
-              <View style={styles.avatarFallback}>
-                <Text style={styles.fallbackLetter}>{item.title.slice(0, 1)}</Text>
-              </View>
+              <CompanionAvatarPlaceholder
+                iconSize={22}
+                seed={item.roleCardId || item.id}
+                tone="soft"
+              />
             )}
           </View>
           {isActive ? <View style={styles.activeDot} /> : null}

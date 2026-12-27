@@ -6,14 +6,14 @@
 
 ## 一、五大核心铁律
 
-1. **极简至上（Simple Everything）**
-   - UI 干净、目标简单、设计简单、架构简单、实现简单。
-   - **砍掉一切教学标语、解释性提示文字与冗余次要标签**。如果页面需要说明文字才能看懂，必须调整布局，而不是加字解释。
+1. **简单内聚（Simple Everything）**
+   - 目标明确、设计直观、架构清晰、实现简单。
+   - **去掉不必要的教学标语、解释性提示文字与冗余标签**。如果页面需要说明文字才能看懂，优先调整布局与命名。
 2. **全栈皆插件、万物可热插拔（Everything is a Plugin）**
    - 借鉴 DeepSeek Harness（Cordis）时空可组合思想：不仅业务工具（搜索、抓取、文档、MCP 等）是插件，**Agent 总开关（`agent.enabled`）、Transport 通道（`agent.transport`）、推理循环（`agent.loop`）、记忆引擎（`agent.memory`）、上下文装填器（`agent.contextAssembler`）、压缩器（`agent.contextCompactor`）、系统管家与 UI 渲染槽位（`ui.slot.*`）** 全部是可运行时替换、启停、卸载的独立插件。
    - 卸载/禁用插件即通过可逆作用域（ForkScope）100% 回收工具定义、Prompt 区段、事件监听与网络/MCP 连接，不留内存泄漏或僵尸状态。
 3. **三维体验齐升（UX + DX + AX）**
-   - **UX**：严格对标 Claude Code 极简树状进度 UI（`●` + `⎿`）与 Claude / ChatGPT 客户端交互；所有操作必有清晰进度；全 App 弹窗与底部抽屉统一收口至 `UnifiedSheet` / `UnifiedDialog` / `UnifiedStatusRow`。
+   - **UX**：所有操作应有清晰进度；现有进度组件采用 `●` + `⎿` 树状结构，通用弹窗与底部抽屉可复用 `UnifiedSheet` / `UnifiedDialog` / `UnifiedStatusRow`（具体视觉表现不锁定单一模板，避坑底线见 `.impeccable.md`）。
    - **DX**：`apply(ctx)` + `inject` 声明式插件注册、Zod 单一事实源（类型推导 + Tool Schema + 运行时校验 + 设置表单渲染四合一）；严格控制文件耦合度与圈复杂度。
    - **AX**：精简无歧义单工具聚合（如 `memory_hub`）、函数式动态 System Prompt 区段保留 95%+ KV Cache、结构化防爆截断与可自愈错误信息、步数/预算上限优雅收敛总结。
 4. **记忆严格分层 & 全链路 Token 驱动**
@@ -60,17 +60,17 @@
 
 ---
 
-## 四、全链路控制与极简 UI 规约
+## 四、全链路控制与 UI 基础原语
 
 - **真物理终止**：停止生成、切换/删除会话或锁定隐私空间必须通过层级 `AbortController` 立刻切断底层 `fetch` Socket、取消 SSE Reader、清理定时器，并以 `(space, runtimeEpoch, threadId, branchRouteHash, runId)` 丢弃一切迟到回调。
 - **防死循环六重熔断**：步数硬顶（`maxSteps`）+ 优雅收敛总结、SHA-256 周期指纹检测（`p=1..4`）、同工具连续失败拉黑、无进展停滞检测、单次输出防爆截断（4000 chars）+ Tier 1 MicroCompact、单工具/整轮独立超时与审批挂起暂停计时。
-- **UI 极简原语**：所有进度展示默认采用 Claude Code 风格 `●` 状态微点 + 单行动作 + `⎿` 树状结果挂钩；交互抽屉、弹窗与状态行统一复用 `src/components/unified/`；保持零冗余标语与低代码重复。
+- **UI 基础原语**：现有进度展示采用 `●` 状态微点 + 单行动作 + `⎿` 树状结果挂钩；通用抽屉、弹窗与状态行可复用 `src/components/unified/`，具体视觉与交互形态按场景自由探索（见 `.impeccable.md`）。
 
 ---
 
 ## 五、驱动状态机、流水线与扩展点规约（DeepSeek Harness 范式对齐）
 
-借鉴 DeepSeek Harness 核心不变量并在移动端保持极简内聚，所有运行态循环与工具插件须遵守以下规则：
+借鉴 DeepSeek Harness 核心不变量并在移动端保持内聚，所有运行态循环与工具插件须遵守以下规则：
 
 1. **显式三态驱动状态机与双车道收件箱**：
    - 运行驱动强制采用闭合三态判别联合：`idle`、`maintenance`（手动压缩/维护，互斥防冲突）、`running`（活跃轮次与步骤），配合 `whenIdle()` 收敛屏障与闭合 `AgentCancelCause`（`user` / `parent` / `disposed` / `hook`）。
@@ -82,6 +82,6 @@
    - 工具批调度按 `isConcurrencySafe(args)` Fail-Closed 分类：未声明或返回非严格 `true` 的调用一律视为 `exclusive` 独占屏障；纯只读工具进入有界滚动并发池，且 `tools/post-execute`、持久化与注入上下文严格按**模型原始顺序**确定性提交。
    - 入参/结果跨越执行边界均经无损快照并 `deepFreeze()`；SSRF、隐私空间隔离、污点致命三联与审批 `argsHash` 绑定作为**单调不可重排安全守卫**注册在内核中，任何上层 `waterfall` 中间件无法绕过。
    - 失败/崩溃/用户取消步骤严守三态 `ToolCallRecovery`（`ABORTED_BEFORE_DISPATCH` / `TOOL_OUTCOME_UNKNOWN` / `TOOL_NOT_STARTED`），并对已输出正文的取消流按 `interrupted: true` 结算，杜绝悬空 `tool_call` 与盲目重放。
-4. **KV Cache 守恒与隐私极简边界**：
+4. **KV Cache 守恒与隐私边界**：
    - 系统提示词区段默认走追加式增量更新，仅在压缩重建表面后合并头节点；动态运行时上下文采用结构化 diff 投影；压缩切点须同时满足工具配对平衡且先执行无模型 Unicode 码点剪枝。
-   - 主动克制不引入桌面/Node 重型设施（不引入 JSONL 多代日志、终端/SSH/LSP/PTC 子进程、`schemastery` 及 `dsh_session_log` 远端回传），严守 Android-First 轻量化与本地隐私底线。
+   - 不引入桌面/Node 重型设施（不引入 JSONL 多代日志、终端/SSH/LSP/PTC 子进程、`schemastery` 及 `dsh_session_log` 远端回传），严守 Android-First 轻量化与本地隐私底线。

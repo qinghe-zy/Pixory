@@ -66,17 +66,36 @@ export function useRouteFocus(): boolean {
 /**
  * Invokes `onResume` when the enclosing route transitions from backgrounded (`false`)
  * back to focused (`true`) while `enabled` is true.
+ * When `getVersion` is provided, snapshots the version when losing focus and skips
+ * `onResume` if the version did not change while backgrounded.
  */
-export function useOnRouteResume(enabled: boolean, onResume: () => void): void {
+export function useOnRouteResume(
+  enabled: boolean,
+  onResume: () => void,
+  getVersion?: () => number,
+): void {
   const isFocused = useRouteFocus();
   const prevFocusedRef = useRef(isFocused);
+  const leftVersionRef = useRef<number | null>(null);
   const onResumeRef = useRef(onResume);
   onResumeRef.current = onResume;
+  const getVersionRef = useRef(getVersion);
+  getVersionRef.current = getVersion;
 
   useEffect(() => {
     const wasFocused = prevFocusedRef.current;
     prevFocusedRef.current = isFocused;
+    if (wasFocused && !isFocused) {
+      leftVersionRef.current = getVersionRef.current ? getVersionRef.current() : null;
+      return;
+    }
     if (enabled && !wasFocused && isFocused) {
+      if (getVersionRef.current && leftVersionRef.current !== null) {
+        const currentVersion = getVersionRef.current();
+        if (currentVersion === leftVersionRef.current) {
+          return;
+        }
+      }
       onResumeRef.current();
     }
   }, [enabled, isFocused]);
@@ -330,7 +349,8 @@ const styles = StyleSheet.create({
   },
   scopedHost: {
     ...StyleSheet.absoluteFillObject,
-    zIndex: 5,
+    // Sit above screen-internal sticky headers (e.g. SettingsTopBar zIndex: 20) while remaining scoped inside the route wrapper
+    zIndex: 500,
   },
   originProbe: {
     ...StyleSheet.absoluteFillObject,

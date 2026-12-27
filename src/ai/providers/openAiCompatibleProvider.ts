@@ -46,12 +46,38 @@ type OpenAiCompatibleFetchResult = {
   response: Response;
 };
 
+const MAX_VERIFIED_BASE_URLS = 64;
+const verifiedOpenAiBaseUrlCache = new Map<string, string>();
+const openAiOriginsWithoutStreamOptions = new Set<string>();
+
+function normalizeOpenAiOriginKey(baseUrl: string): string {
+  try {
+    const parsed = new URL(normalizeBaseUrl(baseUrl));
+    return `${parsed.protocol}//${parsed.host}`.toLowerCase();
+  } catch {
+    return normalizeBaseUrl(baseUrl).toLowerCase();
+  }
+}
+
+function rememberVerifiedOpenAiBaseUrl(normalizedBaseUrl: string, candidateBaseUrl: string): void {
+  if (verifiedOpenAiBaseUrlCache.has(normalizedBaseUrl)) {
+    verifiedOpenAiBaseUrlCache.delete(normalizedBaseUrl);
+  } else if (verifiedOpenAiBaseUrlCache.size >= MAX_VERIFIED_BASE_URLS) {
+    const oldest = verifiedOpenAiBaseUrlCache.keys().next().value;
+    if (oldest !== undefined) {
+      verifiedOpenAiBaseUrlCache.delete(oldest);
+    }
+  }
+  verifiedOpenAiBaseUrlCache.set(normalizedBaseUrl, candidateBaseUrl);
+}
+
 function openAiCompatibleEndpointCandidates(baseUrl: string): string[] {
   const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
   if (!normalizedBaseUrl) {
     return [normalizedBaseUrl];
   }
-  const candidates = [normalizedBaseUrl];
+  const preferred = verifiedOpenAiBaseUrlCache.get(normalizedBaseUrl);
+  const candidates = preferred ? [preferred, normalizedBaseUrl] : [normalizedBaseUrl];
   try {
     const parsed = new URL(normalizedBaseUrl);
     const path = parsed.pathname.replace(/\/+$/, '');
@@ -76,6 +102,7 @@ async function fetchOpenAiCompatibleResponse(
   init: OpenAiCompatibleFetchInit,
   shouldRetryBody?: (bodyText: string) => Promise<'bad_shape' | null>
 ): Promise<OpenAiCompatibleFetchResult> {
+  const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
   const candidates = openAiCompatibleEndpointCandidates(baseUrl);
   let lastResult: OpenAiCompatibleFetchResult | null = null;
   for (const candidateBaseUrl of candidates) {
@@ -85,6 +112,13 @@ async function fetchOpenAiCompatibleResponse(
     lastResult = result;
     const bodyKind = bodyText !== null && shouldRetryBody ? await shouldRetryBody(bodyText) : null;
     if (!shouldRetryWithNextEndpoint(response, bodyKind) || candidateBaseUrl === candidates[candidates.length - 1]) {
+      if (normalizedBaseUrl) {
+        if (response.ok && bodyKind === null) {
+          rememberVerifiedOpenAiBaseUrl(normalizedBaseUrl, candidateBaseUrl);
+        } else if (shouldRetryWithNextEndpoint(response, bodyKind)) {
+          verifiedOpenAiBaseUrlCache.delete(normalizedBaseUrl);
+        }
+      }
       return result;
     }
   }
@@ -210,11 +244,24 @@ async function readStreamingResponse(response: Response, onEvent: AiStreamEventH
     return sawCompletionEvent;
   }
 
-  const reader = body.getReader();
+  const reader = body.getReader() as {
+    read: () => Promise<{ done: boolean; value?: Uint8Array }>;
+    cancel?: () => Promise<void>;
+  };
   const decoder = new TextDecoder();
   let buffer = '';
   let rawText = '';
   let sawStreamPayload = false;
+  let lastActivityAt = Date.now();
+  let stallTimedOut = false;
+  const watchdogTimer = setInterval(() => {
+    const limitMs = sawStreamPayload ? 45_000 : 75_000;
+    if (Date.now() - lastActivityAt >= limitMs) {
+      stallTimedOut = true;
+      clearInterval(watchdogTimer);
+      void reader.cancel?.().catch(() => {});
+    }
+  }, 2500);
 
   const consumeBufferLines = async (): Promise<void> => {
     let newlineIndex: number;
@@ -234,23 +281,31 @@ async function readStreamingResponse(response: Response, onEvent: AiStreamEventH
     }
   };
 
-  while (true) {
-    if (signal?.aborted) {
-      return false;
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        return false;
+      }
+      const { done, value } = await reader.read();
+      if (stallTimedOut) {
+        throw new Error('AI 流式响应长时间无数据，连接已自动中断');
+      }
+      if (signal?.aborted) {
+        return false;
+      }
+      if (done) {
+        break;
+      }
+      lastActivityAt = Date.now();
+      const chunk = decoder.decode(value, { stream: true });
+      if (!sawStreamPayload) {
+        rawText += chunk;
+      }
+      buffer += chunk;
+      await consumeBufferLines();
     }
-    const { done, value } = await reader.read();
-    if (signal?.aborted) {
-      return false;
-    }
-    if (done) {
-      break;
-    }
-    const chunk = decoder.decode(value, { stream: true });
-    if (!sawStreamPayload) {
-      rawText += chunk;
-    }
-    buffer += chunk;
-    await consumeBufferLines();
+  } finally {
+    clearInterval(watchdogTimer);
   }
   const trailing = decoder.decode();
   if (trailing) {
@@ -395,7 +450,8 @@ export const openAiCompatibleProvider: AiProviderAdapter = {
           { role: 'user', content: buildOpenAiUserContent(input.userPrompt, input.attachments) },
         ],
       };
-      if (input.providerCachePolicy?.openAiIncludeUsage) {
+      const originKey = normalizeOpenAiOriginKey(input.baseUrl);
+      if (input.providerCachePolicy?.openAiIncludeUsage && !openAiOriginsWithoutStreamOptions.has(originKey)) {
         body.stream_options = { include_usage: true };
       }
       if (input.providerCachePolicy?.openAiPromptCacheKey) {
@@ -409,18 +465,33 @@ export const openAiCompatibleProvider: AiProviderAdapter = {
       if (shouldDisableDeepSeekThinking(input)) {
         body.thinking = { type: 'disabled' };
       }
-      const serializedBody = JSON.stringify(body);
-      if (isOfficialDeepSeekVisionModel(input.modelId) && input.attachments?.length) assertDeepSeekInlineRequestBodyBytes(utf8ByteLength(serializedBody));
-      const { response } = await fetchOpenAiCompatibleResponse(input.baseUrl, '/chat/completions', {
-        method: 'POST',
-        headers: {
-          Accept: 'text/event-stream',
-          Authorization: `Bearer ${input.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        signal: input.signal,
-        body: serializedBody,
-      });
+      const sendStreamRequest = async (payloadBody: Record<string, unknown>) => {
+        const serializedBody = JSON.stringify(payloadBody);
+        if (isOfficialDeepSeekVisionModel(input.modelId) && input.attachments?.length) {
+          assertDeepSeekInlineRequestBodyBytes(utf8ByteLength(serializedBody));
+        }
+        return fetchOpenAiCompatibleResponse(input.baseUrl, '/chat/completions', {
+          method: 'POST',
+          headers: {
+            Accept: 'text/event-stream',
+            Authorization: `Bearer ${input.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          signal: input.signal,
+          body: serializedBody,
+        });
+      };
+      let { bodyText, response } = await sendStreamRequest(body);
+      if (!response.ok && response.status === 400 && body.stream_options) {
+        const errBody = bodyText ?? await response.text().catch(() => '');
+        if (/stream_options|include_usage|unknown field|extra inputs|unrecognized/i.test(errBody)) {
+          openAiOriginsWithoutStreamOptions.add(originKey);
+          delete body.stream_options;
+          ({ bodyText, response } = await sendStreamRequest(body));
+        } else {
+          throw new Error(toUserProviderErrorMessage(classifyAiProviderError({ body: errBody, status: response.status })));
+        }
+      }
       await assertOkResponse(response, 'AI chat request failed');
       const sawCompletionEvent = await readStreamingResponse(response, onEvent, input.signal);
       if (input.signal?.aborted) {

@@ -32,6 +32,12 @@ function loadPagedScreenLoadHelpers() {
     if (specifier === './pagedRequestGate') {
       return { createPagedRequestGate: () => ({ syncRequestKey: () => {}, beginRequest: () => ({}), isCurrent: () => true, invalidate: () => {} }) };
     }
+    if (specifier === '../services/personalSessionCleanup') {
+      return { registerPersonalSessionCleanup: () => () => {} };
+    }
+    if (specifier === '../utils/perfMetrics') {
+      return { perfRecordBackNavQuery: () => {}, perfRecordBackNavSkeleton: () => {} };
+    }
     return require(specifier);
   };
 
@@ -61,19 +67,24 @@ test('App keeps Personal tabs on-demand and staggers background runtime tasks af
   assert.match(unlock, /setTimeout\(\(\) => \{[\s\S]*?resumeColorExtraction\('personal'\)[\s\S]*?\}, 4500\);/);
 });
 
-test('usePagedScreenLoad and useMediaCursorCollection support cold-load defer and minimum skeleton duration with timer cleanup', () => {
+test('usePagedScreenLoad and useMediaCursorCollection support cold-load defer, skeleton show delay, and timer cleanup', () => {
   const pagedHook = readProjectFile('src/hooks/usePagedScreenLoad.ts');
   const mediaHook = readProjectFile('src/hooks/useMediaCursorCollection.ts');
 
   assert.match(pagedHook, /deferDelayMs\?: number;/);
   assert.match(pagedHook, /minSkeletonDurationMs\?: number;/);
+  assert.match(pagedHook, /skeletonShowDelayMs\?: number;/);
+  assert.match(pagedHook, /showSkeleton:/);
   assert.match(pagedHook, /clearTimeout\(deferTimer\)/);
   assert.match(pagedHook, /clearTimeout\(skeletonTimer\)/);
+  assert.match(pagedHook, /clearTimeout\(skeletonRevealTimer\)/);
 
   assert.match(mediaHook, /deferDelayMs\?: number;/);
   assert.match(mediaHook, /minSkeletonDurationMs\?: number;/);
+  assert.match(mediaHook, /skeletonShowDelayMs\?: number;/);
   assert.match(mediaHook, /deferDelayMs,/);
   assert.match(mediaHook, /minSkeletonDurationMs,/);
+  assert.match(mediaHook, /skeletonShowDelayMs,/);
 });
 
 test('IPCard, GlobalGroupsScreen, and ThumbnailTile pass bounded decodeTargetSize to SecureImage without relaxing Personal cachePolicy', () => {
@@ -82,7 +93,7 @@ test('IPCard, GlobalGroupsScreen, and ThumbnailTile pass bounded decodeTargetSiz
   const globalGroups = readProjectFile('src/screens/GlobalGroupsScreen.tsx');
   const tile = readProjectFile('src/components/ThumbnailTile.tsx');
 
-  assert.match(secureImage, /cachePolicy=\{space === 'personal' \? 'memory' : 'disk'\}/);
+  assert.match(secureImage, /cachePolicy=\{space === 'personal' \? 'memory' : 'memory-disk'\}/);
   assert.match(ipCard, /resolveIpCardDecodeTargetSize/);
   assert.match(ipCard, /decodeTargetSize=\{coverDecodeTargetSize\}/);
   assert.match(globalGroups, /GROUP_COVER_DECODE_PERSONAL_BLUR/);
@@ -91,14 +102,15 @@ test('IPCard, GlobalGroupsScreen, and ThumbnailTile pass bounded decodeTargetSiz
   assert.match(tile, /decodeTargetSize=\{tileDecodeTargetSize\}/);
 });
 
-test('HomeLibraryScreen gates loading on activation, defers secondary SQL, and tightens Personal first-screen pressure', () => {
+test('HomeLibraryScreen gates loading on activation, defers secondary SQL, and uses fast Personal defer + delayed skeleton', () => {
   const home = readProjectFile('src/screens/HomeLibraryScreen.tsx');
 
   assert.match(home, /const PERSONAL_IP_LIBRARY_PAGE_SIZE = 6;/);
   assert.match(home, /const \[hasActivated, setHasActivated\] = useState\(isActive\);/);
   assert.match(home, /const \[hasCompletedInitialLoad, setHasCompletedInitialLoad\] = useState\(false\);/);
-  assert.match(home, /deferDelayMs:\s*space === 'personal' \? 220 : 0/);
-  assert.match(home, /minSkeletonDurationMs:\s*space === 'personal' \? 260 : 0/);
+  assert.match(home, /deferDelayMs:\s*space === 'personal' \? 60 : 0/);
+  assert.match(home, /minSkeletonDurationMs:\s*0/);
+  assert.match(home, /skeletonShowDelayMs:\s*space === 'personal' \? 120 : 0/);
   assert.match(home, /enabled:\s*hasActivated/);
   assert.match(home, /if \(!hasCompletedInitialLoad\)/);
   assert.match(home, /readyToFetch=\{hasCompletedInitialLoad\}/);
@@ -121,7 +133,8 @@ test('Organize screens tighten Personal pagination, defer secondary rails, and l
 
   assert.match(tags, /const PERSONAL_TAG_PAGE_SIZE = 30;/);
   assert.match(tags, /enabled:\s*hasActivated/);
-  assert.match(tags, /deferDelayMs:\s*space === 'personal' \? 200 : 0/);
+  assert.match(tags, /deferDelayMs:\s*space === 'personal' \? 60 : 0/);
+  assert.match(tags, /skeletonShowDelayMs:\s*space === 'personal' \? 120 : 0/);
 
   assert.match(filterScope, /includeDetails\?: boolean;/);
   assert.match(filterScope, /if \(!includeDetails\)/);
@@ -131,4 +144,23 @@ test('Organize screens tighten Personal pagination, defer secondary rails, and l
   assert.match(workspace, /includeDetails:\s*isFilterDrawerOpen \|\| hasDetailTaxonomyFilters/);
   assert.match(workspace, /pageSize:\s*space === 'personal' \? 24 : 48/);
   assert.match(workspace, /space === 'personal' \? \{ delayMs: 4500 \} : undefined/);
+});
+
+test('Personal unlock fast path uses schema fingerprint sentinel, parallel directory checks, and MeScreen single-pass SQL', () => {
+  const db = readProjectFile('src/database/db.ts');
+  const personalSvc = readProjectFile('src/services/personalSystemService.ts');
+  const fileStorage = readProjectFile('src/services/fileStorageService.ts');
+  const meScreen = readProjectFile('src/screens/MeScreen.tsx');
+  const imageRepo = readProjectFile('src/database/repositories/imageRepository.ts');
+  const backupSvc = readProjectFile('src/services/backupService.ts');
+
+  assert.match(db, /export const SCHEMA_VERIFIED_FINGERPRINT = `\$\{DATABASE_VERSION\}:/);
+  assert.match(db, /SCHEMA_VERIFIED_VERSION_SETTING_KEY/);
+  assert.match(db, /export async function clearSchemaVerifiedSentinel/);
+  assert.match(backupSvc, /clearSchemaVerifiedSentinel/);
+  assert.match(personalSvc, /if \(credential\.failedAttempts > 0 \|\| credential\.lockedUntil !== null\)/);
+  assert.match(fileStorage, /ensuredDirectorySpaces/);
+  assert.match(fileStorage, /Promise\.all\(/);
+  assert.match(imageRepo, /async getMeScreenAssetSummary\(db: SQLiteDatabase\)/);
+  assert.match(meScreen, /imageRepository\.getMeScreenAssetSummary\(db\)/);
 });

@@ -29,6 +29,9 @@ function stringToUint8Array(str: string): Uint8Array {
   return bytes;
 }
 
+const MAX_IDENTITY_FILE_BASE64_LENGTH = 16384;
+const MAX_IDENTITY_FIELD_LENGTH = 128;
+
 export class UidService {
   static getUid(): Promise<string | null> {
     if (fetchPromise) {
@@ -88,52 +91,78 @@ export class UidService {
 
     const payload = JSON.stringify({ id, raw, signature: sig });
     const base64Payload = btoa(payload);
-    
-    // Create temporary file
-    const tempFile = `${FileSystem.cacheDirectory}identity_${raw}.pixoryid`;
-    await FileSystem.writeAsStringAsync(tempFile, base64Payload);
+    // Double-encode strictly ASCII payload for SAF Base64 write so ZERO temp credential file is created in cacheDirectory
+    const safBase64Content = btoa(base64Payload);
+    const safeRawSegment = raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'credential';
 
-    // Copy to destination via SAF
     const { StorageAccessFramework } = FileSystem;
     const destUri = await StorageAccessFramework.createFileAsync(
       destinationDirUri,
-      `identity_${raw}.pixoryid`,
+      `identity_${safeRawSegment}.pixoryid`,
       'application/octet-stream'
     );
-    
-    const content = await FileSystem.readAsStringAsync(tempFile, { encoding: FileSystem.EncodingType.Base64 });
-    await FileSystem.writeAsStringAsync(destUri, content, { encoding: FileSystem.EncodingType.Base64 });
-    
+
+    await FileSystem.writeAsStringAsync(destUri, safBase64Content, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
+
     return destUri;
   }
 
   static async importIdentity(fileUri: string): Promise<boolean> {
     try {
-      // Read file content
-      const base64Payload = await FileSystem.readAsStringAsync(fileUri);
-      const payloadStr = atob(base64Payload);
-      const payload = JSON.parse(payloadStr);
+      const base64Payload = (await FileSystem.readAsStringAsync(fileUri)).trim();
+      if (!base64Payload || base64Payload.length > MAX_IDENTITY_FILE_BASE64_LENGTH) {
+        throw new Error('Identity file size out of safe bounds.');
+      }
 
-      if (!payload.id || !payload.raw || !payload.signature) {
+      const payloadStr = atob(base64Payload);
+      const parsed: unknown = JSON.parse(payloadStr);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('Invalid identity file format.');
       }
 
-      // Verify signature
+      const payload = parsed as Record<string, unknown>;
+      const rawValue = payload.raw;
+      const idValue = payload.id;
+      const sigValue = payload.signature;
+
+      if (
+        typeof idValue !== 'string' ||
+        idValue.trim().length === 0 ||
+        idValue.length > MAX_IDENTITY_FIELD_LENGTH ||
+        !/^[\x21-\x7E]+$/.test(idValue)
+      ) {
+        throw new Error('Invalid identity id field.');
+      }
+      if (
+        (typeof rawValue !== 'string' && typeof rawValue !== 'number') ||
+        String(rawValue).trim().length === 0 ||
+        String(rawValue).length > MAX_IDENTITY_FIELD_LENGTH
+      ) {
+        throw new Error('Invalid identity raw field.');
+      }
+      if (typeof sigValue !== 'string' || sigValue.length === 0 || sigValue.length > 256) {
+        throw new Error('Invalid identity signature field.');
+      }
+
+      const rawStr = String(rawValue);
       const publicKey = base64ToUint8Array(PUBLIC_KEY_BASE64);
-      const signature = base64ToUint8Array(payload.signature);
-      const message = stringToUint8Array(payload.raw.toString());
+      const signature = base64ToUint8Array(sigValue);
+      if (signature.length !== nacl.sign.signatureLength) {
+        throw new Error('Invalid Ed25519 signature byte length.');
+      }
+      const message = stringToUint8Array(rawStr);
 
       const isValid = nacl.sign.detached.verify(message, signature, publicKey);
       if (!isValid) {
         throw new Error('Signature verification failed! Fake identity detected.');
       }
 
-      // Overwrite local identity
-      await SecureStore.setItemAsync(UID_KEY, payload.id);
-      await SecureStore.setItemAsync(UID_RAW_KEY, payload.raw.toString());
-      await SecureStore.setItemAsync(UID_SIG_KEY, payload.signature);
+      await SecureStore.setItemAsync(UID_KEY, idValue);
+      await SecureStore.setItemAsync(UID_RAW_KEY, rawStr);
+      await SecureStore.setItemAsync(UID_SIG_KEY, sigValue);
 
-      // Reset in-memory cache
       fetchPromise = null;
       return true;
     } catch (e) {

@@ -13,13 +13,13 @@ import {
 
 import { useToast } from '../components/AppToast';
 import { OrbitalSpectralRing } from '../components/OrbitalSpectralRing';
-import { ScreenScaffold } from '../components/ScreenScaffold';
+import { SettingsScaffold } from '../components/settings/SettingsScaffold';
 import {
   runWithDatabaseSpace,
   settingsRepository,
   type PixorySpace,
 } from '../database';
-import { colors, rhythm, spacing, typography } from '../design/tokens';
+import { colors, spacing, typography } from '../design/tokens';
 import { useProfileInfoPreferences } from '../services/aiChatPreferences';
 import { copyProfileAvatarToAppStorage } from '../services/fileStorageService';
 import { notifyProfileAvatarChanged } from '../services/profileAvatarEvents';
@@ -44,8 +44,9 @@ export function ProfileInfoScreen({ onBack, space }: ProfileInfoScreenProps) {
   const [uid, setUid] = useState<string | null>(null);
   const [isSavingNickname, setIsSavingNickname] = useState(false);
 
-  // 加载昵称与头像
+  // 加载昵称与头像（切换空间时先清空旧头像避免跨空间瞬闪）
   useEffect(() => {
+    setAvatarUri(null);
     let cancelled = false;
     void runWithDatabaseSpace(space, async (db) => {
       const savedNickname = await settingsRepository.getProfileNickname(db);
@@ -56,7 +57,7 @@ export function ProfileInfoScreen({ onBack, space }: ProfileInfoScreenProps) {
         setAvatarUri(savedAvatar);
         setUid(generatedUid);
       }
-    });
+    }).catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -109,11 +110,12 @@ export function ProfileInfoScreen({ onBack, space }: ProfileInfoScreenProps) {
   }, [showToast, space]);
 
   return (
-    <ScreenScaffold
+    <SettingsScaffold
       contentContainerStyle={styles.scrollContent}
+      keyboardAware
       onBack={onBack}
-      scrollable
-      title="个人信息"
+      space={space}
+      title="个人资料"
     >
       <View style={styles.container}>
         {/* 顶部拟真个人资料预览卡片 */}
@@ -178,10 +180,11 @@ export function ProfileInfoScreen({ onBack, space }: ProfileInfoScreenProps) {
                 value={nickname}
               />
               <Pressable
-                disabled={isSavingNickname}
+                disabled={isSavingNickname || !nickname.trim()}
                 onPress={handleSaveNickname}
                 style={({ pressed }) => [
                   styles.saveBtn,
+                  (isSavingNickname || !nickname.trim()) && styles.saveBtnDisabled,
                   pressed && styles.saveBtnPressed,
                 ]}
               >
@@ -253,14 +256,14 @@ export function ProfileInfoScreen({ onBack, space }: ProfileInfoScreenProps) {
                   setProfileAvatarFrameEnabled(val)
                 }
                 thumbColor="#FFFFFF"
-                trackColor={{ false: '#CBD5E1', true: '#3B82F6' }}
+                trackColor={{ false: '#D4D4D8', true: '#17191C' }}
                 value={avatarFrameEnabled}
               />
             </View>
           </View>
         </View>
       </View>
-    </ScreenScaffold>
+    </SettingsScaffold>
   );
 }
 
@@ -269,48 +272,54 @@ const styles = StyleSheet.create({
     paddingHorizontal: 0,
   },
   container: {
-    paddingVertical: 10,
-    backgroundColor: '#F9F9F9',
-    gap: rhythm.listCardGap,
+    paddingTop: spacing[2],
+    paddingBottom: spacing[6],
+    backgroundColor: 'transparent',
+    gap: spacing[4],
   },
   sectionHeader: {
-    ...typography.textStyles.caption,
+    fontFamily: typography.family.sansMedium,
+    fontSize: 11,
     fontWeight: '600',
-    color: colors.text.secondary,
-    paddingHorizontal: spacing[3],
+    letterSpacing: 1.0,
+    color: colors.list.inkMuted,
+    paddingHorizontal: spacing[4],
   },
   rowBetween: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingRight: spacing[3],
+    paddingRight: spacing[4],
   },
   currentSpecValue: {
     ...typography.textStyles.caption,
     fontSize: 12,
     fontWeight: '600',
-    color: '#2563EB',
+    color: '#17191C',
+    fontFamily: typography.family.mono,
   },
   categorySection: {
-    gap: 6,
+    gap: 8,
   },
   insetCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 10,
-    marginHorizontal: 8,
+    backgroundColor: '#FCFBF8',
+    borderColor: colors.list.borderSubtle,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginHorizontal: spacing[4],
     padding: spacing[3],
     gap: spacing[2],
   },
   // ── 顶部拟真预览卡片 ──
   previewCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    marginHorizontal: 8,
+    backgroundColor: '#FCFBF8',
+    borderRadius: 16,
+    marginHorizontal: spacing[4],
     paddingVertical: 24,
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
     gap: 8,
   },
   avatarPreviewWrap: {
@@ -339,11 +348,11 @@ const styles = StyleSheet.create({
     width: 24,
     height: 24,
     borderRadius: 12,
-    backgroundColor: '#2563EB',
+    backgroundColor: '#17191C',
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 2,
-    borderColor: '#FFFFFF',
+    borderColor: '#FCFBF8',
   },
   previewNickname: {
     ...typography.textStyles.body,
@@ -356,7 +365,8 @@ const styles = StyleSheet.create({
     ...typography.textStyles.caption,
     fontSize: 11.5,
     color: '#8E8E93',
-    fontFamily: typography.family.brand,
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
   },
   // ── 昵称修改 ──
   inputRow: {
@@ -365,23 +375,26 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   nicknameInput: {
+    ...typography.createSingleLineInputStyle(14.5),
     flex: 1,
     height: 42,
-    backgroundColor: '#F8FAFC',
-    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 10,
     paddingHorizontal: 12,
-    fontSize: 14.5,
     color: '#1A1C1C',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
   },
   saveBtn: {
     height: 42,
     paddingHorizontal: 16,
-    backgroundColor: '#2563EB',
-    borderRadius: 8,
+    backgroundColor: '#17191C',
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  saveBtnDisabled: {
+    opacity: 0.4,
   },
   saveBtnPressed: {
     opacity: 0.85,
@@ -396,22 +409,22 @@ const styles = StyleSheet.create({
   landmarkRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    gap: 4,
+    gap: 6,
   },
   landmarkPill: {
     flex: 1,
     alignItems: 'center',
     paddingVertical: 8,
-    borderRadius: 6,
-    borderWidth: 1,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   landmarkPillActive: {
-    backgroundColor: '#EEF2FF',
-    borderColor: '#3B82F6',
+    backgroundColor: '#17191C',
+    borderColor: '#17191C',
   },
   landmarkPillInactive: {
-    backgroundColor: '#F8FAFC',
-    borderColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF',
+    borderColor: colors.list.borderSubtle,
   },
   landmarkPillText: {
     ...typography.textStyles.micro,
@@ -419,8 +432,8 @@ const styles = StyleSheet.create({
     color: colors.text.secondary,
   },
   landmarkPillTextActive: {
-    color: '#2563EB',
-    fontWeight: '700',
+    color: '#FFFFFF',
+    fontWeight: '600',
   },
   // ── 开关行 ──
   switchRow: {

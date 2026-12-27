@@ -133,7 +133,7 @@ test('WP1/WP3/WP5 policy: group/tag Zine entry replaces collage, back note persi
   // Reader loads complete image pool for groupId/tagId via imageRepository.findFilteredPage
   assert.match(readerSrc, /groupId\?:/);
   assert.match(readerSrc, /tagId\?:/);
-  assert.match(readerSrc, /ZineVolumeSwitcherPopover/);
+  assert.match(readerSrc, /ZineEditionDirectorySheet/);
   assert.match(readerSrc, /handleSelectEdition/);
 
   // Back face includes circular museum postmark stamp + inline KeyboardAvoidingView note editing via updateManyNote

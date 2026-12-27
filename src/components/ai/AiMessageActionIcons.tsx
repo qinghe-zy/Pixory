@@ -365,6 +365,21 @@ function SoundWaveBarsIcon({ size = 16, color = '#2563EB' }: { size?: number; co
   );
 }
 
+/** AI 帮答灯泡图标 - 极简线性风格，与消息底部操作图标 1:1 对齐 */
+export function ReplyAssistIcon({ color = '#94A3B8', size = 16 }: ActionIconProps) {
+  return (
+    <Svg fill="none" height={size} viewBox="0 0 24 24" width={size}>
+      <Path
+        d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.74V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-1.26A7 7 0 0 0 12 2Z"
+        stroke={color}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth="2"
+      />
+    </Svg>
+  );
+}
+
 /** 语音朗读极简小喇叭图标 - 支持加载态持续旋转圈、播放态4柱动态跳动声波、停止态线框小喇叭复原 */
 export function VoiceSpeakIcon({
   color = '#94A3B8',

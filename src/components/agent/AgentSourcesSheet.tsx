@@ -7,7 +7,7 @@
  * - 摘要采用左侧竖线书摘排版，信息密度高而呼吸感充沛。
  */
 import React, { memo } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
 import type { AgentCitation } from '../../agent-core/kernel/types';
@@ -160,10 +160,11 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border.default,
     gap: rhythm.cardContentGap,
-    ...shadows.xs,
+    // Keep elevation off Android cards so focused/pressed states never cast muddy outer border halos
+    ...(Platform.OS === 'ios' ? shadows.xs : null),
   },
   cardFocused: {
-    backgroundColor: colors.overlay.selectedGold,
+    backgroundColor: '#FBF7EF',
     borderColor: colors.text.gold,
   },
   metaRow: {
@@ -251,6 +252,6 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   pressed: {
-    opacity: 0.72,
+    backgroundColor: '#F4F4F5',
   },
 });

@@ -1,6 +1,8 @@
-import { memo, useMemo } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Ionicons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
+import type { VideoThumbnail } from 'expo-video';
 import {
   Dimensions,
   PixelRatio,
@@ -12,11 +14,16 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
-import { GestureDetector } from 'react-native-gesture-handler';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 import type { ImageListItem, PixorySpace } from '../database';
 import { colors, radius, shadows, spacing, typography } from '../design/tokens';
 import { useGalleryTileLongPress } from '../hooks/useGalleryTileLongPress';
+import {
+  acquireCachedVideoTileSprites,
+  acquireVideoTileSprites,
+  type VideoTileSpriteLease,
+} from '../media/videoTileSpriteCache';
 import { useIsLastViewedAsset } from '../services/globalViewState';
 import { softenHexForPlaceholder } from '../services/imagePaletteService';
 import { formatDuration } from '../utils/formatters';
@@ -24,7 +31,15 @@ import type {
   AssetCardPresentationMode,
   GalleryDensityTokens,
 } from '../utils/galleryDensityPolicy';
+import {
+  classifyTileScrubGesture,
+  resolveScrubFrameTarget,
+} from '../utils/liveGalleryMotionPolicy';
+import { globalScrollState } from '../utils/scrollState';
 import { BookmarkRibbon } from './BookmarkRibbon';
+import { useIsLiveVideoTileActive } from './gallery/LiveGalleryMotionContext';
+import { LiveVideoTileOverlay } from './gallery/LiveVideoTileOverlay';
+import { VideoTileScrubOverlay } from './gallery/VideoTileScrubOverlay';
 import { SecureImage } from './SecureImage';
 
 export interface ThumbnailTileProps {
@@ -35,7 +50,7 @@ export interface ThumbnailTileProps {
     Partial<
       Pick<
         ImageListItem,
-        'mimeType' | 'note' | 'width' | 'height' | 'tagNames' | 'ipName' | 'groupName' | 'dominantHex' | 'stackId' | 'stackCount'
+        'mimeType' | 'note' | 'width' | 'height' | 'tagNames' | 'ipName' | 'groupName' | 'dominantHex' | 'stackId' | 'stackCount' | 'originalFileUri'
       >
     > & {
       coverThumbnailFileUri?: string | null;
@@ -155,6 +170,221 @@ export const ThumbnailTile = memo(function ThumbnailTile({
     onLongPress,
     onPress,
   });
+
+  const videoUri = isVideo ? image.originalFileUri?.trim() || null : null;
+  const isLiveMotionActive = useIsLiveVideoTileActive(
+    image.id,
+    Boolean(isVideo && videoUri && !isSelectionMode && !selected && !heroHidden),
+  );
+
+  // WP2: Horizontal Scrub-on-Tile state (kept local to each video tile so static images pay zero cost).
+  const [scrubState, setScrubState] = useState<{
+    active: boolean;
+    ratio: number;
+    frameIndex: number;
+    timestampMs: number;
+    frame: VideoThumbnail | null;
+  }>({ active: false, ratio: 0, frameIndex: -1, timestampMs: 0, frame: null });
+  const tileWidthRef = useRef(120);
+  const scrubLeaseRef = useRef<VideoTileSpriteLease | null>(null);
+  const latestAssetIdRef = useRef(image.id);
+  latestAssetIdRef.current = image.id;
+  const latestSpaceRef = useRef(space);
+  latestSpaceRef.current = space;
+  const scrubSessionRef = useRef(0);
+  const scrubTouchOriginRef = useRef<{ x: number; y: number; startedAt: number } | null>(null);
+  const scrubLastFrameRef = useRef(-1);
+  const scrubLastHapticRef = useRef(0);
+  const scrubTriggeredAtRef = useRef(0);
+  const scrubActiveRef = useRef(false);
+
+  const releaseScrubLease = useCallback(() => {
+    const lease = scrubLeaseRef.current;
+    if (lease) {
+      scrubLeaseRef.current = null;
+      lease.release();
+    }
+  }, []);
+
+  // Reset scrub buffers cleanly when FlashList recycles this tile for a different asset or space.
+  useEffect(() => {
+    scrubSessionRef.current += 1;
+    scrubActiveRef.current = false;
+    scrubTouchOriginRef.current = null;
+    scrubLastFrameRef.current = -1;
+    releaseScrubLease();
+    setScrubState((prev) =>
+      prev.active ? { active: false, ratio: 0, frameIndex: -1, timestampMs: 0, frame: null } : prev,
+    );
+    return () => {
+      scrubSessionRef.current += 1;
+      scrubActiveRef.current = false;
+      scrubTouchOriginRef.current = null;
+      releaseScrubLease();
+    };
+  }, [image.id, releaseScrubLease, space]);
+
+  const canScrubTile = Boolean(isVideo && videoUri && !isSelectionMode && (image.durationMs ?? 0) >= 600);
+
+  const applyScrubAtX = useCallback(
+    (localX: number) => {
+      const width = Math.max(24, tileWidthRef.current);
+      const ratio = Math.max(0, Math.min(1, localX / width));
+      const frames = scrubLeaseRef.current?.frames ?? null;
+      const frameCount = frames && frames.length > 0 ? frames.length : 12;
+      const target = resolveScrubFrameTarget(ratio, frameCount, image.durationMs ?? 0);
+      const frame = frames && frames.length > 0 ? frames[target.frameIndex] ?? null : null;
+      if (target.frameIndex !== scrubLastFrameRef.current) {
+        scrubLastFrameRef.current = target.frameIndex;
+        const now = Date.now();
+        if (now - scrubLastHapticRef.current >= 42) {
+          scrubLastHapticRef.current = now;
+          void Haptics.selectionAsync().catch(() => undefined);
+        }
+      }
+      setScrubState({
+        active: true,
+        ratio,
+        frameIndex: target.frameIndex,
+        timestampMs: target.timestampMs,
+        frame,
+      });
+    },
+    [image.durationMs],
+  );
+
+  const scrubPanGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .enabled(canScrubTile)
+        .runOnJS(true)
+        .minPointers(1)
+        .maxPointers(1)
+        .manualActivation(true)
+        .onTouchesDown((e, state) => {
+          if (globalScrollState.isScrolling || e.numberOfTouches !== 1) {
+            scrubTouchOriginRef.current = null;
+            state.fail();
+            return;
+          }
+          const touch = e.allTouches[0];
+          if (!touch) {
+            state.fail();
+            return;
+          }
+          scrubTouchOriginRef.current = {
+            x: touch.x,
+            y: touch.y,
+            startedAt: Date.now(),
+          };
+        })
+        .onTouchesMove((e, state) => {
+          if (scrubActiveRef.current) return;
+          const origin = scrubTouchOriginRef.current;
+          if (!origin || e.numberOfTouches !== 1 || globalScrollState.isScrolling) {
+            scrubTouchOriginRef.current = null;
+            state.fail();
+            return;
+          }
+          const touch = e.allTouches[0];
+          if (!touch) return;
+          const decision = classifyTileScrubGesture(
+            touch.x - origin.x,
+            touch.y - origin.y,
+            Date.now() - origin.startedAt,
+          );
+          if (decision === 'cancel') {
+            scrubTouchOriginRef.current = null;
+            state.fail();
+          } else if (decision === 'scrub') {
+            state.activate();
+          }
+        })
+        .onTouchesUp((_e, state) => {
+          if (!scrubActiveRef.current) {
+            scrubTouchOriginRef.current = null;
+            state.fail();
+          }
+        })
+        .onTouchesCancelled((_e, state) => {
+          if (!scrubActiveRef.current) {
+            scrubTouchOriginRef.current = null;
+            state.fail();
+          }
+        })
+        .onStart((e) => {
+          if (globalScrollState.isScrolling) {
+            scrubActiveRef.current = false;
+            return;
+          }
+          const capturedId = image.id;
+          const capturedSpace = space;
+          const session = ++scrubSessionRef.current;
+          scrubActiveRef.current = true;
+          scrubTriggeredAtRef.current = Date.now();
+          releaseScrubLease();
+          const cachedLease = acquireCachedVideoTileSprites(capturedSpace, capturedId);
+          if (cachedLease) {
+            scrubLeaseRef.current = cachedLease;
+          } else if (videoUri) {
+            void acquireVideoTileSprites(capturedSpace, capturedId, videoUri, image.durationMs).then(
+              (lease) => {
+                if (!lease) return;
+                if (
+                  session !== scrubSessionRef.current ||
+                  !scrubActiveRef.current ||
+                  latestAssetIdRef.current !== capturedId ||
+                  latestSpaceRef.current !== capturedSpace
+                ) {
+                  lease.release();
+                  return;
+                }
+                releaseScrubLease();
+                scrubLeaseRef.current = lease;
+                const loaded = lease.frames;
+                setScrubState((prev) =>
+                  prev.active
+                    ? {
+                        ...prev,
+                        frame:
+                          loaded[Math.min(loaded.length - 1, Math.max(0, prev.frameIndex))] ?? null,
+                      }
+                    : prev,
+                );
+              },
+            );
+          }
+          applyScrubAtX(e.x);
+        })
+        .onUpdate((e) => {
+          if (!scrubActiveRef.current) return;
+          applyScrubAtX(e.x);
+        })
+        .onFinalize(() => {
+          const wasActive = scrubActiveRef.current;
+          scrubSessionRef.current += 1;
+          scrubActiveRef.current = false;
+          scrubTouchOriginRef.current = null;
+          scrubLastFrameRef.current = -1;
+          if (wasActive) {
+            scrubTriggeredAtRef.current = Date.now();
+          }
+          releaseScrubLease();
+          setScrubState((prev) =>
+            prev.active
+              ? { active: false, ratio: 0, frameIndex: -1, timestampMs: 0, frame: null }
+              : prev,
+          );
+        }),
+    [applyScrubAtX, canScrubTile, image.durationMs, image.id, releaseScrubLease, space, videoUri],
+  );
+
+  const handleTilePress = useCallback(() => {
+    if (Date.now() - scrubTriggeredAtRef.current < 260) {
+      return;
+    }
+    handlePress?.();
+  }, [handlePress]);
 
   const placeholderBackground = useMemo(
     () =>
@@ -301,7 +531,21 @@ export const ThumbnailTile = memo(function ThumbnailTile({
           </>
         ) : null}
 
-        {isVideo && showSecondaryBadges ? (
+        {isLiveMotionActive && videoUri && !scrubState.active ? (
+          <LiveVideoTileOverlay active key={videoUri} videoUri={videoUri} />
+        ) : null}
+
+        {isVideo && scrubState.active ? (
+          <VideoTileScrubOverlay
+            durationMs={image.durationMs ?? 0}
+            frame={scrubState.frame}
+            progressRatio={scrubState.ratio}
+            timestampMs={scrubState.timestampMs}
+            visible
+          />
+        ) : null}
+
+        {isVideo && showSecondaryBadges && !scrubState.active ? (
           <View style={styles.videoBadge}>
             <Ionicons color="#FFFFFF" name="play" size={10} />
             <Text style={styles.videoDuration}>{formatDuration(image.durationMs)}</Text>
@@ -409,8 +653,11 @@ export const ThumbnailTile = memo(function ThumbnailTile({
       accessibilityLabel={accessibilityLabel}
       accessibilityRole="imagebutton"
       accessibilityState={{ selected }}
-      onLayout={onLayout}
-      onPress={handlePress}
+      onLayout={(event) => {
+        tileWidthRef.current = Math.max(24, event.nativeEvent.layout.width);
+        onLayout?.(event);
+      }}
+      onPress={onPress ? handleTilePress : undefined}
       style={({ pressed }) => [
         styles.pressable,
         useLegacyThreeColumnWidth && styles.legacyGridPressable,
@@ -424,8 +671,20 @@ export const ThumbnailTile = memo(function ThumbnailTile({
     </Pressable>
   );
 
-  if (!onLongPress) {
+  if (!onLongPress && !canScrubTile) {
     return pressableNode;
+  }
+
+  if (canScrubTile && onLongPress) {
+    return (
+      <GestureDetector gesture={Gesture.Race(scrubPanGesture, longPressGesture)}>
+        {pressableNode}
+      </GestureDetector>
+    );
+  }
+
+  if (canScrubTile) {
+    return <GestureDetector gesture={scrubPanGesture}>{pressableNode}</GestureDetector>;
   }
 
   return <GestureDetector gesture={longPressGesture}>{pressableNode}</GestureDetector>;

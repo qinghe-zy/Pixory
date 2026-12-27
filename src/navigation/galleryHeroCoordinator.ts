@@ -2,6 +2,7 @@ import type { SharedValue } from 'react-native-reanimated';
 
 import type { HeroSourceRect } from '../components/SharedAssetHeroOverlay';
 import type { PixorySpace } from '../database';
+import { registerPersonalSessionCleanup } from '../services/personalSessionCleanup';
 
 export interface GalleryHeroRegistration {
   scopeKey: string;
@@ -134,6 +135,8 @@ export function clearGalleryHeroTargetsBySpace(space: PixorySpace): void {
     }
   }
 }
+
+registerPersonalSessionCleanup('galleryHeroTargets', () => clearGalleryHeroTargetsBySpace('personal'));
 
 /** @internal Exposed for unit tests. */
 export function __resetGalleryHeroCoordinatorForTests(): void {

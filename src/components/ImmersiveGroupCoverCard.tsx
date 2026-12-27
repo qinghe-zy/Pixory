@@ -2,6 +2,7 @@ import { MaterialIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { memo, useMemo } from 'react';
 import { Dimensions, PixelRatio, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useReducedMotion } from 'react-native-reanimated';
 
 import type { PixorySpace } from '../database';
 import { radius, shadows, spacing, typography } from '../design/tokens';
@@ -89,6 +90,7 @@ export const ImmersiveGroupCoverCard = memo(function ImmersiveGroupCoverCard({
   onOpenMenu,
 }: ImmersiveGroupCoverCardProps) {
   const isWide = layoutVariant === 'wide';
+  const reducedMotion = useReducedMotion();
   const decodeTargetSize = useMemo(
     () => resolveGroupCoverDecodeSize(layoutVariant, blurRadius !== undefined),
     [blurRadius, layoutVariant],
@@ -102,10 +104,17 @@ export const ImmersiveGroupCoverCard = memo(function ImmersiveGroupCoverCard({
     [accentColor],
   );
 
+  const formattedDate = useMemo(
+    () => (group.recentUpdatedAt ? formatDate(group.recentUpdatedAt) : null),
+    [group.recentUpdatedAt],
+  );
+  const isPureNumericDate = Boolean(formattedDate && /^[0-9\-/.\s:]+$/.test(formattedDate));
+
   return (
     <Pressable
       accessibilityLabel={`打开分组 ${group.name}${group.ipName ? `，所属 ${group.ipName}` : ''}`}
       accessibilityRole="button"
+      android_ripple={null}
       onLongPress={(event) => {
         if (globalScrollState.isScrolling) return;
         onOpenMenu(event.nativeEvent.pageX, event.nativeEvent.pageY);
@@ -114,8 +123,9 @@ export const ImmersiveGroupCoverCard = memo(function ImmersiveGroupCoverCard({
       style={({ pressed }) => [
         styles.cardHost,
         isWide ? styles.wideAspect : styles.posterAspect,
-        pressed && styles.pressed,
+        pressed && (reducedMotion ? styles.pressedReduced : styles.pressed),
       ]}
+      unstable_pressDelay={55}
     >
       {group.coverThumbnailFileUri ? (
         <SecureImage
@@ -153,14 +163,16 @@ export const ImmersiveGroupCoverCard = memo(function ImmersiveGroupCoverCard({
         style={styles.topScrim}
       />
 
-      {/* Bottom atmospheric scrim ensures crisp typography without harsh boxed footer */}
+      {/* Smooth 5-stop exponential-like scrim guarantees crisp legibility on bright pastel covers without harsh banding */}
       <LinearGradient
-        colors={
-          isWide
-            ? ['rgba(12, 16, 24, 0.0)', 'rgba(12, 16, 24, 0.32)', 'rgba(12, 16, 24, 0.84)']
-            : ['rgba(12, 16, 24, 0.0)', 'rgba(12, 16, 24, 0.38)', 'rgba(12, 16, 24, 0.88)']
-        }
-        locations={[0, 0.52, 1]}
+        colors={[
+          'rgba(14, 15, 19, 0.0)',
+          'rgba(14, 15, 19, 0.10)',
+          'rgba(14, 15, 19, 0.34)',
+          'rgba(14, 15, 19, 0.66)',
+          'rgba(14, 15, 19, 0.88)',
+        ]}
+        locations={[0, 0.28, 0.56, 0.82, 1]}
         pointerEvents="none"
         style={isWide ? styles.wideBottomScrim : styles.posterBottomScrim}
       />
@@ -227,9 +239,15 @@ export const ImmersiveGroupCoverCard = memo(function ImmersiveGroupCoverCard({
               videoCount={group.videoCount}
             />
           </View>
-          {group.recentUpdatedAt ? (
-            <Text numberOfLines={1} style={[styles.metaDateText, glassTypographyShadow]}>
-              {formatDate(group.recentUpdatedAt)}
+          {formattedDate ? (
+            <Text
+              numberOfLines={1}
+              style={[
+                isPureNumericDate ? styles.metaDateText : styles.metaDateTextFallback,
+                glassTypographyShadow,
+              ]}
+            >
+              {formattedDate}
             </Text>
           ) : null}
         </View>
@@ -259,6 +277,9 @@ const styles = StyleSheet.create({
   pressed: {
     opacity: 0.9,
     transform: [{ scale: 0.985 }],
+  },
+  pressedReduced: {
+    opacity: 0.9,
   },
   emptyEmblemWrap: {
     ...StyleSheet.absoluteFillObject,
@@ -294,14 +315,14 @@ const styles = StyleSheet.create({
   },
   posterBottomScrim: {
     bottom: 0,
-    height: '58%',
+    height: '62%',
     left: 0,
     position: 'absolute',
     right: 0,
   },
   wideBottomScrim: {
     bottom: 0,
-    height: '62%',
+    height: '66%',
     left: 0,
     position: 'absolute',
     right: 0,
@@ -404,22 +425,38 @@ const styles = StyleSheet.create({
   countGlassPill: {
     alignItems: 'center',
     flexDirection: 'row',
+    height: 20,
+    justifyContent: 'center',
     paddingHorizontal: 7, // Compact optical padding around icon+count pair
-    paddingVertical: 3,
   },
   metaCountText: {
     color: glassSurfaceColors.idleText,
-    fontFamily: typography.family.mono,
+    fontFamily: typography.family.monoBold,
     fontSize: 10,
-    fontWeight: '600',
-    lineHeight: 13,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '400',
+    includeFontPadding: false,
+    lineHeight: 14,
+    textAlignVertical: 'center',
   },
   metaDateText: {
-    color: 'rgba(255, 255, 255, 0.72)',
+    color: 'rgba(255, 255, 255, 0.78)',
     fontFamily: typography.family.mono,
     fontSize: 10,
-    fontWeight: '500',
-    lineHeight: 13,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '400',
+    includeFontPadding: false,
+    lineHeight: 14,
+    textAlignVertical: 'center',
+  },
+  metaDateTextFallback: {
+    color: 'rgba(255, 255, 255, 0.78)',
+    fontFamily: typography.family.sans,
+    fontSize: 10,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+    lineHeight: 14,
+    textAlignVertical: 'center',
   },
   innerBevel: {
     ...StyleSheet.absoluteFillObject,

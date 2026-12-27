@@ -1,4 +1,5 @@
 import type { PixorySpace } from '../database';
+import { registerPersonalSessionCleanup } from './personalSessionCleanup';
 import type { ImageColorHueBucket } from '../utils/colorSpectrum';
 import {
   oklabToOklch,
@@ -62,6 +63,8 @@ export function clearPersonalImagePaletteCache(): void {
     }
   }
 }
+
+registerPersonalSessionCleanup('imagePaletteCache', clearPersonalImagePaletteCache);
 
 export function clearAllImagePaletteCache(): void {
   cacheEpochBySpace.normal += 1;
@@ -493,6 +496,8 @@ export interface ImmersiveBackdropTheme {
 export interface SoftMistBackdropTheme {
   baseSolidColor: string;
   bottomMistColor: string;
+  /** Exact calibrated backdrop color at the upper role-rail band (~16% down) for seamless right-edge fades. */
+  roleRailFadeColor: string;
   stickyHeaderBg: string;
   pageGradientColors: [string, string, string, string];
   hairlineColor: string;
@@ -600,59 +605,115 @@ export function buildImmersiveBackdropTheme(
   };
 }
 
+function tuneSoftMistHexTone(
+  hex: string | null | undefined,
+  options: {
+    targetLightness: number;
+    maxSaturation: number;
+    minSaturation?: number;
+    fallback: string;
+  },
+): string {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) {
+    return options.fallback;
+  }
+  let [h, s] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+  if (s < 0.08) {
+    return options.fallback;
+  }
+
+  // Muddy-hue guard: warm yellow/amber/khaki/skin/brown hues (32deg..78deg) never mix with cool blue;
+  // gently pull saturation down, steer away from olive-green mud, and mix toward warm rice-paper #FAF9F6.
+  const isWarmMuddyBand = h >= 32 && h <= 78;
+  const clampedL = Math.max(0.88, Math.min(0.992, options.targetLightness));
+
+  if (isWarmMuddyBand) {
+    const cleanHue = h < 58 ? Math.min(h, 28) : 24;
+    const mutedS = Math.min(0.08, s * 0.35);
+    const [outR, outG, outB] = hslToRgb(cleanHue, mutedS, clampedL);
+    return softenHexForPlaceholder(toHex(outR, outG, outB), '#FAF9F6', 0.68);
+  }
+
+  const minS = options.minSaturation ?? 0.02;
+  const mutedS = Math.max(minS, Math.min(options.maxSaturation, s * 0.52));
+  const [outR, outG, outB] = hslToRgb(h, mutedS, clampedL);
+  return softenHexForPlaceholder(toHex(outR, outG, outB), '#FAFBFD', 0.72);
+}
+
 /**
- * Generates a light-key, low-saturation soft mist gradient sharing Organize's mist-blue fallback
- * family, calibrated for transparent dark-ink list rows across Companion, Long Chat, Me, and Settings.
+ * Generates an airy, porcelain-clean soft mist gradient sharing a single analogous hue family,
+ * calibrated for zero muddy beige/gray smears and crisp dark-ink legibility across Companion, Long Chat, Me, and Settings.
  */
 export function buildSoftMistBackdropTheme(
   dominantHex: string | null | undefined,
   palette?: readonly PaletteSwatch[] | null,
 ): SoftMistBackdropTheme {
   const primaryHex = dominantHex || palette?.[0]?.hex || null;
-  const secondaryHex =
-    palette?.find((swatch) => swatch.hex.toUpperCase() !== primaryHex?.toUpperCase())?.hex ??
-    primaryHex;
 
-  const topMist = tuneHexTone(primaryHex, {
-    targetLightness: 0.85,
-    maxSaturation: 0.22,
-    minSaturation: 0.08,
-    fallback: '#CFD9E7',
+  const topMist = tuneSoftMistHexTone(primaryHex, {
+    targetLightness: 0.945,
+    maxSaturation: 0.16,
+    minSaturation: 0.04,
+    fallback: '#EBF0F7',
   });
-  const midMist = tuneHexTone(primaryHex, {
-    targetLightness: 0.91,
-    maxSaturation: 0.15,
-    minSaturation: 0.05,
-    fallback: '#DFE7F1',
-  });
-  const lowerMist = tuneHexTone(secondaryHex, {
-    targetLightness: 0.955,
-    maxSaturation: 0.10,
+  const midMist = tuneSoftMistHexTone(primaryHex, {
+    targetLightness: 0.965,
+    maxSaturation: 0.11,
     minSaturation: 0.03,
-    fallback: '#EEF2F7',
+    fallback: '#F2F5FA',
   });
-  const bottomMist = tuneHexTone(secondaryHex, {
-    targetLightness: 0.978,
-    maxSaturation: 0.06,
-    minSaturation: 0.015,
-    fallback: '#F7F8FB',
+  const lowerMist = tuneSoftMistHexTone(primaryHex, {
+    targetLightness: 0.982,
+    maxSaturation: 0.07,
+    minSaturation: 0.02,
+    fallback: '#F8FAFC',
   });
+  const bottomMist = tuneSoftMistHexTone(primaryHex, {
+    targetLightness: 0.992,
+    maxSaturation: 0.04,
+    minSaturation: 0.01,
+    fallback: '#FCFDFF',
+  });
+
+  const roleRailBase = softenHexForPlaceholder(topMist, midMist, 0.54);
+  const roleRailFadeColor = softenHexForPlaceholder(roleRailBase, '#FFFFFF', 0.14);
 
   return {
     baseSolidColor: topMist,
     bottomMistColor: bottomMist,
-    stickyHeaderBg: hexToRgba(topMist, 0.88),
-    pageGradientColors: [
-      hexToRgba(topMist, 0.92),
-      hexToRgba(midMist, 0.88),
-      hexToRgba(lowerMist, 0.92),
-      hexToRgba(bottomMist, 0.98),
-    ],
-    hairlineColor: 'rgba(24, 26, 31, 0.10)',
-    rowPressedBg: 'rgba(24, 26, 31, 0.048)',
-    rowPinnedBg: 'rgba(24, 26, 31, 0.032)',
-    eyebrowColor: 'rgba(24, 26, 31, 0.48)',
+    roleRailFadeColor,
+    stickyHeaderBg: hexToRgba(topMist, 0.92),
+    pageGradientColors: [topMist, midMist, lowerMist, bottomMist],
+    hairlineColor: 'rgba(24, 24, 27, 0.06)',
+    rowPressedBg: 'rgba(24, 24, 27, 0.035)',
+    rowPinnedBg: 'rgba(24, 24, 27, 0.024)',
+    eyebrowColor: '#9898A2',
   };
+}
+
+/**
+ * Calibrates raw asset swatch hexes in OKLab/HSL into a restrained, low-saturation archival
+ * pigment strip suitable for the MeScreen collector identity card's 2dp bottom spectrum bar.
+ */
+export function tuneCollectorSpectrumHex(hex: string | null | undefined): string | null {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) {
+    return null;
+  }
+  const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+  const lab = srgbToOklab(rgb[0], rgb[1], rgb[2]);
+  const lch = oklabToOklch(lab.l, lab.a, lab.b);
+  if (lch.c < 0.024) {
+    // Keep neutral/achromatic images as refined warm graphite/stone rather than muddy gray
+    const neutralL = Math.max(0.46, Math.min(0.68, l * 0.4 + 0.36));
+    const [nr, ng, nb] = hslToRgb(30, 0.04, neutralL);
+    return toHex(nr, ng, nb);
+  }
+  const clampedS = Math.max(0.14, Math.min(0.34, s * 0.54));
+  const clampedL = Math.max(0.46, Math.min(0.64, l * 0.34 + 0.38));
+  const [outR, outG, outB] = hslToRgb(h, clampedS, clampedL);
+  return toHex(outR, outG, outB);
 }
 
 /**
@@ -667,4 +728,48 @@ export function resolveHueBucketFromHex(hex: string | null | undefined): ImageCo
   const lch = oklabToOklch(lab.l, lab.a, lab.b);
   const { hue } = rgbToHsvHue(rgb[0], rgb[1], rgb[2]);
   return resolveHueBucketFromColor(hue, lch.l, lch.c);
+}
+
+export const DOCK_RIBBON_DEFAULT_LIGHT_HEX = '#18181B';
+export const DOCK_RIBBON_DEFAULT_DARK_HEX = '#F4F1EA';
+
+/**
+ * Calibrates a cover's dominantHex in OKLCh/HSL into a restrained, gallery-grade,
+ * low-saturation legible ink tone for the floating bottom dock's surface-tension ribbon.
+ * Returns pure ink `#18181B` (light) or warm cotton `#F4F1EA` (dark/personal) when absent or achromatic.
+ */
+export function resolveDockRibbonAccentHex(
+  dominantHex: string | null | undefined,
+  visualMode: 'light' | 'dark',
+): string {
+  const fallback =
+    visualMode === 'dark' ? DOCK_RIBBON_DEFAULT_DARK_HEX : DOCK_RIBBON_DEFAULT_LIGHT_HEX;
+  const rgb = parseHexRgb(dominantHex);
+  if (!rgb) {
+    return fallback;
+  }
+
+  const lab = srgbToOklab(rgb[0], rgb[1], rgb[2]);
+  const lch = oklabToOklch(lab.l, lab.a, lab.b);
+  if (lch.c < 0.028) {
+    return fallback;
+  }
+
+  const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+
+  if (visualMode === 'dark') {
+    // Soft luminous mineral pigment over rgba(26, 25, 29, 0.78) darkroom glass
+    const clampedS = Math.max(0.16, Math.min(0.38, s * 0.58));
+    const clampedL = Math.max(0.68, Math.min(0.78, l * 0.25 + 0.62));
+    const [outR, outG, outB] = hslToRgb(h, clampedS, clampedL);
+    return toHex(outR, outG, outB);
+  }
+
+  // Deep restrained gallery ink over rgba(255, 255, 255, 0.92) frosted glass
+  const isYellowGreenBand = h >= 45 && h <= 105;
+  const maxL = isYellowGreenBand ? 0.34 : 0.40;
+  const clampedS = Math.max(0.18, Math.min(0.42, s * 0.62));
+  const clampedL = Math.max(0.28, Math.min(maxL, l * 0.28 + 0.22));
+  const [outR, outG, outB] = hslToRgb(h, clampedS, clampedL);
+  return toHex(outR, outG, outB);
 }

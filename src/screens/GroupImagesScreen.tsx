@@ -35,7 +35,7 @@ import {
   ImmersiveIpStickyHeader,
   ImmersivePageBackdrop,
 } from '../components/ImmersiveIpGalleryChrome';
-import { emitAssetPatched } from '../services/assetMutationEvents';
+import { emitAssetPatched, getAssetMutationVersion } from '../services/assetMutationEvents';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
 import { ScreenScaffold } from '../components/ScreenScaffold';
@@ -68,6 +68,7 @@ import {
 import { useAssetListPreferences } from '../services/assetListPreferences';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { openViewerFromGallery, type OpenImageViewerFn } from '../navigation/openViewerFromGallery';
 import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 
 interface GroupImagesScreenProps {
@@ -79,9 +80,8 @@ interface GroupImagesScreenProps {
   onBack: () => void;
   onChanged?: () => void;
   onImportImages: () => void;
-  onOpenImage: (imageId: number, context: ImageViewerContext, heroOriginRect?: HeroSourceRect | null, heroScopeKey?: string) => void;
+  onOpenImage: OpenImageViewerFn;
   onOpenImageDetail: (imageId: number) => void;
-  onStartBatchManagement: (imageId: number) => void;
   onSendToAi?: (images: ImageListItem[]) => void;
 }
 
@@ -229,6 +229,9 @@ export function GroupImagesScreen({
     },
     ['GroupImagesScreen:meta', groupId, ipId, refreshToken, space],
     {
+      keepPreviousData: true,
+      scopeKey: `${space}:${ipId}:${groupId}`,
+      cacheVersion: getAssetMutationVersion(space),
       formatError: (error) => {
         const message = error instanceof Error ? error.message : '未知错误';
         return message === '没有找到这个分组。' ? message : `读取分组图片失败：${message}`;
@@ -543,25 +546,14 @@ export function GroupImagesScreen({
         }
       : { type: 'group', ipId, groupId, space, orderBy: sortOrder };
 
-    void (collectionRef.current?.measureAssetRect(imageId) ?? Promise.resolve(null))
-      .catch(() => null)
-      .then((heroRect) => {
-        const thumbnailUri = asset?.coverThumbnailFileUri ?? asset?.thumbnailFileUri ?? null;
-        onOpenImage(
-          imageId,
-          viewerContext,
-          heroRect
-            ? {
-                ...heroRect,
-                thumbnailUri,
-                assetWidth: asset?.width,
-                assetHeight: asset?.height,
-                dominantHex: asset?.dominantHex,
-              }
-            : null,
-          heroScopeKey,
-        );
-      });
+    openViewerFromGallery({
+      imageId,
+      asset,
+      viewerContext,
+      collectionRef,
+      heroScopeKey,
+      onOpenImage,
+    });
   }
 
   function handleImageLongPress(imageId: number) {
@@ -632,7 +624,6 @@ export function GroupImagesScreen({
       );
       setPeekImage((prev) => (prev && prev.id === target.id ? { ...prev, isFavorite: nextFavorite } : prev));
       emitAssetPatched(space, target.id, { isFavorite: nextFavorite });
-      onChanged?.();
     } catch (error) {
       const message = error instanceof Error ? error.message : '未知错误';
       showToast(`收藏状态更新失败：${message}`);
@@ -1235,16 +1226,24 @@ export function GroupImagesScreen({
       visible={isMoodboardEditorOpen}
     />
     <ContactSheetLoupeModal
+      currentGroupId={groupId}
+      enableBatchManagement
       hasMore={media.hasMore}
       images={images}
+      ipId={ipId}
       isLoadingMore={media.isLoadingMore}
       onChanged={() => {
         reload();
         onChanged?.();
       }}
       onClose={() => setIsContactSheetVisible(false)}
+      onDeleted={() => {
+        reload();
+        onChanged?.();
+      }}
       onLoadMore={media.loadMore}
       onSelectImage={(targetId) => openViewerDirect(targetId)}
+      onSendToAi={onSendToAi}
       onToast={showToast}
       space={space}
       title={group ? `${group.name} · 35MM 接触表` : '35MM 接触表'}

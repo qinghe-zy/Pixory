@@ -1,6 +1,7 @@
 import { memo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
+import Svg, { Circle, Line } from 'react-native-svg';
 
 import { radius, spacing, typography } from '../../design/tokens';
 import { resolveHueBucketFromHex } from '../../services/imagePaletteService';
@@ -11,6 +12,7 @@ export interface IpColorSpectrumBarProps {
   hexes: readonly string[];
   tone?: 'darkroom' | 'paper';
   onSelectColor?: (hueBucket: ImageColorHueBucket, hex: string) => void;
+  onOpenConstellation?: () => void;
 }
 
 /**
@@ -22,6 +24,7 @@ export const IpColorSpectrumBar = memo(function IpColorSpectrumBar({
   hexes,
   tone = 'darkroom',
   onSelectColor,
+  onOpenConstellation,
 }: IpColorSpectrumBarProps) {
   if (hexes.length === 0) {
     return null;
@@ -32,12 +35,51 @@ export const IpColorSpectrumBar = memo(function IpColorSpectrumBar({
   return (
     <View style={styles.root}>
       <View style={styles.headerRow}>
-        <Text style={[styles.label, isDark ? styles.labelDark : styles.labelLight]}>
-          色彩索引
-        </Text>
-        <Text style={[styles.monoHint, isDark ? styles.monoDark : styles.monoLight]}>
-          {hexes.length} PIGMENTS
-        </Text>
+        <View style={styles.headerLeftGroup}>
+          <Text style={[styles.label, isDark ? styles.labelDark : styles.labelLight]}>
+            色彩索引
+          </Text>
+          <Text style={[styles.monoHint, isDark ? styles.monoDark : styles.monoLight]}>
+            {hexes.length} PIGMENTS
+          </Text>
+        </View>
+        {onOpenConstellation ? (
+          <Pressable
+            accessibilityLabel="打开本 IP 色彩星图"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => {
+              void Haptics.selectionAsync().catch(() => undefined);
+              onOpenConstellation();
+            }}
+            style={({ pressed }) => [styles.constellationLink, pressed && styles.pressed]}
+          >
+            <Svg height={12} viewBox="0 0 16 12" width={16}>
+              <Line
+                stroke={isDark ? 'rgba(255,255,255,0.42)' : 'rgba(17,17,17,0.34)'}
+                strokeWidth={0.8}
+                x1={3}
+                x2={8}
+                y1={4}
+                y2={6}
+              />
+              <Line
+                stroke={isDark ? 'rgba(255,255,255,0.42)' : 'rgba(17,17,17,0.34)'}
+                strokeWidth={0.8}
+                x1={8}
+                x2={13}
+                y1={6}
+                y2={3}
+              />
+              <Circle cx={3} cy={4} fill={isDark ? 'rgba(255,255,255,0.72)' : '#333333'} r={1.3} />
+              <Circle cx={8} cy={6} fill={isDark ? '#FFFFFF' : '#111111'} r={1.5} />
+              <Circle cx={13} cy={3} fill={isDark ? 'rgba(255,255,255,0.72)' : '#333333'} r={1.2} />
+            </Svg>
+            <Text style={[styles.constellationText, isDark ? styles.monoDark : styles.monoLight]}>
+              星图
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
 
       <View style={styles.swatchRow}>
@@ -91,9 +133,23 @@ const styles = StyleSheet.create({
     gap: spacing[2],
   },
   headerRow: {
-    alignItems: 'baseline',
+    alignItems: 'center',
     flexDirection: 'row',
     justifyContent: 'space-between',
+  },
+  headerLeftGroup: {
+    alignItems: 'baseline',
+    flexDirection: 'row',
+    gap: spacing[2],
+  },
+  constellationLink: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 4,
+    paddingVertical: 2,
+  },
+  constellationText: {
+    ...typography.createControlLabelStyle(11),
   },
   label: {
     ...typography.textStyles.caption,

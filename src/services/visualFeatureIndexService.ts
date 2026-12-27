@@ -2,6 +2,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 
 import { getRegisteredDatabaseSpace } from '../database/databaseSpaceRegistry';
 import type { PixorySpace } from '../database/db';
+import { buildSafeSqliteInClause } from '../database/sqlChunkUtils';
 import type { ImageListItem, VisualSimilarityMatch } from '../database/types';
 import { getDataEpoch } from './dataEpochService';
 import {
@@ -98,7 +99,6 @@ interface SpaceFeatureIndex {
   hasMiniEhd: Uint8Array;
   paletteData: Uint8Array; // count * 20 bytes
   hasPalette: Uint8Array;
-  paletteVecs: Array<string | null>;
   semanticDim: number;
   semanticVectors: Float32Array | null; // lazily allocated only when a semantic provider is active
   hasSemantic: Uint8Array | null;
@@ -210,7 +210,6 @@ function allocateSpaceIndex(
     hasMiniEhd: new Uint8Array(safeCap),
     paletteData: new Uint8Array(safeCap * 20),
     hasPalette: new Uint8Array(safeCap),
-    paletteVecs: new Array<string | null>(safeCap).fill(null),
     semanticDim: safeSemanticDim,
     semanticVectors: safeSemanticDim > 0 ? new Float32Array(safeCap * safeSemanticDim) : null,
     hasSemantic: safeSemanticDim > 0 ? new Uint8Array(safeCap) : null,
@@ -243,9 +242,6 @@ function growSpaceIndex(index: SpaceFeatureIndex, minCapacity: number): SpaceFea
   next.hasMiniEhd.set(index.hasMiniEhd.subarray(0, index.count));
   next.paletteData.set(index.paletteData.subarray(0, index.count * 20));
   next.hasPalette.set(index.hasPalette.subarray(0, index.count));
-  for (let i = 0; i < index.count; i += 1) {
-    next.paletteVecs[i] = index.paletteVecs[i];
-  }
   if (
     index.semanticDim > 0 &&
     index.semanticVectors &&
@@ -315,10 +311,8 @@ function writeRowIntoSlot(index: SpaceFeatureIndex, slot: number, row: RawVisual
   if (palBytes) {
     index.paletteData.set(palBytes, slot * 20);
     index.hasPalette[slot] = 1;
-    index.paletteVecs[slot] = row.paletteVec ?? null;
   } else {
     index.hasPalette[slot] = 0;
-    index.paletteVecs[slot] = null;
   }
 }
 
@@ -478,10 +472,8 @@ export function upsertVisualFeatureRecords(
       if (palBytes) {
         index.paletteData.set(palBytes, slot * 20);
         index.hasPalette[slot] = 1;
-        index.paletteVecs[slot] = entry.paletteVec ?? null;
       } else {
         index.hasPalette[slot] = 0;
-        index.paletteVecs[slot] = null;
       }
     }
     if (entry.semanticVec !== undefined && index.semanticVectors && index.hasSemantic && index.semanticDim > 0) {
@@ -552,6 +544,21 @@ const slotCandidateView: VisualCandidateView = {
   semanticDim: 0,
 };
 
+function encodePaletteBytesToHex(bytes: Uint8Array, byteOffset: number): string {
+  let hex = '';
+  for (let i = 0; i < 20; i += 1) {
+    const value = bytes[byteOffset + i];
+    hex += value < 16 ? `0${value.toString(16)}` : value.toString(16);
+  }
+  return hex;
+}
+
+function getSlotPaletteVec(index: SpaceFeatureIndex, slot: number): string | null {
+  return index.hasPalette[slot] === 1
+    ? encodePaletteBytesToHex(index.paletteData, slot * 20)
+    : null;
+}
+
 function slotToDecodedCandidate(index: SpaceFeatureIndex, slot: number): DecodedSpatialCandidate {
   const hueVal = index.dominantHue[slot];
   const semanticVec =
@@ -576,7 +583,7 @@ function slotToDecodedCandidate(index: SpaceFeatureIndex, slot: number): Decoded
     cldL: index.hasCldL[slot] === 1 ? index.cldL.subarray(slot * 16, slot * 16 + 16) : null,
     cldAb: index.hasCldAb[slot] === 1 ? index.cldAb.subarray(slot * 32, slot * 32 + 32) : null,
     miniEhd: index.hasMiniEhd[slot] === 1 ? index.miniEhd.subarray(slot * 16, slot * 16 + 16) : null,
-    paletteVec: index.paletteVecs[slot],
+    paletteVec: getSlotPaletteVec(index, slot),
     semanticVec,
   };
 }
@@ -631,7 +638,7 @@ function buildSeedFromInputAndIndex(
       cldL,
       cldAb,
       miniEhd,
-      paletteVec: seedInput.paletteVec ?? (slot !== undefined ? index.paletteVecs[slot] : null),
+      paletteVec: seedInput.paletteVec ?? (slot !== undefined ? getSlotPaletteVec(index, slot) : null),
       semanticVec: resolvedSemantic,
     };
   }
@@ -789,10 +796,10 @@ export async function rankSimilarVisualMatches(
   let tagsByAsset: Map<number, Set<number>> | null = null;
   if (profile.tag > 0 && rerankPool.length > 0) {
     const queryIds = [seedCtx.id, ...rerankPool.map((m) => m.id)];
-    const tagPlaceholders = queryIds.map(() => '?').join(', ');
+    const tagIn = buildSafeSqliteInClause('imageAssetId', queryIds, { numeric: true });
     const tagRows = await db.getAllAsync<{ imageAssetId: number; tagId: number }>(
-      `SELECT imageAssetId, tagId FROM image_tags WHERE imageAssetId IN (${tagPlaceholders})`,
-      ...queryIds,
+      `SELECT imageAssetId, tagId FROM image_tags WHERE ${tagIn.clause}`,
+      ...tagIn.values,
     );
     seedTags = new Set<number>();
     tagsByAsset = new Map<number, Set<number>>();

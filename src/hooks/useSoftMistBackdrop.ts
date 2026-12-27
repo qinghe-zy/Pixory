@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 
 import {
+  isDatabaseSpaceActive,
   runWithDatabaseSpace,
   settingsRepository,
   type PixorySpace,
@@ -16,6 +17,19 @@ import {
   getProfileAvatarRevision,
   subscribeProfileAvatarChanged,
 } from '../services/profileAvatarEvents';
+import { registerPersonalSessionCleanup } from '../services/personalSessionCleanup';
+
+const avatarUriSessionCache: Partial<Record<PixorySpace, { revision: number; uri: string | null }>> = {};
+
+export function clearPersonalSoftMistAvatarCache(): void {
+  delete avatarUriSessionCache.personal;
+}
+
+export function getCachedSoftMistAvatarUri(space: PixorySpace): string | null | undefined {
+  return avatarUriSessionCache[space]?.uri;
+}
+
+registerPersonalSessionCleanup('softMistBackdropAvatarCache', clearPersonalSoftMistAvatarCache);
 
 export interface ResolvedSoftMistBackdrop {
   coverUri: string | null;
@@ -123,11 +137,18 @@ export function useUserSoftMistBackdrop(
   const [loadedAvatar, setLoadedAvatar] = useState<{
     space: PixorySpace;
     uri: string | null;
-  }>({ space, uri: null });
+  }>(() => {
+    const cached = avatarUriSessionCache[space];
+    if (cached && cached.revision === getProfileAvatarRevision(space)) {
+      return { space, uri: cached.uri };
+    }
+    return { space, uri: null };
+  });
 
   useEffect(() => {
     setAvatarRevision(getProfileAvatarRevision(space));
     return subscribeProfileAvatarChanged(space, () => {
+      delete avatarUriSessionCache[space];
       setAvatarRevision(getProfileAvatarRevision(space));
     });
   }, [space]);
@@ -136,12 +157,22 @@ export function useUserSoftMistBackdrop(
     if (!enabled || overrideUri !== undefined) {
       return undefined;
     }
+    const cached = avatarUriSessionCache[space];
+    if (cached && cached.revision === avatarRevision) {
+      setLoadedAvatar((prev) =>
+        prev.space === space && prev.uri === cached.uri ? prev : { space, uri: cached.uri },
+      );
+      return undefined;
+    }
     let cancelled = false;
     void runWithDatabaseSpace(space, (db) => settingsRepository.getProfileAvatarUri(db))
       .then((uri) => {
-        if (!cancelled) {
-          setLoadedAvatar({ space, uri: uri ?? null });
+        if (cancelled || (space === 'personal' && !isDatabaseSpaceActive('personal'))) {
+          return;
         }
+        const normalized = uri ?? null;
+        avatarUriSessionCache[space] = { revision: avatarRevision, uri: normalized };
+        setLoadedAvatar({ space, uri: normalized });
       })
       .catch(() => {
         if (!cancelled) {

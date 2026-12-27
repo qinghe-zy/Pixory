@@ -1,4 +1,6 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
+import { getRegisteredDatabaseSpace } from '../databaseSpaceRegistry';
+import { markAiAppearanceMutated } from '../../services/aiHomeMutationEvents';
 import type { AppSettingRecord, ImageSortOrder, IpSortOrder } from '../types';
 import { createTimestamp } from '../utils';
 import {
@@ -77,6 +79,13 @@ export const ORGANIZE_PAGE_STYLE_MODE_KEY = 'organizePageStyleMode';
 export const ORGANIZE_GROUP_LAYOUT_KEY = 'organizeGroupLayout';
 export const PROFILE_AVATAR_RADIUS_KEY = 'profileAvatarRadius';
 export const PROFILE_AVATAR_FRAME_ENABLED_KEY = 'profileAvatarFrameEnabled';
+export const BOTTOM_TAB_BAR_STYLE_MODE_KEY = 'bottom_tab_bar_style_mode';
+export const BOTTOM_TAB_BAR_AUTO_RANDOM_ENABLED_KEY = 'bottom_tab_bar_auto_random_enabled';
+export const BOTTOM_TAB_BAR_LAST_RANDOM_STYLE_KEY = 'bottom_tab_bar_last_random_style';
+export const BOTTOM_TAB_BAR_LAST_RANDOM_AT_KEY = 'bottom_tab_bar_last_random_at';
+export const BOTTOM_TAB_BAR_DAMPING_LEVEL_KEY = 'bottom_tab_bar_damping_level';
+export const BOTTOM_TAB_BAR_LONG_PRESS_HINT_SEEN_KEY = 'bottom_tab_bar_long_press_hint_seen';
+export const BOTTOM_TAB_BAR_SWITCHER_TIP_SEEN_KEY = 'bottom_tab_bar_switcher_tip_seen';
 export const CHAT_AVATAR_RADIUS_KEY = 'chatAvatarRadius';
 export const CHAT_BUBBLE_RADIUS_KEY = 'chatBubbleRadius';
 export const CHAT_USER_BUBBLE_COLOR_KEY = 'chatUserBubbleColor';
@@ -117,7 +126,47 @@ export type ProfilePageStyleMode = 'minimalist' | 'classic';
 export type HomePageStyleMode = 'gallery' | 'minimalist';
 export type OrganizePageStyleMode = 'immersive' | 'minimalist';
 export type OrganizeGroupLayoutMode = 'poster' | 'wide';
+export type BottomTabBarConcreteStyleMode =
+  | 'ink_ribbon'
+  | 'drawer_bookmarks'
+  | 'spotlight_track'
+  | 'vernier_rail'
+  | 'parabolic_droplet'
+  | 'liquid_lens';
+export type BottomTabBarDampingLevel = 'low' | 'medium' | 'high' | 'off';
 export type TypographyGear = 'gear_1' | 'gear_2' | 'gear_3' | 'gear_4' | 'gear_5';
+
+export const VALID_BOTTOM_TAB_BAR_STYLE_MODES: readonly BottomTabBarConcreteStyleMode[] = [
+  'ink_ribbon',
+  'drawer_bookmarks',
+  'spotlight_track',
+  'vernier_rail',
+  'parabolic_droplet',
+  'liquid_lens',
+] as const;
+
+export const VALID_BOTTOM_TAB_BAR_DAMPING_LEVELS: readonly BottomTabBarDampingLevel[] = [
+  'low',
+  'medium',
+  'high',
+  'off',
+] as const;
+
+export function isBottomTabBarConcreteStyleMode(
+  value: string | null | undefined,
+): value is BottomTabBarConcreteStyleMode {
+  return Boolean(
+    value && VALID_BOTTOM_TAB_BAR_STYLE_MODES.includes(value as BottomTabBarConcreteStyleMode),
+  );
+}
+
+export function isBottomTabBarDampingLevel(
+  value: string | null | undefined,
+): value is BottomTabBarDampingLevel {
+  return Boolean(
+    value && VALID_BOTTOM_TAB_BAR_DAMPING_LEVELS.includes(value as BottomTabBarDampingLevel),
+  );
+}
 
 const VALID_TYPOGRAPHY_GEARS: TypographyGear[] = [
   'gear_1',
@@ -278,6 +327,7 @@ export const settingsRepository = {
 
   async setProfileAvatarUri(db: SQLiteDatabase, uri: string | null): Promise<void> {
     await this.setValue(db, PROFILE_AVATAR_KEY, uri);
+    markAiAppearanceMutated(getRegisteredDatabaseSpace(db) ?? 'normal');
   },
 
   async getProfileNickname(db: SQLiteDatabase): Promise<string | null> {
@@ -286,6 +336,7 @@ export const settingsRepository = {
 
   async setProfileNickname(db: SQLiteDatabase, nickname: string | null): Promise<void> {
     await this.setValue(db, PROFILE_NICKNAME_KEY, nickname);
+    markAiAppearanceMutated(getRegisteredDatabaseSpace(db) ?? 'normal');
   },
 
   async getRecentImportGroupIds(db: SQLiteDatabase): Promise<number[]> {
@@ -665,6 +716,98 @@ export const settingsRepository = {
 
   async setOrganizeGroupLayoutMode(db: SQLiteDatabase, mode: OrganizeGroupLayoutMode): Promise<void> {
     await this.setValue(db, ORGANIZE_GROUP_LAYOUT_KEY, mode === 'wide' ? 'wide' : 'poster');
+  },
+
+  async getBottomTabBarStyleMode(db: SQLiteDatabase): Promise<BottomTabBarConcreteStyleMode> {
+    const value = await this.getValue(db, BOTTOM_TAB_BAR_STYLE_MODE_KEY);
+    return isBottomTabBarConcreteStyleMode(value) ? value : 'ink_ribbon';
+  },
+
+  async setBottomTabBarStyleMode(
+    db: SQLiteDatabase,
+    mode: BottomTabBarConcreteStyleMode,
+  ): Promise<void> {
+    await this.setValue(
+      db,
+      BOTTOM_TAB_BAR_STYLE_MODE_KEY,
+      isBottomTabBarConcreteStyleMode(mode) ? mode : 'ink_ribbon',
+    );
+  },
+
+  async getBottomTabBarAutoRandomEnabled(db: SQLiteDatabase): Promise<boolean> {
+    const value = await this.getValue(db, BOTTOM_TAB_BAR_AUTO_RANDOM_ENABLED_KEY);
+    if (value === null || value === undefined || value === '') {
+      return true;
+    }
+    return value === '1' || value === 'true';
+  },
+
+  async setBottomTabBarAutoRandomEnabled(db: SQLiteDatabase, enabled: boolean): Promise<void> {
+    await this.setValue(db, BOTTOM_TAB_BAR_AUTO_RANDOM_ENABLED_KEY, enabled ? '1' : '0');
+  },
+
+  async getBottomTabBarLastRandomStyle(
+    db: SQLiteDatabase,
+  ): Promise<BottomTabBarConcreteStyleMode | null> {
+    const value = await this.getValue(db, BOTTOM_TAB_BAR_LAST_RANDOM_STYLE_KEY);
+    return isBottomTabBarConcreteStyleMode(value) ? value : null;
+  },
+
+  async setBottomTabBarLastRandomStyle(
+    db: SQLiteDatabase,
+    style: BottomTabBarConcreteStyleMode,
+  ): Promise<void> {
+    await this.setValue(
+      db,
+      BOTTOM_TAB_BAR_LAST_RANDOM_STYLE_KEY,
+      isBottomTabBarConcreteStyleMode(style) ? style : 'ink_ribbon',
+    );
+  },
+
+  async getBottomTabBarLastRandomAt(db: SQLiteDatabase): Promise<number> {
+    const value = await this.getValue(db, BOTTOM_TAB_BAR_LAST_RANDOM_AT_KEY);
+    if (!value) return 0;
+    const parsed = Number.parseInt(value, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  },
+
+  async setBottomTabBarLastRandomAt(db: SQLiteDatabase, timestampMs: number): Promise<void> {
+    const safeTs = Number.isFinite(timestampMs) && timestampMs > 0 ? Math.floor(timestampMs) : 0;
+    await this.setValue(db, BOTTOM_TAB_BAR_LAST_RANDOM_AT_KEY, String(safeTs));
+  },
+
+  async getBottomTabBarDampingLevel(db: SQLiteDatabase): Promise<BottomTabBarDampingLevel> {
+    const value = await this.getValue(db, BOTTOM_TAB_BAR_DAMPING_LEVEL_KEY);
+    return isBottomTabBarDampingLevel(value) ? value : 'high';
+  },
+
+  async setBottomTabBarDampingLevel(
+    db: SQLiteDatabase,
+    level: BottomTabBarDampingLevel,
+  ): Promise<void> {
+    await this.setValue(
+      db,
+      BOTTOM_TAB_BAR_DAMPING_LEVEL_KEY,
+      isBottomTabBarDampingLevel(level) ? level : 'high',
+    );
+  },
+
+  async getBottomTabBarLongPressHintSeen(db: SQLiteDatabase): Promise<boolean> {
+    const value = await this.getValue(db, BOTTOM_TAB_BAR_LONG_PRESS_HINT_SEEN_KEY);
+    return value === '1' || value === 'true';
+  },
+
+  async setBottomTabBarLongPressHintSeen(db: SQLiteDatabase, seen: boolean): Promise<void> {
+    await this.setValue(db, BOTTOM_TAB_BAR_LONG_PRESS_HINT_SEEN_KEY, seen ? '1' : '0');
+  },
+
+  async getBottomTabBarSwitcherTipSeen(db: SQLiteDatabase): Promise<boolean> {
+    const value = await this.getValue(db, BOTTOM_TAB_BAR_SWITCHER_TIP_SEEN_KEY);
+    return value === '1' || value === 'true';
+  },
+
+  async setBottomTabBarSwitcherTipSeen(db: SQLiteDatabase, seen: boolean): Promise<void> {
+    await this.setValue(db, BOTTOM_TAB_BAR_SWITCHER_TIP_SEEN_KEY, seen ? '1' : '0');
   },
 
   async getProfileAvatarRadius(db: SQLiteDatabase): Promise<number> {

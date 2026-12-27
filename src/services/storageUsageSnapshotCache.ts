@@ -1,6 +1,7 @@
 import type { PixorySpace } from '../database';
 import type { StorageUsageSummary } from './storageUsageService';
 import { getDataEpoch } from './dataEpochService';
+import { registerPersonalSessionCleanup } from './personalSessionCleanup';
 
 const STORAGE_SNAPSHOT_TTL_MS = 2 * 60 * 1000;
 
@@ -77,3 +78,7 @@ export function clearSpaceStorageSnapshotCache(space?: PixorySpace): void {
     latestKnownTotals.clear();
   }
 }
+
+registerPersonalSessionCleanup('storageUsageSnapshotCache', () =>
+  clearSpaceStorageSnapshotCache('personal'),
+);

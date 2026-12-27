@@ -1,6 +1,10 @@
-import { Share } from 'react-native';
+import { Platform, Share } from 'react-native';
 import { requireOptionalNativeModule } from 'expo';
 import * as FileSystem from 'expo-file-system/legacy';
+import {
+  copyFileToSafWithProgress,
+  hasNativeSafStreamCopySupport,
+} from '../../native/pixoryMediaModule';
 import {
   EXPORT_FORMAT_OPTIONS,
   type ExportDocumentFormat,
@@ -25,7 +29,8 @@ export {
   sanitizeFileName,
 };
 
-const EXPORT_TEMP_DIR = `${FileSystem.cacheDirectory}pixory_exports/`;
+const EXPORT_TEMP_DIR = `${FileSystem.cacheDirectory ?? ''}pixory_exports/`;
+const MAX_SAF_BASE64_FALLBACK_BYTES = 12 * 1024 * 1024;
 
 /**
  * 确保临时导出目录存在并定期清理过期缓存
@@ -93,12 +98,17 @@ export async function exportDocument(input: ExportDocumentInput): Promise<Export
         fileName: cleanName,
       });
       const printResult = await printModule.printToFileAsync({ html: htmlContent });
-
-      // 将生成的临时 PDF 复制到目标导出路径
-      await FileSystem.copyAsync({
-        from: printResult.uri,
-        to: targetFileUri,
-      });
+      try {
+        // 将生成的临时 PDF 复制到目标导出路径
+        await FileSystem.copyAsync({
+          from: printResult.uri,
+          to: targetFileUri,
+        });
+      } finally {
+        if (printResult?.uri) {
+          await FileSystem.deleteAsync(printResult.uri, { idempotent: true }).catch(() => undefined);
+        }
+      }
 
       const fileInfo = await FileSystem.getInfoAsync(targetFileUri);
       return {
@@ -223,35 +233,69 @@ export async function shareExportedDocument(result: ExportDocumentResult): Promi
 }
 
 /**
- * 通过 Android SAF (StorageAccessFramework) 保存到用户指定的手机公共目录
+ * 通过 Android SAF (StorageAccessFramework) 保存到用户指定的手机公共目录。
+ * 可选传入已提前授权的 `grantedDirectoryUri`，避免先耗费数秒渲染大文件后用户才取消目录选择。
  */
 export async function saveExportedDocumentToLocalSaf(
   fileUri: string,
   fileName: string,
   mimeType: string,
-  initialDirectoryUri?: string | null
+  initialDirectoryUri?: string | null,
+  grantedDirectoryUri?: string | null
 ): Promise<string> {
-  const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync(
-    initialDirectoryUri ?? null
-  );
+  let directoryUri = grantedDirectoryUri ?? null;
+  if (!directoryUri) {
+    const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync(
+      initialDirectoryUri ?? null
+    );
 
-  if (!permissions.granted) {
-    throw new Error('未授权目录，已取消保存。');
+    if (!permissions.granted) {
+      throw new Error('未授权目录，已取消保存。');
+    }
+    directoryUri = permissions.directoryUri;
+  }
+
+  if (Platform.OS === 'android' && hasNativeSafStreamCopySupport()) {
+    const nativeRes = await copyFileToSafWithProgress(
+      fileUri,
+      directoryUri,
+      fileName,
+      mimeType,
+      null
+    );
+    if (nativeRes?.uri) {
+      return nativeRes.uri;
+    }
+    throw new Error('原生流式保存未返回目标路径。');
+  }
+
+  const sourceInfo = await FileSystem.getInfoAsync(fileUri);
+  if (
+    sourceInfo.exists &&
+    typeof sourceInfo.size === 'number' &&
+    sourceInfo.size > MAX_SAF_BASE64_FALLBACK_BYTES
+  ) {
+    throw new Error('文件体积超过兼容保存上限（12 MB），请升级安装包或改用「轻量分享」档位。');
   }
 
   const destUri = await FileSystem.StorageAccessFramework.createFileAsync(
-    permissions.directoryUri,
+    directoryUri,
     fileName,
     mimeType
   );
 
-  const content = await FileSystem.readAsStringAsync(fileUri, {
-    encoding: FileSystem.EncodingType.Base64,
-  });
+  try {
+    const content = await FileSystem.readAsStringAsync(fileUri, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
 
-  await FileSystem.writeAsStringAsync(destUri, content, {
-    encoding: FileSystem.EncodingType.Base64,
-  });
+    await FileSystem.writeAsStringAsync(destUri, content, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
+  } catch (err) {
+    await FileSystem.deleteAsync(destUri, { idempotent: true }).catch(() => undefined);
+    throw err;
+  }
 
   return destUri;
 }

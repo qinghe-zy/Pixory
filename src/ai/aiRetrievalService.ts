@@ -1,4 +1,5 @@
 import { ipRepository, runWithDatabaseSpace, type PixorySpace } from '../database';
+import { buildSafeSqliteInClause } from '../database/sqlChunkUtils';
 import type { AiCitationSourceType, AiDocumentOwnerType } from './types';
 import { generateQueryEmbedding, tryEmbeddingRetrieval } from './aiEmbeddingService';
 import { retrieveForThreadWithRag } from './rag/pixoryRagBridge';
@@ -210,6 +211,7 @@ async function loadChunkSnippetsByIds(
   const chunkIds = vectorScores.map((item) => item.chunkId);
 
   return runWithDatabaseSpace(input.space, async (db) => {
+    const chunkIdIn = buildSafeSqliteInClause('ai_chunks.id', chunkIds);
     const rows = await db.getAllAsync<ChunkSearchRow>(
       `SELECT ai_chunks.id, ai_chunks.documentId, ai_chunks.text, ai_chunks.normalizedText,
               ai_chunks.sourceLabel, ai_chunks.locatorJson, ai_documents.updatedAt AS documentVersion
@@ -218,11 +220,11 @@ async function loadChunkSnippetsByIds(
        WHERE ai_chunks.space = ?
          AND ai_chunks.ownerType = ?
          AND ai_chunks.ownerId = ?
-         AND ai_chunks.id IN (${chunkIds.map(() => '?').join(', ')})`,
+         AND ${chunkIdIn.clause}`,
       input.space,
       input.ownerType,
       input.ownerId,
-      ...chunkIds
+      ...chunkIdIn.values
     );
 
     return rows

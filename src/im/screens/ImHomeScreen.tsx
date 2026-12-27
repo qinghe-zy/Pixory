@@ -1,4 +1,6 @@
-import React, { useContext, useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import React, { memo, useContext, useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { LazyMountedOverlay } from '../../components/LazyMountedOverlay';
+import { perfRecordRootTabRender } from '../../utils/perfMetrics';
 import {
   InteractionManager,
   Platform,
@@ -40,12 +42,19 @@ import { ImThreadList } from '../components/ImThreadList';
 import { ImRoleSecondFloor } from '../components/ImRoleSecondFloor';
 import { WeChatPullDownIndicator } from '../components/WeChatPullDownIndicator';
 import { imDarkFloorColors } from '../theme/imDarkFloorColors';
-import { colors, layout, radius, spacing } from '../../design/tokens';
+import { colors, layout, radius, spacing, typography } from '../../design/tokens';
 import { FloatingFooterContext } from '../../components/AppScreen';
 import { GlobalHeartbeatEngine } from '../heartbeat/globalHeartbeatEngine';
 import { useImThreadFeed } from '../hooks/useImThreadFeed';
 import { ImThreadContextMenu } from '../components/modals/ImThreadContextMenu';
 import { ImFoldedThreadsModal } from '../components/modals/ImFoldedThreadsModal';
+import { useRouteFocus } from '../../components/RootOverlayPortal';
+import {
+  getImThreadsMutationVersion,
+  getRoleCardsMutationVersion,
+  subscribeAiHomeMutations,
+} from '../../services/aiHomeMutationEvents';
+import { registerPersonalSessionCleanup } from '../../services/personalSessionCleanup';
 
 export interface ImHomeScreenProps {
   space: PixorySpace;
@@ -94,6 +103,10 @@ const SPRING_SF_SNAP = {
 };
 const COMPACT_DOCKED_BAR_HEIGHT = 50;
 const GUIDE_STORAGE_KEY = 'im_pull_peek_guided_v1';
+const imPullPeekGuidedCache: Partial<Record<PixorySpace, boolean>> = {};
+registerPersonalSessionCleanup('imPullPeekGuidedCache', () => {
+  delete imPullPeekGuidedCache.personal;
+});
 const SPRING_OPEN = SPRING_JELLY_OPEN;
 const SPRING_CLOSE = SPRING_JELLY_CLOSE;
 
@@ -136,8 +149,9 @@ function calculateDampedPull(dy: number, targetHeight: number): number {
  * - 零文字纯视觉物理窥视微动（Peek & Rebound）轻引导
  * - 点击角色头像直达角色卡详情页，点击外部空白收起抽屉
  */
-export function ImHomeScreen({
+export const ImHomeScreen = memo(function ImHomeScreen({
   space,
+  isActive = true,
   refreshToken,
   onOpenImChat,
   onCreateRole,
@@ -146,6 +160,7 @@ export function ImHomeScreen({
   onOpenRoleCardDetail,
   onSecondFloorStateChange,
 }: ImHomeScreenProps) {
+  perfRecordRootTabRender('im');
   const insets = useSafeAreaInsets();
   const rawWindowDimensions = useWindowDimensions();
   const [measuredHeight, setMeasuredHeight] = useState(0);
@@ -215,12 +230,66 @@ export function ImHomeScreen({
   const isSnappingToSFRef = useRef(false);
   const collapseWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // 消息流统一数据源与乐观调度器
-  const combinedRefreshTrigger = (refreshToken ?? 0) + localRefreshTick;
-  const feed = useImThreadFeed(space, combinedRefreshTrigger);
-  const { coverUri: backdropCoverUri, theme: backdropTheme } = useUserSoftMistBackdrop(space, {
-    refreshToken,
-  });
+  // 消息流统一数据源与乐观调度器（写层版本自检，返回无改动 0 查库，首挂载不重复双查）
+  const isRouteFocused = useRouteFocus();
+  const [imFeedSyncTick, setImFeedSyncTick] = useState(0);
+  const [roleSyncTick, setRoleSyncTick] = useState(0);
+  const lastSyncedImFeedSigRef = useRef<string>(
+    `${space}:${refreshToken ?? 0}:${localRefreshTick}:${getImThreadsMutationVersion(space)}:${getRoleCardsMutationVersion(space)}`,
+  );
+  const lastSyncedRolesSigRef = useRef<string>(
+    `${space}:${refreshToken ?? 0}:${getRoleCardsMutationVersion(space)}`,
+  );
+
+  useEffect(() => {
+    const syncFeedIfNeeded = () => {
+      const version = getImThreadsMutationVersion(space);
+      const roleVersion = getRoleCardsMutationVersion(space);
+      const targetSig = `${space}:${refreshToken ?? 0}:${localRefreshTick}:${version}:${roleVersion}`;
+      if (lastSyncedImFeedSigRef.current === targetSig) {
+        return;
+      }
+      if ((!isActive || !isRouteFocused) && lastSyncedImFeedSigRef.current?.startsWith(`${space}:`)) {
+        return;
+      }
+      lastSyncedImFeedSigRef.current = targetSig;
+      setImFeedSyncTick((prev) => prev + 1);
+    };
+
+    const syncRolesIfNeeded = () => {
+      const roleVersion = getRoleCardsMutationVersion(space);
+      const targetSig = `${space}:${refreshToken ?? 0}:${roleVersion}`;
+      if (lastSyncedRolesSigRef.current === targetSig) {
+        return;
+      }
+      if ((!isActive || !isRouteFocused) && lastSyncedRolesSigRef.current?.startsWith(`${space}:`)) {
+        return;
+      }
+      lastSyncedRolesSigRef.current = targetSig;
+      setRoleSyncTick((prev) => prev + 1);
+    };
+
+    syncFeedIfNeeded();
+    syncRolesIfNeeded();
+
+    if (!isActive || !isRouteFocused) {
+      return;
+    }
+    return subscribeAiHomeMutations((mutatedSpace, domain) => {
+      if (mutatedSpace !== space) {
+        return;
+      }
+      if (domain === 'imThreads' || domain === 'roleCards') {
+        syncFeedIfNeeded();
+      }
+      if (domain === 'roleCards') {
+        syncRolesIfNeeded();
+      }
+    });
+  }, [isActive, isRouteFocused, localRefreshTick, refreshToken, space]);
+
+  const feed = useImThreadFeed(space, imFeedSyncTick);
+  const { coverUri: backdropCoverUri, theme: backdropTheme } = useUserSoftMistBackdrop(space);
 
   useEffect(() => {
     return () => {
@@ -298,7 +367,22 @@ export function ImHomeScreen({
           .then((list) => {
             setCachedRoleCards(requestSpace, list);
             if (isMounted) {
-              setLoadedRoleCards({ space: requestSpace, items: list });
+              setLoadedRoleCards((current) => {
+                if (
+                  current.space === requestSpace &&
+                  current.items.length === list.length &&
+                  current.items.every(
+                    (item, idx) =>
+                      item.id === list[idx]?.id &&
+                      item.name === list[idx]?.name &&
+                      item.avatarUri === list[idx]?.avatarUri &&
+                      item.updatedAt === list[idx]?.updatedAt
+                  )
+                ) {
+                  return current;
+                }
+                return { space: requestSpace, items: list };
+              });
             }
           })
           .catch(() => undefined);
@@ -308,7 +392,7 @@ export function ImHomeScreen({
       isMounted = false;
       interaction.cancel();
     };
-  }, [space, refreshToken]);
+  }, [space, roleSyncTick]);
 
   useEffect(() => {
     const unsubscribe = GlobalHeartbeatEngine.shared.subscribe((_, targetSpace) => {
@@ -323,15 +407,23 @@ export function ImHomeScreen({
 
   // 首次进入无文字纯视觉轻引导：延时 450ms 下探 34px 并优雅回弹
   useEffect(() => {
+    if (imPullPeekGuidedCache[space]) {
+      return;
+    }
     let isMounted = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const interaction = InteractionManager.runAfterInteractions(() => {
       void runWithDatabaseSpace(space, async (db) => {
         try {
           const val = await settingsRepository.getValue(db, GUIDE_STORAGE_KEY);
-          if (isMounted && !val) {
+          if (val) {
+            imPullPeekGuidedCache[space] = true;
+            return;
+          }
+          if (isMounted) {
             timer = setTimeout(() => {
               if (!isMounted) return;
+              imPullPeekGuidedCache[space] = true;
               translateY.value = withSequence(
                 withTiming(34, { duration: 320, easing: Easing.out(Easing.cubic) }),
                 withSpring(0, SPRING_JELLY_CLOSE)
@@ -1005,7 +1097,7 @@ export function ImHomeScreen({
               onOpenImChat={onOpenImChat}
               onOpenRoleLibrary={onOpenRoleLibrary}
               onScroll={handleScroll}
-              refreshTrigger={combinedRefreshTrigger}
+              refreshTrigger={imFeedSyncTick}
               rowPinnedBg={backdropTheme.rowPinnedBg}
               rowPressedBg={backdropTheme.rowPressedBg}
               scrollEnabled={!isPullingDrawer && drawerStage === 0}
@@ -1025,51 +1117,55 @@ export function ImHomeScreen({
       </GestureDetector>
 
       {/* 4. 长按会话操作菜单 (长聊同款 AnchoredContextMenu + AppDialog) */}
-      <ImThreadContextMenu
-        anchorX={contextMenuState?.anchorX ?? 0}
-        anchorY={contextMenuState?.anchorY ?? 0}
-        onClearHistory={(t) => {
-          void feed.clearHistory(t);
-        }}
-        onClose={() => setContextMenuState(null)}
-        onHideFromList={(t) => {
-          void feed.hideFromList(t);
-        }}
-        onToggleFold={(t) => {
-          void feed.toggleFold(t);
-        }}
-        onTogglePin={(t) => {
-          void feed.togglePin(t);
-        }}
-        thread={contextMenuState?.thread ?? null}
-        visible={Boolean(contextMenuState)}
-      />
+      <LazyMountedOverlay visible={Boolean(contextMenuState)}>
+        <ImThreadContextMenu
+          anchorX={contextMenuState?.anchorX ?? 0}
+          anchorY={contextMenuState?.anchorY ?? 0}
+          onClearHistory={(t) => {
+            void feed.clearHistory(t);
+          }}
+          onClose={() => setContextMenuState(null)}
+          onHideFromList={(t) => {
+            void feed.hideFromList(t);
+          }}
+          onToggleFold={(t) => {
+            void feed.toggleFold(t);
+          }}
+          onTogglePin={(t) => {
+            void feed.togglePin(t);
+          }}
+          thread={contextMenuState?.thread ?? null}
+          visible={Boolean(contextMenuState)}
+        />
+      </LazyMountedOverlay>
 
       {/* 5. 折叠会话二级列表页面 */}
-      <ImFoldedThreadsModal
-        foldedThreads={feed.foldedList}
-        onClearHistory={(t) => {
-          void feed.clearHistory(t);
-        }}
-        onClose={() => setFoldedModalVisible(false)}
-        onHideFromList={(t) => {
-          void feed.hideFromList(t);
-        }}
-        onMarkRead={(t) => {
-          void feed.markRead(t);
-        }}
-        onOpenImChat={onOpenImChat}
-        onToggleFold={(t) => {
-          void feed.toggleFold(t);
-        }}
-        onTogglePin={(t) => {
-          void feed.togglePin(t);
-        }}
-        visible={foldedModalVisible}
-      />
+      <LazyMountedOverlay visible={foldedModalVisible}>
+        <ImFoldedThreadsModal
+          foldedThreads={feed.foldedList}
+          onClearHistory={(t) => {
+            void feed.clearHistory(t);
+          }}
+          onClose={() => setFoldedModalVisible(false)}
+          onHideFromList={(t) => {
+            void feed.hideFromList(t);
+          }}
+          onMarkRead={(t) => {
+            void feed.markRead(t);
+          }}
+          onOpenImChat={onOpenImChat}
+          onToggleFold={(t) => {
+            void feed.toggleFold(t);
+          }}
+          onTogglePin={(t) => {
+            void feed.togglePin(t);
+          }}
+          visible={foldedModalVisible}
+        />
+      </LazyMountedOverlay>
     </Animated.View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   container: {
@@ -1128,8 +1224,10 @@ const styles = StyleSheet.create({
     gap: spacing[1],
   },
   screenTitle: {
+    fontFamily: typography.family.sansMedium,
     fontSize: 17,
     fontWeight: '600',
+    includeFontPadding: false,
     color: colors.text.primary,
     letterSpacing: -0.2,
   },

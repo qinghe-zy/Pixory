@@ -5,7 +5,7 @@
 (function () {
   'use strict';
 
-  var DEFAULT_VERSION = '2.9.7';
+  var DEFAULT_VERSION = '2.9.8';
 
   var SCENES = [
     {

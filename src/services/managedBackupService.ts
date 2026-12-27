@@ -481,6 +481,9 @@ function rewriteManagedRow(input: {
   if (typeof row.boundIpId === 'number') row.boundIpId = input.ipIdMap.get(row.boundIpId) ?? row.boundIpId;
   if (typeof row.ipId === 'number') row.ipId = input.ipIdMap.get(row.ipId) ?? row.ipId;
   if (typeof row.imageAssetId === 'number') row.imageAssetId = input.imageIdMap.get(row.imageAssetId) ?? row.imageAssetId;
+  if (typeof row.sourceVideoAssetId === 'number') {
+    row.sourceVideoAssetId = input.imageIdMap.get(row.sourceVideoAssetId) ?? null;
+  }
   if (row.ownerType === 'ip' && typeof row.ownerId === 'string') {
     const oldId = Number(row.ownerId);
     if (Number.isInteger(oldId)) row.ownerId = String(input.ipIdMap.get(oldId) ?? oldId);

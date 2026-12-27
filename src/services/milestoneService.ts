@@ -2,6 +2,19 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import { runWithDatabaseSpace } from '../database';
 import { settingsRepository } from '../database/repositories/settingsRepository';
 import type { PixorySpace } from '../database/db';
+import { resolveLocalCalendarDayIndex } from '../components/about/aboutJournalHelpers';
+
+export interface ArchivalKeepsakeExtras {
+  totalMessageChars: number;
+  timeHighlight: {
+    kind: 'late-night' | 'peak-hour';
+    timeLabel: string;
+  } | null;
+  mostFrequentCompanion: {
+    kind: 'role' | 'ip';
+    name: string;
+  } | null;
+}
 
 export interface AppMilestones {
   daysTogether: number;
@@ -96,7 +109,7 @@ export async function getAppMilestones(space: PixorySpace = 'normal'): Promise<A
       SELECT COUNT(*) as count FROM ips WHERE deletedAt IS NULL
     `);
 
-    const daysTogether = Math.max(1, Math.ceil((now - firstUseDate) / (1000 * 60 * 60 * 24)));
+    const daysTogether = resolveLocalCalendarDayIndex(now, firstUseDate);
 
     return {
       daysTogether,
@@ -193,5 +206,144 @@ export async function generateMilestonesDetailMarkdown(space: PixorySpace = 'nor
     }
 
     return md;
+  });
+}
+
+function padTwo(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+function extractRoleNameFromSnapshot(rawJson: string | null): string | null {
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as { name?: unknown; displayName?: unknown };
+    const candidate = typeof parsed.name === 'string'
+      ? parsed.name.trim()
+      : typeof parsed.displayName === 'string'
+        ? parsed.displayName.trim()
+        : '';
+    return candidate.length > 0 ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Computes real archival keepsake highlights for the current space.
+ * Executed on-demand or after initial interactions to avoid delaying first paint.
+ * Uses explicit local timezone offset in JS rather than relying on Android SQLite `'localtime'` caching.
+ */
+export async function getArchivalKeepsakeExtras(
+  space: PixorySpace = 'normal',
+): Promise<ArchivalKeepsakeExtras> {
+  return runWithDatabaseSpace(space, async (db: SQLiteDatabase) => {
+    const charResult = await db.getFirstAsync<{ totalChars: number | null }>(`
+      SELECT COALESCE(SUM(LENGTH(m.content)), 0) AS totalChars
+      FROM ai_messages m
+      JOIN ai_threads t ON t.id = m.threadId
+      WHERE t.archivedAt IS NULL AND m.status = 'completed' AND m.role != 'system'
+    `);
+    const totalMessageChars = Number(charResult?.totalChars ?? 0);
+
+    const timestampRows = await db.getAllAsync<{ createdAt: string }>(`
+      SELECT m.createdAt
+      FROM ai_messages m
+      JOIN ai_threads t ON t.id = m.threadId
+      WHERE t.archivedAt IS NULL AND m.status = 'completed' AND m.role != 'system'
+      ORDER BY m.createdAt DESC
+      LIMIT 4000
+    `);
+
+    let deepestLateNight: { minutesSinceMidnight: number; ts: number; hour: number; minute: number } | null = null;
+    const hourBuckets = new Map<number, number>();
+
+    for (const row of timestampRows) {
+      const ts = new Date(row.createdAt).getTime();
+      if (!Number.isFinite(ts)) continue;
+      const localDate = new Date(ts);
+      const hour = localDate.getHours();
+      const minute = localDate.getMinutes();
+      hourBuckets.set(hour, (hourBuckets.get(hour) ?? 0) + 1);
+
+      if (hour >= 0 && hour < 5) {
+        const minutesSinceMidnight = hour * 60 + minute;
+        if (
+          !deepestLateNight ||
+          minutesSinceMidnight > deepestLateNight.minutesSinceMidnight ||
+          (minutesSinceMidnight === deepestLateNight.minutesSinceMidnight && ts > deepestLateNight.ts)
+        ) {
+          deepestLateNight = { minutesSinceMidnight, ts, hour, minute };
+        }
+      }
+    }
+
+    let timeHighlight: ArchivalKeepsakeExtras['timeHighlight'] = null;
+    if (deepestLateNight) {
+      timeHighlight = {
+        kind: 'late-night',
+        timeLabel: `${padTwo(deepestLateNight.hour)}:${padTwo(deepestLateNight.minute)}`,
+      };
+    } else if (hourBuckets.size > 0) {
+      let peakHour = 0;
+      let peakCount = -1;
+      for (const [hour, count] of hourBuckets.entries()) {
+        if (count > peakCount) {
+          peakCount = count;
+          peakHour = hour;
+        }
+      }
+      timeHighlight = {
+        kind: 'peak-hour',
+        timeLabel: `${padTwo(peakHour)}:00`,
+      };
+    }
+
+    let mostFrequentCompanion: ArchivalKeepsakeExtras['mostFrequentCompanion'] = null;
+    const roleRows = await db.getAllAsync<{
+      roleName: string | null;
+      roleSnapshotJson: string | null;
+      msgCount: number;
+    }>(`
+      SELECT
+        r.name AS roleName,
+        t.roleSnapshotJson AS roleSnapshotJson,
+        COUNT(m.id) AS msgCount
+      FROM ai_threads t
+      JOIN ai_messages m ON m.threadId = t.id AND m.status = 'completed' AND m.role != 'system'
+      LEFT JOIN ai_role_cards r ON r.id = t.roleCardId
+      WHERE t.archivedAt IS NULL
+      GROUP BY COALESCE(t.roleCardId, t.id)
+      ORDER BY msgCount DESC
+      LIMIT 12
+    `);
+
+    for (const row of roleRows) {
+      const resolvedName = row.roleName?.trim() || extractRoleNameFromSnapshot(row.roleSnapshotJson);
+      if (resolvedName) {
+        mostFrequentCompanion = { kind: 'role', name: resolvedName };
+        break;
+      }
+    }
+
+    if (!mostFrequentCompanion) {
+      const topIp = await db.getFirstAsync<{ name: string; assetCount: number }>(`
+        SELECT ip.name, COUNT(a.id) AS assetCount
+        FROM ips ip
+        LEFT JOIN image_assets a ON a.ipId = ip.id AND a.deletedAt IS NULL
+        WHERE ip.deletedAt IS NULL
+        GROUP BY ip.id
+        ORDER BY assetCount DESC, ip.createdAt ASC
+        LIMIT 1
+      `);
+      if (topIp?.name?.trim()) {
+        mostFrequentCompanion = { kind: 'ip', name: topIp.name.trim() };
+      }
+    }
+
+    return {
+      totalMessageChars,
+      timeHighlight,
+      mostFrequentCompanion,
+    };
   });
 }

@@ -6,6 +6,7 @@ import type { PixorySpace } from '../database';
 import { MEDIA_IMPORT_FILE_CONCURRENCY } from '../constants/limits';
 import { settleFileTasksWithConcurrency } from './boundedFileConcurrency';
 import { getTempDir } from './fileStorageService';
+import { invalidateVisualFeatureIndex } from './visualFeatureIndexService';
 
 export const BACKGROUND_MEMORY_CACHE_CLEAR_DELAY_MS = 5 * 60 * 1000;
 export const TEMP_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -146,6 +147,8 @@ export async function cleanupDirectoryChildren({
 }
 
 export async function clearImageMemoryCache(): Promise<void> {
+  // Release normal-space visual feature TypedArrays alongside Glide bitmap RAM cache.
+  invalidateVisualFeatureIndex('normal');
   await Image.clearMemoryCache();
 }
 

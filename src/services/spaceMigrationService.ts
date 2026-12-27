@@ -8,6 +8,7 @@ import {
   runWithDatabaseSpace,
   settingsRepository,
   tagRepository,
+  zineEditionRepository,
   type ImageListItem,
   type PixorySpace,
 } from '../database';
@@ -58,6 +59,7 @@ export async function moveIpBetweenSpaces(params: {
     );
     const assets = await imageRepository.findByIpId(db, params.ipId, { includeDeleted: true, mediaType: 'all' });
     const stacks = await assetStackRepository.findByIpId(db, params.ipId);
+    const zineEditions = await zineEditionRepository.listByScope(db, 'ip', params.ipId);
     const relations = await Promise.all(
       assets.map(async (asset) => ({
         asset,
@@ -65,7 +67,7 @@ export async function moveIpBetweenSpaces(params: {
         tagNames: (await tagRepository.findByImageId(db, asset.id)).map((tag) => tag.name),
       }))
     );
-    return { ip, groups, groupMoodboards, stacks, relations };
+    return { ip, groups, groupMoodboards, stacks, zineEditions, relations };
   });
 
   const fileCopies: Array<{ sourceUri: string; destinationUri: string }> = [];
@@ -205,6 +207,13 @@ export async function moveIpBetweenSpaces(params: {
         targetIpId,
         sourceSnapshot.stacks,
         sourceSnapshot.relations.map((entry) => entry.asset),
+        assetIdMap,
+      );
+
+      await zineEditionRepository.cloneEditionsForMigratedIp(
+        db,
+        targetIpId,
+        sourceSnapshot.zineEditions,
         assetIdMap,
       );
 

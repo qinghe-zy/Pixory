@@ -1,6 +1,34 @@
 import * as SecureStore from 'expo-secure-store';
 import { initDatabase, type PixorySpace } from '../../database/index';
 import { settingsRepository } from '../../database/repositories/settingsRepository';
+import { registerPersonalSessionCleanup } from '../../services/personalSessionCleanup';
+
+const PROVIDER_CONFIG_CACHE_TTL_MS = 60_000;
+const activeProviderConfigCache = new Map<string, { config: ActiveProviderConfig | null; expiresAt: number }>();
+const resolvedSecureStoreSlotCache = new Map<string, string>();
+
+export function invalidateActiveProviderConfigCache(space?: PixorySpace): void {
+  if (!space) {
+    activeProviderConfigCache.clear();
+    resolvedSecureStoreSlotCache.clear();
+    return;
+  }
+  const prefix = `${space}:`;
+  for (const key of activeProviderConfigCache.keys()) {
+    if (key.startsWith(prefix)) {
+      activeProviderConfigCache.delete(key);
+    }
+  }
+  for (const key of resolvedSecureStoreSlotCache.keys()) {
+    if (key.startsWith(prefix)) {
+      resolvedSecureStoreSlotCache.delete(key);
+    }
+  }
+}
+
+registerPersonalSessionCleanup('imActiveProviderCache', () => {
+  invalidateActiveProviderConfigCache('personal');
+});
 
 export interface ActiveProviderConfig {
   providerId: string;
@@ -40,16 +68,36 @@ export async function readProviderApiKey(
   space: PixorySpace,
   providerId: string
 ): Promise<string | null> {
-  const candidateKeys = [
-    `pixory.ai.provider.${space}.${providerId}.apiKey`,
-    `pixory.ai.provider.${providerId}.apiKey`,
-    `pixory_ai_provider_key_${space}_${providerId}`,
-    `pixory_ai_provider_key_${providerId}`,
-  ];
+  const slotCacheKey = `${space}:${providerId}`;
+  const preferredSlot = resolvedSecureStoreSlotCache.get(slotCacheKey);
+  if (preferredSlot) {
+    try {
+      const val = await SecureStore.getItemAsync(preferredSlot);
+      if (val && val.trim()) return val.trim();
+    } catch {}
+    resolvedSecureStoreSlotCache.delete(slotCacheKey);
+  }
+
+  const candidateKeys =
+    space === 'personal'
+      ? [
+          `pixory.ai.provider.${space}.${providerId}.apiKey`,
+          `pixory_ai_provider_key_${space}_${providerId}`,
+        ]
+      : [
+          `pixory.ai.provider.${space}.${providerId}.apiKey`,
+          `pixory.ai.provider.${providerId}.apiKey`,
+          `pixory_ai_provider_key_${space}_${providerId}`,
+          `pixory_ai_provider_key_${providerId}`,
+        ];
   for (const k of candidateKeys) {
+    if (k === preferredSlot) continue;
     try {
       const val = await SecureStore.getItemAsync(k);
-      if (val && val.trim()) return val.trim();
+      if (val && val.trim()) {
+        resolvedSecureStoreSlotCache.set(slotCacheKey, k);
+        return val.trim();
+      }
     } catch {}
   }
   return null;
@@ -60,6 +108,12 @@ export async function getActiveProviderConfig(
   preferredProviderId?: string | null,
   preferredModelId?: string | null
 ): Promise<ActiveProviderConfig | null> {
+  const cacheKey = `${space}:${preferredProviderId ?? ''}:${preferredModelId ?? ''}`;
+  const cached = activeProviderConfigCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.config ? { ...cached.config } : null;
+  }
+
   const db = await initDatabase(space);
   const cacheSettings = await settingsRepository.getAiPromptCacheSettings(db).catch(() => ({
     enabled: true,
@@ -145,6 +199,7 @@ export async function getActiveProviderConfig(
   }
 
   if (!chosenRow) {
+    activeProviderConfigCache.set(cacheKey, { config: null, expiresAt: Date.now() + 10_000 });
     return null;
   }
 
@@ -181,7 +236,7 @@ export async function getActiveProviderConfig(
     cacheSettings.enabled && !cacheSettings.disabledProviderIds.includes(chosenRow.id)
   );
 
-  return {
+  const resolvedConfig: ActiveProviderConfig = {
     providerId: chosenRow.id,
     modelId,
     baseUrl: chosenRow.baseUrl,
@@ -191,6 +246,11 @@ export async function getActiveProviderConfig(
     supportsThinking,
     didFallbackProvider,
   };
+  activeProviderConfigCache.set(cacheKey, {
+    config: resolvedConfig,
+    expiresAt: Date.now() + PROVIDER_CONFIG_CACHE_TTL_MS,
+  });
+  return { ...resolvedConfig };
 }
 
 export async function getMemoryModelProviderConfig(

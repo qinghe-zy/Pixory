@@ -36,10 +36,70 @@ function resolveChatEndpoint(baseUrl: string, protocol?: string): string {
   return `${trimmed}/v1/chat/completions`;
 }
 
+const originsWithoutStreamOptions = new Set<string>();
+
+function normalizeStreamOriginKey(endpoint: string): string {
+  try {
+    return new URL(endpoint).origin.toLowerCase();
+  } catch {
+    return endpoint.trim().toLowerCase();
+  }
+}
+
+export function mergeTokenUsage(
+  prev: LlmTokenUsage | null,
+  next: LlmTokenUsage
+): LlmTokenUsage {
+  const promptTokens = next.promptTokens ?? prev?.promptTokens;
+  const completionTokens = next.completionTokens ?? prev?.completionTokens;
+  const cachedPromptTokens = next.cachedPromptTokens ?? prev?.cachedPromptTokens;
+  const cacheCreationTokens = next.cacheCreationTokens ?? prev?.cacheCreationTokens;
+  const totalTokens =
+    next.totalTokens ??
+    (promptTokens !== undefined && completionTokens !== undefined
+      ? promptTokens + completionTokens
+      : prev?.totalTokens);
+  const cacheHitRatio =
+    promptTokens && promptTokens > 0 && cachedPromptTokens !== undefined
+      ? Math.min(1, Math.max(0, cachedPromptTokens / promptTokens))
+      : next.cacheHitRatio ?? prev?.cacheHitRatio;
+
+  return {
+    promptTokens,
+    completionTokens,
+    cachedPromptTokens,
+    cacheCreationTokens,
+    totalTokens,
+    cacheHitRatio,
+  };
+}
+
 function parseTokenUsage(rawUsage: any): LlmTokenUsage | undefined {
   if (!rawUsage || typeof rawUsage !== 'object') return undefined;
 
-  const promptTokens =
+  const cachedPromptTokens =
+    typeof rawUsage.prompt_cache_hit_tokens === 'number'
+      ? rawUsage.prompt_cache_hit_tokens // DeepSeek
+      : typeof rawUsage.prompt_tokens_details?.cached_tokens === 'number'
+        ? rawUsage.prompt_tokens_details.cached_tokens // OpenAI
+        : typeof rawUsage.input_tokens_details?.cached_tokens === 'number'
+          ? rawUsage.input_tokens_details.cached_tokens // OpenAI Responses / relay
+          : typeof rawUsage.cache_read_input_tokens === 'number'
+            ? rawUsage.cache_read_input_tokens // Anthropic
+            : typeof rawUsage.cached_tokens === 'number'
+              ? rawUsage.cached_tokens // Generic relay
+              : typeof rawUsage.usageMetadata?.cachedContentTokenCount === 'number' // Gemini
+                ? rawUsage.usageMetadata.cachedContentTokenCount
+                : typeof rawUsage.cachedContentTokenCount === 'number' // Gemini direct
+                  ? rawUsage.cachedContentTokenCount
+                  : undefined;
+
+  const cacheCreationTokens =
+    typeof rawUsage.cache_creation_input_tokens === 'number' // Anthropic write
+      ? rawUsage.cache_creation_input_tokens
+      : undefined;
+
+  const rawPromptTokens =
     typeof rawUsage.prompt_tokens === 'number'
       ? rawUsage.prompt_tokens
       : typeof rawUsage.input_tokens === 'number'
@@ -47,6 +107,17 @@ function parseTokenUsage(rawUsage: any): LlmTokenUsage | undefined {
         : typeof rawUsage.promptTokenCount === 'number' // Gemini
           ? rawUsage.promptTokenCount
           : undefined;
+
+  // Real Anthropic Messages API reports input_tokens as uncached-only (smaller than cache_read_input_tokens),
+  // whereas some relays report input_tokens as already including cached tokens.
+  const promptTokens =
+    rawPromptTokens !== undefined &&
+    typeof rawUsage.prompt_tokens !== 'number' &&
+    typeof rawUsage.input_tokens === 'number' &&
+    cachedPromptTokens !== undefined &&
+    rawPromptTokens < cachedPromptTokens
+      ? rawPromptTokens + cachedPromptTokens + (cacheCreationTokens ?? 0)
+      : rawPromptTokens;
 
   const completionTokens =
     typeof rawUsage.completion_tokens === 'number'
@@ -65,24 +136,6 @@ function parseTokenUsage(rawUsage: any): LlmTokenUsage | undefined {
         : promptTokens !== undefined && completionTokens !== undefined
           ? promptTokens + completionTokens
           : undefined;
-
-  const cachedPromptTokens =
-    typeof rawUsage.prompt_cache_hit_tokens === 'number'
-      ? rawUsage.prompt_cache_hit_tokens // DeepSeek
-      : typeof rawUsage.prompt_tokens_details?.cached_tokens === 'number'
-        ? rawUsage.prompt_tokens_details.cached_tokens // OpenAI
-        : typeof rawUsage.cache_read_input_tokens === 'number'
-          ? rawUsage.cache_read_input_tokens // Anthropic
-          : typeof rawUsage.usageMetadata?.cachedContentTokenCount === 'number' // Gemini
-            ? rawUsage.usageMetadata.cachedContentTokenCount
-            : typeof rawUsage.cachedContentTokenCount === 'number' // Gemini direct
-              ? rawUsage.cachedContentTokenCount
-              : undefined;
-
-  const cacheCreationTokens =
-    typeof rawUsage.cache_creation_input_tokens === 'number' // Anthropic write
-      ? rawUsage.cache_creation_input_tokens
-      : undefined;
 
   const cacheHitRatio =
     promptTokens && promptTokens > 0 && cachedPromptTokens !== undefined
@@ -117,7 +170,8 @@ export function parseSseLine(line: string): { delta: string | null; reasoning?: 
     const openAiDelta = choice?.delta?.content;
     const openAiReasoning = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning;
     if (choice?.finish_reason && choice.finish_reason !== 'null') {
-      isDone = true;
+      // Do NOT set isDone=true on finish_reason: OpenAI / DeepSeek / OpenAI-compatible relays
+      // emit the trailing usage chunk AFTER finish_reason and BEFORE `data: [DONE]`.
       finishReason = String(choice.finish_reason);
     }
 
@@ -138,7 +192,7 @@ export function parseSseLine(line: string): { delta: string | null; reasoning?: 
       // Anthropic delta
       delta = json.delta.text;
     } else if (json.type === 'message_delta' && json.delta?.stop_reason) {
-      isDone = true;
+      // Wait for `message_stop` (or EOF) so trailing usage / metadata frames are not truncated.
       finishReason = String(json.delta.stop_reason);
     } else if (json.type === 'message_stop') {
       isDone = true;
@@ -519,9 +573,13 @@ export class LlmStreamClient implements ILlmStreamClient {
     const defaultBudget = isReasoningModel ? 8192 : 4096;
     const tokenBudget = options.maxTokens ?? defaultBudget;
     const clampedThinkingBudget = clampThinkingBudgetTokens(options.thinkingBudgetTokens);
-    const supportsStreamOptions = /api\.openai\.com|api\.deepseek\.com/i.test(baseUrl);
     const isGeminiThinkingModel = /gemini-(?:2\.5|3)|gemini-(?:flash|pro)-latest/i.test(options.modelId || '');
     const isGeminiEndpoint = options.protocol === 'gemini' || /generativelanguage\.googleapis\.com/i.test(baseUrl);
+    const originKey = normalizeStreamOriginKey(endpoint);
+    const supportsStreamOptions =
+      options.protocol !== 'anthropic' &&
+      !isGeminiEndpoint &&
+      !originsWithoutStreamOptions.has(originKey);
 
     let bodyObj: any;
     if (options.protocol === 'anthropic') {
@@ -593,7 +651,7 @@ export class LlmStreamClient implements ILlmStreamClient {
       }
     }
 
-    const response = await fetchWithOneShotRetry(
+    let response = await fetchWithOneShotRetry(
       fetchFn,
       endpoint,
       {
@@ -604,6 +662,28 @@ export class LlmStreamClient implements ILlmStreamClient {
       },
       options.abortSignal
     );
+
+    if (!response.ok && response.status === 400 && bodyObj.stream_options) {
+      const errText = await response.text().catch(() => '');
+      if (/stream_options|include_usage|unknown field|extra inputs|unrecognized/i.test(errText)) {
+        originsWithoutStreamOptions.add(originKey);
+        const fallbackBody = { ...bodyObj };
+        delete fallbackBody.stream_options;
+        response = await fetchWithOneShotRetry(
+          fetchFn,
+          endpoint,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(fallbackBody),
+            signal: options.abortSignal,
+          },
+          options.abortSignal
+        );
+      } else {
+        throw new Error(`LLM stream error (${response.status}): ${errText.slice(0, 200)}`);
+      }
+    }
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
@@ -632,6 +712,26 @@ export class LlmStreamClient implements ILlmStreamClient {
     };
     let sawAnyContent = false;
     let sawDone = false;
+    let sawFinishReason = false;
+    let mergedUsage: LlmTokenUsage | null = null;
+    let lastActivityAt = Date.now();
+    let stallTimedOut = false;
+    // Single stream-level watchdog timer avoids allocating a Promise + setTimeout per SSE chunk.
+    const watchdogTimer = setInterval(() => {
+      if (sawFinishReason && Date.now() - lastActivityAt >= 3000) {
+        // Proxy finished generating without sending [DONE]/EOF; treat as clean completion.
+        sawDone = true;
+        clearInterval(watchdogTimer);
+        void reader.cancel?.().catch(() => {});
+        return;
+      }
+      const stallTimeoutMs = !sawAnyContent && isReasoningModel ? 75000 : 45000;
+      if (Date.now() - lastActivityAt >= stallTimeoutMs) {
+        stallTimedOut = true;
+        clearInterval(watchdogTimer);
+        void reader.cancel?.().catch(() => {});
+      }
+    }, 1000);
 
     try {
       while (!sawDone) {
@@ -640,29 +740,27 @@ export class LlmStreamClient implements ILlmStreamClient {
         }
         let readResult: { done: boolean; value?: Uint8Array };
         try {
-          let stallTimer: ReturnType<typeof setTimeout> | undefined;
-          // 推理模型首字冷启动/深度思考（TTFT）放宽至 75s 超时宽限，收到首块数据后恢复 45s 停滞保护
-          const stallTimeoutMs = !sawAnyContent && isReasoningModel ? 75000 : 45000;
-          const stallPromise = new Promise<never>((_, reject) => {
-            stallTimer = setTimeout(() => {
-              reject(new Error('LLM stream read stall timeout (45s without data)'));
-            }, stallTimeoutMs);
-          });
-          try {
-            readResult = await Promise.race([reader.read(), stallPromise]);
-          } finally {
-            if (stallTimer) clearTimeout(stallTimer);
-          }
+          readResult = await reader.read();
         } catch (readErr) {
           // 若已经收到显式 [DONE] 或停机信号，服务端的连接关闭属于正常结束
           if (sawDone) {
             break;
+          }
+          if (sawFinishReason) {
+            break;
+          }
+          if (stallTimedOut) {
+            throw new Error('LLM stream read stall timeout (45s without data)');
           }
           try {
             await reader.cancel?.().catch(() => {});
           } catch {}
           throw readErr;
         }
+        if (stallTimedOut) {
+          throw new Error('LLM stream read stall timeout (45s without data)');
+        }
+        lastActivityAt = Date.now();
         const { done, value } = readResult;
         if (done) break;
 
@@ -672,14 +770,17 @@ export class LlmStreamClient implements ILlmStreamClient {
 
         for (const line of lines) {
           const { delta, reasoning, usage, isDone, finishReason } = parseSseLine(line);
-          if (finishReason && options.onFinishReason) {
-            options.onFinishReason(finishReason);
+          if (finishReason) {
+            sawFinishReason = true;
+            if (options.onFinishReason) {
+              options.onFinishReason(finishReason);
+            }
           }
           if (isDone) {
             sawDone = true;
           }
-          if (usage && options.onUsage) {
-            options.onUsage(usage);
+          if (usage) {
+            mergedUsage = mergeTokenUsage(mergedUsage, usage);
           }
           if (reasoning || delta) {
             sawAnyContent = true;
@@ -693,11 +794,14 @@ export class LlmStreamClient implements ILlmStreamClient {
 
       if (buffer) {
         const { delta, reasoning, usage, finishReason } = parseSseLine(buffer);
-        if (finishReason && options.onFinishReason) {
-          options.onFinishReason(finishReason);
+        if (finishReason) {
+          sawFinishReason = true;
+          if (options.onFinishReason) {
+            options.onFinishReason(finishReason);
+          }
         }
-        if (usage && options.onUsage) {
-          options.onUsage(usage);
+        if (usage) {
+          mergedUsage = mergeTokenUsage(mergedUsage, usage);
         }
         if (reasoning || delta) {
           sawAnyContent = true;
@@ -707,11 +811,16 @@ export class LlmStreamClient implements ILlmStreamClient {
         }
       }
 
+      if (mergedUsage && options.onUsage) {
+        options.onUsage(mergedUsage);
+      }
+
       if (streamState.inReasoning) {
         streamState.inReasoning = false;
         yield '</think>';
       }
     } finally {
+      clearInterval(watchdogTimer);
       try {
         reader.releaseLock?.();
       } catch {}

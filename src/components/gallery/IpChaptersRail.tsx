@@ -11,28 +11,46 @@ import { SecureImage } from '../SecureImage';
 export interface IpChaptersRailProps {
   groups: readonly GroupListItem[];
   totalGroupCount: number;
+  totalMaterialCount?: number;
+  needsOrganizingCount?: number;
+  recentImportCount?: number;
   space: PixorySpace;
   coverBlurRadius?: number;
   onOpenGroup: (groupId: number) => void;
   onLongPressGroup?: (group: GroupListItem) => void;
   onCreateGroup: () => void;
   onOpenAllGroups: () => void;
+  onOpenAllImages?: () => void;
+  onOpenFavorites?: () => void;
+  onOpenRecentImports?: () => void;
+  onOpenNeedsOrganizing?: () => void;
 }
 
 /**
  * Horizontal editorial chapters rail liberating IP groups from the overflow drawer
  * onto the primary IP monograph canvas with restrained 16:10 framing and monospace indices.
+ * When an IP has materials but zero manual groups, renders visually distinct dashed virtual
+ * slices (dashed 1dp border with borderRadius > 0, outline icon, secondary muted regular type,
+ * zero long-press edit actions, zero English badge clutter).
  */
 export const IpChaptersRail = memo(function IpChaptersRail({
   groups,
   totalGroupCount,
+  totalMaterialCount = 0,
+  needsOrganizingCount = 0,
+  recentImportCount = 0,
   space,
   coverBlurRadius,
   onOpenGroup,
   onLongPressGroup,
   onCreateGroup,
   onOpenAllGroups,
+  onOpenAllImages,
+  onOpenFavorites,
+  onOpenRecentImports,
+  onOpenNeedsOrganizing,
 }: IpChaptersRailProps) {
+  const showVirtualSlices = groups.length === 0 && totalGroupCount === 0 && totalMaterialCount > 0;
   return (
     <View style={styles.root}>
       <View style={styles.headerRow}>
@@ -112,6 +130,74 @@ export const IpChaptersRail = memo(function IpChaptersRail({
             </Pressable>
           );
         })}
+
+        {showVirtualSlices ? (
+          <>
+            {onOpenNeedsOrganizing && needsOrganizingCount > 0 ? (
+              <Pressable
+                accessibilityLabel={`智能切片：待整理，共 ${needsOrganizingCount} 项`}
+                accessibilityRole="button"
+                onPress={onOpenNeedsOrganizing}
+                style={({ pressed }) => [styles.virtualCard, pressed && styles.pressed]}
+              >
+                <View style={styles.virtualFrame}>
+                  <Ionicons color="rgba(255, 255, 255, 0.50)" name="albums-outline" size={15} />
+                  <View style={styles.virtualCopyCol}>
+                    <Text numberOfLines={1} style={styles.virtualTitle}>待整理</Text>
+                    <Text numberOfLines={1} style={styles.virtualMeta}>{needsOrganizingCount} 项未归组</Text>
+                  </View>
+                </View>
+              </Pressable>
+            ) : null}
+            {onOpenFavorites ? (
+              <Pressable
+                accessibilityLabel="智能切片：查看本 IP 收藏精选"
+                accessibilityRole="button"
+                onPress={onOpenFavorites}
+                style={({ pressed }) => [styles.virtualCard, pressed && styles.pressed]}
+              >
+                <View style={styles.virtualFrame}>
+                  <Ionicons color="rgba(255, 255, 255, 0.50)" name="star-outline" size={15} />
+                  <View style={styles.virtualCopyCol}>
+                    <Text numberOfLines={1} style={styles.virtualTitle}>收藏精选</Text>
+                    <Text numberOfLines={1} style={styles.virtualMeta}>星标作品</Text>
+                  </View>
+                </View>
+              </Pressable>
+            ) : null}
+            {onOpenRecentImports && recentImportCount > 0 ? (
+              <Pressable
+                accessibilityLabel={`智能切片：最近导入，共 ${recentImportCount} 批`}
+                accessibilityRole="button"
+                onPress={onOpenRecentImports}
+                style={({ pressed }) => [styles.virtualCard, pressed && styles.pressed]}
+              >
+                <View style={styles.virtualFrame}>
+                  <Ionicons color="rgba(255, 255, 255, 0.50)" name="time-outline" size={15} />
+                  <View style={styles.virtualCopyCol}>
+                    <Text numberOfLines={1} style={styles.virtualTitle}>最近导入</Text>
+                    <Text numberOfLines={1} style={styles.virtualMeta}>{recentImportCount} 次批次</Text>
+                  </View>
+                </View>
+              </Pressable>
+            ) : onOpenAllImages ? (
+              <Pressable
+                accessibilityLabel={`智能切片：浏览全部 ${totalMaterialCount} 项作品`}
+                accessibilityRole="button"
+                onPress={onOpenAllImages}
+                style={({ pressed }) => [styles.virtualCard, pressed && styles.pressed]}
+              >
+                <View style={styles.virtualFrame}>
+                  <Ionicons color="rgba(255, 255, 255, 0.50)" name="images-outline" size={15} />
+                  <View style={styles.virtualCopyCol}>
+                    <Text numberOfLines={1} style={styles.virtualTitle}>全部作品</Text>
+                    <Text numberOfLines={1} style={styles.virtualMeta}>{totalMaterialCount} 项素材</Text>
+                  </View>
+                </View>
+              </Pressable>
+            ) : null}
+          </>
+        ) : null}
 
         <Pressable
           accessibilityLabel="新建分组"
@@ -242,6 +328,35 @@ const styles = StyleSheet.create({
     color: 'rgba(255, 255, 255, 0.72)',
     fontFamily: typography.family.sansMedium,
     fontSize: 11,
+  },
+  virtualCard: {
+    width: 138,
+  },
+  virtualFrame: {
+    aspectRatio: 16 / 10,
+    backgroundColor: 'rgba(16, 17, 22, 0.28)',
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+    // Explicit borderRadius > 0 + borderWidth: 1 ensures Android renders crisp dashed outline
+    borderRadius: radius.sm,
+    borderStyle: 'dashed',
+    borderWidth: 1,
+    justifyContent: 'space-between',
+    padding: 10,
+    width: '100%',
+  },
+  virtualCopyCol: {
+    gap: 2,
+  },
+  virtualTitle: {
+    color: 'rgba(255, 255, 255, 0.72)',
+    fontFamily: typography.family.sans,
+    fontSize: 12,
+  },
+  virtualMeta: {
+    color: 'rgba(255, 255, 255, 0.44)',
+    fontFamily: typography.family.mono,
+    fontSize: 9.5,
+    fontVariant: ['tabular-nums'],
   },
   pressed: {
     opacity: 0.76,

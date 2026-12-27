@@ -20,6 +20,7 @@ import {
 } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Dimensions,
   Platform,
   StyleSheet,
@@ -50,7 +51,23 @@ import { colors, layout, radius, shadows, spacing, typography } from '../design/
 import { useHorizontalSwipeSelect } from '../hooks/useHorizontalSwipeSelect';
 import { usePinchGalleryDensity } from '../hooks/usePinchGalleryDensity';
 import { useStableTopInset } from '../hooks/useStableTopInset';
+import { clearVideoTileSpriteCache } from '../media/videoTileSpriteCache';
+import { addNativeMemoryPressureListener } from '../native/pixoryMediaModule';
 import { registerGalleryHeroTarget } from '../navigation/galleryHeroCoordinator';
+import {
+  getLiveGalleryMotionEnabledSync,
+  loadLiveGalleryMotionEnabled,
+  subscribeLiveGalleryMotionPreference,
+} from '../services/mediaExperiencePreferences';
+import {
+  selectActiveLiveVideoIds,
+  type LiveVideoCandidateRect,
+} from '../utils/liveGalleryMotionPolicy';
+import {
+  createLiveGalleryMotionStore,
+  LiveGalleryMotionContext,
+} from './gallery/LiveGalleryMotionContext';
+import { useRouteFocus } from './RootOverlayPortal';
 
 const JustifiedHeroVisibilityCell = memo(function JustifiedHeroVisibilityCell({
   assetId,
@@ -117,6 +134,7 @@ export interface VirtualizedAssetCollectionHandle {
   scrollToOffset: (offset: number, animated?: boolean) => void;
   scrollToIndex: (index: number, animated?: boolean) => void;
   measureAssetRect: (imageId: number) => Promise<HeroSourceRect | null>;
+  getAssetRectSync?: (imageId: number) => HeroSourceRect | null;
 }
 
 interface VirtualizedAssetCollectionProps {
@@ -171,6 +189,8 @@ interface LiveCellRect {
   listY: number;
   width: number;
   height: number;
+  assetId?: number;
+  listIndex?: number;
 }
 
 type LayoutTransitionKind = 'none' | 'flip' | 'cross-mode';
@@ -244,6 +264,10 @@ const AnimatedGalleryCell = memo(
     ctxRef.current = ctx;
     const cellKeyRef = useRef(cellKey);
     cellKeyRef.current = cellKey;
+    const cellAssetIdRef = useRef(cellAssetId);
+    cellAssetIdRef.current = cellAssetId;
+    const indexRef = useRef(index);
+    indexRef.current = index;
     const leftRef = useRef(left);
     leftRef.current = left;
     const topRef = useRef(top);
@@ -281,6 +305,8 @@ const AnimatedGalleryCell = memo(
             listY: top,
             width: curW,
             height: curH,
+            assetId: cellAssetId,
+            listIndex: index,
           });
         }
         return;
@@ -360,6 +386,8 @@ const AnimatedGalleryCell = memo(
             listY: topRef.current,
             width: mw,
             height: mh,
+            assetId: cellAssetIdRef.current,
+            listIndex: indexRef.current,
           });
         }
       },
@@ -482,6 +510,34 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
   );
 
   const fallbackListRef = useRef<FlashListRef<any> | null>(null);
+  const listViewportRef = useRef<View | null>(null);
+  const listWindowOriginRef = useRef<{ x: number; y: number; valid: boolean }>({
+    x: 0,
+    y: 0,
+    valid: false,
+  });
+  // Exact algebraic mapping from FlashList AutoLayoutView cell rect -> window rect:
+  //   windowX = deltaX + entry.screenX
+  //   windowY = deltaY + entry.listY - scrollOffset
+  //   windowW = entry.width - widthDelta, windowH = entry.height - heightDelta
+  // Automatically accounts for ListHeaderComponent height, contentContainerStyle padding,
+  // edgeBleedStyle, and ThumbnailTile wrapper margins with 0.0px error.
+  const cellCalibrationRef = useRef<{
+    deltaX: number;
+    deltaY: number;
+    widthDelta: number;
+    heightDelta: number;
+    valid: boolean;
+  }>({
+    deltaX: 0,
+    deltaY: 0,
+    widthDelta: 0,
+    heightDelta: 0,
+    valid: false,
+  });
+  const calibrationRafRef = useRef<number | null>(null);
+  const calibrateListWindowOriginRef = useRef<() => void>(() => {});
+  const lastHeaderHeightRef = useRef<number>(-1);
   const scrubberRef = useRef<GalleryFastScrubberHandle | null>(null);
   const scrubberTouchOriginRef = useRef<{ x: number; y: number } | null>(null);
   const isScrubbingRef = useRef(false);
@@ -503,10 +559,22 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
 
   const scrollHandlers = useMemo(() => createScrollHandlers(), []);
 
+  // WP2: Fine-grained Live Motion Wall store & refs declared before scroll/scrub handlers.
+  const liveMotionStore = useMemo(() => createLiveGalleryMotionStore(), []);
+  const isScrollingLiveRef = useRef(false);
+  const scheduleLiveVideoSelectionRef = useRef<(delayMs?: number) => void>(() => undefined);
+
   const handleScrubbingChange = useCallback((dragging: boolean) => {
     isScrubbingRef.current = dragging;
     setIsScrubbing(dragging);
-  }, []);
+    if (dragging) {
+      isScrollingLiveRef.current = true;
+      liveMotionStore.setActiveIds([]);
+    } else {
+      isScrollingLiveRef.current = false;
+      scheduleLiveVideoSelectionRef.current(220);
+    }
+  }, [liveMotionStore]);
 
   const useAnnotatedCard =
     cardPresentation === 'annotated' && densityTokens.allowAnnotationFooter;
@@ -585,9 +653,16 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
   const registerCellView = useCallback((imageId: number, view: View | null) => {
     if (view) {
       cellViewsMapRef.current.set(imageId, view);
+      if (!cellCalibrationRef.current.valid && calibrationRafRef.current === null) {
+        calibrationRafRef.current = requestAnimationFrame(() => {
+          calibrationRafRef.current = null;
+          calibrateListWindowOriginRef.current();
+        });
+      }
     } else {
       cellViewsMapRef.current.delete(imageId);
       cellRefCallbacksMapRef.current.delete(imageId);
+      liveCellRectsRef.current.delete(String(imageId));
     }
   }, []);
 
@@ -669,14 +744,174 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
     [densityTokens.borderRadius, windowHeight, windowWidth],
   );
 
+  const calibrateListWindowOrigin = useCallback(() => {
+    listViewportRef.current?.measureInWindow((wx, wy) => {
+      if (Number.isFinite(wx) && Number.isFinite(wy)) {
+        listWindowOriginRef.current = { x: wx, y: wy, valid: true };
+      }
+    });
+    // Sample one mounted visible tile to capture exact combined offset (window origin +
+    // ListHeaderComponent height + contentContainerStyle padding + edgeBleedStyle + tile margins).
+    const activeTransition = transitionRef.current;
+    if (activeTransition && activeTransition.kind !== 'none' && activeTransition.phase !== 'done') {
+      cellCalibrationRef.current.valid = false;
+      return;
+    }
+    const scrollAtMeasure = effectiveScrollOffsetRef.current;
+    for (const [sampleId, sampleView] of cellViewsMapRef.current.entries()) {
+      const sampleEntry = liveCellRectsRef.current.get(String(sampleId));
+      const expectedIndex = indexByIdRef.current.get(sampleId);
+      if (
+        !sampleEntry ||
+        sampleEntry.assetId !== sampleId ||
+        expectedIndex === undefined ||
+        sampleEntry.listIndex !== expectedIndex ||
+        listDataRef.current[expectedIndex]?.id !== sampleId ||
+        sampleEntry.width <= 4 ||
+        sampleEntry.height <= 4
+      ) {
+        continue;
+      }
+      try {
+        sampleView.measureInWindow((wx, wy, ww, wh) => {
+          // Discard if scroll moved significantly while measureInWindow crossed the bridge
+          if (Math.abs(effectiveScrollOffsetRef.current - scrollAtMeasure) > 1) {
+            return;
+          }
+          if (
+            Number.isFinite(wx) &&
+            Number.isFinite(wy) &&
+            Number.isFinite(ww) &&
+            Number.isFinite(wh) &&
+            ww > 4 &&
+            wh > 4
+          ) {
+            cellCalibrationRef.current = {
+              deltaX: wx - sampleEntry.screenX,
+              deltaY: wy - (sampleEntry.listY - scrollAtMeasure),
+              widthDelta: sampleEntry.width - ww,
+              heightDelta: sampleEntry.height - wh,
+              valid: true,
+            };
+          }
+        });
+      } catch {
+        // Ignore stale native view ref during recycle
+      }
+      return;
+    }
+  }, [effectiveScrollOffsetRef]);
+  calibrateListWindowOriginRef.current = calibrateListWindowOrigin;
+
+  const scheduleRecalibration = useCallback(() => {
+    cellCalibrationRef.current.valid = false;
+    if (calibrationRafRef.current !== null) {
+      cancelAnimationFrame(calibrationRafRef.current);
+    }
+    calibrationRafRef.current = requestAnimationFrame(() => {
+      calibrationRafRef.current = null;
+      calibrateListWindowOrigin();
+    });
+  }, [calibrateListWindowOrigin]);
+
+  useEffect(() => {
+    listWindowOriginRef.current.valid = false;
+    scheduleRecalibration();
+    return () => {
+      if (calibrationRafRef.current !== null) {
+        cancelAnimationFrame(calibrationRafRef.current);
+        calibrationRafRef.current = null;
+      }
+    };
+  }, [
+    isSelectionMode,
+    layoutModeSignature,
+    scheduleRecalibration,
+    stableTopInset,
+    windowHeight,
+    windowWidth,
+  ]);
+
+  const getAssetRectSync = useCallback(
+    (imageId: number): HeroSourceRect | null => {
+      // Only use zero-bridge sync math for pure single-tile grid/masonry cells with exact cell calibration
+      const activeTransition = transitionRef.current;
+      if (
+        (!isGrid && !(isMasonry && !useAnnotatedCard)) ||
+        !listWindowOriginRef.current.valid ||
+        !cellCalibrationRef.current.valid ||
+        (activeTransition && activeTransition.kind !== 'none' && activeTransition.phase !== 'done')
+      ) {
+        return null;
+      }
+      if (!cellViewsMapRef.current.has(imageId)) {
+        return null;
+      }
+      const entry = liveCellRectsRef.current.get(String(imageId));
+      if (!entry || entry.assetId !== imageId) {
+        return null;
+      }
+      const expectedIndex = indexByIdRef.current.get(imageId);
+      if (expectedIndex === undefined || entry.listIndex !== expectedIndex) {
+        return null;
+      }
+      const currentData = listDataRef.current;
+      if (currentData[expectedIndex]?.id !== imageId) {
+        return null;
+      }
+
+      const origin = listWindowOriginRef.current;
+      const cal = cellCalibrationRef.current;
+      const tileX = cal.deltaX + entry.screenX;
+      const tileY = cal.deltaY + entry.listY - effectiveScrollOffsetRef.current;
+      const tileW = entry.width - cal.widthDelta;
+      const tileH = entry.height - cal.heightDelta;
+
+      const screenDims = Dimensions.get('screen');
+      const maxViewportHeight = Math.max(windowHeight, viewportHeightRef.current, screenDims.height);
+      const maxViewportWidth = Math.max(windowWidth, screenDims.width);
+      const isVisibleInViewport =
+        Number.isFinite(tileX) &&
+        Number.isFinite(tileY) &&
+        tileW > 4 &&
+        tileH > 4 &&
+        tileY + tileH > origin.y &&
+        tileY < maxViewportHeight &&
+        tileX + tileW > 0 &&
+        tileX < maxViewportWidth;
+
+      if (!isVisibleInViewport) {
+        return null;
+      }
+
+      return {
+        x: tileX,
+        y: tileY,
+        width: tileW,
+        height: tileH,
+        borderRadius: densityTokens.borderRadius,
+      };
+    },
+    [
+      densityTokens.borderRadius,
+      effectiveScrollOffsetRef,
+      isGrid,
+      isMasonry,
+      useAnnotatedCard,
+      windowHeight,
+      windowWidth,
+    ],
+  );
+
   useImperativeHandle(
     collectionRef,
     () => ({
       scrollToOffset,
       scrollToIndex,
       measureAssetRect,
+      getAssetRectSync,
     }),
-    [measureAssetRect, scrollToIndex, scrollToOffset],
+    [getAssetRectSync, measureAssetRect, scrollToIndex, scrollToOffset],
   );
 
   const { justifiedRows, itemById, indexById, justifiedRowIndexById } = useMemo(() => {
@@ -1245,8 +1480,184 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
 
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 25 }).current;
 
+  // WP2: Fine-grained Live Motion Wall scheduler (max 2 concurrent muted textureView videos).
+  const isRouteFocused = useRouteFocus();
+  const [liveMotionEnabled, setLiveMotionEnabled] = useState<boolean>(() =>
+    getLiveGalleryMotionEnabledSync(space),
+  );
+  const [isAppActive, setIsAppActive] = useState<boolean>(() => AppState.currentState === 'active');
+  const memoryPressureRef = useRef(false);
+  const liveMotionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveScrollEndFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveVisibleVideoIdsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    let cancelled = false;
+    liveMotionStore.setActiveIds([]);
+    setLiveMotionEnabled(getLiveGalleryMotionEnabledSync(space));
+    void loadLiveGalleryMotionEnabled(space).then((val) => {
+      if (!cancelled) setLiveMotionEnabled(val);
+    });
+    const unsubPref = subscribeLiveGalleryMotionPreference(() => {
+      setLiveMotionEnabled(getLiveGalleryMotionEnabledSync(space));
+    });
+    return () => {
+      cancelled = true;
+      unsubPref();
+    };
+  }, [liveMotionStore, space]);
+
+  useEffect(() => {
+    liveMotionStore.setActiveIds([]);
+  }, [datasetResetKey, liveMotionStore]);
+
+  useEffect(() => {
+    let memRecoverTimer: ReturnType<typeof setTimeout> | null = null;
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      const active = nextState === 'active';
+      setIsAppActive(active);
+      if (!active) {
+        liveMotionStore.setActiveIds([]);
+        clearVideoTileSpriteCache();
+      } else {
+        memoryPressureRef.current = false;
+        scheduleLiveVideoSelectionRef.current(220);
+      }
+    });
+    const memSub = addNativeMemoryPressureListener(() => {
+      memoryPressureRef.current = true;
+      liveMotionStore.setActiveIds([]);
+      clearVideoTileSpriteCache();
+      if (memRecoverTimer) clearTimeout(memRecoverTimer);
+      memRecoverTimer = setTimeout(() => {
+        memoryPressureRef.current = false;
+        scheduleLiveVideoSelectionRef.current(220);
+      }, 15_000);
+    });
+    return () => {
+      if (memRecoverTimer) clearTimeout(memRecoverTimer);
+      appSub.remove();
+      memSub?.remove();
+    };
+  }, [liveMotionStore]);
+
+  const flushLiveVideoSelection = useCallback(() => {
+    const viewportH = viewportHeightRef.current;
+    const scrollYOffset = effectiveScrollOffsetRef.current;
+    const cal = cellCalibrationRef.current;
+    const origin = listWindowOriginRef.current;
+    const listYOffset = cal.valid && origin.valid ? Math.max(0, cal.deltaY - origin.y) : 0;
+    const candidates: LiveVideoCandidateRect[] = [];
+
+    if (!isJustified) {
+      for (const rect of liveCellRectsRef.current.values()) {
+        if (typeof rect.assetId !== 'number') continue;
+        const item = itemByIdRef.current.get(rect.assetId);
+        if (!item || item.mediaType !== 'video') continue;
+        if (
+          liveVisibleVideoIdsRef.current.size > 0 &&
+          !liveVisibleVideoIdsRef.current.has(item.id)
+        ) {
+          continue;
+        }
+        const top = rect.listY + listYOffset - scrollYOffset;
+        candidates.push({
+          id: item.id,
+          top,
+          bottom: top + rect.height,
+          durationMs: item.durationMs,
+        });
+      }
+    }
+
+    const nextIds = selectActiveLiveVideoIds(candidates, {
+      isEnabledByUser: liveMotionEnabled && !isJustified && !isDetail,
+      space,
+      isScrolling: isScrollingLiveRef.current || isScrubbingRef.current,
+      isSelectionMode,
+      isRouteFocused,
+      isAppActive,
+      reducedMotion,
+      memoryPressureActive: memoryPressureRef.current,
+      viewportHeight: viewportH,
+    });
+    liveMotionStore.setActiveIds(nextIds);
+  }, [
+    effectiveScrollOffsetRef,
+    isAppActive,
+    isDetail,
+    isJustified,
+    isRouteFocused,
+    isSelectionMode,
+    liveCellRectsRef,
+    liveMotionEnabled,
+    liveMotionStore,
+    reducedMotion,
+    space,
+  ]);
+
+  const scheduleLiveVideoSelection = useCallback(
+    (delayMs = 220) => {
+      if (liveMotionTimerRef.current) {
+        clearTimeout(liveMotionTimerRef.current);
+      }
+      liveMotionTimerRef.current = setTimeout(() => {
+        liveMotionTimerRef.current = null;
+        flushLiveVideoSelection();
+      }, delayMs);
+    },
+    [flushLiveVideoSelection],
+  );
+  scheduleLiveVideoSelectionRef.current = scheduleLiveVideoSelection;
+
+  useEffect(() => {
+    if (!liveMotionEnabled || isSelectionMode || !isRouteFocused || !isAppActive || reducedMotion) {
+      liveMotionStore.setActiveIds([]);
+      return;
+    }
+    scheduleLiveVideoSelection(260);
+    return () => {
+      if (liveMotionTimerRef.current) {
+        clearTimeout(liveMotionTimerRef.current);
+        liveMotionTimerRef.current = null;
+      }
+    };
+  }, [
+    images.length,
+    isAppActive,
+    isRouteFocused,
+    isSelectionMode,
+    liveMotionEnabled,
+    liveMotionStore,
+    reducedMotion,
+    scheduleLiveVideoSelection,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (liveMotionTimerRef.current) {
+        clearTimeout(liveMotionTimerRef.current);
+      }
+      if (liveScrollEndFallbackTimerRef.current) {
+        clearTimeout(liveScrollEndFallbackTimerRef.current);
+      }
+      liveMotionStore.setActiveIds([]);
+    };
+  }, [liveMotionStore]);
+
   const handleViewableItemsChanged = useCallback(
     (info: { viewableItems: ViewToken<any>[] }) => {
+      const visibleVideos = new Set<number>();
+      for (const token of info.viewableItems) {
+        if (!token.isViewable || !token.item) continue;
+        if (!('cells' in token.item) && token.item.mediaType === 'video' && typeof token.item.id === 'number') {
+          visibleVideos.add(token.item.id);
+        }
+      }
+      liveVisibleVideoIdsRef.current = visibleVideos;
+      if (!isScrollingLiveRef.current) {
+        scheduleLiveVideoSelectionRef.current(180);
+      }
       const firstVisible = info.viewableItems.find((token) => token.isViewable && token.item);
       if (!firstVisible?.item) {
         return;
@@ -1593,10 +2004,21 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
       ) : null,
     [emptyComponent, outerBleedCompensation],
   );
+  const handleListHeaderLayout = useCallback(
+    (e: { nativeEvent: { layout: { height: number } } }) => {
+      const nextHeight = Math.round(e.nativeEvent.layout.height);
+      if (Math.abs(nextHeight - lastHeaderHeightRef.current) > 1) {
+        lastHeaderHeightRef.current = nextHeight;
+        scheduleRecalibration();
+      }
+    },
+    [scheduleRecalibration],
+  );
   const listHeaderElement = useMemo(
     () =>
       headerComponent ? (
         <View
+          onLayout={handleListHeaderLayout}
           style={[
             outerBleedCompensation !== 0 ? { marginHorizontal: -outerBleedCompensation } : null,
             (isMasonry || isJustified) && images.length > 0 && densityTokens.rowGap > 0
@@ -1607,16 +2029,20 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
           {headerComponent}
         </View>
       ) : null,
-    [densityTokens.rowGap, headerComponent, images.length, isJustified, isMasonry, outerBleedCompensation],
+    [densityTokens.rowGap, handleListHeaderLayout, headerComponent, images.length, isJustified, isMasonry, outerBleedCompensation],
   );
 
   const handleContainerLayout = useCallback(
     (e: { nativeEvent: { layout: { height: number } } }) => {
+      const prevHeight = viewportHeightRef.current;
       const nextHeight = e.nativeEvent.layout.height;
       viewportHeightRef.current = nextHeight;
       maxScrollOffsetRef.current = Math.max(0, contentHeightRef.current - nextHeight);
       if (enableFastScrubber) {
         setViewportHeight(nextHeight);
+      }
+      if (prevHeight <= 0 && nextHeight > 0 && !isScrollingLiveRef.current) {
+        scheduleLiveVideoSelectionRef.current(180);
       }
     },
     [enableFastScrubber],
@@ -1634,37 +2060,69 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
   );
 
   const handleMomentumScrollBegin = useCallback(() => {
+    if (liveScrollEndFallbackTimerRef.current) {
+      clearTimeout(liveScrollEndFallbackTimerRef.current);
+      liveScrollEndFallbackTimerRef.current = null;
+    }
+    isScrollingLiveRef.current = true;
+    liveMotionStore.setActiveIds([]);
     if (enableFastScrubber) {
       setIsCollectionScrolling(true);
     }
     scrollHandlers.onMomentumScrollBegin();
-  }, [enableFastScrubber, scrollHandlers]);
+  }, [enableFastScrubber, liveMotionStore, scrollHandlers]);
 
   const handleMomentumScrollEnd = useCallback(() => {
+    if (liveScrollEndFallbackTimerRef.current) {
+      clearTimeout(liveScrollEndFallbackTimerRef.current);
+      liveScrollEndFallbackTimerRef.current = null;
+    }
+    isScrollingLiveRef.current = false;
+    scheduleLiveVideoSelection(220);
     if (enableFastScrubber) {
       setIsCollectionScrolling(false);
     }
     scrollHandlers.onMomentumScrollEnd();
-  }, [enableFastScrubber, scrollHandlers]);
+  }, [enableFastScrubber, scheduleLiveVideoSelection, scrollHandlers]);
 
   const handleScrollBeginDrag = useCallback(() => {
+    if (liveScrollEndFallbackTimerRef.current) {
+      clearTimeout(liveScrollEndFallbackTimerRef.current);
+      liveScrollEndFallbackTimerRef.current = null;
+    }
+    isScrollingLiveRef.current = true;
+    liveMotionStore.setActiveIds([]);
     if (enableFastScrubber) {
       setIsCollectionScrolling(true);
     }
     scrollHandlers.onScrollBeginDrag();
-  }, [enableFastScrubber, scrollHandlers]);
+  }, [enableFastScrubber, liveMotionStore, scrollHandlers]);
 
   const handleScrollEndDrag = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       scrollHandlers.onScrollEndDrag(e);
-      if (enableFastScrubber) {
-        const vel = e?.nativeEvent?.velocity;
-        if (!vel || (Math.abs(vel.y) < 0.05 && Math.abs(vel.x) < 0.05)) {
-          setIsCollectionScrolling(false);
-        }
+      if (liveScrollEndFallbackTimerRef.current) {
+        clearTimeout(liveScrollEndFallbackTimerRef.current);
+        liveScrollEndFallbackTimerRef.current = null;
+      }
+      const vel = e?.nativeEvent?.velocity;
+      const stopped = !vel || (Math.abs(vel.y) < 0.05 && Math.abs(vel.x) < 0.05);
+      if (stopped) {
+        isScrollingLiveRef.current = false;
+        scheduleLiveVideoSelection(220);
+      } else {
+        // Android borderline flicks / edge overscroll may never emit onMomentumScrollBegin/End.
+        liveScrollEndFallbackTimerRef.current = setTimeout(() => {
+          liveScrollEndFallbackTimerRef.current = null;
+          isScrollingLiveRef.current = false;
+          scheduleLiveVideoSelectionRef.current(220);
+        }, 180);
+      }
+      if (enableFastScrubber && stopped) {
+        setIsCollectionScrolling(false);
       }
     },
-    [enableFastScrubber, scrollHandlers],
+    [enableFastScrubber, scheduleLiveVideoSelection, scrollHandlers],
   );
 
   return (
@@ -1674,9 +2132,15 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
         style={styles.container}
         {...(panHandlers ?? {})}
       >
-        <View style={styles.listViewport}>
+        <View
+          collapsable={false}
+          onLayout={calibrateListWindowOrigin}
+          ref={listViewportRef}
+          style={styles.listViewport}
+        >
           <Animated.View style={[styles.listWrapper, animatedContainerStyle, edgeBleedStyle]}>
-            <GalleryCellTransitionContext.Provider value={cellTransitionContextValue}>
+            <LiveGalleryMotionContext.Provider value={liveMotionStore}>
+              <GalleryCellTransitionContext.Provider value={cellTransitionContextValue}>
               <FlashList
                 key={flashListKey}
                 ref={assignListRef}
@@ -1713,6 +2177,7 @@ export const VirtualizedAssetCollection = memo(function VirtualizedAssetCollecti
                 viewabilityConfig={viewabilityConfig}
               />
             </GalleryCellTransitionContext.Provider>
+            </LiveGalleryMotionContext.Provider>
           </Animated.View>
         </View>
 

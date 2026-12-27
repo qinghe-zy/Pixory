@@ -1,4 +1,3 @@
-import { Image } from 'react-native';
 import { Image as ExpoImage } from 'expo-image';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
@@ -59,6 +58,7 @@ import {
   EditIcon,
   FavoriteStarIcon,
   RegenerateIcon,
+  ReplyAssistIcon,
   VoiceSpeakIcon,
 } from './AiMessageActionIcons';
 import { formatAiFullMinute } from '../../utils/aiTimeFormatters';
@@ -155,6 +155,7 @@ interface AiMessageBubbleProps {
   onOpenSandbox?: (params: { code: string; language?: string; title?: string; messageId?: string }) => void;
   onRequestTweak?: (params: { code: string; language?: string; title?: string; messageId?: string }) => void;
   onRegenerate: (messageId: string) => void;
+  onRegenerateOptions?: (messageId: string) => void;
   onSelectVersion: (messageId: string, versionIndex: number) => void;
   onToggleFavorite?: (message: AiMessageWithCitations) => void;
   onLongPress?: (message: AiMessageWithCitations, pageX: number, pageY: number) => void;
@@ -176,6 +177,8 @@ interface AiMessageBubbleProps {
   isPlayingVoice?: boolean;
   isLoadingVoice?: boolean;
   onToggleVoiceSpeak?: (message: AiMessageWithCitations) => void;
+  onReplyAssist?: () => void;
+  replyAssistDisabled?: boolean;
   agentRun?: AgentRunSnapshot | null;
   onResolveAgentApproval?: (approvalId: string, decision: AgentApprovalDecision) => void | Promise<void>;
   onRequestOpenApproval?: (request: AgentApprovalRequest) => void;
@@ -212,12 +215,15 @@ type AiMessageFooterActionsProps = {
   onReplyToAssistant: (messageId: string) => void;
   onEditUser: (messageId: string, customDraft?: string) => void;
   onRegenerate: (messageId: string) => void;
+  onRegenerateOptions?: (messageId: string) => void;
   onOpenCitation: (citation: AiCitationRecord) => void;
   onSelectVersion: (messageId: string, versionIndex: number) => void;
   onToggleFavorite?: (message: AiMessageWithCitations) => void;
   isPlayingVoice?: boolean;
   isLoadingVoice?: boolean;
   onToggleVoiceSpeak?: (message: AiMessageWithCitations) => void;
+  onReplyAssist?: () => void;
+  replyAssistDisabled?: boolean;
 };
 
 export function AiMessageFooterActions({
@@ -235,11 +241,14 @@ export function AiMessageFooterActions({
   onReplyToAssistant,
   onEditUser,
   onRegenerate,
+  onRegenerateOptions,
   onSelectVersion,
   onToggleFavorite,
   isPlayingVoice = false,
   isLoadingVoice = false,
   onToggleVoiceSpeak,
+  onReplyAssist,
+  replyAssistDisabled = false,
 }: AiMessageFooterActionsProps) {
   const isUser = message.role === 'user';
   const actionPending = pendingActionMessageId === message.id;
@@ -251,6 +260,7 @@ export function AiMessageFooterActions({
   const canRegenerate = !isUser && !generating && !actionPending && (message.status === 'completed' || message.status === 'failed' || message.status === 'stopped');
   const canFavorite = !isUser && !favoriteDisabledByGeneration && !favoritePending && !actionPending && Boolean(onToggleFavorite);
   const canSpeak = !isUser && (!generating || isPlayingVoice || isLoadingVoice) && Boolean((message.content || '').trim()) && (message.status === 'completed' || message.status === 'stopped') && Boolean(onToggleVoiceSpeak);
+  const canReplyAssist = !isUser && !generating && !actionPending && Boolean(message.content.trim()) && message.status === 'completed' && Boolean(onReplyAssist);
   const textReplyActionLabel = replyActionMode === 'reply' ? 'AI续写' : '续答';
 
   const starScale = useRef(new Animated.Value(1)).current;
@@ -397,17 +407,37 @@ export function AiMessageFooterActions({
                 <VoiceSpeakIcon isPlaying={isPlayingVoice} isLoading={isLoadingVoice} size={16} />
               </Pressable>
             ) : null}
+            {canReplyAssist ? (
+              <Pressable
+                accessibilityLabel="AI 帮答"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: replyAssistDisabled }}
+                disabled={replyAssistDisabled}
+                hitSlop={6}
+                onPress={onReplyAssist}
+                style={({ pressed }) => [
+                  styles.messageActionButton,
+                  replyAssistDisabled && styles.disabledAction,
+                  pressed && !replyAssistDisabled && styles.pressed,
+                ]}
+              >
+                <ReplyAssistIcon color="#94A3B8" size={16} />
+              </Pressable>
+            ) : null}
           </>
         ) : null}
       </View>
 
-      {/* 3. 最右侧：重新生成按钮（靠右对齐，占据原 2/2 所在位置） */}
+      {/* 3. 最右侧：重新生成按钮（靠右对齐，占据原 2/2 所在位置；长按打开换模型/风格重答） */}
       {showActionButtons && canRegenerate ? (
         <Pressable
+          accessibilityHint="点按重新生成，长按可换模型或调风格重答"
           accessibilityLabel="重新生成回复"
           accessibilityRole="button"
+          delayLongPress={320}
           disabled={!canRegenerate}
           hitSlop={6}
+          onLongPress={onRegenerateOptions ? () => onRegenerateOptions(message.id) : undefined}
           onPress={() => onRegenerate(message.id)}
           style={({ pressed }) => [styles.messageActionButton, !canRegenerate && styles.disabledAction, pressed && canRegenerate && styles.pressed]}
         >
@@ -474,6 +504,7 @@ function AiMessageBubbleComponent({
   onRequestTweak,
   onOpenCitation,
   onRegenerate,
+  onRegenerateOptions,
   onSelectVersion,
   onToggleFavorite,
   onLongPress,
@@ -495,6 +526,8 @@ function AiMessageBubbleComponent({
   isPlayingVoice,
   isLoadingVoice = false,
   onToggleVoiceSpeak,
+  onReplyAssist,
+  replyAssistDisabled = false,
   agentRun,
   onResolveAgentApproval,
   onRequestOpenApproval,
@@ -865,6 +898,7 @@ function AiMessageBubbleComponent({
           onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
           onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
           onRequestTweak={onRequestTweak ? handleRequestTweak : undefined}
+          surfaceColor={surfaceColor}
         />
       );
     }
@@ -878,6 +912,7 @@ function AiMessageBubbleComponent({
         onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
         onRequestTweak={onRequestTweak ? handleRequestTweak : undefined}
         streaming={streaming}
+        surfaceColor={surfaceColor}
         trailingInline={<InlineStreamingCursor />}
       />
     );
@@ -1430,6 +1465,7 @@ function AiMessageBubbleComponent({
                             onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
                             onOpenSandbox={onOpenSandbox ? handleOpenSandbox : undefined}
                             onRequestTweak={onRequestTweak ? handleRequestTweak : undefined}
+                            surfaceColor={surfaceColor}
                           />
                         );
                       }
@@ -1639,6 +1675,8 @@ function AiMessageBubbleComponent({
             isPlayingVoice={isPlayingVoice}
             isLoadingVoice={isLoadingVoice}
             onToggleVoiceSpeak={onToggleVoiceSpeak}
+            onReplyAssist={onReplyAssist}
+            replyAssistDisabled={replyAssistDisabled}
             onCopy={(targetMessage) => {
               onCopy(targetMessage);
               setCopyFeedbackVisible(true);
@@ -1655,6 +1693,7 @@ function AiMessageBubbleComponent({
             onReplyToAssistant={onReplyToAssistant}
             onEditUser={onEditUser}
             onRegenerate={onRegenerate}
+            onRegenerateOptions={onRegenerateOptions}
             onOpenCitation={onOpenCitation}
             replyActionMode={replyActionMode}
             onSelectVersion={onSelectVersion}
@@ -1777,7 +1816,8 @@ function areAiMessageBubblePropsEqual(previous: AiMessageBubbleProps, next: AiMe
     previous.userProfile?.avatarUri === next.userProfile?.avatarUri &&
     previous.userProfile?.nickname === next.userProfile?.nickname &&
     previous.isPlayingVoice === next.isPlayingVoice &&
-    previous.isLoadingVoice === next.isLoadingVoice
+    previous.isLoadingVoice === next.isLoadingVoice &&
+    previous.replyAssistDisabled === next.replyAssistDisabled
   );
 }
 
@@ -1786,17 +1826,20 @@ export const AiMessageBubble = memo(AiMessageBubbleComponent, areAiMessageBubble
 const styles = StyleSheet.create({
   messageRow: {
     maxWidth: '100%',
+    minWidth: 0,
   },
   userRow: {
     alignItems: 'flex-end',
   },
   assistantRow: {
     alignItems: 'flex-start',
+    width: '100%',
   },
   systemAssistantRow: { width: '100%' },
   messageStack: {
     gap: rhythm.microGap,
     maxWidth: '94%',
+    minWidth: 0,
   },
   userStack: {
     alignSelf: 'flex-end',

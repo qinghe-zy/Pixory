@@ -16,10 +16,12 @@ import {
   Pressable,
   StyleSheet,
   Text,
+  TextInput,
   useWindowDimensions,
   View,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import Animated, {
   cancelAnimation,
   Easing,
@@ -39,9 +41,12 @@ import Svg, { Circle } from 'react-native-svg';
 
 import {
   imageRepository,
+  reconcileEditionAssetIds,
   runWithDatabaseSpace,
+  zineEditionRepository,
   type ImageListItem,
   type PixorySpace,
+  type ZineEditionRecord,
 } from '../../database';
 import { radius, spacing, typography } from '../../design/tokens';
 import {
@@ -59,6 +64,10 @@ import {
 } from '../../utils/zineAutoPlay';
 import { createZineSessionSeed } from '../../utils/zineCurationEngine';
 import {
+  aggregateBookPalette,
+  applySavedPageEditsToBook,
+  applyZinePageEdits,
+  buildSavedPageEditSnapshots,
   buildZineBook,
   buildZineVolumeSummaries,
   cycleZinePageTemplate,
@@ -70,6 +79,7 @@ import {
   type ZinePage,
   type ZinePaperFinish,
   type ZinePaperSelection,
+  type ZineSavedPageEditSnapshot,
 } from '../../utils/zineLayoutEngine';
 import {
   applyChromaticPoolToggle,
@@ -79,23 +89,43 @@ import {
   ZINE_OUTER_BAR_PAPER_FINISHES,
   type ZinePageMoodProfile,
 } from '../../utils/zinePaperChromatic';
+import { useDeviceTiltLighting } from '../../hooks/useDeviceTiltLighting';
+import { isSkiaRuntimeEffectAvailable } from '../../utils/postcardSkiaRuntime';
 import { oklabToOklch, srgbToOklab } from '../../utils/oklabColor';
+import {
+  DEFAULT_ZINE_PHYSICAL_CRAFT,
+  type ZinePhysicalCraftConfig,
+} from '../../utils/zinePhysicalCraft';
+import {
+  buildBookPageUsageByImageId,
+  deleteZinePage,
+  insertZinePageAfter,
+  moveZinePage,
+  promoteZinePageImageAsCover,
+} from '../../utils/zineBookOps';
+import { AppDialog } from '../AppDialog';
 import { InWindowModal } from '../InWindowModal';
 import { PersonalStealthCurtain } from '../PersonalStealthCurtain';
 import { useOnRouteResume, useRouteFocus } from '../RootOverlayPortal';
+import { getAssetMutationVersion } from '../../services/assetMutationEvents';
 import { SecureImage } from '../SecureImage';
 import { ZineAutoPlayPopover } from './ZineAutoPlayPopover';
+import { ZineBookOrderSheet } from './ZineBookOrderSheet';
 import { ZineChromaticOrb } from './ZineChromaticOrb';
+import { ZineCraftStudioSheet } from './ZineCraftStudioSheet';
 import {
   ZINE_PAPER_THEMES,
   ZinePageRenderer,
   ZinePostcardBackFace,
   type ZinePaperTheme,
 } from './ZinePageRenderer';
+import { ZineEditionDirectorySheet } from './ZineEditionDirectorySheet';
+import { ZineEditionExportModal } from './ZineEditionExportModal';
 import { ZinePaperPoolPopover } from './ZinePaperPoolPopover';
-import { TactileArtifactModal } from './TactileArtifactModal';
-import { ZinePostcardExportModal } from './ZinePostcardExportModal';
-import { ZineVolumeSwitcherPopover } from './ZineVolumeSwitcherPopover';
+import {
+  ZinePostcardExportModal,
+  type ZinePostcardPageEditCommit,
+} from './ZinePostcardExportModal';
 
 const PAGE_TURN_SPRING = {
   damping: 30,
@@ -104,8 +134,8 @@ const PAGE_TURN_SPRING = {
   overshootClamping: true,
 };
 
-const MAX_ZINE_FETCH_PAGES = 25;
-const ZINE_FETCH_PAGE_SIZE = 200;
+const MAX_ZINE_FETCH_PAGES = 50;
+const ZINE_FETCH_PAGE_SIZE = 100;
 
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 const TIMER_RING_SIZE = 30;
@@ -119,6 +149,7 @@ interface ZinePageSlotProps {
   /** Immutable page index in `book.pages` (0..N-1). Never changes across turns -> 0-frame flash! */
   slotIndex: number;
   isCurrentPage: boolean;
+  slotDistance: number;
   /** Continuous floating-point page cursor (0..N-1). Never resets to 0 on commit! */
   scrollProgressSV: SharedValue<number>;
   stageWidth: number;
@@ -127,17 +158,25 @@ interface ZinePageSlotProps {
   bottomInset: number;
   space: PixorySpace;
   theme: ZinePaperTheme;
+  craftConfig?: ZinePhysicalCraftConfig;
+  tiltXSV?: SharedValue<number>;
+  tiltYSV?: SharedValue<number>;
+  isReaderActive?: boolean;
+  coverVellumRevealed?: boolean;
+  onPeelCoverVellum?: () => void;
+  onDrapeCoverVellum?: () => void;
   isFlipped: boolean;
-  /** WP5: subtle 1.0 -> 1.014 Ken Burns breathing push during exhibition auto-play */
-  breathingActive: boolean;
-  autoPlaySeconds: number;
+  /** True only during active drag or spring page turn -> mounts edge fold/spine gradients only while moving. */
+  isSlotTurning: boolean;
   onToggleFlip: () => void;
   onArtworkTouchStart: () => void;
   onFocusImage: (image: ZineImageAsset) => void;
   onOpenViewer: (image: ZineImageAsset) => void;
   onPageReady: (pageId: string) => void;
   onNextVolume?: () => void;
+  nextVolumeLabel?: string;
   onSwitchToMix?: () => void;
+  onOpenDirectory?: () => void;
   onNoteEditingChange?: (editing: boolean) => void;
   onNoteUpdated?: (imageId: number, nextNote: string | null) => void;
   onToast: (message: string) => void;
@@ -154,6 +193,7 @@ const ZinePageSlot = memo(function ZinePageSlot({
   book,
   slotIndex,
   isCurrentPage,
+  slotDistance,
   scrollProgressSV,
   stageWidth,
   stageHeight,
@@ -161,42 +201,29 @@ const ZinePageSlot = memo(function ZinePageSlot({
   bottomInset,
   space,
   theme,
+  craftConfig,
+  tiltXSV,
+  tiltYSV,
+  isReaderActive,
+  coverVellumRevealed,
+  onPeelCoverVellum,
+  onDrapeCoverVellum,
   isFlipped,
-  breathingActive,
-  autoPlaySeconds,
+  isSlotTurning,
   onToggleFlip,
   onArtworkTouchStart,
   onFocusImage,
   onOpenViewer,
   onPageReady,
   onNextVolume,
+  nextVolumeLabel,
   onSwitchToMix,
+  onOpenDirectory,
   onNoteEditingChange,
   onNoteUpdated,
   onToast,
 }: ZinePageSlotProps) {
   const zIndex = 2000 - slotIndex;
-  const breathingScaleSV = useSharedValue(1);
-
-  useEffect(() => {
-    if (isCurrentPage && breathingActive) {
-      breathingScaleSV.value = 1;
-      breathingScaleSV.value = withTiming(1.014, {
-        duration: Math.max(900, autoPlaySeconds * 1000),
-        easing: Easing.inOut(Easing.sin),
-      });
-    } else {
-      cancelAnimation(breathingScaleSV);
-      breathingScaleSV.value = withTiming(1, { duration: 160, easing: Easing.out(Easing.quad) });
-    }
-    return () => {
-      cancelAnimation(breathingScaleSV);
-    };
-  }, [autoPlaySeconds, breathingActive, breathingScaleSV, isCurrentPage]);
-
-  const breathingAnimStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: breathingScaleSV.value }],
-  }));
 
   const slotStyle = useAnimatedStyle(() => {
     const delta = slotIndex - scrollProgressSV.value;
@@ -215,6 +242,12 @@ const ZinePageSlot = memo(function ZinePageSlot({
       };
     }
     // Resting at 0 or seated underneath the top sheet (delta in [0, 1+])
+    if (Math.abs(delta) < 0.001) {
+      return {
+        opacity: 1,
+        transform: [],
+      };
+    }
     const scale = interpolate(delta, [0, 1], [1, 0.985], Extrapolation.CLAMP);
     const opacity = interpolate(delta, [0, 1], [1, 0.92], Extrapolation.CLAMP);
     return {
@@ -245,63 +278,72 @@ const ZinePageSlot = memo(function ZinePageSlot({
       pointerEvents={isCurrentPage ? 'auto' : 'none'}
       style={[styles.slotContainer, { zIndex }, slotStyle]}
     >
-      {/* Single-page overflow:hidden shell bounds the 1.0 -> 1.014 breathing micro-push cleanly */}
-      <View style={styles.slotBreathingClip}>
-        <Animated.View style={[styles.slotBreathingInner, breathingAnimStyle]}>
-          <ZinePageRenderer
-            book={book}
-            bottomInset={bottomInset}
-            isCurrentPage={isCurrentPage}
-            isFlipped={isCurrentPage && isFlipped}
-            onArtworkTouchStart={onArtworkTouchStart}
-            onFocusImage={onFocusImage}
-            onOpenViewer={onOpenViewer}
-            onNextVolume={onNextVolume}
-            onNoteEditingChange={onNoteEditingChange}
-            onNoteUpdated={onNoteUpdated}
-            onPageReady={onPageReady}
-            onSwitchToMix={onSwitchToMix}
-            onToast={onToast}
-            onToggleFlip={onToggleFlip}
-            page={page}
-            space={space}
-            stageHeight={stageHeight}
-            stageWidth={stageWidth}
-            theme={theme}
-            topInset={topInset}
-          />
-        </Animated.View>
+      {/* Pure static page host (zero idle scale/overflow wrapper -> eliminates Android Fabric ExpoImage blanking & flashes) */}
+      <ZinePageRenderer
+        book={book}
+        bottomInset={bottomInset}
+        coverVellumRevealed={coverVellumRevealed}
+        craftConfig={craftConfig}
+        isCurrentPage={isCurrentPage}
+        isFlipped={isCurrentPage && isFlipped}
+        isReaderActive={isReaderActive}
+        slotDistance={slotDistance}
+        onArtworkTouchStart={onArtworkTouchStart}
+        onDrapeCoverVellum={onDrapeCoverVellum}
+        onFocusImage={onFocusImage}
+        onOpenViewer={onOpenViewer}
+        onNextVolume={onNextVolume}
+        nextVolumeLabel={nextVolumeLabel}
+        onNoteEditingChange={onNoteEditingChange}
+        onNoteUpdated={onNoteUpdated}
+        onPageReady={onPageReady}
+        onPeelCoverVellum={onPeelCoverVellum}
+        onSwitchToMix={onSwitchToMix}
+        onOpenDirectory={onOpenDirectory}
+        onToast={onToast}
+        onToggleFlip={onToggleFlip}
+        page={page}
+        space={space}
+        stageHeight={stageHeight}
+        stageWidth={stageWidth}
+        theme={theme}
+        tiltXSV={tiltXSV}
+        tiltYSV={tiltYSV}
+        topInset={topInset}
+      />
 
-        {/* WP5: 18px specular paper fold highlight along the peeling right edge */}
-        <Animated.View
-          pointerEvents="none"
-          style={[styles.specularFoldHighlight, specularFoldStyle]}
-        >
-          <LinearGradient
-            colors={
-              theme.isDark
-                ? ['rgba(255, 255, 255, 0)', 'rgba(255, 255, 255, 0.11)', 'rgba(255, 255, 255, 0.04)']
-                : ['rgba(255, 255, 255, 0)', 'rgba(255, 255, 255, 0.24)', 'rgba(255, 255, 255, 0.08)']
-            }
-            end={{ x: 1, y: 0.5 }}
-            start={{ x: 0, y: 0.5 }}
-            style={StyleSheet.absoluteFill}
-          />
-        </Animated.View>
-      </View>
+      {/* Turning-only edge lighting & spine drop-shadow (unmounted at rest -> 0 idle fullscreen LinearGradients) */}
+      {isSlotTurning ? (
+        <>
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.specularFoldHighlight, specularFoldStyle]}
+          >
+            <LinearGradient
+              colors={
+                theme.isDark
+                  ? ['rgba(255, 255, 255, 0)', 'rgba(255, 255, 255, 0.11)', 'rgba(255, 255, 255, 0.04)']
+                  : ['rgba(255, 255, 255, 0)', 'rgba(255, 255, 255, 0.24)', 'rgba(255, 255, 255, 0.08)']
+              }
+              end={{ x: 1, y: 0.5 }}
+              start={{ x: 0, y: 0.5 }}
+              style={StyleSheet.absoluteFill}
+            />
+          </Animated.View>
 
-      {/* 24px physical paper spine drop-shadow cast onto the lower sheet */}
-      <Animated.View
-        pointerEvents="none"
-        style={[styles.spineEdgeShadow, spineShadowStyle]}
-      >
-        <LinearGradient
-          colors={['rgba(0, 0, 0, 0.24)', 'rgba(0, 0, 0, 0.08)', 'rgba(0, 0, 0, 0)']}
-          end={{ x: 1, y: 0.5 }}
-          start={{ x: 0, y: 0.5 }}
-          style={StyleSheet.absoluteFill}
-        />
-      </Animated.View>
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.spineEdgeShadow, spineShadowStyle]}
+          >
+            <LinearGradient
+              colors={['rgba(0, 0, 0, 0.24)', 'rgba(0, 0, 0, 0.08)', 'rgba(0, 0, 0, 0)']}
+              end={{ x: 1, y: 0.5 }}
+              start={{ x: 0, y: 0.5 }}
+              style={StyleSheet.absoluteFill}
+            />
+          </Animated.View>
+        </>
+      ) : null}
     </Animated.View>
   );
 });
@@ -321,7 +363,6 @@ const ZineArtworkPreviewCard = memo(function ZineArtworkPreviewCard({
   theme,
   onClose,
   onOpenViewer,
-  onOpenTactile,
   onNoteEditingChange,
   onNoteUpdated,
   onToast,
@@ -333,7 +374,6 @@ const ZineArtworkPreviewCard = memo(function ZineArtworkPreviewCard({
   theme: ZinePaperTheme;
   onClose: () => void;
   onOpenViewer: (image: ZineImageAsset) => void;
-  onOpenTactile?: (image: ZineImageAsset) => void;
   onNoteEditingChange?: (editing: boolean) => void;
   onNoteUpdated?: (imageId: number, nextNote: string | null) => void;
   onToast: (message: string) => void;
@@ -398,25 +438,6 @@ const ZineArtworkPreviewCard = memo(function ZineArtworkPreviewCard({
               uri={uri}
             />
           </Pressable>
-
-          {/* Bottom-left symmetric tactile inspection icon button */}
-          {onOpenTactile ? (
-            <Pressable
-              accessibilityLabel="实体把玩"
-              hitSlop={10}
-              onPress={() => {
-                void Haptics.selectionAsync().catch(() => undefined);
-                onOpenTactile(image);
-              }}
-              style={({ pressed }) => [
-                styles.focusCornerTactileBtn,
-                { backgroundColor: theme.cardBg, borderColor: theme.hairline },
-                pressed && styles.pressed,
-              ]}
-            >
-              <Ionicons color={theme.inkPrimary} name="cube-outline" size={16} />
-            </Pressable>
-          ) : null}
 
           {/* Compact bottom-right corner flip icon button */}
           <Pressable
@@ -504,11 +525,33 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
 
   // Strictly component-lifecycle state — zero module-level cache for privacy isolation
   const [poolImages, setPoolImages] = useState<ImageListItem[]>([]);
+  const [totalEligibleImageCount, setTotalEligibleImageCount] = useState(0);
+  const [extraPickedImages, setExtraPickedImages] = useState<ImageListItem[]>([]);
+  const [pagePaperOverrides, setPagePaperOverrides] = useState<Record<string, ZinePaperFinish>>({});
   const [book, setBook] = useState<ZineBook | null>(null);
+  const [hasUnsavedBookEdits, setHasUnsavedBookEdits] = useState(false);
+  const [lastUndoSnapshot, setLastUndoSnapshot] = useState<{
+    book: ZineBook;
+    pagePaperOverrides: Record<string, ZinePaperFinish>;
+    pageIndex: number;
+    hasUnsavedBookEdits: boolean;
+  } | null>(null);
+  const [isOrderSheetOpen, setIsOrderSheetOpen] = useState(false);
+  const [isExitUnsavedDialogOpen, setIsExitUnsavedDialogOpen] = useState(false);
+  const [isSavingEdition, setIsSavingEdition] = useState(false);
+  const savingEditionRef = useRef(false);
+  const savedEditionRequestIdRef = useRef(0);
+  const pendingSwitchActionRef = useRef<(() => void) | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [pageIndex, setPageIndex] = useState(0);
   const [volumeIndex, setVolumeIndex] = useState(0);
   const [editionMode, setEditionMode] = useState<ZineEditionMode>('volume');
+  const [savedEditions, setSavedEditions] = useState<ZineEditionRecord[]>([]);
+  const [activeSavedEditionId, setActiveSavedEditionId] = useState<number | null>(null);
+  const [isSaveEditionDialogOpen, setIsSaveEditionDialogOpen] = useState(false);
+  const [draftEditionTitle, setDraftEditionTitle] = useState('');
+  const [draftEditionDedication, setDraftEditionDedication] = useState('');
+  const [isEditionExportOpen, setIsEditionExportOpen] = useState(false);
   const [isVolumePopoverOpen, setIsVolumePopoverOpen] = useState(false);
   const [paperSelection, setPaperSelection] = useState<ZinePaperSelection>('chromatic');
   const [chromaticPaperPool, setChromaticPaperPool] = useState<ZinePaperFinish[]>(() => [
@@ -516,11 +559,15 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
   ]);
   const [isPaperPoolPopoverOpen, setIsPaperPoolPopoverOpen] = useState(false);
   const [paperPoolAnchorX, setPaperPoolAnchorX] = useState<number | null>(null);
+  const [craftConfig, setCraftConfig] = useState<ZinePhysicalCraftConfig>(() => ({
+    ...DEFAULT_ZINE_PHYSICAL_CRAFT,
+  }));
+  const [isCraftStudioOpen, setIsCraftStudioOpen] = useState(false);
+  const [coverVellumRevealed, setCoverVellumRevealed] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [isPageFlipped, setIsPageFlipped] = useState(false);
   const [focusedImage, setFocusedImage] = useState<ZineImageAsset | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
-  const [tactilePreviewImage, setTactilePreviewImage] = useState<ZineImageAsset | null>(null);
   const [isEditingBackNote, setIsEditingBackNote] = useState(false);
 
   // WP2 Auto-Play Exhibition state
@@ -569,6 +616,7 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
   const prevPagePaperMapRef = useRef<Record<string, ZinePaperFinish>>({});
   const prevPaperPoolKeyRef = useRef<string>('');
   const currentPageIdRef = useRef<string | null>(null);
+  const lazyVolRequestIdRef = useRef(0);
   const timerBtnRef = useRef<View | null>(null);
   const chromaticBtnRef = useRef<View | null>(null);
   const countdownRemainingMsRef = useRef(ZINE_AUTOPLAY_DEFAULT_S * 1000);
@@ -579,6 +627,7 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
   const dragStartProgressSV = useSharedValue(0);
   const pageCountSV = useSharedValue(0);
   const gestureLockedSV = useSharedValue(false);
+  const coverVellumClosedSV = useSharedValue(false);
   const autoPlayProgressSV = useSharedValue(0);
   const chromeSlideSV = useSharedValue(1);
   // Tactile vertical swipe-up to export postcard progress (0..1, strictly UI-thread driven)
@@ -594,6 +643,70 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     pageCountSV.value = pageCount;
   }, [pageCount, pageCountSV]);
 
+  const skiaEffectAvailable = useMemo(() => isSkiaRuntimeEffectAvailable(), []);
+  const isReaderForegroundActive =
+    visible && isRouteFocused && isAppActive && !isExportModalOpen && !focusedImage;
+  const { tiltXSV, tiltYSV } = useDeviceTiltLighting({
+    active: isReaderForegroundActive,
+    enabled: craftConfig.finishCraft !== 'none',
+  });
+
+  const isCoverVellumClosed = Boolean(
+    craftConfig.vellumInterleaf &&
+      !coverVellumRevealed &&
+      pageIndex === 0 &&
+      (book?.pages[0]?.template === 'colophon-cover' ||
+        book?.pages[0]?.template === 'cover-centered'),
+  );
+
+  useEffect(() => {
+    coverVellumClosedSV.value = isCoverVellumClosed;
+  }, [coverVellumClosedSV, isCoverVellumClosed]);
+
+  const handlePeelCoverVellum = useCallback(() => {
+    coverVellumClosedSV.value = false;
+    setCoverVellumRevealed(true);
+    bumpChromeIdleTimer();
+  }, [bumpChromeIdleTimer, coverVellumClosedSV]);
+
+  const handleDrapeCoverVellum = useCallback(() => {
+    setCoverVellumRevealed(false);
+    bumpChromeIdleTimer();
+  }, [bumpChromeIdleTimer]);
+
+  const handlePeelCoverVellumFromSwipeJS = useCallback(() => {
+    setIsGestureActive(false);
+    void Haptics.selectionAsync().catch(() => undefined);
+    setCoverVellumRevealed(true);
+    bumpChromeIdleTimer();
+  }, [bumpChromeIdleTimer]);
+
+  // PERF-1: Stable callbacks so React.memo on all 5 ZinePageSlot instances survives chrome/timer/drag state updates
+  const handleFocusImageStable = useCallback(
+    (img: ZineImageAsset) => {
+      lastChildPressAtRef.current = Date.now();
+      if (!chromeVisibleRef.current && isAutoPlayingRef.current) {
+        setChromeVisible(true);
+        bumpChromeIdleTimer();
+        return;
+      }
+      bumpChromeIdleTimer();
+      void Haptics.selectionAsync().catch(() => undefined);
+      setFocusedImage(img);
+    },
+    [bumpChromeIdleTimer],
+  );
+
+  const handleToggleFlipStable = useCallback(() => {
+    lastChildPressAtRef.current = Date.now();
+    if (!chromeVisibleRef.current) {
+      setChromeVisible(true);
+      return;
+    }
+    void Haptics.selectionAsync().catch(() => undefined);
+    setIsPageFlipped((prev) => !prev);
+  }, []);
+
   useEffect(() => {
     gestureLockedSV.value =
       isPageFlipped ||
@@ -602,15 +715,25 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
       focusedImage !== null ||
       isExportModalOpen ||
       isAutoPlayPopoverOpen ||
-      isPaperPoolPopoverOpen;
+      isPaperPoolPopoverOpen ||
+      isCraftStudioOpen ||
+      isOrderSheetOpen ||
+      isSaveEditionDialogOpen ||
+      isExitUnsavedDialogOpen ||
+      isEditionExportOpen;
   }, [
     focusedImage,
     gestureLockedSV,
     isAutoPlayPopoverOpen,
+    isCraftStudioOpen,
     isEditingBackNote,
+    isEditionExportOpen,
+    isExitUnsavedDialogOpen,
     isExportModalOpen,
+    isOrderSheetOpen,
     isPageFlipped,
     isPaperPoolPopoverOpen,
+    isSaveEditionDialogOpen,
     isVolumePopoverOpen,
   ]);
 
@@ -630,6 +753,7 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
         countdownRemainingMsRef.current = prefs.autoPlaySeconds * 1000;
         setPaperSelection(prefs.paperSelection);
         setChromaticPaperPool(prefs.chromaticPaperPool);
+        setCraftConfig(prefs.physicalCraft);
       }
     });
     return () => {
@@ -654,11 +778,17 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
   // Load images-only pool strictly inside component lifecycle via runWithDatabaseSpace
   useEffect(() => {
     if (!visible) {
+      lazyVolRequestIdRef.current += 1;
+      savedEditionRequestIdRef.current += 1;
+      pendingSwitchActionRef.current = null;
+      savingEditionRef.current = false;
+      setIsSavingEdition(false);
       if (space === 'personal') {
         lastSessionSeedRef.current = 0;
         clearPersonalZineExportPreferences();
         setPaperSelection('chromatic');
         setChromaticPaperPool([...DEFAULT_ZINE_CHROMATIC_POOL]);
+        setCraftConfig({ ...DEFAULT_ZINE_PHYSICAL_CRAFT });
       }
       prevPagePaperMapRef.current = {};
       prevPaperPoolKeyRef.current = '';
@@ -670,6 +800,8 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
       }
       readyPageIdsRef.current.clear();
       setPoolImages([]);
+      setExtraPickedImages([]);
+      setPagePaperOverrides({});
       setBook(null);
       setPageIndex(0);
       setIsPageFlipped(false);
@@ -678,9 +810,14 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
       setIsAutoPlaying(false);
       setIsAutoPlayPopoverOpen(false);
       setIsPaperPoolPopoverOpen(false);
+      setIsCraftStudioOpen(false);
+      setCoverVellumRevealed(false);
       setIsVolumePopoverOpen(false);
       setIsEditingBackNote(false);
       setEditionMode('volume');
+      setActiveSavedEditionId(null);
+      setIsSaveEditionDialogOpen(false);
+      setIsEditionExportOpen(false);
       setIsGestureActive(false);
       setIsPageTurnAnimating(false);
       setFailsafeReadyPageId(null);
@@ -696,8 +833,21 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     prevPaperPoolKeyRef.current = '';
     readyPageIdsRef.current.clear();
     setIsLoading(true);
+    setExtraPickedImages([]);
+    setPagePaperOverrides({});
+    setTotalEligibleImageCount(0);
+    setHasUnsavedBookEdits(false);
+    setLastUndoSnapshot(null);
+    setIsOrderSheetOpen(false);
+    setIsExitUnsavedDialogOpen(false);
+    pendingSwitchActionRef.current = null;
+    lazyVolRequestIdRef.current += 1;
+    savedEditionRequestIdRef.current += 1;
     setVolumeIndex(0);
     setEditionMode('volume');
+    setActiveSavedEditionId(null);
+    setIsSaveEditionDialogOpen(false);
+    setIsEditionExportOpen(false);
     setIsVolumePopoverOpen(false);
     setIsEditingBackNote(false);
     setPageIndex(0);
@@ -707,6 +857,8 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     setIsAutoPlaying(false);
     setIsAutoPlayPopoverOpen(false);
     setIsPaperPoolPopoverOpen(false);
+    setIsCraftStudioOpen(false);
+    setCoverVellumRevealed(false);
     setFailsafeReadyPageId(null);
     scrollProgressSV.value = 0;
 
@@ -715,6 +867,8 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
         const scopeSeedKey =
           (ipId ?? 0) * 1009 + (groupId ?? 0) * 313 + (tagId ?? 0) * 97;
         const collected: ImageListItem[] = [];
+        let totalInDb = 0;
+        let loadedEditions: ZineEditionRecord[] = [];
         await runWithDatabaseSpace(space, async (db) => {
           let offset = 0;
           for (let page = 0; page < MAX_ZINE_FETCH_PAGES; page += 1) {
@@ -727,16 +881,51 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
               limit: ZINE_FETCH_PAGE_SIZE,
               offset,
             });
+            if (page === 0 && typeof res.totalCount === 'number') {
+              totalInDb = res.totalCount;
+            }
             collected.push(...res.items);
             if (!res.hasMore || res.items.length < ZINE_FETCH_PAGE_SIZE) {
               break;
             }
             offset += res.items.length;
           }
+          let extraForEditions: ImageListItem[] = [];
+          try {
+            loadedEditions = await zineEditionRepository.listByScope(
+              db,
+              ipId != null ? 'ip' : 'global',
+              ipId ?? null,
+            );
+            const collectedIds = new Set(collected.map((it) => it.id));
+            const missingIds = new Set<number>();
+            for (const ed of loadedEditions) {
+              if (ed.coverAssetId != null && !collectedIds.has(ed.coverAssetId)) {
+                missingIds.add(ed.coverAssetId);
+              }
+              for (const id of ed.assetIds) {
+                if (!collectedIds.has(id)) missingIds.add(id);
+              }
+            }
+            if (missingIds.size > 0) {
+              extraForEditions = await imageRepository.findByIds(
+                db,
+                Array.from(missingIds).slice(0, 600),
+                { mediaType: 'image' },
+              );
+            }
+          } catch {
+            loadedEditions = [];
+          }
+          if (extraForEditions.length > 0 && !cancelled) {
+            setExtraPickedImages(extraForEditions);
+          }
         });
 
         if (cancelled) return;
         setPoolImages(collected);
+        setTotalEligibleImageCount(Math.max(collected.length, totalInDb));
+        setSavedEditions(loadedEditions);
         const sessionSeed = createZineSessionSeed(scopeSeedKey, lastSessionSeedRef.current);
         lastSessionSeedRef.current = sessionSeed;
         const built = buildZineBook({
@@ -747,6 +936,7 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
           editionMode: 'volume',
           volumeIndex: 0,
           maxImagesPerVolume: ZINE_MAX_IMAGES_PER_VOLUME,
+          isGlobalAllIp: ipId == null,
         });
         setBook(built);
       } catch (error) {
@@ -764,6 +954,8 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
 
     return () => {
       cancelled = true;
+      lazyVolRequestIdRef.current += 1;
+      savedEditionRequestIdRef.current += 1;
     };
   }, [groupId, ipId, scrollProgressSV, space, tagId, visible]);
 
@@ -772,16 +964,18 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     if (!visible || !book || space === 'personal') return;
     const thumbUrls: string[] = [];
     const primaryUrls: string[] = [];
-    for (const offset of [-1, 1, 2]) {
+    for (const offset of [-2, -1, 1, 2]) {
       const targetPage = book.pages[pageIndex + offset];
       if (!targetPage) continue;
       for (const img of targetPage.images) {
         if (img.thumbnailFileUri) {
           thumbUrls.push(img.thumbnailFileUri);
         }
-        const uri = img.originalFileUri || img.coverThumbnailFileUri;
-        if (uri && uri !== img.thumbnailFileUri) {
-          primaryUrls.push(uri);
+        if (Math.abs(offset) <= 1) {
+          const uri = img.originalFileUri || img.coverThumbnailFileUri;
+          if (uri && uri !== img.thumbnailFileUri) {
+            primaryUrls.push(uri);
+          }
         }
       }
     }
@@ -850,9 +1044,13 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     }
   }, [focusedImage, onClose, onMutated, scrollProgressSV, space]);
 
-  useOnRouteResume(visible, () => {
-    void reconcileOnResume();
-  });
+  useOnRouteResume(
+    visible,
+    () => {
+      void reconcileOnResume();
+    },
+    () => getAssetMutationVersion(space),
+  );
 
   // Commit pageIndex IMMEDIATELY upon page-turn decision (Guardrail #4: rapid swipes never stall or show blank white pages)
   const commitPageIndexImmediate = useCallback((nextIdx: number, playHaptic: boolean) => {
@@ -900,7 +1098,12 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
         focusedImage !== null ||
         isExportModalOpen ||
         isAutoPlayPopoverOpen ||
-        isPaperPoolPopoverOpen
+        isPaperPoolPopoverOpen ||
+        isOrderSheetOpen ||
+        isSaveEditionDialogOpen ||
+        isExitUnsavedDialogOpen ||
+        isEditionExportOpen ||
+        isCraftStudioOpen
       ) {
         return;
       }
@@ -929,10 +1132,15 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
       insets.bottom,
       insets.top,
       isAutoPlayPopoverOpen,
+      isCraftStudioOpen,
       isEditingBackNote,
+      isEditionExportOpen,
+      isExitUnsavedDialogOpen,
       isExportModalOpen,
+      isOrderSheetOpen,
       isPageFlipped,
       isPaperPoolPopoverOpen,
+      isSaveEditionDialogOpen,
       isVolumePopoverOpen,
       stageHeight,
     ],
@@ -950,46 +1158,451 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     void Haptics.selectionAsync().catch(() => undefined);
     const updatedPage = cycleZinePageTemplate(targetPage);
     if (updatedPage === targetPage) return;
-    setBook((prev) => {
-      if (!prev) return prev;
-      const nextPages = [...prev.pages];
-      nextPages[idx] = updatedPage;
-      return { ...prev, pages: nextPages };
+    setLastUndoSnapshot({
+      book: currentBook,
+      pagePaperOverrides: { ...pagePaperOverrides },
+      pageIndex: idx,
+      hasUnsavedBookEdits,
     });
-  }, []);
+    const nextPages = [...currentBook.pages];
+    nextPages[idx] = updatedPage;
+    const nextBook: ZineBook = { ...currentBook, pages: nextPages };
+    setBook(nextBook);
+    if (activeSavedEditionId != null) {
+      const snapshots = buildSavedPageEditSnapshots(nextBook, pagePaperOverrides);
+      void runWithDatabaseSpace(space, (db) =>
+        zineEditionRepository.update(db, activeSavedEditionId, {
+          pageEditsJson: JSON.stringify(snapshots),
+        }),
+      )
+        .then((saved) => {
+          if (saved) {
+            setSavedEditions((prev) => prev.map((e) => (e.id === saved.id ? saved : e)));
+          }
+        })
+        .catch(() => {
+          onToast('同步本页排版至典藏版失败');
+        });
+    } else {
+      setHasUnsavedBookEdits(true);
+    }
+  }, [activeSavedEditionId, hasUnsavedBookEdits, onToast, pagePaperOverrides, space]);
 
-  const volumeSummaries = useMemo(
-    () => buildZineVolumeSummaries(poolImages, ZINE_MAX_IMAGES_PER_VOLUME),
-    [poolImages],
+  const persistActiveSavedEditionIfOpen = useCallback(
+    (
+      nextBook: ZineBook,
+      nextPaperOverrides: Record<string, ZinePaperFinish>,
+      overrides?: { craftConfig?: ZinePhysicalCraftConfig; paperSelection?: ZinePaperSelection },
+    ) => {
+      if (activeSavedEditionId == null) {
+        setHasUnsavedBookEdits(true);
+        return;
+      }
+      const uniqueIds: number[] = [];
+      const seen = new Set<number>();
+      for (const pg of nextBook.pages) {
+        if (pg.template === 'colophon-end' || pg.template === 'chapter-opener') continue;
+        for (const img of pg.images) {
+          if (!seen.has(img.id)) {
+            seen.add(img.id);
+            uniqueIds.push(img.id);
+          }
+        }
+      }
+      const snapshots = buildSavedPageEditSnapshots(nextBook, nextPaperOverrides);
+      void runWithDatabaseSpace(space, (db) =>
+        zineEditionRepository.update(db, activeSavedEditionId, {
+          coverAssetId: uniqueIds[0] ?? null,
+          assetIds: uniqueIds,
+          craftConfigJson: JSON.stringify(overrides?.craftConfig ?? craftConfig),
+          paperSelection: overrides?.paperSelection ?? paperSelection,
+          pageEditsJson: JSON.stringify(snapshots),
+        }),
+      )
+        .then((saved) => {
+          if (saved) {
+            setSavedEditions((prev) => prev.map((e) => (e.id === saved.id ? saved : e)));
+          }
+        })
+        .catch(() => {
+          onToast('保存更改至典藏版失败');
+        });
+    },
+    [activeSavedEditionId, craftConfig, onToast, paperSelection, space],
   );
 
-  // Atomic volume / mix edition transition: resets cursor, stops auto-play, clears single-page overrides & flip state
+  // Apply kept edits from ZinePostcardExportModal directly onto the outer Zine reader page
+  const handleApplyPostcardPageEdits = useCallback(
+    (commit: ZinePostcardPageEditCommit) => {
+      const currentBook = bookRef.current;
+      if (!currentBook) return;
+      const idx = pageIndexRef.current;
+      const targetPage = currentBook.pages[idx];
+      if (!targetPage || targetPage.template === 'colophon-end' || targetPage.template === 'chapter-opener') {
+        return;
+      }
+
+      setLastUndoSnapshot({
+        book: currentBook,
+        pagePaperOverrides: { ...pagePaperOverrides },
+        pageIndex: idx,
+        hasUnsavedBookEdits,
+      });
+
+      if (commit.pickedAssets && commit.pickedAssets.length > 0) {
+        setExtraPickedImages((prev) => {
+          const map = new Map(prev.map((item) => [item.id, item]));
+          for (const asset of commit.pickedAssets ?? []) {
+            map.set(asset.id, asset);
+          }
+          return Array.from(map.values());
+        });
+      }
+
+      const updatedPage = applyZinePageEdits(targetPage, {
+        images: commit.images,
+        editorialArchitecture: commit.editorialArchitecture,
+        promoteToEditorialSpread: commit.promoteToEditorialSpread,
+        textOverrides: commit.textOverrides,
+        craftBorderId: commit.craftBorderId,
+      });
+
+      const nextPages = [...currentBook.pages];
+      nextPages[idx] = updatedPage;
+
+      const uniqueImgs: ZineImageAsset[] = [];
+      const seenIds = new Set<number>();
+      for (const pg of nextPages) {
+        if (pg.template === 'colophon-end' || pg.template === 'chapter-opener') continue;
+        for (const img of pg.images) {
+          if (!seenIds.has(img.id)) {
+            seenIds.add(img.id);
+            uniqueImgs.push(img);
+          }
+        }
+      }
+
+      const nextBook: ZineBook = {
+        ...currentBook,
+        pages: nextPages,
+        volumeImageCount: uniqueImgs.length,
+        bookPaletteHexes: aggregateBookPalette(uniqueImgs, 6),
+      };
+      setBook(nextBook);
+
+      let nextPaperOverrides = pagePaperOverrides;
+      if (commit.paperFinish) {
+        if (commit.applyPaperToAllPages) {
+          nextPaperOverrides = { ...pagePaperOverrides };
+          for (const pg of nextPages) {
+            nextPaperOverrides[pg.pageId] = commit.paperFinish;
+          }
+        } else {
+          nextPaperOverrides = {
+            ...pagePaperOverrides,
+            [updatedPage.pageId]: commit.paperFinish,
+          };
+        }
+        setPagePaperOverrides(nextPaperOverrides);
+      }
+
+      let nextCraft = craftConfig;
+      if (commit.craftConfig) {
+        nextCraft = { ...commit.craftConfig };
+        setCraftConfig(nextCraft);
+        void saveZineExportPreferences(space, { physicalCraft: nextCraft });
+      }
+
+      // Persist immediately when viewing a saved edition; otherwise mark unsaved for exit guard
+      if (activeSavedEditionId != null) {
+        const orderedIds = uniqueImgs.map((img) => img.id);
+        const snapshots = buildSavedPageEditSnapshots(nextBook, nextPaperOverrides);
+        void runWithDatabaseSpace(space, (db) =>
+          zineEditionRepository.update(db, activeSavedEditionId, {
+            coverAssetId: orderedIds[0] ?? null,
+            assetIds: orderedIds,
+            craftConfigJson: JSON.stringify(nextCraft),
+            paperSelection,
+            pageEditsJson: JSON.stringify(snapshots),
+          }),
+        )
+          .then((saved) => {
+            if (saved) {
+              setSavedEditions((prev) => prev.map((e) => (e.id === saved.id ? saved : e)));
+            }
+          })
+          .catch(() => {
+            onToast('保存本页编辑至典藏版失败');
+          });
+      } else {
+        setHasUnsavedBookEdits(true);
+      }
+
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+      onToast(
+        commit.applyPaperToAllPages && commit.paperFinish
+          ? '已保留编辑并应用纸色至整册'
+          : '已保留本页编辑',
+      );
+    },
+    [activeSavedEditionId, craftConfig, hasUnsavedBookEdits, onToast, pagePaperOverrides, paperSelection, space],
+  );
+
+  const handleUndoLastBookEdit = useCallback(() => {
+    const snap = lastUndoSnapshot;
+    if (!snap) return;
+    setBook(snap.book);
+    setPagePaperOverrides(snap.pagePaperOverrides);
+    const safeIdx = Math.max(0, Math.min(Math.max(0, snap.book.pages.length - 1), snap.pageIndex));
+    setPageIndex(safeIdx);
+    scrollProgressSV.value = safeIdx;
+    setLastUndoSnapshot(null);
+    if (activeSavedEditionId != null) {
+      persistActiveSavedEditionIfOpen(snap.book, snap.pagePaperOverrides);
+    } else {
+      setHasUnsavedBookEdits(snap.hasUnsavedBookEdits);
+    }
+    onToast('已撤销上一步画册编辑');
+  }, [activeSavedEditionId, lastUndoSnapshot, onToast, persistActiveSavedEditionIfOpen, scrollProgressSV]);
+
+  const handleOrderMovePage = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      const currentBook = bookRef.current;
+      if (!currentBook) return;
+      const nextBook = moveZinePage(currentBook, fromIdx, toIdx);
+      if (nextBook === currentBook) return;
+      setLastUndoSnapshot({
+        book: currentBook,
+        pagePaperOverrides: { ...pagePaperOverrides },
+        pageIndex: pageIndexRef.current,
+        hasUnsavedBookEdits,
+      });
+      setBook(nextBook);
+      const nextIdx = Math.max(0, Math.min(nextBook.pages.length - 1, toIdx));
+      setPageIndex(nextIdx);
+      scrollProgressSV.value = nextIdx;
+      persistActiveSavedEditionIfOpen(nextBook, pagePaperOverrides);
+    },
+    [hasUnsavedBookEdits, pagePaperOverrides, persistActiveSavedEditionIfOpen, scrollProgressSV],
+  );
+
+  const handleOrderDeletePage = useCallback(
+    (targetIdx: number) => {
+      const currentBook = bookRef.current;
+      if (!currentBook) return;
+      const nextBook = deleteZinePage(currentBook, targetIdx);
+      if (nextBook === currentBook) {
+        onToast('至少需要保留 1 个内容页');
+        return;
+      }
+      setLastUndoSnapshot({
+        book: currentBook,
+        pagePaperOverrides: { ...pagePaperOverrides },
+        pageIndex: pageIndexRef.current,
+        hasUnsavedBookEdits,
+      });
+      setBook(nextBook);
+      const nextIdx = Math.max(0, Math.min(nextBook.pages.length - 1, targetIdx));
+      setPageIndex(nextIdx);
+      scrollProgressSV.value = nextIdx;
+      persistActiveSavedEditionIfOpen(nextBook, pagePaperOverrides);
+      onToast('已删除该页');
+    },
+    [hasUnsavedBookEdits, onToast, pagePaperOverrides, persistActiveSavedEditionIfOpen, scrollProgressSV],
+  );
+
+  const handleOrderSetCoverPage = useCallback(
+    (targetIdx: number) => {
+      const currentBook = bookRef.current;
+      if (!currentBook) return;
+      const nextBook = promoteZinePageImageAsCover(currentBook, targetIdx);
+      if (nextBook === currentBook) return;
+      setLastUndoSnapshot({
+        book: currentBook,
+        pagePaperOverrides: { ...pagePaperOverrides },
+        pageIndex: pageIndexRef.current,
+        hasUnsavedBookEdits,
+      });
+      setBook(nextBook);
+      persistActiveSavedEditionIfOpen(nextBook, pagePaperOverrides);
+      onToast('已将主图设为画册封面');
+    },
+    [hasUnsavedBookEdits, onToast, pagePaperOverrides, persistActiveSavedEditionIfOpen],
+  );
+
+  const handleOrderInsertPageAfter = useCallback(
+    (afterIdx: number, image: ImageListItem) => {
+      const currentBook = bookRef.current;
+      if (!currentBook) return;
+      setLastUndoSnapshot({
+        book: currentBook,
+        pagePaperOverrides: { ...pagePaperOverrides },
+        pageIndex: pageIndexRef.current,
+        hasUnsavedBookEdits,
+      });
+      setExtraPickedImages((prev) =>
+        prev.some((it) => it.id === image.id) ? prev : [...prev, image],
+      );
+      const res = insertZinePageAfter(currentBook, afterIdx, image);
+      setBook(res.book);
+      setPageIndex(res.insertedIndex);
+      scrollProgressSV.value = res.insertedIndex;
+      persistActiveSavedEditionIfOpen(res.book, pagePaperOverrides);
+      onToast(`已在 P.${String(res.insertedIndex + 1).padStart(2, '0')} 插入新展页`);
+    },
+    [hasUnsavedBookEdits, onToast, pagePaperOverrides, persistActiveSavedEditionIfOpen, scrollProgressSV],
+  );
+
+  const handleRequestCloseReader = useCallback(() => {
+    if (activeSavedEditionId == null && hasUnsavedBookEdits) {
+      pendingSwitchActionRef.current = null;
+      setIsExitUnsavedDialogOpen(true);
+      return;
+    }
+    onClose();
+  }, [activeSavedEditionId, hasUnsavedBookEdits, onClose]);
+
+  const volumeSummaries = useMemo(() => {
+    const base = buildZineVolumeSummaries(poolImages, ZINE_MAX_IMAGES_PER_VOLUME);
+    if (totalEligibleImageCount <= poolImages.length) {
+      return base;
+    }
+    const fullCount = Math.ceil(totalEligibleImageCount / ZINE_MAX_IMAGES_PER_VOLUME);
+    const out = [...base];
+    for (let v = base.length; v < fullCount; v += 1) {
+      const startIndex = v * ZINE_MAX_IMAGES_PER_VOLUME;
+      const imageCount = Math.min(ZINE_MAX_IMAGES_PER_VOLUME, totalEligibleImageCount - startIndex);
+      const fallbackImg = poolImages[0];
+      if (!fallbackImg) break;
+      out.push({
+        volumeIndex: v,
+        label: `VOL.${String(v + 1).padStart(2, '0')}`,
+        coverImage: fallbackImg,
+        dateRangeLabel: '按卷加载',
+        paletteHexes: [],
+        imageCount,
+        startIndex,
+        endIndex: startIndex + imageCount,
+      });
+    }
+    return out;
+  }, [poolImages, totalEligibleImageCount]);
+
+  const bookPageUsageByImageId = useMemo(
+    () => buildBookPageUsageByImageId(book?.pages ?? []),
+    [book?.pages],
+  );
+
+  // Atomic volume / mix edition transition: supports on-demand SQLite offset loading beyond 5,000 images
   const handleSelectEdition = useCallback(
-    (nextMode: ZineEditionMode, nextVolIndex: number) => {
+    (
+      nextMode: ZineEditionMode,
+      nextVolIndex: number,
+      toastOverride?: string,
+      skipUnsavedGuard = false,
+    ) => {
       if (!book || poolImages.length === 0) return;
+      if (!skipUnsavedGuard && activeSavedEditionId == null && hasUnsavedBookEdits) {
+        pendingSwitchActionRef.current = () => {
+          handleSelectEdition(nextMode, nextVolIndex, toastOverride, true);
+        };
+        setIsExitUnsavedDialogOpen(true);
+        return;
+      }
       void Haptics.selectionAsync().catch(() => undefined);
-      const safeVol = Math.max(0, Math.min(Math.max(0, book.volumeCount - 1), nextVolIndex));
-      prevPagePaperMapRef.current = {};
-      prevPaperPoolKeyRef.current = '';
-      readyPageIdsRef.current.clear();
-      setEditionMode(nextMode);
-      setVolumeIndex(safeVol);
-      setIsVolumePopoverOpen(false);
-      setIsEditingBackNote(false);
-      setIsAutoPlaying(false);
-      setIsAutoPlayPopoverOpen(false);
-      setIsPaperPoolPopoverOpen(false);
-      setIsPageFlipped(false);
-      setFocusedImage(null);
-      setFailsafeReadyPageId(null);
-      setPageIndex(0);
-      cancelAnimation(autoPlayProgressSV);
-      autoPlayProgressSV.value = 0;
-      scrollProgressSV.value = 0;
+      const maxVolCount = Math.max(book.volumeCount, volumeSummaries.length);
+      const safeVol = Math.max(0, Math.min(Math.max(0, maxVolCount - 1), nextVolIndex));
       const scopeSeedKey =
         (ipId ?? 0) * 1009 + (groupId ?? 0) * 313 + (tagId ?? 0) * 97;
       const nextSeed = createZineSessionSeed(scopeSeedKey, lastSessionSeedRef.current);
-      lastSessionSeedRef.current = nextSeed;
+
+      const commitTransitionState = () => {
+        prevPagePaperMapRef.current = {};
+        prevPaperPoolKeyRef.current = '';
+        readyPageIdsRef.current.clear();
+        savedEditionRequestIdRef.current += 1;
+        setPagePaperOverrides({});
+        setHasUnsavedBookEdits(false);
+        setLastUndoSnapshot(null);
+        setEditionMode(nextMode);
+        setActiveSavedEditionId(null);
+        setVolumeIndex(safeVol);
+        setIsVolumePopoverOpen(false);
+        setIsEditingBackNote(false);
+        setIsAutoPlaying(false);
+        setIsAutoPlayPopoverOpen(false);
+        setIsPaperPoolPopoverOpen(false);
+        setIsPageFlipped(false);
+        setFocusedImage(null);
+        setFailsafeReadyPageId(null);
+        setPageIndex(0);
+        cancelAnimation(autoPlayProgressSV);
+        autoPlayProgressSV.value = 0;
+        scrollProgressSV.value = 0;
+        lastSessionSeedRef.current = nextSeed;
+      };
+
+      const sliceStart = safeVol * ZINE_MAX_IMAGES_PER_VOLUME;
+      if (
+        nextMode === 'volume' &&
+        totalEligibleImageCount > poolImages.length &&
+        sliceStart >= poolImages.length
+      ) {
+        setIsLoading(true);
+        const reqId = lazyVolRequestIdRef.current + 1;
+        lazyVolRequestIdRef.current = reqId;
+        void runWithDatabaseSpace(space, (db) =>
+          imageRepository.findFilteredPage(db, {
+            ...(ipId != null ? { ipId } : {}),
+            ...(groupId != null ? { groupId } : {}),
+            ...(tagId != null ? { tagId } : {}),
+            mediaType: 'image',
+            orderBy: 'createdAtDesc',
+            limit: ZINE_MAX_IMAGES_PER_VOLUME,
+            offset: sliceStart,
+          }),
+        )
+          .then((res) => {
+            if (lazyVolRequestIdRef.current !== reqId) return;
+            if (res.items.length === 0) {
+              onToast('该分册暂无可加载的图片');
+              return;
+            }
+            commitTransitionState();
+            const builtLazy = buildZineBook({
+              ipName,
+              images: res.items,
+              coverImageId: null,
+              seed: nextSeed,
+              editionMode: 'volume',
+              volumeIndex: 0,
+              maxImagesPerVolume: ZINE_MAX_IMAGES_PER_VOLUME,
+              isGlobalAllIp: ipId == null,
+            });
+            setBook({
+              ...builtLazy,
+              volumeIndex: safeVol,
+              volumeCount: Math.max(1, volumeSummaries.length),
+              totalEligibleImages: totalEligibleImageCount,
+            });
+            onToast(toastOverride ?? `切换至 VOL.${String(safeVol + 1).padStart(2, '0')}`);
+          })
+          .catch(() => {
+            if (lazyVolRequestIdRef.current === reqId) {
+              onToast('按卷加载画册失败');
+            }
+          })
+          .finally(() => {
+            if (lazyVolRequestIdRef.current === reqId) {
+              setIsLoading(false);
+            }
+          });
+        return;
+      }
+
+      lazyVolRequestIdRef.current += 1;
+      commitTransitionState();
+
       setBook(
         buildZineBook({
           ipName,
@@ -999,37 +1612,406 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
           editionMode: nextMode,
           volumeIndex: safeVol,
           maxImagesPerVolume: ZINE_MAX_IMAGES_PER_VOLUME,
+          isGlobalAllIp: ipId == null,
         }),
       );
       onToast(
-        nextMode === 'mix'
-          ? '已开启随机混编特辑'
-          : `切换至 VOL.${String(safeVol + 1).padStart(2, '0')}`,
+        toastOverride ??
+          (nextMode === 'mix'
+            ? '已开启随机混编特辑'
+            : `切换至 VOL.${String(safeVol + 1).padStart(2, '0')}`),
       );
     },
     [
+      activeSavedEditionId,
       autoPlayProgressSV,
       book,
       coverImageId,
       groupId,
+      hasUnsavedBookEdits,
       ipId,
       ipName,
       onToast,
       poolImages,
       scrollProgressSV,
+      space,
       tagId,
+      totalEligibleImageCount,
+      volumeSummaries.length,
     ],
   );
-
-  const handleOpenNextVolume = useCallback(() => {
-    if (!book || book.volumeCount <= 1) return;
-    const nextVol = (volumeIndex + 1) % book.volumeCount;
-    handleSelectEdition('volume', nextVol);
-  }, [book, handleSelectEdition, volumeIndex]);
 
   const handleOpenMixEdition = useCallback(() => {
     handleSelectEdition('mix', volumeIndex);
   }, [handleSelectEdition, volumeIndex]);
+
+  const liveAssetIdSet = useMemo(() => {
+    const ids = new Set<number>();
+    for (const img of poolImages) ids.add(img.id);
+    for (const img of extraPickedImages) ids.add(img.id);
+    return ids;
+  }, [extraPickedImages, poolImages]);
+  const thumbUriByAssetId = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const img of poolImages) {
+      const uri = img.thumbnailFileUri || img.coverThumbnailFileUri || img.originalFileUri;
+      if (uri) map.set(img.id, uri);
+    }
+    for (const img of extraPickedImages) {
+      if (!map.has(img.id)) {
+        const uri = img.thumbnailFileUri || img.coverThumbnailFileUri || img.originalFileUri;
+        if (uri) map.set(img.id, uri);
+      }
+    }
+    return map;
+  }, [extraPickedImages, poolImages]);
+  const poolById = useMemo(() => {
+    const map = new Map<number, ImageListItem>();
+    for (const img of poolImages) map.set(img.id, img);
+    for (const img of extraPickedImages) {
+      if (!map.has(img.id)) map.set(img.id, img);
+    }
+    return map;
+  }, [extraPickedImages, poolImages]);
+
+  const activeSavedEdition = useMemo(
+    () => (activeSavedEditionId != null ? savedEditions.find((e) => e.id === activeSavedEditionId) ?? null : null),
+    [activeSavedEditionId, savedEditions],
+  );
+
+  const handleSelectSavedEdition = useCallback(
+    (edition: ZineEditionRecord, skipUnsavedGuard = false) => {
+      if (!skipUnsavedGuard && activeSavedEditionId == null && hasUnsavedBookEdits) {
+        pendingSwitchActionRef.current = () => {
+          handleSelectSavedEdition(edition, true);
+        };
+        setIsExitUnsavedDialogOpen(true);
+        return;
+      }
+      const reconciled = reconcileEditionAssetIds(edition.assetIds, liveAssetIdSet);
+      const parsedSnapshots: ZineSavedPageEditSnapshot[] = (() => {
+        if (!edition.pageEditsJson) return [];
+        try {
+          const parsed = JSON.parse(edition.pageEditsJson);
+          return Array.isArray(parsed) ? (parsed as ZineSavedPageEditSnapshot[]) : [];
+        } catch {
+          return [];
+        }
+      })();
+
+      const neededExtraIds = new Set<number>();
+      for (const id of edition.assetIds) {
+        if (!poolById.has(id)) neededExtraIds.add(id);
+      }
+      for (const snap of parsedSnapshots) {
+        for (const id of snap.imageIds ?? []) {
+          if (!poolById.has(id)) neededExtraIds.add(id);
+        }
+      }
+
+      const openWithAssetMap = (assetMap: ReadonlyMap<number, ImageListItem>) => {
+        const orderedImages = edition.assetIds
+          .map((id) => assetMap.get(id))
+          .filter((it): it is ImageListItem => it != null);
+        if (orderedImages.length === 0) {
+          onToast('该版本的原始素材已全部移出，可在目录中重编或删除');
+          return;
+        }
+
+        void Haptics.selectionAsync().catch(() => undefined);
+        prevPagePaperMapRef.current = {};
+        prevPaperPoolKeyRef.current = '';
+        readyPageIdsRef.current.clear();
+        lazyVolRequestIdRef.current += 1;
+        setActiveSavedEditionId(edition.id);
+        setHasUnsavedBookEdits(false);
+        setLastUndoSnapshot(null);
+        setIsVolumePopoverOpen(false);
+        setIsEditingBackNote(false);
+        setIsAutoPlaying(false);
+        setIsPageFlipped(false);
+        setFocusedImage(null);
+        setFailsafeReadyPageId(null);
+        setPageIndex(0);
+        cancelAnimation(autoPlayProgressSV);
+        autoPlayProgressSV.value = 0;
+        scrollProgressSV.value = 0;
+
+        if (edition.craftConfigJson) {
+          try {
+            const parsedCraft = JSON.parse(edition.craftConfigJson) as Partial<ZinePhysicalCraftConfig>;
+            setCraftConfig((prev) => ({ ...prev, ...parsedCraft }));
+          } catch {
+            // Keep current craft config
+          }
+        }
+        if (edition.paperSelection) {
+          setPaperSelection(edition.paperSelection as ZinePaperSelection);
+        }
+
+        const built = buildZineBook({
+          ipName: edition.title,
+          images: orderedImages,
+          coverImageId: edition.coverAssetId,
+          seed: edition.layoutSeed || 1,
+          editionMode: 'volume',
+          volumeIndex: 0,
+          maxImagesPerVolume: Math.max(ZINE_MAX_IMAGES_PER_VOLUME, orderedImages.length),
+          isGlobalAllIp: ipId == null,
+        });
+        const applied = applySavedPageEditsToBook(built, parsedSnapshots, assetMap);
+        setPagePaperOverrides(applied.pagePaperOverrides);
+        setBook(applied.book);
+        onToast(`已打开典藏版「${edition.title}」`);
+      };
+
+      if (neededExtraIds.size === 0) {
+        if (reconciled.isEmpty) {
+          onToast('该版本的原始素材已全部移出，可在目录中重编或删除');
+          return;
+        }
+        openWithAssetMap(poolById);
+        return;
+      }
+
+      const reqId = savedEditionRequestIdRef.current + 1;
+      savedEditionRequestIdRef.current = reqId;
+      void runWithDatabaseSpace(space, (db) =>
+        imageRepository.findByIds(db, Array.from(neededExtraIds), { mediaType: 'image' }),
+      )
+        .then((fetched) => {
+          if (savedEditionRequestIdRef.current !== reqId) return;
+          if (fetched.length > 0) {
+            setExtraPickedImages((prev) => {
+              const map = new Map(prev.map((it) => [it.id, it]));
+              for (const it of fetched) map.set(it.id, it);
+              return Array.from(map.values());
+            });
+          }
+          const combined = new Map(poolById);
+          for (const it of fetched) combined.set(it.id, it);
+          openWithAssetMap(combined);
+        })
+        .catch(() => {
+          if (savedEditionRequestIdRef.current !== reqId) return;
+          openWithAssetMap(poolById);
+        });
+    },
+    [activeSavedEditionId, autoPlayProgressSV, hasUnsavedBookEdits, ipId, liveAssetIdSet, onToast, poolById, scrollProgressSV, space],
+  );
+
+  const handleOpenNextVolume = useCallback(() => {
+    if (!book || poolImages.length === 0) return;
+    // 1. If reading a saved curated edition and >= 2 live saved editions exist, step to next saved edition
+    if (activeSavedEditionId != null && savedEditions.length > 1) {
+      const liveEditions = savedEditions.filter(
+        (ed) => !reconcileEditionAssetIds(ed.assetIds, liveAssetIdSet).isEmpty,
+      );
+      if (liveEditions.length > 1) {
+        const idx = liveEditions.findIndex((ed) => ed.id === activeSavedEditionId);
+        const nextEdition = liveEditions[(idx + 1) % liveEditions.length];
+        if (nextEdition) {
+          handleSelectSavedEdition(nextEdition);
+          return;
+        }
+      }
+    }
+    // 2. Multi-volume auto books advance cleanly to the next volume
+    if (book.volumeCount > 1) {
+      const nextVol = (volumeIndex + 1) % book.volumeCount;
+      handleSelectEdition('volume', nextVol);
+      return;
+    }
+    // 3. Single-volume books or single saved edition: curate a fresh seeded next edition immediately
+    handleSelectEdition('volume', 0, '已重新策展新一版画册');
+  }, [
+    activeSavedEditionId,
+    book,
+    handleSelectEdition,
+    handleSelectSavedEdition,
+    liveAssetIdSet,
+    poolImages.length,
+    savedEditions,
+    volumeIndex,
+  ]);
+
+  const nextColophonLabel = useMemo(() => {
+    if (!book) return undefined;
+    if (activeSavedEditionId != null && savedEditions.length > 1) {
+      const liveEditions = savedEditions.filter(
+        (ed) => !reconcileEditionAssetIds(ed.assetIds, liveAssetIdSet).isEmpty,
+      );
+      if (liveEditions.length > 1) {
+        const idx = liveEditions.findIndex((ed) => ed.id === activeSavedEditionId);
+        const nextEd = liveEditions[(idx + 1) % liveEditions.length];
+        return nextEd ? `下一版 · ${nextEd.title.slice(0, 12)}` : '翻开下一典藏版';
+      }
+    }
+    if (book.volumeCount > 1) {
+      return book.volumeIndex + 1 < book.volumeCount
+        ? `翻开下一卷 VOL.${String(book.volumeIndex + 2).padStart(2, '0')}`
+        : '回到第一卷 VOL.01';
+    }
+    return '再编下一版';
+  }, [activeSavedEditionId, book, liveAssetIdSet, savedEditions]);
+
+  const handleConfirmSaveEdition = useCallback(async () => {
+    if (!book || savingEditionRef.current) return;
+    const seen = new Set<number>();
+    const currentAssetIds: number[] = [];
+    for (const p of book.pages) {
+      if (p.template === 'colophon-end' || p.template === 'chapter-opener') continue;
+      for (const img of p.images) {
+        if (!seen.has(img.id)) {
+          seen.add(img.id);
+          currentAssetIds.push(img.id);
+        }
+      }
+    }
+    if (currentAssetIds.length === 0) {
+      onToast('当前画册没有可珍藏的图片');
+      return;
+    }
+    savingEditionRef.current = true;
+    setIsSavingEdition(true);
+    try {
+      const pageEditSnapshots = buildSavedPageEditSnapshots(book, pagePaperOverrides);
+      const created = await runWithDatabaseSpace(space, (db) =>
+        zineEditionRepository.create(db, {
+          scopeType: ipId != null ? 'ip' : 'global',
+          ipId: ipId ?? null,
+          title: draftEditionTitle.trim() || `${ipName} · 典藏版 ${savedEditions.length + 1}`,
+          dedication: draftEditionDedication.trim() || null,
+          coverAssetId: currentAssetIds[0] ?? null,
+          assetIds: currentAssetIds,
+          craftConfigJson: JSON.stringify(craftConfig),
+          paperSelection,
+          layoutSeed: lastSessionSeedRef.current || 1,
+          pageEditsJson: JSON.stringify(pageEditSnapshots),
+        }),
+      );
+      setSavedEditions((prev) => [created, ...prev]);
+      setActiveSavedEditionId(created.id);
+      setHasUnsavedBookEdits(false);
+      pendingSwitchActionRef.current = null;
+      setIsSaveEditionDialogOpen(false);
+      setDraftEditionTitle('');
+      setDraftEditionDedication('');
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+      onToast(`已珍藏版本「${created.title}」`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存典藏版失败');
+    } finally {
+      savingEditionRef.current = false;
+      setIsSavingEdition(false);
+    }
+  }, [book, craftConfig, draftEditionDedication, draftEditionTitle, ipId, ipName, onToast, pagePaperOverrides, paperSelection, savedEditions.length, space]);
+
+  const handleRenameSavedEdition = useCallback(
+    async (editionId: number, nextTitle: string, nextDedication: string | null) => {
+      try {
+        const updated = await runWithDatabaseSpace(space, (db) =>
+          zineEditionRepository.update(db, editionId, {
+            title: nextTitle,
+            dedication: nextDedication,
+          }),
+        );
+        if (updated) {
+          setSavedEditions((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
+          onToast('已更新版本信息');
+        }
+      } catch {
+        onToast('更新版本信息失败');
+      }
+    },
+    [onToast, space],
+  );
+
+  const handleDeleteSavedEdition = useCallback(
+    async (editionId: number) => {
+      try {
+        await runWithDatabaseSpace(space, (db) => zineEditionRepository.deleteById(db, editionId));
+        setSavedEditions((prev) => prev.filter((e) => e.id !== editionId));
+        if (activeSavedEditionId === editionId) {
+          setActiveSavedEditionId(null);
+          handleSelectEdition('volume', 0);
+        }
+        onToast('已删除该画册版本（原图完好保留）');
+      } catch {
+        onToast('删除画册版本失败');
+      }
+    },
+    [activeSavedEditionId, handleSelectEdition, onToast, space],
+  );
+
+  const handleRehydrateEmptyEdition = useCallback(
+    async (editionId: number) => {
+      const freshIds = poolImages.slice(0, ZINE_MAX_IMAGES_PER_VOLUME).map((img) => img.id);
+      if (freshIds.length === 0) {
+        onToast('当前空间暂无可编入的静图');
+        return;
+      }
+      try {
+        const updated = await runWithDatabaseSpace(space, (db) =>
+          zineEditionRepository.update(db, editionId, {
+            assetIds: freshIds,
+            coverAssetId: freshIds[0] ?? null,
+            pageEditsJson: null,
+          }),
+        );
+        if (updated) {
+          setSavedEditions((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
+          handleSelectSavedEdition(updated);
+        }
+      } catch {
+        onToast('重新编入素材失败');
+      }
+    },
+    [handleSelectSavedEdition, onToast, poolImages, space],
+  );
+
+  const exportableBookPlates = useMemo(() => {
+    if (!book) return [];
+    const seen = new Set<number>();
+    const out: Array<{
+      id: number;
+      ipId?: number;
+      ipName?: string | null;
+      uri: string;
+      width: number;
+      height: number;
+      note?: string | null;
+      dominantColorHex?: string | null;
+      createdAt?: string | null;
+    }> = [];
+    for (const p of book.pages) {
+      if (p.template === 'colophon-end' || p.template === 'chapter-opener') continue;
+      for (const img of p.images) {
+        if (seen.has(img.id)) continue;
+        seen.add(img.id);
+        const full = poolById.get(img.id);
+        const uri =
+          full?.originalFileUri ||
+          img.originalFileUri ||
+          full?.thumbnailFileUri ||
+          img.thumbnailFileUri ||
+          '';
+        if (!uri) continue;
+        out.push({
+          id: img.id,
+          ipId: full?.ipId,
+          ipName: full?.ipName ?? ipName,
+          uri,
+          width: full?.width || img.width || 1000,
+          height: full?.height || img.height || 1000,
+          note: full?.note ?? img.note ?? null,
+          dominantColorHex: full?.dominantHex ?? img.dominantHex ?? null,
+          createdAt: full?.createdAt ?? img.createdAt ?? null,
+        });
+      }
+    }
+    return out;
+  }, [book, ipName, poolById]);
 
   const handlePanBeginJS = useCallback(() => {
     setIsGestureActive(true);
@@ -1110,6 +2092,11 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
         })
         .onUpdate((event) => {
           if (gestureLockedSV.value || !panActiveSV.value) return;
+          // Single-gesture handoff: when cover vellum is closed, keep cover sheet anchored so first left-swipe peels vellum cleanly
+          if (coverVellumClosedSV.value) {
+            scrollProgressSV.value = 0;
+            return;
+          }
           const maxIndex = Math.max(0, pageCountSV.value - 1);
           const rawNext = dragStartProgressSV.value - event.translationX / Math.max(1, stageWidth);
           // Clamp to at most ±1 page per gesture + subtle edge rubber-band
@@ -1126,6 +2113,15 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
         .onEnd((event) => {
           if (gestureLockedSV.value || !panActiveSV.value) return;
           panActiveSV.value = false;
+          if (coverVellumClosedSV.value) {
+            if (event.translationX < -32 || event.velocityX < -300) {
+              coverVellumClosedSV.value = false;
+              runOnJS(handlePeelCoverVellumFromSwipeJS)();
+            } else {
+              runOnJS(handlePanFinalizeJS)();
+            }
+            return;
+          }
           const maxIndex = Math.max(0, pageCountSV.value - 1);
           const startPage = Math.round(dragStartProgressSV.value);
           const delta = scrollProgressSV.value - startPage;
@@ -1160,11 +2156,13 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
         }),
     [
       commitPageIndexImmediate,
+      coverVellumClosedSV,
       dragStartProgressSV,
       gestureLockedSV,
       handlePanBeginJS,
       handlePanEndCommitJS,
       handlePanFinalizeJS,
+      handlePeelCoverVellumFromSwipeJS,
       isAutoPlayPopoverOpen,
       isEditingBackNote,
       isPaperPoolPopoverOpen,
@@ -1247,17 +2245,32 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     ],
   );
 
+  const craftLiftSV = useSharedValue(0);
+
+  useEffect(() => {
+    craftLiftSV.value = withTiming(isCraftStudioOpen ? 1 : 0, {
+      duration: reducedMotion ? 0 : 240,
+      easing: Easing.bezier(0.22, 1, 0.36, 1),
+    });
+  }, [craftLiftSV, isCraftStudioOpen, reducedMotion]);
+
   const stagePullAnimStyle = useAnimatedStyle(() => {
-    if (exportPullSV.value <= 0.001) {
+    const pull = exportPullSV.value;
+    const lift = craftLiftSV.value;
+    if (pull <= 0.001 && lift <= 0.001) {
       return { transform: [] };
     }
+    const liftTranslateY = -Math.round(stageHeight * 0.145) * lift;
+    const liftScale = 1 - 0.22 * lift;
+    const pullTranslateY = interpolate(pull, [0, 1], [0, -28], Extrapolation.CLAMP);
+    const pullScale = interpolate(pull, [0, 1], [1, 0.965], Extrapolation.CLAMP);
     return {
       transform: [
-        { translateY: interpolate(exportPullSV.value, [0, 1], [0, -28], Extrapolation.CLAMP) },
-        { scale: interpolate(exportPullSV.value, [0, 1], [1, 0.965], Extrapolation.CLAMP) },
+        { translateY: liftTranslateY + pullTranslateY },
+        { scale: liftScale * pullScale },
       ],
     };
-  });
+  }, [stageHeight]);
 
   const exportPullPillAnimStyle = useAnimatedStyle(() => ({
     opacity: interpolate(exportPullSV.value, [0.08, 0.42], [0, 1], Extrapolation.CLAMP),
@@ -1283,12 +2296,13 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     [panGesture, swipeUpExportGesture, tapGesture],
   );
 
-  // Unified `.map()` 5-slot pre-mounted window [pageIndex - 2 .. pageIndex + 2]
-  // with immutable absolute `slotIndex` & `key={page.pageId}` -> 0 blank screens on rapid swipes!
+  // Unified `.map()` 3-slot hot window [pageIndex - 1, pageIndex, pageIndex + 1]
+  // with immutable absolute `slotIndex` & `key={page.pageId}` -> 40% fewer mounted views/worklets
+  // while `±2` pages stay warm via `ExpoImage.prefetch` + 140ms deferred skeleton!
   const visibleSlots = useMemo(() => {
     if (!book || book.pages.length === 0) return [];
     const list: Array<{ slotIndex: number; page: ZinePage }> = [];
-    for (const offset of [-2, -1, 0, 1, 2] as const) {
+    for (const offset of [-1, 0, 1] as const) {
       const idx = pageIndex + offset;
       if (idx >= 0 && idx < book.pages.length) {
         list.push({ slotIndex: idx, page: book.pages[idx] });
@@ -1338,12 +2352,26 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     return nextMap;
   }, [book?.pages, book?.seed, chromaticPaperPool]);
 
+  const resolvedPageThemes = useMemo(() => {
+    const map: Record<string, ZinePaperTheme> = {};
+    for (const pg of book?.pages ?? []) {
+      const finish: ZinePaperFinish =
+        pagePaperOverrides[pg.pageId] ??
+        (paperSelection === 'chromatic'
+          ? (pagePaperMap[pg.pageId] ?? chromaticPaperPool[0] ?? 'warm')
+          : paperSelection);
+      map[pg.pageId] = ZINE_PAPER_THEMES[finish];
+    }
+    return map;
+  }, [book?.pages, chromaticPaperPool, pagePaperMap, pagePaperOverrides, paperSelection]);
+
   const activePaperFinish: ZinePaperFinish =
-    paperSelection === 'chromatic'
+    (currentPage ? pagePaperOverrides[currentPage.pageId] : undefined) ??
+    (paperSelection === 'chromatic'
       ? (currentPage ? pagePaperMap[currentPage.pageId] : undefined) ??
         chromaticPaperPool[0] ??
         'warm'
-      : paperSelection;
+      : paperSelection);
   const theme = ZINE_PAPER_THEMES[activePaperFinish];
 
   // Show multi-image focus whisper once per session on the first multi-image spread, then auto-dismiss after 3s
@@ -1404,7 +2432,12 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
       isEditingBackNote ||
       isPageFlipped ||
       focusedImage !== null ||
-      isExportModalOpen
+      isExportModalOpen ||
+      isOrderSheetOpen ||
+      isSaveEditionDialogOpen ||
+      isExitUnsavedDialogOpen ||
+      isEditionExportOpen ||
+      isCraftStudioOpen
     ) {
       return;
     }
@@ -1419,17 +2452,39 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     focusedImage,
     isAutoPlayPopoverOpen,
     isAutoPlaying,
+    isCraftStudioOpen,
     isEditingBackNote,
+    isEditionExportOpen,
+    isExitUnsavedDialogOpen,
     isExportModalOpen,
+    isOrderSheetOpen,
     isPageFlipped,
     isPaperPoolPopoverOpen,
+    isSaveEditionDialogOpen,
     isVolumePopoverOpen,
     visible,
   ]);
 
   const showTopChrome = chromeVisible && !focusedImage && !isExportModalOpen;
   const showBottomChrome = Boolean(
-    chromeVisible && !isPageFlipped && !focusedImage && !isExportModalOpen && book && book.pages.length > 0,
+    chromeVisible &&
+      !isPageFlipped &&
+      !focusedImage &&
+      !isExportModalOpen &&
+      !isCraftStudioOpen &&
+      book &&
+      book.pages.length > 0,
+  );
+  const studioLayoutContext = useMemo(
+    () => ({
+      imageCount: currentPage?.images.length ?? 0,
+      isCoverPage:
+        currentPage?.template === 'colophon-cover' ||
+        currentPage?.template === 'cover-centered',
+      isDualSpread: false,
+      template: currentPage?.template ?? null,
+    }),
+    [currentPage?.images.length, currentPage?.template],
   );
 
   useEffect(() => {
@@ -1491,7 +2546,12 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
         isAutoPlayPopoverOpen ||
         isPaperPoolPopoverOpen ||
         isVolumePopoverOpen ||
-        isEditingBackNote,
+        isEditingBackNote ||
+        isOrderSheetOpen ||
+        isSaveEditionDialogOpen ||
+        isExitUnsavedDialogOpen ||
+        isEditionExportOpen ||
+        isCraftStudioOpen,
       isPageTurnAnimating,
     });
 
@@ -1580,6 +2640,10 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     setIsPaperPoolPopoverOpen(false);
   }, [bumpChromeIdleTimer]);
 
+  const clearAllPagePaperOverrides = useCallback(() => {
+    setPagePaperOverrides((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, []);
+
   const handlePressChromaticOrb = useCallback(() => {
     lastChildPressAtRef.current = Date.now();
     bumpChromeIdleTimer();
@@ -1591,6 +2655,7 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
       return;
     }
 
+    clearAllPagePaperOverrides();
     if (paperSelection !== 'chromatic') {
       const nextPool = resolveChromaticEntryPool(chromaticPaperPool);
       setChromaticPaperPool(nextPool);
@@ -1599,6 +2664,9 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
         paperSelection: 'chromatic',
         chromaticPaperPool: nextPool,
       });
+      if (activeSavedEditionId != null && bookRef.current) {
+        persistActiveSavedEditionIfOpen(bookRef.current, {}, { paperSelection: 'chromatic' });
+      }
     }
 
     if (chromaticBtnRef.current && typeof chromaticBtnRef.current.measureInWindow === 'function') {
@@ -1611,13 +2679,14 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
       return;
     }
     setIsPaperPoolPopoverOpen(true);
-  }, [bumpChromeIdleTimer, chromaticPaperPool, isPaperPoolPopoverOpen, paperSelection, space]);
+  }, [activeSavedEditionId, bumpChromeIdleTimer, chromaticPaperPool, clearAllPagePaperOverrides, isPaperPoolPopoverOpen, paperSelection, persistActiveSavedEditionIfOpen, space]);
 
   const handleTogglePaperInPool = useCallback(
     (finish: ZinePaperFinish) => {
       lastChildPressAtRef.current = Date.now();
       bumpChromeIdleTimer();
       void Haptics.selectionAsync().catch(() => undefined);
+      clearAllPagePaperOverrides();
       const { nextPool, nextSelection } = applyChromaticPoolToggle(chromaticPaperPool, finish);
       setChromaticPaperPool(nextPool);
       setPaperSelection(nextSelection);
@@ -1625,8 +2694,11 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
         paperSelection: nextSelection,
         chromaticPaperPool: nextPool,
       });
+      if (activeSavedEditionId != null && bookRef.current) {
+        persistActiveSavedEditionIfOpen(bookRef.current, {}, { paperSelection: nextSelection });
+      }
     },
-    [bumpChromeIdleTimer, chromaticPaperPool, space],
+    [activeSavedEditionId, bumpChromeIdleTimer, chromaticPaperPool, clearAllPagePaperOverrides, persistActiveSavedEditionIfOpen, space],
   );
 
   const handleSelectOuterPaperFinish = useCallback(
@@ -1634,11 +2706,15 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
       lastChildPressAtRef.current = Date.now();
       bumpChromeIdleTimer();
       void Haptics.selectionAsync().catch(() => undefined);
+      clearAllPagePaperOverrides();
       setIsPaperPoolPopoverOpen(false);
       setPaperSelection(finishId);
       void saveZineExportPreferences(space, { paperSelection: finishId });
+      if (activeSavedEditionId != null && bookRef.current) {
+        persistActiveSavedEditionIfOpen(bookRef.current, {}, { paperSelection: finishId });
+      }
     },
-    [bumpChromeIdleTimer, space],
+    [activeSavedEditionId, bumpChromeIdleTimer, clearAllPagePaperOverrides, persistActiveSavedEditionIfOpen, space],
   );
 
   const handleOpenAutoPlayPopover = useCallback(() => {
@@ -1714,12 +2790,33 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
     <InWindowModal
       animationType="fade"
       onRequestClose={() => {
+        if (isSaveEditionDialogOpen) {
+          if (!isSavingEdition) setIsSaveEditionDialogOpen(false);
+          return;
+        }
+        if (isExitUnsavedDialogOpen) {
+          pendingSwitchActionRef.current = null;
+          setIsExitUnsavedDialogOpen(false);
+          return;
+        }
+        if (isEditionExportOpen) {
+          setIsEditionExportOpen(false);
+          return;
+        }
+        if (isOrderSheetOpen) {
+          setIsOrderSheetOpen(false);
+          return;
+        }
         if (isVolumePopoverOpen) {
           setIsVolumePopoverOpen(false);
           return;
         }
         if (isPaperPoolPopoverOpen) {
           handleClosePaperPoolPopover();
+          return;
+        }
+        if (isCraftStudioOpen) {
+          setIsCraftStudioOpen(false);
           return;
         }
         if (isAutoPlayPopoverOpen) {
@@ -1734,11 +2831,24 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
           setFocusedImage(null);
           return;
         }
+        if (isSaveEditionDialogOpen) {
+          setIsSaveEditionDialogOpen(false);
+          return;
+        }
+        if (isExitUnsavedDialogOpen) {
+          pendingSwitchActionRef.current = null;
+          setIsExitUnsavedDialogOpen(false);
+          return;
+        }
+        if (isOrderSheetOpen) {
+          setIsOrderSheetOpen(false);
+          return;
+        }
         if (isPageFlipped) {
           setIsPageFlipped(false);
           return;
         }
-        onClose();
+        handleRequestCloseReader();
       }}
       visible={visible}
     >
@@ -1771,60 +2881,37 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
             <View collapsable={false} style={styles.stageContainer}>
               <Animated.View collapsable={false} style={[styles.stagePullLayer, stagePullAnimStyle]}>
                 {visibleSlots.map(({ page, slotIndex }) => {
-                  const slotTheme =
-                    paperSelection === 'chromatic'
-                      ? ZINE_PAPER_THEMES[pagePaperMap[page.pageId] ?? activePaperFinish]
-                      : theme;
+                  const slotTheme = resolvedPageThemes[page.pageId] ?? theme;
                   return (
                     <ZinePageSlot
-                      autoPlaySeconds={autoPlaySeconds}
                       book={book}
                       bottomInset={insets.bottom}
-                      breathingActive={
-                        isAutoPlaying &&
-                        !chromeVisible &&
-                        !reducedMotion &&
-                        !isPageFlipped &&
-                        !isPageTurnAnimating &&
-                        !isGestureActive &&
-                        !focusedImage &&
-                        !isExportModalOpen &&
-                        isRouteFocused &&
-                        isAppActive
-                      }
+                      coverVellumRevealed={coverVellumRevealed}
+                      craftConfig={craftConfig}
+                      isReaderActive={isReaderForegroundActive}
+                      isSlotTurning={isGestureActive || isPageTurnAnimating}
+                      onDrapeCoverVellum={handleDrapeCoverVellum}
+                      onPeelCoverVellum={handlePeelCoverVellum}
+                      tiltXSV={tiltXSV}
+                      tiltYSV={tiltYSV}
                       isCurrentPage={slotIndex === pageIndex}
                       isFlipped={isPageFlipped}
                       key={page.pageId}
                       onArtworkTouchStart={markChildTouchStart}
-                      onFocusImage={(img) => {
-                        lastChildPressAtRef.current = Date.now();
-                        if (!chromeVisibleRef.current && isAutoPlayingRef.current) {
-                          setChromeVisible(true);
-                          bumpChromeIdleTimer();
-                          return;
-                        }
-                        bumpChromeIdleTimer();
-                        void Haptics.selectionAsync().catch(() => undefined);
-                        setFocusedImage(img);
-                      }}
-                      onNextVolume={book.volumeCount > 1 ? handleOpenNextVolume : undefined}
+                      onFocusImage={handleFocusImageStable}
+                      onNextVolume={poolImages.length > 0 ? handleOpenNextVolume : undefined}
+                      nextVolumeLabel={nextColophonLabel}
                       onNoteEditingChange={setIsEditingBackNote}
                       onNoteUpdated={handleNoteUpdated}
+                      onOpenDirectory={poolImages.length > 0 ? () => setIsVolumePopoverOpen(true) : undefined}
                       onOpenViewer={handleOpenViewerPreservingStack}
                       onPageReady={handlePageReady}
-                      onSwitchToMix={book.volumeCount > 1 ? handleOpenMixEdition : undefined}
+                      onSwitchToMix={poolImages.length > 1 ? handleOpenMixEdition : undefined}
                       onToast={onToast}
-                      onToggleFlip={() => {
-                        lastChildPressAtRef.current = Date.now();
-                        if (!chromeVisibleRef.current) {
-                          setChromeVisible(true);
-                          return;
-                        }
-                        void Haptics.selectionAsync().catch(() => undefined);
-                        setIsPageFlipped((prev) => !prev);
-                      }}
+                      onToggleFlip={handleToggleFlipStable}
                       page={page}
                       scrollProgressSV={scrollProgressSV}
+                      slotDistance={Math.abs(slotIndex - pageIndex)}
                       slotIndex={slotIndex}
                       space={space}
                       stageHeight={stageHeight}
@@ -1881,19 +2968,26 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
           <Pressable
             accessibilityLabel="关闭画册"
             hitSlop={10}
-            onPress={onClose}
+            onPress={handleRequestCloseReader}
             style={({ pressed }) => [styles.topPlainIconBtn, pressed && styles.pressed]}
           >
             <Ionicons color={theme.inkPrimary} name="chevron-back" size={20} />
           </Pressable>
 
           <View style={styles.topCenterMeta}>
-            <Text numberOfLines={1} style={[styles.topIpTitle, { color: theme.inkPrimary }]}>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.topIpTitle,
+                typography.resolveGalleryTitleFontStyle(ipName, 14.5, { allowLatinSerif: true }),
+                { color: theme.inkPrimary },
+              ]}
+            >
               {ipName}
             </Text>
-            {book && book.volumeCount > 1 ? (
+            {book && poolImages.length > 0 ? (
               <Pressable
-                accessibilityLabel="打开画册分册目录"
+                accessibilityLabel="打开画册版本目录"
                 accessibilityRole="button"
                 accessibilityState={{ expanded: isVolumePopoverOpen }}
                 hitSlop={8}
@@ -1909,23 +3003,71 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
                   pressed && styles.pressed,
                 ]}
               >
-                <Text style={[styles.volumeBadgeText, { color: theme.inkSecondary }]}>
-                  {editionMode === 'mix'
-                    ? 'MIX'
-                    : `VOL.${String(book.volumeIndex + 1).padStart(2, '0')}`}
+                <Text numberOfLines={1} style={[styles.volumeBadgeText, { color: theme.inkSecondary, maxWidth: 88 }]}>
+                  {activeSavedEdition
+                    ? activeSavedEdition.title
+                    : editionMode === 'mix'
+                      ? 'MIX'
+                      : `VOL.${String(book.volumeIndex + 1).padStart(2, '0')}`}
                 </Text>
                 <Ionicons color={theme.inkMuted} name="chevron-down" size={10} />
               </Pressable>
             ) : null}
           </View>
 
-          <Text style={[styles.pageCounterPlainText, { color: theme.inkSecondary }]}>
-            {book ? `${String(pageIndex + 1).padStart(2, '0')}/${String(book.pages.length).padStart(2, '0')}` : '--'}
-          </Text>
+          <View style={{ alignItems: 'center', flexDirection: 'row', gap: 5 }}>
+            {book && hasUnsavedBookEdits && !activeSavedEdition ? (
+              <Pressable
+                accessibilityLabel="保存当前画册版本"
+                accessibilityRole="button"
+                hitSlop={6}
+                onPress={() => {
+                  lastChildPressAtRef.current = Date.now();
+                  bumpChromeIdleTimer();
+                  void Haptics.selectionAsync().catch(() => undefined);
+                  setDraftEditionTitle(`${ipName} · 典藏版 ${savedEditions.length + 1}`);
+                  setDraftEditionDedication('');
+                  setIsSaveEditionDialogOpen(true);
+                }}
+                style={({ pressed }) => [
+                  styles.topSavePillBtn,
+                  { backgroundColor: theme.inkPrimary },
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.topSavePillText,
+                    { color: theme.isDark ? '#141518' : theme.bg },
+                  ]}
+                >
+                  保存
+                </Text>
+              </Pressable>
+            ) : null}
+            {book && book.pages.length > 0 ? (
+              <Pressable
+                accessibilityLabel="整册页序编排"
+                hitSlop={8}
+                onPress={() => {
+                  lastChildPressAtRef.current = Date.now();
+                  bumpChromeIdleTimer();
+                  void Haptics.selectionAsync().catch(() => undefined);
+                  setIsOrderSheetOpen(true);
+                }}
+                style={({ pressed }) => [styles.topPlainIconBtn, { width: 28 }, pressed && styles.pressed]}
+              >
+                <Ionicons color={theme.inkSecondary} name="list-outline" size={17} />
+              </Pressable>
+            ) : null}
+            <Text style={[styles.pageCounterPlainText, { color: theme.inkSecondary }]}>
+              {book ? `${String(pageIndex + 1).padStart(2, '0')}/${String(book.pages.length).padStart(2, '0')}` : '--'}
+            </Text>
+          </View>
         </Animated.View>
 
         {/* Borderless, backgroundless, tightly spaced icon-only bottom bar with smooth bottom slide-up/down */}
-        {book && book.pages.length > 0 ? (
+        {book && book.pages.length > 0 && !isCraftStudioOpen ? (
           <Animated.View
             pointerEvents={showBottomChrome ? 'box-none' : 'none'}
             style={[
@@ -2057,6 +3199,30 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
               {canMutateOrExportPage ? (
                 <>
                   <Pressable
+                    accessibilityLabel="纸艺与装裱工坊"
+                    hitSlop={10}
+                    onPress={() => {
+                      lastChildPressAtRef.current = Date.now();
+                      bumpChromeIdleTimer();
+                      void Haptics.selectionAsync().catch(() => undefined);
+                      setIsPaperPoolPopoverOpen(false);
+                      setIsAutoPlayPopoverOpen(false);
+                      setIsVolumePopoverOpen(false);
+                      setIsCraftStudioOpen(true);
+                    }}
+                    style={({ pressed }) => [styles.seamlessIconBtn, pressed && styles.pressed]}
+                  >
+                    <Ionicons color={theme.inkPrimary} name="layers-outline" size={18} />
+                    {craftConfig.paperTexture !== DEFAULT_ZINE_PHYSICAL_CRAFT.paperTexture ||
+                    craftConfig.frameMount !== DEFAULT_ZINE_PHYSICAL_CRAFT.frameMount ||
+                    craftConfig.finishCraft !== DEFAULT_ZINE_PHYSICAL_CRAFT.finishCraft ||
+                    craftConfig.ambientLight !== DEFAULT_ZINE_PHYSICAL_CRAFT.ambientLight ||
+                    craftConfig.vellumInterleaf ? (
+                      <View style={[styles.craftActiveDot, { backgroundColor: theme.inkPrimary }]} />
+                    ) : null}
+                  </Pressable>
+
+                  <Pressable
                     accessibilityLabel="切换当前页排版"
                     hitSlop={10}
                     onPress={() => {
@@ -2070,7 +3236,7 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
                   </Pressable>
 
                   <Pressable
-                    accessibilityLabel="导出精致明信片"
+                    accessibilityLabel="编辑当前页与明信片"
                     hitSlop={10}
                     onPress={() => {
                       lastChildPressAtRef.current = Date.now();
@@ -2080,7 +3246,21 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
                     }}
                     style={({ pressed }) => [styles.seamlessIconBtn, pressed && styles.pressed]}
                   >
-                    <Ionicons color={theme.inkPrimary} name="share-outline" size={18} />
+                    <Ionicons color={theme.inkPrimary} name="options-outline" size={18} />
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityLabel="整册导出长卷或 A5 PDF"
+                    hitSlop={10}
+                    onPress={() => {
+                      lastChildPressAtRef.current = Date.now();
+                      bumpChromeIdleTimer();
+                      void Haptics.selectionAsync().catch(() => undefined);
+                      setIsEditionExportOpen(true);
+                    }}
+                    style={({ pressed }) => [styles.seamlessIconBtn, pressed && styles.pressed]}
+                  >
+                    <Ionicons color={theme.inkPrimary} name="download-outline" size={18} />
                   </Pressable>
                 </>
               ) : null}
@@ -2114,10 +3294,6 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
             }}
             onNoteEditingChange={setIsEditingBackNote}
             onNoteUpdated={handleNoteUpdated}
-            onOpenTactile={(img) => {
-              setFocusedImage(null);
-              setTactilePreviewImage(img);
-            }}
             onOpenViewer={handleOpenViewerPreservingStack}
             onToast={onToast}
             plateLabel={currentPage?.plateLabel ?? 'PLATE'}
@@ -2126,27 +3302,99 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
           />
         ) : null}
 
-        {/* Tactile artifact single-image stage launched from Zine artwork preview */}
-        <TactileArtifactModal
-          images={tactilePreviewImage ? [tactilePreviewImage as unknown as import('../../database').ImageListItem] : []}
-          initialImageId={tactilePreviewImage?.id ?? null}
-          ipName={ipName}
-          onClose={() => setTactilePreviewImage(null)}
-          onNoteUpdated={handleNoteUpdated}
-          onToast={onToast}
-          space={space}
-          visible={tactilePreviewImage != null}
-        />
-
-        {/* Floating bordered postcard export preview & high-res download */}
+        {/* Floating bordered postcard export preview & single-page editor */}
         <ZinePostcardExportModal
+          bookPageUsageByImageId={bookPageUsageByImageId}
+          groupId={groupId}
+          initialCraftConfig={craftConfig}
+          ipId={ipId}
           ipName={ipName}
+          onApplyPageEdits={handleApplyPostcardPageEdits}
           onClose={() => setIsExportModalOpen(false)}
           onToast={onToast}
           page={currentPage}
           paperFinish={activePaperFinish}
           space={space}
+          tagId={tagId}
           visible={isExportModalOpen}
+        />
+
+        <ZineBookOrderSheet
+          bookPageUsageByImageId={bookPageUsageByImageId}
+          canUndo={lastUndoSnapshot != null}
+          currentPageIndex={pageIndex}
+          ipId={ipId}
+          onClose={() => setIsOrderSheetOpen(false)}
+          onDeletePage={handleOrderDeletePage}
+          onInsertPageAfter={handleOrderInsertPageAfter}
+          onJumpToPage={(idx) => {
+            setPageIndex(idx);
+            scrollProgressSV.value = idx;
+          }}
+          onMovePage={handleOrderMovePage}
+          onSetCoverPage={handleOrderSetCoverPage}
+          onUndo={handleUndoLastBookEdit}
+          pages={book?.pages ?? []}
+          space={space}
+          visible={isOrderSheetOpen}
+        />
+
+        <AppDialog
+          actionLayout="primaryThenSplit"
+          message="当前自动分册有尚未珍藏的页面或样式修改。珍藏后下次打开仍会完整保留。"
+          onClose={() => {
+            pendingSwitchActionRef.current = null;
+            setIsExitUnsavedDialogOpen(false);
+          }}
+          onPrimary={() => {
+            pendingSwitchActionRef.current = null;
+            setIsExitUnsavedDialogOpen(false);
+            setDraftEditionTitle(`${ipName} · 典藏版 ${savedEditions.length + 1}`);
+            setDraftEditionDedication('');
+            setIsSaveEditionDialogOpen(true);
+          }}
+          onTertiary={() => {
+            const pendingAction = pendingSwitchActionRef.current;
+            pendingSwitchActionRef.current = null;
+            setIsExitUnsavedDialogOpen(false);
+            setHasUnsavedBookEdits(false);
+            if (pendingAction) {
+              pendingAction();
+            } else {
+              onClose();
+            }
+          }}
+          primaryLabel="珍藏为新版本"
+          secondaryLabel="继续阅读"
+          space={space}
+          tertiaryLabel={pendingSwitchActionRef.current ? '放弃并切换' : '直接退出'}
+          title="尚未珍藏当前编辑"
+          tone={theme.isDark ? 'dark' : 'light'}
+          visible={isExitUnsavedDialogOpen}
+        />
+
+        <ZineCraftStudioSheet
+          craftConfig={craftConfig}
+          layoutContext={studioLayoutContext}
+          onChangeCraftConfig={(next) => {
+            if (next.vellumInterleaf && !craftConfig.vellumInterleaf) {
+              setCoverVellumRevealed(false);
+            }
+            setCraftConfig(next);
+            void saveZineExportPreferences(space, { physicalCraft: next });
+            if (activeSavedEditionId != null && bookRef.current) {
+              persistActiveSavedEditionIfOpen(bookRef.current, pagePaperOverrides, {
+                craftConfig: next,
+              });
+            }
+          }}
+          onClose={() => setIsCraftStudioOpen(false)}
+          showBookGutterToggle={false}
+          showVellumToggle
+          skiaEffectAvailable={skiaEffectAvailable}
+          space={space}
+          variant={theme.isDark ? 'dark' : 'light'}
+          visible={isCraftStudioOpen}
         />
 
         <ZinePaperPoolPopover
@@ -2170,18 +3418,125 @@ export const ZineMonographReaderModal = memo(function ZineMonographReaderModal({
           visible={isAutoPlayPopoverOpen}
         />
 
-        <ZineVolumeSwitcherPopover
+        <ZineEditionDirectorySheet
           activeEditionMode={editionMode}
+          activeSavedEditionId={activeSavedEditionId}
           activeVolumeIndex={volumeIndex}
+          isGlobalScope={ipId == null}
+          liveAssetIdSet={liveAssetIdSet}
           onClose={() => setIsVolumePopoverOpen(false)}
+          onDeleteSavedEdition={handleDeleteSavedEdition}
+          onOpenSaveCurrentModal={() => {
+            setDraftEditionTitle(`${ipName} · 典藏版 ${savedEditions.length + 1}`);
+            setDraftEditionDedication('');
+            setIsSaveEditionDialogOpen(true);
+          }}
+          onRehydrateEmptyEdition={handleRehydrateEmptyEdition}
+          onRenameSavedEdition={handleRenameSavedEdition}
           onSelectMixEdition={handleOpenMixEdition}
+          onSelectSavedEdition={handleSelectSavedEdition}
           onSelectVolume={(volIdx) => handleSelectEdition('volume', volIdx)}
+          savedEditions={savedEditions}
           space={space}
           theme={theme}
-          topOffset={insets.top + 48}
+          thumbUriByAssetId={thumbUriByAssetId}
+          totalEligibleImageCount={totalEligibleImageCount}
           visible={isVolumePopoverOpen}
           volumes={volumeSummaries}
         />
+
+        <ZineEditionExportModal
+          book={book}
+          craftConfig={craftConfig}
+          currentPageIndex={pageIndex}
+          dedication={activeSavedEdition?.dedication ?? null}
+          isGlobalScope={ipId == null}
+          onClose={() => setIsEditionExportOpen(false)}
+          onToast={onToast}
+          pageThemes={resolvedPageThemes}
+          plates={exportableBookPlates}
+          space={space}
+          theme={theme}
+          title={activeSavedEdition?.title ?? ipName}
+          visible={isEditionExportOpen}
+        />
+
+        <InWindowModal
+          animationType="fade"
+          onRequestClose={() => {
+            if (!isSavingEdition) setIsSaveEditionDialogOpen(false);
+          }}
+          overlayOrder={65}
+          statusBarTranslucent
+          transparent
+          visible={isSaveEditionDialogOpen}
+        >
+          <KeyboardAvoidingView behavior="padding" style={styles.saveEditionBackdrop}>
+            <PersonalStealthCurtain space={space} />
+            <Pressable
+              disabled={isSavingEdition}
+              onPress={() => setIsSaveEditionDialogOpen(false)}
+              style={StyleSheet.absoluteFill}
+            />
+            <View
+              style={[
+                styles.saveEditionCard,
+                {
+                  backgroundColor: theme.isDark ? '#1B1C20' : theme.bg,
+                  borderColor: theme.hairline,
+                },
+              ]}
+            >
+              <Text style={[styles.saveEditionTitle, { color: theme.inkPrimary }]}>
+                珍藏当前画册版本
+              </Text>
+              <TextInput
+                editable={!isSavingEdition}
+                maxLength={60}
+                onChangeText={setDraftEditionTitle}
+                placeholder="输入版本名称"
+                placeholderTextColor={theme.inkMuted}
+                style={[styles.saveEditionInput, { color: theme.inkPrimary, borderColor: theme.hairline }]}
+                value={draftEditionTitle}
+              />
+              <TextInput
+                editable={!isSavingEdition}
+                maxLength={120}
+                onChangeText={setDraftEditionDedication}
+                placeholder="可选：扉页题词或策展寄语"
+                placeholderTextColor={theme.inkMuted}
+                style={[styles.saveEditionInput, { color: theme.inkPrimary, borderColor: theme.hairline }]}
+                value={draftEditionDedication}
+              />
+              <View style={styles.saveEditionBtns}>
+                <Pressable
+                  disabled={isSavingEdition}
+                  onPress={() => setIsSaveEditionDialogOpen(false)}
+                  style={[styles.saveEditionGhostBtn, { borderColor: theme.hairline }]}
+                >
+                  <Text style={[styles.saveEditionGhostText, { color: theme.inkSecondary }]}>取消</Text>
+                </Pressable>
+                <Pressable
+                  disabled={isSavingEdition}
+                  onPress={() => void handleConfirmSaveEdition()}
+                  style={[
+                    styles.saveEditionPrimaryBtn,
+                    { backgroundColor: theme.inkPrimary, opacity: isSavingEdition ? 0.55 : 1 },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.saveEditionPrimaryText,
+                      { color: theme.isDark ? '#141518' : theme.bg },
+                    ]}
+                  >
+                    {isSavingEdition ? '正在珍藏…' : '确认珍藏'}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </InWindowModal>
 
         <PersonalStealthCurtain space={space} />
       </View>
@@ -2222,19 +3577,12 @@ const styles = StyleSheet.create({
   exportPullCueText: {
     fontFamily: typography.family.sansMedium,
     fontSize: 12,
+    fontWeight: '500',
     includeFontPadding: false,
     letterSpacing: 0.4,
   },
   slotContainer: {
     ...StyleSheet.absoluteFillObject,
-  },
-  slotBreathingClip: {
-    flex: 1,
-    overflow: 'hidden',
-    position: 'relative',
-  },
-  slotBreathingInner: {
-    flex: 1,
   },
   specularFoldHighlight: {
     bottom: 0,
@@ -2264,6 +3612,7 @@ const styles = StyleSheet.create({
   emptyTitle: {
     fontFamily: typography.family.sansMedium,
     fontSize: 16,
+    fontWeight: '600',
   },
   emptyDesc: {
     fontFamily: typography.family.sans,
@@ -2299,6 +3648,18 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     width: 34,
   },
+  topSavePillBtn: {
+    alignItems: 'center',
+    borderRadius: 99,
+    height: 24,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+  },
+  topSavePillText: {
+    fontFamily: typography.family.sansMedium,
+    fontSize: 11,
+    includeFontPadding: false,
+  },
   topCenterMeta: {
     alignItems: 'center',
     flex: 1,
@@ -2311,6 +3672,7 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     fontFamily: typography.family.sansMedium,
     fontSize: 13.5,
+    fontWeight: '500',
   },
   volumeBadge: {
     alignItems: 'center',
@@ -2381,6 +3743,14 @@ const styles = StyleSheet.create({
     position: 'relative',
     width: 34,
   },
+  craftActiveDot: {
+    borderRadius: 99,
+    height: 4,
+    position: 'absolute',
+    right: 5,
+    top: 5,
+    width: 4,
+  },
   timerRingWrap: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -2439,18 +3809,6 @@ const styles = StyleSheet.create({
     flex: 1,
     padding: spacing[3],
   },
-  focusCornerTactileBtn: {
-    alignItems: 'center',
-    borderRadius: 99,
-    borderWidth: StyleSheet.hairlineWidth,
-    bottom: 14,
-    height: 36,
-    justifyContent: 'center',
-    left: 14,
-    position: 'absolute',
-    width: 36,
-    zIndex: 10,
-  },
   focusCornerFlipBtn: {
     alignItems: 'center',
     borderRadius: 99,
@@ -2477,5 +3835,56 @@ const styles = StyleSheet.create({
   focusCloseText: {
     ...typography.createControlLabelStyle(12.5),
     color: '#F4F4F2',
+  },
+  saveEditionBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    backgroundColor: 'rgba(6, 7, 10, 0.56)',
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+    zIndex: 90,
+  },
+  saveEditionCard: {
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 10,
+    maxWidth: 360,
+    padding: 18,
+    width: '100%',
+  },
+  saveEditionTitle: {
+    ...typography.createControlLabelStyle(15),
+    fontFamily: typography.family.sansMedium,
+  },
+  saveEditionInput: {
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    fontSize: 13.5,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+  },
+  saveEditionBtns: {
+    flexDirection: 'row',
+    gap: 8,
+    justifyContent: 'flex-end',
+    marginTop: 4,
+  },
+  saveEditionGhostBtn: {
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  saveEditionGhostText: {
+    ...typography.createControlLabelStyle(12.5),
+  },
+  saveEditionPrimaryBtn: {
+    borderRadius: 9,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  saveEditionPrimaryText: {
+    ...typography.createControlLabelStyle(12.5),
+    fontFamily: typography.family.sansMedium,
   },
 });

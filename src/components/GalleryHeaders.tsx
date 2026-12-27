@@ -6,7 +6,7 @@ import { Svg, Path } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
 
 import type { PixorySpace } from '../database';
-import { colors, layout } from '../design/tokens';
+import { colors, layout, typography } from '../design/tokens';
 import { useStableTopInset } from '../hooks/useStableTopInset';
 export { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
 
@@ -75,14 +75,14 @@ export const GalleryCompactHeader = memo(function GalleryCompactHeader({ title, 
         {leftActions}
         {centerSlot ? centerSlot : (
           !!title && (
-            <Text style={{ fontSize: 14, fontWeight: '600', color: '#111827', letterSpacing: -0.2, flexShrink: 1 }} numberOfLines={1}>
+            <Text style={{ fontFamily: typography.family.sansMedium, fontSize: 14, fontWeight: '600', color: '#111827', letterSpacing: -0.2, flexShrink: 1 }} numberOfLines={1}>
               {title}
             </Text>
           )
         )}
         {count !== undefined && (
           <View style={{ backgroundColor: '#F3F4F6', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 999, flexShrink: 0 }}>
-            <Text style={{ fontSize: 10, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', fontWeight: '500', color: '#4B5563', lineHeight: 12 }}>
+            <Text style={{ fontSize: 10, fontFamily: typography.family.mono, fontWeight: '400', fontVariant: ['tabular-nums'], color: '#4B5563', lineHeight: 12 }}>
               {count}
             </Text>
           </View>
@@ -149,13 +149,13 @@ export const GalleryNormalHeader = memo(function GalleryNormalHeader({ title, co
             </Pressable>
           )}
           {!!title && (
-            <Text style={{ fontFamily: Platform.OS === 'ios' ? 'PingFang SC' : 'sans-serif', fontSize: 24, fontWeight: 'bold', letterSpacing: -0.5, color: '#111827', flexShrink: 1 }} numberOfLines={1}>
+            <Text style={{ fontFamily: typography.family.sansMedium, fontSize: 24, fontWeight: '700', letterSpacing: -0.5, color: '#111827', flexShrink: 1 }} numberOfLines={1}>
               {title}
             </Text>
           )}
           {topLeftActions}
           {count !== undefined && (
-            <Text style={{ fontFamily: Platform.OS === 'ios' ? 'PingFang SC' : 'sans-serif', fontSize: 12, fontWeight: '500', color: colors.text.secondary, flexShrink: 0 }}>
+            <Text style={{ fontFamily: typography.family.sans, fontSize: 12, fontWeight: '500', fontVariant: ['tabular-nums'], includeFontPadding: false, color: colors.text.secondary, flexShrink: 0 }}>
               {count} {countUnit}
             </Text>
           )}

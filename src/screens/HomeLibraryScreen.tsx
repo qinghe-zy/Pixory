@@ -1,21 +1,28 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
 import type { ReactNode } from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, InteractionManager, LayoutAnimation, Platform, Pressable, StyleSheet, Text, TextInput, View, type LayoutChangeEvent, type ListRenderItemInfo } from 'react-native';
 import { FlatList } from 'react-native-gesture-handler';
-import { Animated } from 'react-native';
-import { BlurView } from 'expo-blur';
+import Reanimated, {
+  Extrapolation,
+  interpolate,
+  useAnimatedScrollHandler,
+  useAnimatedStyle,
+  useSharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AnchoredContextMenu } from '../components/AnchoredContextMenu';
 import { AppDialog } from '../components/AppDialog';
+import { LazyMountedOverlay } from '../components/LazyMountedOverlay';
 import { IPCard } from '../components/IPCard';
 import { IPCardSkeleton } from '../components/IPCardSkeleton';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { HomeEmptyState } from '../components/HomeEmptyState';
 import { DiptychReaderModal } from '../components/gallery/DiptychReaderModal';
 import { HomeGallerySpreadView } from '../components/gallery/HomeGallerySpreadView';
+import { HomeGlobalExhibitionHost } from '../components/gallery/HomeGlobalExhibitionHost';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { FloatingFooterContext } from '../components/AppScreen';
 import { useContext } from 'react';
@@ -29,11 +36,25 @@ import { usePagedScreenLoad } from '../hooks/usePagedScreenLoad';
 import { useHomePageStylePreference } from '../services/aiChatPreferences';
 import { useIpListPreferences } from '../services/ipListPreferences';
 import { useToast } from '../components/AppToast';
-import { permanentlyDeleteIp, softDeleteIpToTrash } from '../services/ipDeletionService';
+import { softDeleteIpToTrash } from '../services/ipDeletionService';
 import { moveIpBetweenSpaces } from '../services/spaceMigrationService';
 import { getFastStorageUsageBytes } from '../services/storageUsageService';
-import { PersonalCredentialPrompt } from '../components/PersonalCredentialPrompt';
+import { PersonalUnlockModal } from '../components/PersonalUnlockModal';
+import { getPersonalCredentialConfig } from '../services/personalSystemService';
 import { getFlatItemMoveBoundaries, moveFlatItem } from '../utils/reorderUtils';
+import {
+  reconcileIncrementalInboxThreshold,
+  shouldShowIncrementalInboxBanner,
+} from '../utils/quickOrganizeTriage';
+import { perfRecordRootTabRender } from '../utils/perfMetrics';
+import { registerPersonalSessionCleanup } from '../services/personalSessionCleanup';
+
+// Personal space inbox dismissal threshold lives strictly in memory (zero disk writes).
+let personalInboxDismissedThreshold = 0;
+
+registerPersonalSessionCleanup('homeInboxDismissThreshold', () => {
+  personalInboxDismissedThreshold = 0;
+});
 
 const FILTER_OPTIONS: Array<{ key: IpLibraryFilter; label: string }> = [
   { key: 'all', label: '全部 IP' },
@@ -44,7 +65,7 @@ const FILTER_OPTIONS: Array<{ key: IpLibraryFilter; label: string }> = [
 const PERSONAL_IP_LIBRARY_PAGE_SIZE = 6;
 const NORMAL_IP_LIBRARY_PAGE_SIZE = 12;
 
-const AnimatedFlatList = Animated.createAnimatedComponent(FlatList);
+const AnimatedFlatList = Reanimated.createAnimatedComponent(FlatList);
 
 interface HomeLibraryScreenProps {
   refreshKey: number;
@@ -69,7 +90,7 @@ type LayoutItem =
   | { type: 'standard'; item: IpListItem; id: string }
   | { type: 'grid_row'; items: IpListItem[]; id: string };
 
-export function HomeLibraryScreen({
+export const HomeLibraryScreen = memo(function HomeLibraryScreen({
   refreshKey,
   isActive = true,
   initialFilter = 'all',
@@ -86,49 +107,49 @@ export function HomeLibraryScreen({
   onOpenImage,
   onOpenDiptych,
 }: HomeLibraryScreenProps) {
+  perfRecordRootTabRender('home');
   const { showToast } = useToast();
   const [homeStyleMode] = useHomePageStylePreference(space);
   const insets = useSafeAreaInsets();
   const floatingFooterHeight = useContext(FloatingFooterContext);
-  const scrollY = useRef(new Animated.Value(0)).current;
+  const scrollY = useSharedValue(0);
+  const filterThresholdSV = useSharedValue(60);
 
-  const headerBgOpacity = scrollY.interpolate({
-    inputRange: [0, 20],
-    outputRange: [0, 1],
-    extrapolate: 'clamp',
-  });
-
-  const stage1Opacity = scrollY.interpolate({
-    inputRange: [10, 30],
-    outputRange: [0, 1],
-    extrapolate: 'clamp',
-  });
-  const stage1Translate = scrollY.interpolate({
-    inputRange: [10, 30],
-    outputRange: [10, 0],
-    extrapolate: 'clamp',
+  const handleListScroll = useAnimatedScrollHandler({
+    onScroll: (event) => {
+      scrollY.value = event.contentOffset.y;
+    },
   });
 
-  const stage2Opacity = scrollY.interpolate({
-    inputRange: [20, 40],
-    outputRange: [0, 1],
-    extrapolate: 'clamp',
-  });
-  const stage2Translate = scrollY.interpolate({
-    inputRange: [20, 40],
-    outputRange: [10, 0],
-    extrapolate: 'clamp',
+  const headerBgAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(scrollY.value, [0, 20], [0, 1], Extrapolation.CLAMP),
+  }));
+
+  const stage1AnimatedStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(scrollY.value, [10, 30], [0, 1], Extrapolation.CLAMP),
+    transform: [{ translateY: interpolate(scrollY.value, [10, 30], [10, 0], Extrapolation.CLAMP) }],
+  }));
+
+  const stage2AnimatedStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(scrollY.value, [20, 40], [0, 1], Extrapolation.CLAMP),
+    transform: [{ translateY: interpolate(scrollY.value, [20, 40], [10, 0], Extrapolation.CLAMP) }],
+  }));
+
+  const stage3AnimatedStyle = useAnimatedStyle(() => {
+    const threshold = filterThresholdSV.value;
+    return {
+      opacity: interpolate(scrollY.value, [threshold, threshold + 20], [0, 1], Extrapolation.CLAMP),
+      transform: [{ translateY: interpolate(scrollY.value, [threshold, threshold + 20], [10, 0], Extrapolation.CLAMP) }],
+    };
   });
 
   const [activeFilter, setActiveFilter] = useState<IpLibraryFilter>(initialFilter);
   const { sortOrder: activeSortOrder, setSortOrder: setActiveSortOrder } = useIpListPreferences(space, 'default');
   const [actionMenuState, setActionMenuState] = useState<{ ip: IpListItem; anchorX: number; anchorY: number } | null>(null);
   const [trashIp, setTrashIp] = useState<IpListItem | null>(null);
-  const [permanentDeleteIp, setPermanentDeleteIp] = useState<IpListItem | null>(null);
   const [spaceMoveIp, setSpaceMoveIp] = useState<IpListItem | null>(null);
-  const [personalPassword, setPersonalPassword] = useState('');
-  const [authMethod, setAuthMethod] = useState<'password' | 'pattern'>('pattern');
-  const [patternError, setPatternError] = useState(false);
+  const [spaceMoveVerifyVisible, setSpaceMoveVerifyVisible] = useState(false);
+  const moveRequestIdRef = useRef(0);
   const [isMovingSpace, setIsMovingSpace] = useState(false);
   const [showSweep, setShowSweep] = useState(space === 'normal');
   const [listWidth, setListWidth] = useState(0);
@@ -140,14 +161,36 @@ export function HomeLibraryScreen({
   const NEEDS_PANEL_DISMISS_FILE = `${FileSystem.documentDirectory ?? ''}pixory/preferences/needsPanelDismiss.json`;
   const [dismissedThreshold, setDismissedThreshold] = useState<number>(-1);
   const [needsOrganizingCount, setNeedsOrganizingCount] = useState(0);
+  const [hasLoadedNeedsCount, setHasLoadedNeedsCount] = useState(false);
   const [totalIpCount, setTotalIpCount] = useState(0);
   const [exhibitionMetaById, setExhibitionMetaById] = useState<Record<number, IpExhibitionMeta>>({});
+  const fetchedExhibitionMetaRef = useRef<{ scopeKey: string; ids: Set<number> }>({
+    scopeKey: '',
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (space !== 'personal') {
+      return undefined;
+    }
+    return registerPersonalSessionCleanup('homeExhibitionMetaCache', () => {
+      fetchedExhibitionMetaRef.current = { scopeKey: '', ids: new Set() };
+      setExhibitionMetaById({});
+    });
+  }, [space]);
   const [isDiptychVisible, setIsDiptychVisible] = useState(false);
+  const [isGlobalExhibitionHubVisible, setIsGlobalExhibitionHubVisible] = useState(false);
 
   useEffect(() => {
+    if (space === 'personal') {
+      // Personal space inbox dismiss threshold lives strictly in memory (zero disk leakage).
+      setDismissedThreshold(personalInboxDismissedThreshold);
+      return;
+    }
+    let cancelled = false;
     void (async () => {
       try {
         const info = await FileSystem.getInfoAsync(NEEDS_PANEL_DISMISS_FILE);
+        if (cancelled) return;
         if (info.exists) {
           const raw = await FileSystem.readAsStringAsync(NEEDS_PANEL_DISMISS_FILE);
           const parsed = JSON.parse(raw) as { threshold?: number };
@@ -156,22 +199,32 @@ export function HomeLibraryScreen({
           setDismissedThreshold(0);
         }
       } catch {
-        setDismissedThreshold(0);
+        if (!cancelled) {
+          setDismissedThreshold(0);
+        }
       }
     })();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [NEEDS_PANEL_DISMISS_FILE, space]);
 
-  async function persistDismissThreshold(count: number) {
+  const persistDismissThreshold = useCallback(async (count: number) => {
+    if (space === 'personal') {
+      personalInboxDismissedThreshold = count;
+      return;
+    }
     try {
       const dir = `${FileSystem.documentDirectory ?? ''}pixory/preferences/`;
       await FileSystem.makeDirectoryAsync(dir, { intermediates: true }).catch(() => undefined);
       await FileSystem.writeAsStringAsync(NEEDS_PANEL_DISMISS_FILE, JSON.stringify({ threshold: count }));
     } catch {
     }
-  }
+  }, [NEEDS_PANEL_DISMISS_FILE, space]);
 
   useEffect(() => {
     setNeedsOrganizingCount(0);
+    setHasLoadedNeedsCount(false);
     setTotalIpCount(0);
     setExhibitionMetaById({});
     setIsDiptychVisible(false);
@@ -179,6 +232,16 @@ export function HomeLibraryScreen({
     setHasActivated(isActiveRef.current);
     setHasCompletedInitialLoad(false);
   }, [space]);
+
+  // Reconcile threshold whenever BOTH dismiss state and live count have settled (prevents async load race)
+  useEffect(() => {
+    if (!hasLoadedNeedsCount || dismissedThreshold < 0) return;
+    const reconciled = reconcileIncrementalInboxThreshold(needsOrganizingCount, dismissedThreshold);
+    if (reconciled !== dismissedThreshold) {
+      setDismissedThreshold(reconciled);
+      void persistDismissThreshold(reconciled);
+    }
+  }, [dismissedThreshold, hasLoadedNeedsCount, needsOrganizingCount, persistDismissThreshold]);
 
   useEffect(() => {
     if (isActive && !hasActivated) {
@@ -189,19 +252,12 @@ export function HomeLibraryScreen({
     }
   }, [hasActivated, isActive]);
 
-  const isNeedsPanelVisible = dismissedThreshold >= 0 && needsOrganizingCount > 0 && needsOrganizingCount > dismissedThreshold;
+  const isNeedsPanelVisible = shouldShowIncrementalInboxBanner(needsOrganizingCount, dismissedThreshold);
 
   const filterThreshold = isNeedsPanelVisible ? 120 : 60;
-  const stage3Opacity = scrollY.interpolate({
-    inputRange: [filterThreshold, filterThreshold + 20],
-    outputRange: [0, 1],
-    extrapolate: 'clamp',
-  });
-  const stage3Translate = scrollY.interpolate({
-    inputRange: [filterThreshold, filterThreshold + 20],
-    outputRange: [10, 0],
-    extrapolate: 'clamp',
-  });
+  useEffect(() => {
+    filterThresholdSV.value = filterThreshold;
+  }, [filterThreshold, filterThresholdSV]);
 
   useEffect(() => {
     if (space === 'personal') {
@@ -219,6 +275,7 @@ export function HomeLibraryScreen({
   const {
     items,
     isLoading,
+    showSkeleton,
     isLoadingMore,
     errorMessage,
     loadMore,
@@ -242,8 +299,9 @@ export function HomeLibraryScreen({
       formatError: (error) => `读取 IP 资产失败：${error instanceof Error ? error.message : '未知错误'}`,
       onLoadMoreError: (error) => showToast(error instanceof Error ? `加载更多 IP 失败：${error.message}` : '加载更多 IP 失败'),
       deferUntilInteractions: true,
-      deferDelayMs: space === 'personal' ? 220 : 0,
-      minSkeletonDurationMs: space === 'personal' ? 260 : 0,
+      deferDelayMs: space === 'personal' ? 60 : 0,
+      minSkeletonDurationMs: 0,
+      skeletonShowDelayMs: space === 'personal' ? 120 : 0,
       enabled: hasActivated,
     }
   );
@@ -271,6 +329,7 @@ export function HomeLibraryScreen({
             ]);
             if (isMounted) {
               setNeedsOrganizingCount(count);
+              setHasLoadedNeedsCount(true);
               setTotalIpCount(totalIps);
             }
           } catch {
@@ -287,17 +346,33 @@ export function HomeLibraryScreen({
 
   const itemIdsKey = useMemo(() => items.map((item) => item.id).join(','), [items]);
   useEffect(() => {
+    const scopeKey = `${space}:${refreshKey}`;
+    if (fetchedExhibitionMetaRef.current.scopeKey !== scopeKey) {
+      const sameSpace = fetchedExhibitionMetaRef.current.scopeKey.startsWith(`${space}:`);
+      fetchedExhibitionMetaRef.current = { scopeKey, ids: new Set() };
+      // Preserve existing exhibition meta across same-space refreshKey bumps to avoid Home card flicker on return
+      if (!sameSpace) {
+        setExhibitionMetaById({});
+      }
+    }
     if (homeStyleMode !== 'gallery' || items.length === 0) {
       return;
     }
+    const knownIds = fetchedExhibitionMetaRef.current.ids;
+    const missingIds = items.map((item) => item.id).filter((id) => !knownIds.has(id));
+    if (missingIds.length === 0) {
+      return;
+    }
     let isMounted = true;
-    const targetIds = items.map((item) => item.id);
     const requestSpace = space;
     const interaction = InteractionManager.runAfterInteractions(() => {
-      void runWithDatabaseSpace(requestSpace, (db) => ipRepository.findExhibitionMetaByIpIds(db, targetIds))
+      void runWithDatabaseSpace(requestSpace, (db) => ipRepository.findExhibitionMetaByIpIds(db, missingIds))
         .then((meta) => {
-          if (isMounted) {
-            setExhibitionMetaById(meta);
+          if (isMounted && fetchedExhibitionMetaRef.current.scopeKey === scopeKey) {
+            for (const id of missingIds) {
+              fetchedExhibitionMetaRef.current.ids.add(id);
+            }
+            setExhibitionMetaById((prev) => ({ ...prev, ...meta }));
           }
         })
         .catch(() => undefined);
@@ -474,29 +549,35 @@ export function HomeLibraryScreen({
     })();
   }
 
-  function confirmPermanentDeleteIp() {
-    if (!permanentDeleteIp) return;
-    const ip = permanentDeleteIp;
-    setPermanentDeleteIp(null);
-    void (async () => {
-      try {
-        const result = await permanentlyDeleteIp(ip.id, space);
-        if (result.ipDeletedCount === 0) throw new Error('没有找到这个 IP。');
-        showToast(`已永久删除 ${result.imageDeletedCount} 项素材，文件失败 ${result.fileFailures.length} 个`);
-        setData((prev) => ({ ...prev, items: prev.items.filter((item) => item.id !== ip.id) }));
-      } catch (error) {
-        showToast(error instanceof Error ? `永久删除失败：${error.message}` : '永久删除失败');
-      }
-    })();
-  }
-
   function startMoveSpace(ip: IpListItem) {
+    moveRequestIdRef.current += 1;
     setSpaceMoveIp(ip);
-    setPersonalPassword('');
-    setPatternError(false);
+    setSpaceMoveVerifyVisible(false);
   }
 
-  async function confirmMoveSpace(ip = spaceMoveIp, password = personalPassword) {
+  async function handleStartMoveVerify() {
+    if (!spaceMoveIp || isMovingSpace) return;
+    if (space === 'normal') {
+      const requestId = moveRequestIdRef.current;
+      try {
+        const cfg = await getPersonalCredentialConfig();
+        if (requestId !== moveRequestIdRef.current) return;
+        if (!cfg.hasCredential) {
+          showToast('请先前往「设置 → 密码与安全」创建隐私密码');
+          return;
+        }
+        setSpaceMoveVerifyVisible(true);
+      } catch {
+        if (requestId === moveRequestIdRef.current) {
+          showToast('读取隐私密码配置失败，请重试');
+        }
+      }
+      return;
+    }
+    await confirmMoveSpace(spaceMoveIp, '');
+  }
+
+  async function confirmMoveSpace(ip = spaceMoveIp, password = '') {
     if (!ip || isMovingSpace) return;
     setIsMovingSpace(true);
     try {
@@ -507,12 +588,13 @@ export function HomeLibraryScreen({
         personalPassword: password,
       });
       showToast(`已${space === 'normal' ? '移入隐私空间' : '移出隐私空间'}，包含 ${result.assetCount} 个素材`);
+      setSpaceMoveVerifyVisible(false);
       setSpaceMoveIp(null);
-      setPersonalPassword('');
       setData((prev) => ({ ...prev, items: prev.items.filter((item) => item.id !== ip.id) }));
     } catch (error) {
-      setPatternError(true);
-      setTimeout(() => setPatternError(false), 800);
+      if (space === 'normal') {
+        throw error;
+      }
       showToast(error instanceof Error ? `空间迁移失败：${error.message}` : '空间迁移失败');
     } finally {
       setIsMovingSpace(false);
@@ -635,6 +717,7 @@ export function HomeLibraryScreen({
         footer={footer}
         isActive={isActive}
         isLoading={isLoading}
+        showSkeleton={showSkeleton}
         isLoadingMore={isLoadingMore}
         isNeedsPanelVisible={isNeedsPanelVisible}
         items={items}
@@ -654,6 +737,7 @@ export function HomeLibraryScreen({
             setIsDiptychVisible(true);
           }
         }}
+        onOpenExhibitionHub={() => setIsGlobalExhibitionHubVisible(true)}
         onOpenGlobalAssets={onOpenGlobalAssets}
         onOpenGlobalSearch={onOpenGlobalSearch}
         onOpenIp={onOpenIp}
@@ -672,10 +756,7 @@ export function HomeLibraryScreen({
       contentContainerStyle={{ paddingHorizontal: 0, gap: 0, paddingBottom: 0 }}
     >
       <AnimatedFlatList
-        onScroll={Animated.event(
-          [{ nativeEvent: { contentOffset: { y: scrollY } } }],
-          { useNativeDriver: true }
-        )}
+        onScroll={handleListScroll}
         scrollEventThrottle={16}
         onLayout={handleListLayout}
         contentContainerStyle={[styles.grid, items.length === 0 && styles.emptyGrid, { paddingTop: insets.top, paddingHorizontal: 6, paddingBottom: floatingFooterHeight + 4 }]}
@@ -685,7 +766,7 @@ export function HomeLibraryScreen({
         ListHeaderComponent={listHeaderElement}
         ListEmptyComponent={
           isLoading ? (
-            <IPCardSkeleton active={isActive} />
+            showSkeleton ? <IPCardSkeleton active={isActive} /> : null
           ) : isLibraryCompletelyEmpty ? (
             <HomeEmptyState onCreate={onCreateIp} />
           ) : isSearchOrFilterEmpty && activeFilter === 'favorite' ? (
@@ -738,19 +819,19 @@ export function HomeLibraryScreen({
         <View style={{ position: 'absolute', top: 0, left: 0, right: 0, height: insets.top, backgroundColor: '#f9f9f9', zIndex: 1 }} />
         
         {/* Sticky header background animates its opacity */}
-        <Animated.View style={{ position: 'absolute', top: insets.top, left: 0, right: 0, height: 52, backgroundColor: '#f9f9f9', opacity: headerBgOpacity, zIndex: 1 }} pointerEvents="none" />
+        <Reanimated.View style={[{ position: 'absolute', top: insets.top, left: 0, right: 0, height: 52, backgroundColor: '#f9f9f9', zIndex: 1 }, headerBgAnimatedStyle]} pointerEvents="none" />
         
         <View style={{ paddingTop: insets.top, height: insets.top + 52, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', zIndex: 2 }} pointerEvents="box-none">
            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }} pointerEvents="box-none">
-             <Animated.View style={{ opacity: stage2Opacity, transform: [{ translateY: stage2Translate }] }}>
+             <Reanimated.View style={stage2AnimatedStyle}>
                 <Pressable onPress={onOpenGlobalSearch} style={{ height: 28, paddingHorizontal: 10, borderRadius: 14, backgroundColor: '#f3f3f4', flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                   <Ionicons name="search" size={15} color="#5e5e5e" />
                   <Text style={{ fontSize: 11, fontWeight: '600', color: '#646464', display: listWidth < 350 ? 'none' : 'flex' }}>快速检索...</Text>
                 </Pressable>
-             </Animated.View>
+             </Reanimated.View>
            </View>
            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }} pointerEvents="box-none">
-             <Animated.View style={{ opacity: stage3Opacity, transform: [{ translateY: stage3Translate }] }}>
+             <Reanimated.View style={stage3AnimatedStyle}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: '#f3f3f4', borderRadius: 14, padding: 2 }}>
                   {FILTER_OPTIONS.map(item => (
                     <Pressable
@@ -765,18 +846,19 @@ export function HomeLibraryScreen({
                     </Pressable>
                   ))}
                 </View>
-             </Animated.View>
-             <Animated.View style={{ opacity: stage1Opacity, transform: [{ translateY: stage1Translate }] }}>
+             </Reanimated.View>
+             <Reanimated.View style={stage1AnimatedStyle}>
                 <Pressable onPress={onCreateIp} style={{ height: 28, paddingHorizontal: 10, borderRadius: 14, backgroundColor: '#000000', flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                   <Ionicons name="add" size={14} color="#ffffff" />
                   <Text style={{ fontSize: 11, fontWeight: '600', color: '#ffffff' }}>新建</Text>
                 </Pressable>
-             </Animated.View>
+             </Reanimated.View>
            </View>
         </View>
       </View>
     </ScreenScaffold>
     )}
+    <LazyMountedOverlay visible={Boolean(trashIp)}>
     <AppDialog
       danger
       message={trashIp ? `将「${trashIp.name}」移入回收站，并软删除该 IP 下全部图片。原图和缩略图仍保留在 Pixory 本地私有存储。` : ''}
@@ -788,65 +870,65 @@ export function HomeLibraryScreen({
       title="移入回收站"
       visible={Boolean(trashIp)}
     />
+    </LazyMountedOverlay>
+    <LazyMountedOverlay visible={Boolean(spaceMoveIp) && !spaceMoveVerifyVisible}>
     <AppDialog
-      danger
-      message={permanentDeleteIp ? `将永久删除「${permanentDeleteIp.name}」及其图片记录、分组、导入批次，并删除 Pixory 私有存储中的原图和缩略图。此操作不可恢复。` : ''}
-      onClose={() => setPermanentDeleteIp(null)}
-      onPrimary={confirmPermanentDeleteIp}
-      presentation={space === 'personal' ? 'portal' : 'modal'}
-      primaryLabel="永久删除"
-      space={space}
-      title="永久删除 IP"
-      visible={Boolean(permanentDeleteIp)}
-    />
-    <AppDialog
-      message={spaceMoveIp ? (space === 'normal' ? `将「${spaceMoveIp.name}」移入隐私空间。需要先验证隐私密码，复制和校验目标空间完成后才会清理普通空间数据。` : `将「${spaceMoveIp.name}」移出隐私空间。复制和校验目标空间完成后才会清理隐私空间数据。`) : ''}
+      message={
+        spaceMoveIp
+          ? space === 'normal'
+            ? `将「${spaceMoveIp.name}」移入隐私空间。下一步需验证隐私密码，复制和校验完成后才会清理普通空间数据。`
+            : `将「${spaceMoveIp.name}」移出隐私空间。移出后普通空间下任何人可见，无需密码即可查看。`
+          : ''
+      }
       onClose={() => {
         if (!isMovingSpace) {
+          moveRequestIdRef.current += 1;
           setSpaceMoveIp(null);
-          setPersonalPassword('');
-          setPatternError(false);
+          setSpaceMoveVerifyVisible(false);
         }
       }}
-      onPrimary={() => void confirmMoveSpace()}
+      onPrimary={() => void handleStartMoveVerify()}
       presentation={space === 'personal' ? 'portal' : 'modal'}
-      primaryDisabled={
-        isMovingSpace ||
-        (space === 'normal' &&
-          (authMethod === 'pattern' ? true : !personalPassword.trim()))
-      }
+      primaryDisabled={isMovingSpace}
       primaryLabel={
         isMovingSpace
           ? '正在迁移'
-          : space === 'normal' && authMethod === 'pattern'
-          ? '请绘制图案'
           : space === 'normal'
-          ? '移入隐私空间'
+          ? '验证并移入'
           : '移出隐私空间'
       }
       space={space}
       title={space === 'normal' ? '移入隐私空间' : '移出隐私空间'}
-      visible={Boolean(spaceMoveIp)}
-    >
-      {space === 'normal' ? (
-        <PersonalCredentialPrompt
-          disabled={isMovingSpace}
-          isError={patternError}
-          onAuthMethodChange={setAuthMethod}
-          onBiometricSuccess={() => {
-            void confirmMoveSpace(spaceMoveIp, '__BIOMETRIC_PASSTHROUGH__');
-          }}
-          onPasswordChange={setPersonalPassword}
-          onPatternSubmit={(pattern) => {
-            void confirmMoveSpace(spaceMoveIp, pattern);
-          }}
-          passwordValue={personalPassword}
-          theme="default"
-        />
-      ) : (
-        <Text style={{ color: colors.text.secondary, marginTop: 8, fontSize: 14 }}>移出后，普通空间下任何人可见，无需密码即可查看，确定要移出吗？</Text>
-      )}
-    </AppDialog>
+      visible={Boolean(spaceMoveIp) && !spaceMoveVerifyVisible}
+    />
+    </LazyMountedOverlay>
+    <LazyMountedOverlay visible={spaceMoveVerifyVisible}>
+      <PersonalUnlockModal
+        biometricPromptTitle="验证指纹以移入隐私空间"
+        description={
+          spaceMoveIp
+            ? `将「${spaceMoveIp.name}」移入隐私空间，校验完成后清理普通空间数据。`
+            : '请验证隐私密码以继续移动。'
+        }
+        hasCredential={true}
+        hideActions={true}
+        loading={isMovingSpace}
+        onChangePassword={async () => {}}
+        onClose={() => {
+          if (!isMovingSpace) {
+            setSpaceMoveVerifyVisible(false);
+            setSpaceMoveIp(null);
+          }
+        }}
+        onResetPersonalData={async () => {}}
+        onSetup={async () => {}}
+        onUnlock={async (secret) => {
+          await confirmMoveSpace(spaceMoveIp, secret);
+        }}
+        title="验证隐私密码"
+        visible={spaceMoveVerifyVisible}
+      />
+    </LazyMountedOverlay>
     <AnchoredContextMenu
       layout="grid"
       presentation="portal"
@@ -908,13 +990,6 @@ export function HomeLibraryScreen({
             onPress: () => handleMoveDown(actionMenuState.ip),
           },
         ] : []),
-        {
-          key: 'permanent',
-          label: '永久删除',
-          icon: 'trash-outline',
-          danger: true,
-          onPress: () => setPermanentDeleteIp(actionMenuState.ip),
-        },
       ] : []}
       anchorX={actionMenuState?.anchorX ?? 0}
       anchorY={actionMenuState?.anchorY ?? 0}
@@ -923,28 +998,40 @@ export function HomeLibraryScreen({
       visible={Boolean(actionMenuState)}
     />
       <ParallaxLightSweep active={isActive && showSweep} fadeOutDuration={750} opacity={0.35} visible={isActive && showSweep} />
-      <DiptychReaderModal
-        onClose={() => setIsDiptychVisible(false)}
+      <LazyMountedOverlay visible={isDiptychVisible}>
+        <DiptychReaderModal
+          onClose={() => setIsDiptychVisible(false)}
+          onMutated={() => void reload()}
+          onOpenImage={
+            onOpenImage
+              ? (img: ImageListItem) =>
+                  onOpenImage(img.id, {
+                    type: 'ip-all',
+                    ipId: img.ipId,
+                    filter: { type: 'all' },
+                    orderBy: 'createdAtDesc',
+                    space,
+                  })
+              : undefined
+          }
+          onToast={showToast}
+          space={space}
+          visible={isDiptychVisible}
+        />
+      </LazyMountedOverlay>
+      <HomeGlobalExhibitionHost
+        onCloseHub={() => setIsGlobalExhibitionHubVisible(false)}
         onMutated={() => void reload()}
-        onOpenImage={
-          onOpenImage
-            ? (img: ImageListItem) =>
-                onOpenImage(img.id, {
-                  type: 'ip-all',
-                  ipId: img.ipId,
-                  filter: { type: 'all' },
-                  orderBy: 'createdAtDesc',
-                  space,
-                })
-            : undefined
-        }
+        onOpenImage={onOpenImage}
+        onReopenHub={() => setIsGlobalExhibitionHubVisible(true)}
         onToast={showToast}
+        refreshKey={refreshKey}
         space={space}
-        visible={isDiptychVisible}
+        visible={isGlobalExhibitionHubVisible}
       />
     </>
   );
-}
+});
 
 // Module-level constant: device total disk capacity (constant for the session).
 let cachedTotalDiskCapacity: number | null = null;
@@ -958,6 +1045,8 @@ export function clearFastMediaBytesCache(space?: PixorySpace): void {
     cachedFastMediaBytes.clear();
   }
 }
+
+registerPersonalSessionCleanup('homeFastMediaBytes', () => clearFastMediaBytesCache('personal'));
 
 function getCachedFastMediaText(space: PixorySpace): string {
   const cached = cachedFastMediaBytes.get(space);
@@ -1037,11 +1126,8 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   brandGreetingText: {
-    fontFamily: typography.family.serifItalic,
-    fontSize: 22,
+    ...typography.textStyles.brandWordmark,
     color: '#000000',
-    lineHeight: 26,
-    letterSpacing: -0.5,
   },
   brandSubtitleText: {
     fontFamily: typography.family.mono,
@@ -1066,6 +1152,7 @@ const styles = StyleSheet.create({
   },
   newIpButtonText: {
     color: '#ffffff',
+    fontFamily: typography.family.sansMedium,
     fontSize: 11,
     fontWeight: '600',
     letterSpacing: 0.5,
@@ -1093,6 +1180,7 @@ const styles = StyleSheet.create({
   },
   searchInputPlaceholder: {
     flex: 1,
+    fontFamily: typography.family.sans,
     fontSize: 13,
     color: '#747878',
   },
@@ -1136,11 +1224,13 @@ const styles = StyleSheet.create({
     backgroundColor: '#000000',
   },
   filterPillText: {
+    fontFamily: typography.family.sans,
     fontSize: 11,
-    fontWeight: '600',
+    fontWeight: '500',
     color: '#1a1c1c',
   },
   filterPillTextActive: {
+    fontFamily: typography.family.sansMedium,
     fontSize: 11,
     fontWeight: '600',
     color: '#ffffff',
@@ -1174,6 +1264,7 @@ const styles = StyleSheet.create({
   globalAssetsButtonText: {
     ...typography.textStyles.micro,
     color: colors.text.title,
+    fontFamily: typography.family.sansMedium,
     fontWeight: '600',
   },
   needsPanel: {

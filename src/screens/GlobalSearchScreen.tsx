@@ -2,7 +2,7 @@ import { Ionicons, MaterialIcons } from '@expo/vector-icons';
 import { format } from 'date-fns';
 import pinyinMatch from 'pinyin-match';
 import { useEffect, useMemo, useState } from 'react';
-import { Pressable, StyleSheet, Text, View, TextInput, ScrollView, Image, BackHandler, Switch } from 'react-native';
+import { Pressable, StyleSheet, Text, View, TextInput, ScrollView, BackHandler, Switch } from 'react-native';
 import { Image as ExpoImage } from 'expo-image';
 
 import { useCallback } from 'react';
@@ -39,7 +39,7 @@ const FILE_TRANSFER_AVATAR = require('../../assets/file_transfer_avatar.png');
 interface GlobalSearchScreenProps {
   space?: PixorySpace;
   query: string;
-  onChangeQuery: (value: string) => void;
+  onChangeQuery?: (value: string) => void;
   onBack: () => void;
   onOpenIp: (ipId: number) => void;
   onOpenGroup: (ipId: number, groupId: number) => void;
@@ -65,7 +65,7 @@ interface RecommendedItem {
 
 export function GlobalSearchScreen({
   space = 'normal',
-  query,
+  query: initialQuery,
   onChangeQuery,
   onBack,
   onOpenIp,
@@ -80,6 +80,14 @@ export function GlobalSearchScreen({
   isTop,
 }: GlobalSearchScreenProps) {
   const insets = useSafeAreaInsets();
+  const [query, setLocalQuery] = useState(initialQuery);
+  useEffect(() => {
+    setLocalQuery(initialQuery);
+  }, [initialQuery]);
+  const handleQueryChange = useCallback((nextValue: string) => {
+    setLocalQuery(nextValue);
+    onChangeQuery?.(nextValue);
+  }, [onChangeQuery]);
   const keyword = query.trim();
   const [debouncedKeyword, setDebouncedKeyword] = useState(keyword);
   const resultKey = JSON.stringify([space, debouncedKeyword]);
@@ -98,7 +106,7 @@ export function GlobalSearchScreen({
       return false;
     }
     if (query && query.trim() !== '') {
-      onChangeQuery('');
+      handleQueryChange('');
       return true;
     }
     if (activeFilter !== 'all') {
@@ -107,7 +115,7 @@ export function GlobalSearchScreen({
     }
     onBack();
     return true;
-  }, [isTop, query, onChangeQuery, activeFilter, onBack]);
+  }, [isTop, query, handleQueryChange, activeFilter, onBack]);
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', handleBackPress);
@@ -279,7 +287,7 @@ export function GlobalSearchScreen({
   }, [keyword, space]);
 
   function useHistoryItem(value: string) {
-    onChangeQuery(value);
+    handleQueryChange(value);
     void addSearchHistoryItem(space, value).then(setSearchHistory);
   }
 
@@ -315,14 +323,14 @@ export function GlobalSearchScreen({
               <Ionicons name="search" size={17} color="#444748" />
               <TextInput
                 value={query}
-                onChangeText={onChangeQuery}
+                onChangeText={handleQueryChange}
                 placeholder="搜索 IP企划 / 标签 / 角色 / 备注..."
                 placeholderTextColor="#747878"
                 style={newStyles.searchInput}
                 selectionColor={htmlColors.primary}
               />
               {query ? (
-                <Pressable onPress={() => onChangeQuery('')} hitSlop={8} style={{ padding: 4, marginRight: -4 }}>
+                <Pressable onPress={() => handleQueryChange('')} hitSlop={8} style={{ padding: 4, marginRight: -4 }}>
                   <View style={newStyles.clearButton}>
                     <MaterialIcons name="close" size={14} color={htmlColors.onSurfaceVariant} />
                   </View>
@@ -357,7 +365,7 @@ export function GlobalSearchScreen({
             loading={isSearchLoading}
             loadingDescription="正在搜索..."
             loadingTitle="搜索中"
-            onEmptyAction={keyword.trim() ? () => onChangeQuery('') : undefined}
+            onEmptyAction={keyword.trim() ? () => handleQueryChange('') : undefined}
             onRetry={reload}
           >
             {showHistory ? (

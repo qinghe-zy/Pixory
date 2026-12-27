@@ -136,9 +136,12 @@ export const CORE_EMOTION_BUCKETS: Record<CoreEmotionBucket, EmotionBucketDefini
   },
 };
 
+export type StickerResolverSpace = 'normal' | 'personal';
+
 export interface ResolveStickerOptions {
   personaStyle?: string | null;
   excludeStickerIds?: string[];
+  space?: StickerResolverSpace;
 }
 
 export interface ResolvableStickerItem {
@@ -157,55 +160,83 @@ export interface ResolvableStickerItem {
 }
 
 /**
- * 外部自定义表情包注册表（支持用户后续动态导入新表情包）
+ * 外部自定义表情包注册表（按 normal / personal 空间严格物理隔离，支持动态导入新表情包）
  */
-const customStickersRegistry: ResolvableStickerItem[] = [];
+const customStickersRegistryBySpace: Record<StickerResolverSpace, ResolvableStickerItem[]> = {
+  normal: [],
+  personal: [],
+};
+
+function getCustomRegistry(space: StickerResolverSpace = 'normal'): ResolvableStickerItem[] {
+  return space === 'personal'
+    ? customStickersRegistryBySpace.personal
+    : customStickersRegistryBySpace.normal;
+}
 
 /**
- * 注册自定义/外部导入表情包到语义映射系统
+ * 注册自定义/外部导入表情包到指定空间的语义映射系统
  */
-export function registerCustomStickers(stickers: ResolvableStickerItem[]): void {
+export function registerCustomStickers(
+  stickers: ResolvableStickerItem[],
+  space: StickerResolverSpace = 'normal'
+): void {
+  const registry = getCustomRegistry(space);
   for (const s of stickers) {
-    const existingIdx = customStickersRegistry.findIndex((item) => item.id === s.id);
+    const existingIdx = registry.findIndex((item) => item.id === s.id);
     if (existingIdx !== -1) {
-      customStickersRegistry[existingIdx] = s;
+      registry[existingIdx] = s;
     } else {
-      customStickersRegistry.push(s);
+      registry.push(s);
     }
   }
 }
 
 /**
- * 注销指定 ID 的自定义表情
+ * 注销指定空间内指定 ID 的自定义表情
  */
-export function unregisterCustomSticker(id: string): void {
-  const index = customStickersRegistry.findIndex((item) => item.id === id);
+export function unregisterCustomSticker(
+  id: string,
+  space: StickerResolverSpace = 'normal'
+): void {
+  const registry = getCustomRegistry(space);
+  const index = registry.findIndex((item) => item.id === id);
   if (index !== -1) {
-    customStickersRegistry.splice(index, 1);
+    registry.splice(index, 1);
   }
 }
 
 /**
- * 注销属于某个表情包的全部自定义表情
+ * 注销指定空间内属于某个表情包的全部自定义表情
  */
-export function unregisterPackStickers(packId: string): void {
-  const remaining = customStickersRegistry.filter((item) => item.packId !== packId);
-  customStickersRegistry.length = 0;
-  customStickersRegistry.push(...remaining);
+export function unregisterPackStickers(
+  packId: string,
+  space: StickerResolverSpace = 'normal'
+): void {
+  const registry = getCustomRegistry(space);
+  const remaining = registry.filter((item) => item.packId !== packId);
+  registry.length = 0;
+  registry.push(...remaining);
 }
 
 /**
- * 清除已注册的自定义表情包（用于测试或重置）
+ * 清除已注册的自定义表情包（传 space 则仅清该空间，不传则全清）
  */
-export function clearCustomStickers(): void {
-  customStickersRegistry.length = 0;
+export function clearCustomStickers(space?: StickerResolverSpace): void {
+  if (space) {
+    getCustomRegistry(space).length = 0;
+    return;
+  }
+  customStickersRegistryBySpace.normal.length = 0;
+  customStickersRegistryBySpace.personal.length = 0;
 }
 
 /**
- * 获取已注册的自定义表情包列表
+ * 获取指定空间已注册的自定义表情包列表
  */
-export function getRegisteredCustomStickers(): ResolvableStickerItem[] {
-  return [...customStickersRegistry];
+export function getRegisteredCustomStickers(
+  space: StickerResolverSpace = 'normal'
+): ResolvableStickerItem[] {
+  return [...getCustomRegistry(space)];
 }
 
 /**
@@ -340,9 +371,10 @@ export function resolveSticker(
 ): ResolvableStickerItem | null {
   if (!rawWord || !rawWord.trim()) return null;
   const rawClean = rawWord.trim().toLowerCase();
+  const registry = getCustomRegistry(options?.space ?? 'normal');
 
-  // 0. 优先直接匹配自定义表情的名称或关键词 (Direct Match)
-  const directCustom = customStickersRegistry.find(
+  // 0. 优先直接匹配当前空间自定义表情的名称或关键词 (Direct Match)
+  const directCustom = registry.find(
     (c) => c.name.toLowerCase() === rawClean || c.keywords?.some((k) => k.toLowerCase() === rawClean)
   );
   if (directCustom && !options?.excludeStickerIds?.includes(directCustom.id)) {
@@ -352,11 +384,11 @@ export function resolveSticker(
   const bucket = resolveBucketFromWord(rawWord);
   if (!bucket) return null;
 
-  // 1. 汇集符合该桶的全部贴纸候选（包含内置与外部导入）
+  // 1. 汇集符合该桶的全部贴纸候选（包含内置与当前空间外部导入）
   const candidates: ResolvableStickerItem[] = [];
 
-  // A. 遍历自定义导入库（优先匹配）
-  for (const custom of customStickersRegistry) {
+  // A. 遍历当前空间自定义导入库（优先匹配）
+  for (const custom of registry) {
     if (custom.bucket === bucket) {
       if (options?.excludeStickerIds?.includes(custom.id)) continue;
       if (options?.personaStyle && custom.styleExclude?.includes(options.personaStyle)) continue;
@@ -400,14 +432,16 @@ export function resolveSticker(
  */
 export function resolveStickerLabel(
   stickerId: string | null | undefined,
-  metadata?: { name?: string; label?: string } | null
+  metadata?: { name?: string; label?: string } | null,
+  space: StickerResolverSpace = 'normal'
 ): string {
   if (metadata?.name?.trim()) return metadata.name.trim();
   if (metadata?.label?.trim()) return metadata.label.trim();
   if (!stickerId) return '表情';
 
-  // 1. 查询自定义注册库
-  const custom = customStickersRegistry.find((c) => c.id === stickerId);
+  // 1. 查询指定空间的自定义注册库
+  const registry = getCustomRegistry(space);
+  const custom = registry.find((c) => c.id === stickerId);
   if (custom?.name) return custom.name;
 
   // 2. 查询内置目录

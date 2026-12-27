@@ -4,8 +4,7 @@ import { ActivityIndicator, Alert, Platform, Pressable, ScrollView, StyleSheet, 
 
 import { AiLightFeedbackBanner, type FeedbackTone } from '../components/ai/AiLightFeedbackBanner';
 import { useToast } from '../components/AppToast';
-import { AiLightScaffold } from '../components/ai/AiLightScaffold';
-import { aiLightColors } from '../components/ai/aiLightTheme';
+import { SettingsScaffold } from '../components/settings/SettingsScaffold';
 import { loadAiUsageOverview } from '../ai/aiChatService';
 import {
   deleteProviderModel,
@@ -646,24 +645,24 @@ export function AiProviderSettingsScreen({ space, onBack }: AiProviderSettingsSc
     showToast({ message: '请在上方配置 API Key', tone: 'info' });
   }
 
-  const spaceLabel = space === 'personal' ? '私密空间' : '普通空间';
   const saveDisabled = !selectedCard || !apiDraft.trim() || (selectedIsOtherProvider && !baseUrlDraft.trim());
 
   return (
-    <AiLightScaffold
+    <SettingsScaffold
       backgroundColor="#ffffff"
       contentContainerStyle={styles.pageContent}
+      keyboardAware
       onBack={onBack}
-      scrollable
       scrollViewRef={scrollViewRef}
-      subtitle={spaceLabel}
-      title="全局默认模型"
+      scrollable
+      space={space}
+      title="模型与服务"
     >
       {usageOverview ? (() => {
         const usage = usageOverview;
-        const total = (usage.cachedInputTokens + usage.nonCachedInputTokens + usage.completionTokens) || 1;
+        const total = (usage.cachedInputTokens + usage.nonCachedInputTokens + usage.cacheUnobservedPromptTokens + usage.completionTokens) || 1;
         const cachedPct = (usage.cachedInputTokens / total) * 100;
-        const nonCachedPct = (usage.nonCachedInputTokens / total) * 100;
+        const nonCachedPct = ((usage.nonCachedInputTokens + usage.cacheUnobservedPromptTokens) / total) * 100;
         const outputPct = (usage.completionTokens / total) * 100;
         const formatTokens = (val: number) => {
           if (val < 1000) return String(val);
@@ -725,7 +724,7 @@ export function AiProviderSettingsScreen({ space, onBack }: AiProviderSettingsSc
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: -6 }}>
                 <Text style={{ fontSize: 11, color: '#71717a' }}>
                   {selectedUsageBlock === 'cached' && `缓存命中: ${formatTokens(usage.cachedInputTokens)} Token`}
-                  {selectedUsageBlock === 'nonCached' && `原始输入: ${formatTokens(usage.nonCachedInputTokens)} Token`}
+                  {selectedUsageBlock === 'nonCached' && `原始输入: ${formatTokens(usage.nonCachedInputTokens + usage.cacheUnobservedPromptTokens)} Token`}
                   {selectedUsageBlock === 'output' && `模型输出: ${formatTokens(usage.completionTokens)} Token`}
                   {!selectedUsageBlock && `总计 ${formatTokens(usage.totalTokens)} Token`}
                 </Text>
@@ -733,7 +732,10 @@ export function AiProviderSettingsScreen({ space, onBack }: AiProviderSettingsSc
                   {selectedUsageBlock === 'cached' && `占比 ${Math.round(cachedPct)}%`}
                   {selectedUsageBlock === 'nonCached' && `占比 ${Math.round(nonCachedPct)}%`}
                   {selectedUsageBlock === 'output' && `占比 ${Math.round(outputPct)}%`}
-                  {!selectedUsageBlock && `缓存命中 ${Math.round((usage.cachedTokenRatio ?? 0) * 100)}%`}
+                  {!selectedUsageBlock &&
+                    (usage.cachedTokenRatio === null
+                      ? '缓存命中 未观测'
+                      : `缓存命中 ${Math.round(usage.cachedTokenRatio * 100)}%`)}
                 </Text>
               </View>
             </View>
@@ -1274,7 +1276,7 @@ export function AiProviderSettingsScreen({ space, onBack }: AiProviderSettingsSc
           </Pressable>
         </View>
       </View>
-    </AiLightScaffold>
+    </SettingsScaffold>
   );
 }
 
@@ -1353,9 +1355,9 @@ const styles = StyleSheet.create({
   },
   rowValueMono: {
     fontSize: 14,
-    fontWeight: '500',
+    fontWeight: '400',
     color: '#52525b',
-    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
+    fontFamily: typography.family.mono,
   },
   dropdownPanel: {
     backgroundColor: '#f9fafb',
@@ -1424,7 +1426,7 @@ const styles = StyleSheet.create({
     minHeight: 40,
   },
   monoInput: {
-    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
+    fontFamily: typography.family.mono,
   },
   inputIconBtn: {
     position: 'absolute',
@@ -1545,9 +1547,9 @@ const styles = StyleSheet.create({
   },
   monoValue: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '400',
     color: '#18181b',
-    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
+    fontFamily: typography.family.monoBold,
     marginTop: 4,
   },
   statusIconBox: {
@@ -1669,9 +1671,9 @@ const styles = StyleSheet.create({
     flex: 1,
     textAlign: 'right',
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '400',
     color: '#27272a',
-    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
+    fontFamily: typography.family.monoBold,
   },
   effectiveTestRow: {
     flexDirection: 'row',

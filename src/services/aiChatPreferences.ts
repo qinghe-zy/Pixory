@@ -2,9 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   runWithDatabaseSpace,
   settingsRepository,
+  VALID_BOTTOM_TAB_BAR_STYLE_MODES,
   type AiSidebarSpatialPreset,
   type AiSidebarStyleMode,
   type AiStreamingPacingMode,
+  type BottomTabBarConcreteStyleMode,
+  type BottomTabBarDampingLevel,
   type HomePageStyleMode,
   type OrganizeGroupLayoutMode,
   type OrganizePageStyleMode,
@@ -970,5 +973,393 @@ export function useProfileInfoPreferences(space: PixorySpace = 'normal') {
     ...infoState,
     setProfileAvatarRadius,
     setProfileAvatarFrameEnabled,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────
+// 底部导航栏样式与冷启动 / 跨日切空间自动轮换偏好（双空间独立隔离）
+// ─────────────────────────────────────────────────────────────
+
+export const BOTTOM_TAB_BAR_RANDOM_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+
+export interface BottomTabBarStylePreferenceState {
+  styleMode: BottomTabBarConcreteStyleMode;
+  resolvedStyle: BottomTabBarConcreteStyleMode;
+  autoRandomEnabled: boolean;
+  lastRandomAt: number;
+  dampingLevel: BottomTabBarDampingLevel;
+}
+
+function getLocalCalendarDayKey(timestampMs: number): string {
+  const d = new Date(timestampMs);
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+/**
+ * Pure cooldown predicate for automatic style rotation on space switch:
+ * rotates strictly when crossing a local calendar day OR >= 12 hours have elapsed since `lastRandomAt`.
+ */
+export function shouldRotateRandomStyleOnSpaceSwitch(
+  lastRandomAt: number,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!Number.isFinite(lastRandomAt) || lastRandomAt <= 0) {
+    return true;
+  }
+  // Clock rollback protection (user set device date backwards): stay conservative and never thrash
+  if (!Number.isFinite(nowMs) || nowMs < lastRandomAt) {
+    return false;
+  }
+  if (nowMs - lastRandomAt >= BOTTOM_TAB_BAR_RANDOM_COOLDOWN_MS) {
+    return true;
+  }
+  return getLocalCalendarDayKey(lastRandomAt) !== getLocalCalendarDayKey(nowMs);
+}
+
+/**
+ * Picks a concrete bottom tab bar style strictly avoiding immediate consecutive repeats.
+ */
+export function pickNextRandomBottomTabBarStyle(
+  exclude?: BottomTabBarConcreteStyleMode | null,
+  rng: () => number = Math.random,
+): BottomTabBarConcreteStyleMode {
+  const pool = exclude
+    ? VALID_BOTTOM_TAB_BAR_STYLE_MODES.filter((item) => item !== exclude)
+    : [...VALID_BOTTOM_TAB_BAR_STYLE_MODES];
+  const safePool = pool.length > 0 ? pool : VALID_BOTTOM_TAB_BAR_STYLE_MODES;
+  const raw = rng();
+  const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(0.999999, raw)) : 0;
+  const idx = Math.floor(clamped * safePool.length);
+  return safePool[idx] ?? 'ink_ribbon';
+}
+
+const cachedBottomTabBarStateBySpace: Record<PixorySpace, BottomTabBarStylePreferenceState> = {
+  normal: {
+    styleMode: 'ink_ribbon',
+    resolvedStyle: 'ink_ribbon',
+    autoRandomEnabled: true,
+    lastRandomAt: 0,
+    dampingLevel: 'high',
+  },
+  personal: {
+    styleMode: 'ink_ribbon',
+    resolvedStyle: 'ink_ribbon',
+    autoRandomEnabled: true,
+    lastRandomAt: 0,
+    dampingLevel: 'high',
+  },
+};
+
+let cachedLongPressHintSeen: boolean | null = null;
+let cachedSwitcherTipSeen: boolean | null = null;
+
+// Process-level cold-start tracker: warm background->foreground resume NEVER clears this set.
+const coldStartResolvedSpaces = new Set<PixorySpace>();
+const inFlightHydrationBySpace: Partial<
+  Record<PixorySpace, Promise<BottomTabBarStylePreferenceState>>
+> = {};
+const bottomTabBarStyleListeners = new Set<
+  (space: PixorySpace, state: BottomTabBarStylePreferenceState) => void
+>();
+
+function emitBottomTabBarState(space: PixorySpace, next: BottomTabBarStylePreferenceState): void {
+  cachedBottomTabBarStateBySpace[space] = next;
+  bottomTabBarStyleListeners.forEach((fn) => fn(space, next));
+}
+
+/**
+ * Hydrates & resolves a space's bottom tab bar style (deduped in-flight).
+ * Call before `setIsReady(true)` on cold start so frame 1 mounts with the final barStyle and height
+ * (zero ink_ribbon -> drawer_bookmarks +16dp layout jump).
+ */
+export async function preloadBottomTabBarStylePreference(
+  space: PixorySpace = 'normal',
+): Promise<BottomTabBarStylePreferenceState> {
+  const existing = inFlightHydrationBySpace[space];
+  if (existing) {
+    return existing;
+  }
+
+  const task = runWithDatabaseSpace(space, async (db) => {
+    const [storedStyle, autoRandomEnabled, lastRandomStyle, lastRandomAt, dampingLevel] =
+      await Promise.all([
+        settingsRepository.getBottomTabBarStyleMode(db),
+        settingsRepository.getBottomTabBarAutoRandomEnabled(db),
+        settingsRepository.getBottomTabBarLastRandomStyle(db),
+        settingsRepository.getBottomTabBarLastRandomAt(db),
+        settingsRepository.getBottomTabBarDampingLevel(db),
+      ]);
+
+    const now = Date.now();
+    const isColdStartForSpace = !coldStartResolvedSpaces.has(space);
+    coldStartResolvedSpaces.add(space);
+
+    let resolvedStyle: BottomTabBarConcreteStyleMode = storedStyle;
+    let nextLastRandomAt = lastRandomAt;
+
+    if (autoRandomEnabled) {
+      const currentCached = cachedBottomTabBarStateBySpace[space];
+      const shouldRotate =
+        isColdStartForSpace || shouldRotateRandomStyleOnSpaceSwitch(lastRandomAt, now);
+
+      if (shouldRotate) {
+        const picked = pickNextRandomBottomTabBarStyle(lastRandomStyle ?? storedStyle);
+        resolvedStyle = picked;
+        nextLastRandomAt = now;
+        await Promise.all([
+          settingsRepository.setBottomTabBarLastRandomStyle(db, picked),
+          settingsRepository.setBottomTabBarLastRandomAt(db, now),
+        ]);
+      } else {
+        resolvedStyle = lastRandomStyle ?? currentCached.resolvedStyle ?? storedStyle;
+      }
+    }
+
+    const nextState: BottomTabBarStylePreferenceState = {
+      styleMode: storedStyle,
+      resolvedStyle,
+      autoRandomEnabled,
+      lastRandomAt: nextLastRandomAt,
+      dampingLevel,
+    };
+    emitBottomTabBarState(space, nextState);
+    return nextState;
+  })
+    .catch(() => cachedBottomTabBarStateBySpace[space])
+    .finally(() => {
+      delete inFlightHydrationBySpace[space];
+    });
+
+  inFlightHydrationBySpace[space] = task;
+  return task;
+}
+
+export function getCachedBottomTabBarStyleState(
+  space: PixorySpace = 'normal',
+): BottomTabBarStylePreferenceState {
+  return cachedBottomTabBarStateBySpace[space];
+}
+
+export function __resetBottomTabBarRandomSessionForTest(): void {
+  coldStartResolvedSpaces.clear();
+  delete inFlightHydrationBySpace.normal;
+  delete inFlightHydrationBySpace.personal;
+  cachedLongPressHintSeen = null;
+  cachedSwitcherTipSeen = null;
+  cachedBottomTabBarStateBySpace.normal = {
+    styleMode: 'ink_ribbon',
+    resolvedStyle: 'ink_ribbon',
+    autoRandomEnabled: true,
+    lastRandomAt: 0,
+    dampingLevel: 'high',
+  };
+  cachedBottomTabBarStateBySpace.personal = {
+    styleMode: 'ink_ribbon',
+    resolvedStyle: 'ink_ribbon',
+    autoRandomEnabled: true,
+    lastRandomAt: 0,
+    dampingLevel: 'high',
+  };
+}
+
+export async function getBottomTabBarLongPressHintSeen(): Promise<boolean> {
+  if (cachedLongPressHintSeen !== null) {
+    return cachedLongPressHintSeen;
+  }
+  try {
+    const seen = await runWithDatabaseSpace('normal', (db) =>
+      settingsRepository.getBottomTabBarLongPressHintSeen(db),
+    );
+    cachedLongPressHintSeen = seen;
+    return seen;
+  } catch {
+    return true;
+  }
+}
+
+export function markBottomTabBarLongPressHintSeen(): void {
+  cachedLongPressHintSeen = true;
+  void runWithDatabaseSpace('normal', (db) =>
+    settingsRepository.setBottomTabBarLongPressHintSeen(db, true),
+  ).catch(() => undefined);
+}
+
+export async function getBottomTabBarSwitcherTipSeen(): Promise<boolean> {
+  if (cachedSwitcherTipSeen !== null) {
+    return cachedSwitcherTipSeen;
+  }
+  try {
+    const seen = await runWithDatabaseSpace('normal', (db) =>
+      settingsRepository.getBottomTabBarSwitcherTipSeen(db),
+    );
+    cachedSwitcherTipSeen = seen;
+    return seen;
+  } catch {
+    return true;
+  }
+}
+
+export function markBottomTabBarSwitcherTipSeen(): void {
+  cachedSwitcherTipSeen = true;
+  void runWithDatabaseSpace('normal', (db) =>
+    settingsRepository.setBottomTabBarSwitcherTipSeen(db, true),
+  ).catch(() => undefined);
+}
+
+export function useBottomTabBarStylePreference(space: PixorySpace = 'normal') {
+  const [state, setState] = useState<BottomTabBarStylePreferenceState>(
+    () => cachedBottomTabBarStateBySpace[space],
+  );
+
+  useEffect(() => {
+    let isMounted = true;
+    setState(cachedBottomTabBarStateBySpace[space]);
+
+    const listener = (targetSpace: PixorySpace, next: BottomTabBarStylePreferenceState) => {
+      if (isMounted && targetSpace === space) {
+        setState(next);
+      }
+    };
+    bottomTabBarStyleListeners.add(listener);
+
+    void preloadBottomTabBarStylePreference(space);
+
+    return () => {
+      isMounted = false;
+      bottomTabBarStyleListeners.delete(listener);
+    };
+  }, [space]);
+
+  const setStyleMode = useCallback(
+    (mode: BottomTabBarConcreteStyleMode) => {
+      const prev = cachedBottomTabBarStateBySpace[space];
+      const now = Date.now();
+      const next: BottomTabBarStylePreferenceState = {
+        styleMode: mode,
+        resolvedStyle: mode,
+        autoRandomEnabled: prev.autoRandomEnabled,
+        lastRandomAt: prev.autoRandomEnabled ? now : prev.lastRandomAt,
+        dampingLevel: prev.dampingLevel,
+      };
+      emitBottomTabBarState(space, next);
+      void runWithDatabaseSpace(space, async (db) => {
+        await settingsRepository.setBottomTabBarStyleMode(db, mode);
+        if (prev.autoRandomEnabled) {
+          await Promise.all([
+            settingsRepository.setBottomTabBarLastRandomStyle(db, mode),
+            settingsRepository.setBottomTabBarLastRandomAt(db, now),
+          ]);
+        }
+      }).catch(() => undefined);
+    },
+    [space],
+  );
+
+  const setAutoRandomEnabled = useCallback(
+    (enabled: boolean) => {
+      const prev = cachedBottomTabBarStateBySpace[space];
+      const now = Date.now();
+      const nextResolved = enabled ? prev.resolvedStyle : prev.styleMode;
+      const nextLastRandomAt = enabled ? (prev.lastRandomAt > 0 ? prev.lastRandomAt : now) : prev.lastRandomAt;
+      const next: BottomTabBarStylePreferenceState = {
+        styleMode: prev.styleMode,
+        resolvedStyle: nextResolved,
+        autoRandomEnabled: enabled,
+        lastRandomAt: nextLastRandomAt,
+        dampingLevel: prev.dampingLevel,
+      };
+      emitBottomTabBarState(space, next);
+      void runWithDatabaseSpace(space, async (db) => {
+        await settingsRepository.setBottomTabBarAutoRandomEnabled(db, enabled);
+        if (enabled && prev.lastRandomAt <= 0) {
+          await Promise.all([
+            settingsRepository.setBottomTabBarLastRandomStyle(db, nextResolved),
+            settingsRepository.setBottomTabBarLastRandomAt(db, now),
+          ]);
+        }
+      }).catch(() => undefined);
+    },
+    [space],
+  );
+
+  const rerollRandomStyle = useCallback(() => {
+    const prev = cachedBottomTabBarStateBySpace[space];
+    const picked = pickNextRandomBottomTabBarStyle(prev.resolvedStyle);
+    const now = Date.now();
+    const next: BottomTabBarStylePreferenceState = {
+      styleMode: prev.styleMode,
+      resolvedStyle: picked,
+      autoRandomEnabled: prev.autoRandomEnabled,
+      lastRandomAt: now,
+      dampingLevel: prev.dampingLevel,
+    };
+    emitBottomTabBarState(space, next);
+    void runWithDatabaseSpace(space, async (db) => {
+      await Promise.all([
+        settingsRepository.setBottomTabBarLastRandomStyle(db, picked),
+        settingsRepository.setBottomTabBarLastRandomAt(db, now),
+      ]);
+    }).catch(() => undefined);
+  }, [space]);
+
+  const setDampingLevel = useCallback(
+    (level: BottomTabBarDampingLevel) => {
+      const prev = cachedBottomTabBarStateBySpace[space];
+      if (prev.dampingLevel === level) return;
+      const next: BottomTabBarStylePreferenceState = {
+        ...prev,
+        dampingLevel: level,
+      };
+      emitBottomTabBarState(space, next);
+      void runWithDatabaseSpace(space, (db) =>
+        settingsRepository.setBottomTabBarDampingLevel(db, level),
+      ).catch(() => undefined);
+    },
+    [space],
+  );
+
+  const applySwitcherSelection = useCallback(
+    (payload: {
+      resolvedStyle: BottomTabBarConcreteStyleMode;
+      autoRandomEnabled: boolean;
+      dampingLevel: BottomTabBarDampingLevel;
+    }) => {
+      const prev = cachedBottomTabBarStateBySpace[space];
+      const now = Date.now();
+      const nextStyleMode = payload.autoRandomEnabled ? prev.styleMode : payload.resolvedStyle;
+      const next: BottomTabBarStylePreferenceState = {
+        styleMode: nextStyleMode,
+        resolvedStyle: payload.resolvedStyle,
+        autoRandomEnabled: payload.autoRandomEnabled,
+        lastRandomAt: payload.autoRandomEnabled ? now : prev.lastRandomAt,
+        dampingLevel: payload.dampingLevel,
+      };
+      emitBottomTabBarState(space, next);
+      void runWithDatabaseSpace(space, async (db) => {
+        const ops: Array<Promise<void>> = [
+          settingsRepository.setBottomTabBarAutoRandomEnabled(db, payload.autoRandomEnabled),
+          settingsRepository.setBottomTabBarDampingLevel(db, payload.dampingLevel),
+        ];
+        if (payload.autoRandomEnabled) {
+          ops.push(
+            settingsRepository.setBottomTabBarLastRandomStyle(db, payload.resolvedStyle),
+            settingsRepository.setBottomTabBarLastRandomAt(db, now),
+          );
+        } else {
+          ops.push(settingsRepository.setBottomTabBarStyleMode(db, payload.resolvedStyle));
+        }
+        await Promise.all(ops);
+      }).catch(() => undefined);
+    },
+    [space],
+  );
+
+  return {
+    ...state,
+    setStyleMode,
+    setAutoRandomEnabled,
+    rerollRandomStyle,
+    setDampingLevel,
+    applySwitcherSelection,
   };
 }

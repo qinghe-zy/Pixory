@@ -20,7 +20,8 @@ test('HomeLibraryScreen IP card more menu uses 2-row grid layout, reordered acti
   assert.match(menuBlock, /presentation="portal"/);
   assert.match(menuBlock, /space=\{space\}/);
 
-  // Primary row actions must appear before secondary/low-priority actions (chat, move-up, move-down, permanent delete).
+  // Primary row actions must appear before secondary/low-priority actions (chat, move-up, move-down).
+  // Permanent delete must NOT appear in the IP card context menu (soft-delete to recycle bin only).
   const idxEdit = menuBlock.indexOf("key: 'edit'");
   const idxPin = menuBlock.indexOf("key: 'pin'");
   const idxSpace = menuBlock.indexOf("key: 'space'");
@@ -28,10 +29,10 @@ test('HomeLibraryScreen IP card more menu uses 2-row grid layout, reordered acti
   const idxChat = menuBlock.indexOf("key: 'chat'");
   const idxMoveUp = menuBlock.indexOf("key: 'move-up'");
   const idxMoveDown = menuBlock.indexOf("key: 'move-down'");
-  const idxPermanent = menuBlock.indexOf("key: 'permanent'");
 
   assert.ok(idxEdit >= 0 && idxPin > idxEdit && idxSpace > idxPin && idxTrash > idxSpace);
-  assert.ok(idxChat > idxTrash && idxMoveUp > idxChat && idxMoveDown > idxMoveUp && idxPermanent > idxMoveDown);
+  assert.ok(idxChat > idxTrash && idxMoveUp > idxChat && idxMoveDown > idxMoveUp);
+  assert.equal(menuBlock.indexOf("key: 'permanent'"), -1, 'IP card menu must not expose permanent delete');
 
   // All grid labels stay concise (<= 4 Chinese characters).
   assert.match(menuBlock, /label:\s*'编辑'/);
@@ -39,7 +40,7 @@ test('HomeLibraryScreen IP card more menu uses 2-row grid layout, reordered acti
   assert.match(menuBlock, /'隐私空间'\s*:\s*'移出隐私'/);
   assert.match(menuBlock, /label:\s*'回收站'/);
   assert.match(menuBlock, /label:\s*'聊天'/);
-  assert.match(menuBlock, /label:\s*'永久删除'/);
+  assert.doesNotMatch(menuBlock, /永久删除|彻底删除/);
 
   // Personal space confirmation dialogs triggered from IP card menu also stay in-window via portal.
   assert.match(home, /presentation=\{space === 'personal' \? 'portal' : 'modal'\}/);

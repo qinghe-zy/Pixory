@@ -81,15 +81,15 @@ test('settingsRepository supports AI sidebar style mode persistence with push_sc
   assert.equal(await settingsRepo.getAiSidebarSpatialPreset(mockDb), 'level_2');
 });
 
-test('SettingsScreen places 外观设置 directly below 性能设置 and AppearanceSettingsScreen switches sidebar styles', () => {
+test('SettingsScreen exposes 长聊设置 and 页面外观 and AppearanceSettingsScreen switches sidebar styles', () => {
   const settingsCode = read('src/screens/SettingsScreen.tsx');
   const appearanceCode = read('src/screens/AppearanceSettingsScreen.tsx');
   const appCode = read('App.tsx');
 
-  const perfIdx = settingsCode.search(/title(?:=|:\s*)['"]性能设置['"]/);
-  const appearanceIdx = settingsCode.search(/title(?:=|:\s*)['"]外观设置['"]/);
-  assert.ok(perfIdx > 0, 'SettingsScreen must contain 性能设置 row');
-  assert.ok(appearanceIdx > perfIdx, '外观设置 row must be placed below 性能设置 row');
+  const perfIdx = settingsCode.search(/title(?:=|:\s*)['"]长聊设置['"]/);
+  const appearanceIdx = settingsCode.search(/title(?:=|:\s*)['"]页面外观['"]/);
+  assert.ok(perfIdx > 0, 'SettingsScreen must contain 长聊设置 row');
+  assert.ok(appearanceIdx > perfIdx, '页面外观 row must be placed below 长聊设置 row');
 
   assert.match(appearanceCode, /AI侧边栏样式切换/);
   assert.match(appearanceCode, /accessibilityLabel="推挤缩放式侧边栏"/);

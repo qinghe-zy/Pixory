@@ -337,7 +337,14 @@ export const ImmersiveIpStickyHeader = memo(function ImmersiveIpStickyHeader({
           <View style={styles.stickyTitleSlot}>{titleSlot}</View>
         ) : (
           <>
-            <Text numberOfLines={1} style={[styles.stickyTitle, glassTypographyShadow]}>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.stickyTitle,
+                typography.resolveGalleryTitleFontStyle(title, 14, { allowLatinSerif: true }),
+                glassTypographyShadow,
+              ]}
+            >
               {title}
             </Text>
             {typeof count === 'number' ? (
@@ -485,7 +492,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   heroTitle: {
-    fontFamily: Platform.OS === 'ios' ? 'PingFang SC' : 'sans-serif',
+    fontFamily: typography.family.sansMedium,
     fontSize: 22,
     fontWeight: '700',
     letterSpacing: -0.4,
@@ -503,11 +510,14 @@ const styles = StyleSheet.create({
   },
   heroCountGlassText: {
     color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
     fontSize: 11,
-    fontWeight: '600',
+    fontWeight: '400',
   },
   heroSubtitle: {
     color: 'rgba(255, 255, 255, 0.88)',
+    fontFamily: typography.family.sans,
     fontSize: 12,
     fontWeight: '500',
   },
@@ -566,9 +576,11 @@ const styles = StyleSheet.create({
   stickyTitle: {
     color: glassSurfaceColors.idleText,
     flexShrink: 1,
+    fontFamily: typography.family.sansMedium,
     fontSize: 14,
     fontWeight: '600',
     letterSpacing: -0.2,
+    paddingVertical: 1,
   },
   stickyCountGlassBadge: {
     backgroundColor: glassSurfaceColors.idleFill,
@@ -581,9 +593,10 @@ const styles = StyleSheet.create({
   },
   stickyCountGlassText: {
     color: glassSurfaceColors.idleText,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
     fontSize: 10,
-    fontWeight: '600',
+    fontWeight: '400',
     lineHeight: 12,
   },
   stickyRight: {

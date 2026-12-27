@@ -109,11 +109,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   decorativeTitle: {
-    color: colors.primary.light,
-    fontFamily: typography.family.brand,
-    fontSize: 28,
-    fontWeight: '400',
-    opacity: 0.22,
+    ...typography.textStyles.editorialWatermark,
     position: 'absolute',
     right: 52,
     top: 28,

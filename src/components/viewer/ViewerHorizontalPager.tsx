@@ -2,8 +2,8 @@ import {
   forwardRef,
   memo,
   useCallback,
-  useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   type ReactNode,
@@ -45,6 +45,8 @@ export interface ViewerHorizontalPagerProps {
   pageHeight: number;
   isRtl: boolean;
   enabled: boolean;
+  /** When true, mounts only the active slot so Frame 0 decode bandwidth is dedicated to the tapped photo. */
+  deferNeighbors?: boolean;
   isPinchingShared: SharedValue<boolean>;
   isLoupeActiveShared: SharedValue<boolean>;
   atLeftBoundary: SharedValue<boolean>;
@@ -111,6 +113,7 @@ export const ViewerHorizontalPager = memo(
       pageHeight: rawPageHeight,
       isRtl,
       enabled,
+      deferNeighbors = false,
       isPinchingShared,
       isLoupeActiveShared,
       atLeftBoundary,
@@ -148,11 +151,11 @@ export const ViewerHorizontalPager = memo(
     const onActiveIndexChangeRef = useRef(onActiveIndexChange);
     onActiveIndexChangeRef.current = onActiveIndexChange;
 
-    // Keep scrollProgressSV locked to external index changes (initial load, delete clamp, reverse order).
-    // IMPORTANT: when `clampedActive === prev`, the update originated from our own `commitIndexJS` or
-    // `scrollToIndex`, so we MUST NOT cancel the in-flight release/turn spring!
+    // Keep scrollProgressSV locked to external index changes (initial load, seeded merge, delete clamp, reverse).
+    // Uses useLayoutEffect so scrollProgressSV updates synchronously BEFORE native frame paint,
+    // eliminating any 1-frame blank flash when `orderedIds` expands from [seed] (idx 0) to full list (idx N).
     const lastExternalIndexRef = useRef(clampedActive);
-    useEffect(() => {
+    useLayoutEffect(() => {
       if (isDraggingSV.value) return;
       const prev = lastExternalIndexRef.current;
       if (clampedActive === prev) {
@@ -160,7 +163,7 @@ export const ViewerHorizontalPager = memo(
       }
       lastExternalIndexRef.current = clampedActive;
       cancelAnimation(scrollProgressSV);
-      // Multi-page jumps (filmstrip / scrubber / reverse / delete) snap synchronously with zero empty-slot flyby
+      // Multi-page jumps (filmstrip / scrubber / reverse / delete / seed merge) snap synchronously
       scrollProgressSV.value = clampedActive;
     }, [clampedActive, isDraggingSV, scrollProgressSV]);
 
@@ -346,10 +349,12 @@ export const ViewerHorizontalPager = memo(
       ],
     );
 
-    const visibleSlotIndices = useMemo(
-      () => resolveViewerVirtualSlotIndices(clampedActive, totalCount),
-      [clampedActive, totalCount],
-    );
+    const visibleSlotIndices = useMemo(() => {
+      if (deferNeighbors) {
+        return totalCount > 0 ? [clampedActive] : [];
+      }
+      return resolveViewerVirtualSlotIndices(clampedActive, totalCount);
+    }, [clampedActive, deferNeighbors, totalCount]);
 
     return (
       <GestureDetector gesture={pagerPanGesture}>

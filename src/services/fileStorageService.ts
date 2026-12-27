@@ -1,6 +1,7 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import type { PixorySpace } from '../database';
 import { copyUriToFileWithProgress } from '../native/pixoryMediaModule';
+import { registerPersonalSessionCleanup } from './personalSessionCleanup';
 
 const APP_STORAGE_ROOT_DIR_NAME = 'pixory';
 const PERSONAL_STORAGE_ROOT_DIR_NAME = 'pixory_personal';
@@ -168,9 +169,31 @@ async function copyContentUriWithNativeStream(sourceUri: string, destinationUri:
   await copyUriToFileWithProgress(sourceUri, destinationUri);
 }
 
+const ensuredDirectorySpaces = new Set<PixorySpace>();
+
+export function resetEnsuredAppDirectoriesCache(space?: PixorySpace): void {
+  if (space) {
+    ensuredDirectorySpaces.delete(space);
+  } else {
+    ensuredDirectorySpaces.clear();
+  }
+}
+
+export function isAppDirectoriesEnsured(space: PixorySpace): boolean {
+  return ensuredDirectorySpaces.has(space);
+}
+
+registerPersonalSessionCleanup('ensuredAppDirectoriesCache', () =>
+  resetEnsuredAppDirectoriesCache('personal'),
+);
+
 export async function ensureAppDirectories(space: PixorySpace = 'normal'): Promise<void> {
-  const directories = [
-    getStorageRootDir(space),
+  if (ensuredDirectorySpaces.has(space)) {
+    return;
+  }
+  const rootDir = getStorageRootDir(space);
+  await ensureDirectoryExists(rootDir);
+  const subDirectories = [
     getOriginalsDir(space),
     getThumbnailsDir(space),
     getExportsDir(space),
@@ -182,9 +205,8 @@ export async function ensureAppDirectories(space: PixorySpace = 'normal'): Promi
     ...(space === 'normal' ? [getProfileDir()] : []),
   ];
 
-  for (const directoryUri of directories) {
-    await ensureDirectoryExists(directoryUri);
-  }
+  await Promise.all(subDirectories.map((directoryUri) => ensureDirectoryExists(directoryUri)));
+  ensuredDirectorySpaces.add(space);
 }
 
 export function getOriginalsDir(space: PixorySpace = 'normal'): string {

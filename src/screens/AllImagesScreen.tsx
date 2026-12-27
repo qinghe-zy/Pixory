@@ -72,10 +72,11 @@ import {
   useGalleryVisualFilters,
 } from '../hooks/useGalleryVisualFilters';
 import { useAssetListPreferences } from '../services/assetListPreferences';
-import { emitAssetPatched } from '../services/assetMutationEvents';
+import { emitAssetPatched, getAssetMutationVersion } from '../services/assetMutationEvents';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
 import type { PaletteSwatch } from '../services/imagePaletteService';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { openViewerFromGallery, type OpenImageViewerFn } from '../navigation/openViewerFromGallery';
 import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 import type { PaletteToneVariant, VisualSimilarityMode } from '../utils/visualSimilarity';
 
@@ -123,18 +124,20 @@ interface AllImagesScreenProps {
   ipId: number;
   space?: PixorySpace;
   refreshToken: number;
+  initialFavoriteOnly?: boolean;
   initialHueBucket?: ImageColorHueBucket | null;
   initialIncludeSecondaryPalette?: boolean;
   initialSimilarSeedImage?: ImageListItem | null;
   initialSimilarityMode?: VisualSimilarityMode;
   initialPaletteToneVariant?: PaletteToneVariant;
   initialRecipeSwatches?: PaletteSwatch[] | null;
+  initialSelectionMode?: boolean;
+  initialSelectedImageIds?: number[];
   onBack: () => void;
   onChanged?: () => void;
   onImportImages: () => void;
-  onOpenImage: (imageId: number, context: ImageViewerContext, heroOriginRect?: HeroSourceRect | null, heroScopeKey?: string) => void;
+  onOpenImage: OpenImageViewerFn;
   onOpenImageDetail: (imageId: number) => void;
-  onStartBatchManagement: (imageId: number) => void;
   onSendToAi?: (images: ImageListItem[]) => void;
 }
 
@@ -142,12 +145,15 @@ export function AllImagesScreen({
   ipId,
   space = 'normal',
   refreshToken,
+  initialFavoriteOnly = false,
   initialHueBucket = null,
   initialIncludeSecondaryPalette = false,
   initialSimilarSeedImage = null,
   initialSimilarityMode = 'balanced',
   initialPaletteToneVariant = 'similar',
   initialRecipeSwatches = null,
+  initialSelectionMode = false,
+  initialSelectedImageIds,
   onBack,
   onChanged,
   onImportImages,
@@ -167,6 +173,7 @@ export function AllImagesScreen({
       JSON.stringify([
         space,
         ipId,
+        Boolean(initialFavoriteOnly),
         initialHueBucket ?? null,
         initialIncludeSecondaryPalette,
         initialSimilarSeedImage?.id ?? null,
@@ -176,6 +183,7 @@ export function AllImagesScreen({
       ]),
     [
       ipId,
+      initialFavoriteOnly,
       initialHueBucket,
       initialIncludeSecondaryPalette,
       initialPaletteToneVariant,
@@ -186,9 +194,11 @@ export function AllImagesScreen({
     ],
   );
   const lastResetScopeKeyRef = useRef(initialVisualResetKey);
-  const [activeFilters, setActiveFilters] = useState<AllImagesFilterState>(() =>
-    initialHueBucket ? { ...EMPTY_FILTERS, hueBucket: initialHueBucket } : EMPTY_FILTERS,
-  );
+  const [activeFilters, setActiveFilters] = useState<AllImagesFilterState>(() => ({
+    ...EMPTY_FILTERS,
+    ...(initialFavoriteOnly ? { favorite: true } : {}),
+    ...(initialHueBucket ? { hueBucket: initialHueBucket } : {}),
+  }));
   const [isFilterDrawerOpen, setIsFilterDrawerOpen] = useState(false);
   const [peekImage, setPeekImage] = useState<ImageListItem | null>(null);
   const [peekOriginRect, setPeekOriginRect] = useState<HeroSourceRect | null>(null);
@@ -251,10 +261,12 @@ export function AllImagesScreen({
     setIsFilterDrawerOpen(false);
     setPeekImage(null);
     setPeekOriginRect(null);
-    setActiveFilters(
-      initialHueBucket ? { ...EMPTY_FILTERS, hueBucket: initialHueBucket } : EMPTY_FILTERS,
-    );
-  }, [initialHueBucket, initialVisualResetKey]);
+    setActiveFilters({
+      ...EMPTY_FILTERS,
+      ...(initialFavoriteOnly ? { favorite: true } : {}),
+      ...(initialHueBucket ? { hueBucket: initialHueBucket } : {}),
+    });
+  }, [initialFavoriteOnly, initialHueBucket, initialVisualResetKey]);
   const scrollViewRef = useRef<ComponentRef<typeof View> | null>(null);
   const collectionRef = useRef<VirtualizedAssetCollectionHandle | null>(null);
   const isMountedRef = useRef(true);
@@ -303,6 +315,9 @@ export function AllImagesScreen({
     },
     ['AllImagesScreen:meta', ipId, refreshToken, space],
     {
+      keepPreviousData: true,
+      scopeKey: `${space}:${ipId}`,
+      cacheVersion: getAssetMutationVersion(space),
       formatError: (error) => {
         const message = error instanceof Error ? error.message : '未知错误';
         return `读取图片库失败：${message}`;
@@ -537,10 +552,80 @@ export function AllImagesScreen({
 
   const activeFilterLabel = activeFilterLabels.length > 0 ? activeFilterLabels.join(' · ') : '全部';
   const hasActiveFilters = activeFilterLabels.length > 0;
-  const multiSelect = useImageMultiSelect(
-    useMemo(() => selectableAssets.map((image) => image.id), [selectableAssets]),
-    { preserveSelection: isLoading },
+  const [extraInitialAssets, setExtraInitialAssets] = useState<ImageListItem[]>([]);
+  const [isResolvingInitialSelection, setIsResolvingInitialSelection] = useState(() =>
+    Boolean(initialSelectionMode && initialSelectedImageIds && initialSelectedImageIds.length > 0),
   );
+
+  const multiSelect = useImageMultiSelect(
+    useMemo(
+      () => [
+        ...new Set([
+          ...selectableAssets.map((image) => image.id),
+          ...extraInitialAssets.map((image) => image.id),
+        ]),
+      ],
+      [extraInitialAssets, selectableAssets],
+    ),
+    {
+      preserveSelection: isLoading || isResolvingInitialSelection,
+      initialSelectionMode,
+      initialSelectedImageIds,
+    },
+  );
+
+  useEffect(() => {
+    if (!initialSelectionMode || !initialSelectedImageIds || initialSelectedImageIds.length === 0) {
+      setExtraInitialAssets([]);
+      setIsResolvingInitialSelection(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setIsResolvingInitialSelection(true);
+    void runWithDatabaseSpace(space, async (db) => {
+      const targetIds = [...new Set(initialSelectedImageIds)];
+      let resolvedIds = targetIds;
+      if (shouldCollapseStacks) {
+        const placeholders = targetIds.map(() => '?').join(', ');
+        const rows = await db.getAllAsync<{ targetId: number }>(
+          `SELECT DISTINCT COALESCE(s.coverAssetId, ia.id) AS targetId
+           FROM image_assets ia
+           LEFT JOIN asset_stacks s ON s.id = ia.stackId
+           WHERE ia.id IN (${placeholders}) AND ia.deletedAt IS NULL`,
+          ...targetIds,
+        );
+        if (rows.length > 0) {
+          resolvedIds = [...new Set(rows.map((row) => row.targetId))];
+        }
+      }
+      const items = await imageRepository.findByIds(db, resolvedIds, { mediaType: 'all' });
+      return { resolvedIds, items };
+    })
+      .then(({ resolvedIds, items }) => {
+        if (cancelled) return;
+        setExtraInitialAssets(items);
+        multiSelect.setSelectedImageIds(resolvedIds);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setExtraInitialAssets([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsResolvingInitialSelection(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialSelectedImageIds, initialSelectionMode, shouldCollapseStacks, space]);
+
+  useEffect(() => {
+    if (!multiSelect.isSelectionMode && extraInitialAssets.length > 0) {
+      setExtraInitialAssets([]);
+    }
+  }, [extraInitialAssets.length, multiSelect.isSelectionMode]);
 
   const swipeFilterDrawerPanResponder = useEdgeFilterDrawerGesture({
     enabled: !multiSelect.isSelectionMode && !isFilterDrawerOpen,
@@ -552,10 +637,20 @@ export function AllImagesScreen({
     [multiSelect.selectedImageIds],
   );
 
-  const selectedAssets = useMemo(
-    () => selectableAssets.filter((image) => selectedIdSet.has(image.id)),
-    [selectableAssets, selectedIdSet]
-  );
+  const selectedAssets = useMemo(() => {
+    const visibleSelected = selectableAssets.filter((image) => selectedIdSet.has(image.id));
+    if (extraInitialAssets.length === 0) {
+      return visibleSelected;
+    }
+    const seen = new Set(visibleSelected.map((item) => item.id));
+    const merged = [...visibleSelected];
+    for (const extra of extraInitialAssets) {
+      if (selectedIdSet.has(extra.id) && !seen.has(extra.id)) {
+        merged.push(extra);
+      }
+    }
+    return merged;
+  }, [extraInitialAssets, selectableAssets, selectedIdSet]);
 
   const stableBottomInset = useStableBottomInset();
   const selectionListContentContainerStyle = useMemo(
@@ -626,25 +721,14 @@ export function AllImagesScreen({
         }
       : { type: 'ip-all', ipId, filter: { type: 'all' }, space, orderBy: sortOrder };
 
-    void (collectionRef.current?.measureAssetRect(imageId) ?? Promise.resolve(null))
-      .catch(() => null)
-      .then((heroRect) => {
-        const thumbnailUri = asset?.coverThumbnailFileUri ?? asset?.thumbnailFileUri ?? null;
-        onOpenImage(
-          imageId,
-          viewerContext,
-          heroRect
-            ? {
-                ...heroRect,
-                thumbnailUri,
-                assetWidth: asset?.width,
-                assetHeight: asset?.height,
-                dominantHex: asset?.dominantHex,
-              }
-            : null,
-          heroScopeKey,
-        );
-      });
+    openViewerFromGallery({
+      imageId,
+      asset,
+      viewerContext,
+      collectionRef,
+      heroScopeKey,
+      onOpenImage,
+    });
   }
 
   function handleImageLongPress(imageId: number) {
@@ -744,7 +828,6 @@ export function AllImagesScreen({
       );
       setPeekImage((prev) => (prev && prev.id === target.id ? { ...prev, isFavorite: nextFavorite } : prev));
       emitAssetPatched(space, target.id, { isFavorite: nextFavorite });
-      onChanged?.();
     } catch (error) {
       const message = error instanceof Error ? error.message : '未知错误';
       showToast(`收藏状态更新失败：${message}`);
@@ -1436,16 +1519,23 @@ export function AllImagesScreen({
       visible={activeFlipbookStackId != null}
     />
     <ContactSheetLoupeModal
+      enableBatchManagement
       hasMore={media.hasMore}
       images={images}
+      ipId={ipId}
       isLoadingMore={media.isLoadingMore}
       onChanged={() => {
         reload();
         onChanged?.();
       }}
       onClose={() => setIsContactSheetVisible(false)}
+      onDeleted={() => {
+        reload();
+        onChanged?.();
+      }}
       onLoadMore={media.loadMore}
       onSelectImage={(targetId) => handleOpenImageRef.current(targetId)}
+      onSendToAi={onSendToAi}
       onToast={showToast}
       space={space}
       title={ip ? `${ip.name} · 35MM 接触表` : '35MM 接触表'}

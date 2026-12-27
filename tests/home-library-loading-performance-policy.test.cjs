@@ -53,7 +53,7 @@ test('secure image accepts recycling and priority hints without changing privacy
   assert.match(secureImage, /recyclingKey\?:\s*string/);
   assert.match(secureImage, /placeholder\?:\s*ImageProps\['placeholder'\]/);
   assert.match(secureImage, /transition\?:\s*ImageProps\['transition'\]/);
-  assert.match(secureImage, /cachePolicy=\{space === 'personal' \? 'memory' : 'disk'\}/);
+  assert.match(secureImage, /cachePolicy=\{space === 'personal' \? 'memory' : 'memory-disk'\}/);
   assert.match(secureImage, /priority=\{priority\}/);
-  assert.match(secureImage, /recyclingKey=\{recyclingKey\}/);
+  assert.match(secureImage, /recyclingKey=\{recyclingKey(?:\s*\?\?\s*trimmedUri)?\}/);
 });

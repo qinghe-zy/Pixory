@@ -5,21 +5,24 @@
  * - 统一遮罩、圆角、44dp 关闭热区、顶部拖拽指示条与可选底部固定操作栏；
  * - 供插件管理抽屉、引用详情弹窗等全功能共用。
  */
-import React, { memo } from 'react';
+import React, { memo, useEffect } from 'react';
 import {
-  Dimensions,
+  Keyboard,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
   type ViewStyle,
 } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
+import { GestureDetector, ScrollView } from 'react-native-gesture-handler';
 import Animated, { useAnimatedStyle } from 'react-native-reanimated';
 import { useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { InWindowModal as Modal } from '../InWindowModal';
+import { useTwoStageSheet } from '../../hooks/useTwoStageSheet';
 import {
   colors,
   metrics,
@@ -39,6 +42,7 @@ export interface UnifiedBottomSheetProps {
   footer?: React.ReactNode;
   headerRight?: React.ReactNode;
   maxHeightRatio?: number;
+  twoStage?: boolean;
   contentContainerStyle?: ViewStyle;
 }
 
@@ -50,15 +54,37 @@ function UnifiedBottomSheetComponent({
   children,
   footer,
   headerRight,
-  maxHeightRatio = 0.82,
+  maxHeightRatio = 0.86,
+  twoStage = true,
   contentContainerStyle,
 }: UnifiedBottomSheetProps) {
   const insets = useSafeAreaInsets();
-  const screenHeight = Dimensions.get('screen').height;
+  const { height: screenHeight } = useWindowDimensions();
   const availableHeight = Math.max(300, screenHeight - insets.top - insets.bottom);
   const resolvedMaxHeight = Math.round(
     availableHeight * Math.min(0.92, Math.max(0.35, maxHeightRatio)),
   );
+  const collapsedHeight = Math.min(
+    resolvedMaxHeight,
+    Math.max(280, Math.round(availableHeight * 0.56)),
+  );
+  const stage = useTwoStageSheet({
+    visible,
+    collapsedHeight,
+    expandedHeight: resolvedMaxHeight,
+    enabled: twoStage && resolvedMaxHeight - collapsedHeight >= 48,
+    onClose,
+  });
+  const { expand: expandSheet } = stage;
+
+  // Auto-expand sheet when soft keyboard opens so embedded TextInputs always have full room
+  useEffect(() => {
+    if (!visible) return undefined;
+    const sub = Keyboard.addListener('keyboardDidShow', () => {
+      expandSheet();
+    });
+    return () => sub.remove();
+  }, [expandSheet, visible]);
 
   // react-native-keyboard-controller 的 height.value 在键盘弹起时为负值 (0 -> -320)
   // 底部留白必须使用绝对值 Math.abs(height.value)，配合 Math.max 杜绝三键导航栏白缝与避让失效
@@ -88,49 +114,73 @@ function UnifiedBottomSheetComponent({
         <Animated.View
           style={[
             styles.sheet,
-            {
-              maxHeight: resolvedMaxHeight,
-            },
+            stage.sheetAnimatedStyle,
             animatedSheetStyle,
           ]}
         >
-          {/* 顶部物理抓手条尺寸 token 无对应条目，采用轻量固定 36x4 视觉提示条 */}
-          <View style={styles.handleWrap}>
-            <View style={styles.handleBar} />
-          </View>
-
-          <View style={styles.header}>
-            {titleAlign === 'center' && !headerRight ? (
-              <View style={styles.centerLeadSpacer} />
-            ) : null}
-            <Text
-              numberOfLines={1}
-              style={[styles.title, titleAlign === 'center' && styles.titleCentered]}
-            >
-              {title}
-            </Text>
-            <View style={styles.headerActions}>
-              {headerRight}
+          <GestureDetector gesture={stage.headerPanGesture}>
+            <View>
+              {/* 顶部物理抓手条尺寸 token 无对应条目，采用轻量固定 36x4 视觉提示条 */}
               <Pressable
-                accessibilityLabel="关闭"
+                accessibilityLabel={stage.isExpanded ? '收起至半屏' : '展开面板'}
                 accessibilityRole="button"
-                hitSlop={spacing[2]}
-                onPress={onClose}
-                style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}
+                hitSlop={8}
+                onPress={stage.toggleDetent}
+                style={styles.handleWrap}
               >
-                <Ionicons color={colors.text.secondary} name="close" size={metrics.iconSizeMd} />
+                <View style={styles.handleBar} />
               </Pressable>
-            </View>
-          </View>
 
-          <ScrollView
-            bounces={false}
-            contentContainerStyle={[styles.scrollContent, contentContainerStyle]}
-            keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
-          >
-            {children}
-          </ScrollView>
+              <View style={styles.header}>
+                {titleAlign === 'center' && !headerRight ? (
+                  <View style={styles.centerLeadSpacer} />
+                ) : null}
+                <Text
+                  numberOfLines={1}
+                  style={[styles.title, titleAlign === 'center' && styles.titleCentered]}
+                >
+                  {title}
+                </Text>
+                <View style={styles.headerActions}>
+                  {headerRight}
+                  <Pressable
+                    accessibilityLabel="关闭"
+                    accessibilityRole="button"
+                    hitSlop={spacing[2]}
+                    onPress={onClose}
+                    style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}
+                  >
+                    <Ionicons color={colors.text.secondary} name="close" size={metrics.iconSizeMd} />
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          </GestureDetector>
+
+          <GestureDetector gesture={stage.bodyPanGesture}>
+            <View
+              onLayout={(e) => stage.onScrollViewportLayout(e.nativeEvent.layout.height)}
+              style={styles.scrollStage}
+            >
+              <ScrollView
+                bounces={false}
+                contentContainerStyle={[styles.scrollContent, contentContainerStyle]}
+                keyboardShouldPersistTaps="handled"
+                onContentSizeChange={stage.onScrollContentSizeChange}
+                scrollEnabled={stage.scrollEnabled}
+                showsVerticalScrollIndicator={false}
+              >
+                {children}
+              </ScrollView>
+              {stage.showPeekFade ? (
+                <LinearGradient
+                  colors={['rgba(255, 255, 255, 0)', colors.background.surface]}
+                  pointerEvents="none"
+                  style={styles.peekFade}
+                />
+              ) : null}
+            </View>
+          </GestureDetector>
 
           {footer ? <View style={styles.footer}>{footer}</View> : null}
         </Animated.View>
@@ -200,6 +250,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: radius.pill,
+  },
+  scrollStage: {
+    flexShrink: 1,
+    position: 'relative',
+  },
+  peekFade: {
+    bottom: 0,
+    height: 26,
+    left: 0,
+    position: 'absolute',
+    right: 0,
+    zIndex: 3,
   },
   scrollContent: {
     paddingHorizontal: spacing[5],

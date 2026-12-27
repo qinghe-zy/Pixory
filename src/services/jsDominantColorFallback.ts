@@ -69,7 +69,7 @@ const BASE64_LOOKUP = (() => {
   return table;
 })();
 
-function decodeBase64ToBytes(rawInput: string): Uint8Array {
+export function decodeBase64ToBytes(rawInput: string): Uint8Array {
   if (!rawInput) {
     return new Uint8Array(0);
   }
@@ -147,7 +147,7 @@ function paethPredictor(a: number, b: number, c: number): number {
   return c;
 }
 
-function decodePngPixels(bytes: Uint8Array): DecodedPngRgba | null {
+export function decodePngPixels(bytes: Uint8Array): DecodedPngRgba | null {
   if (bytes.length < 33) {
     return null;
   }

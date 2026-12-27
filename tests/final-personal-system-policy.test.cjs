@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
+const { loadTsModule } = require('./helpers/loadTsModule.cjs');
+
 const rootDir = path.resolve(__dirname, '..');
 
 function readProjectFile(relativePath) {
@@ -168,4 +170,111 @@ test('normal-mode development logs redact private file values instead of dumping
   assert.doesNotMatch(importSource, /devLog\('Pixory import persisted image asset:'[\s\S]{0,600}originalFileUri:\s*createdImage\.originalFileUri/);
   assert.doesNotMatch(importSource, /devLog\('Pixory import development check summary:'[\s\S]{0,900}imageAssetsWriteResult:\s*item\.image/);
   assert.match(batchSource, /devLog\('Pixory batch delete verification JSON:'[\s\S]{0,120}JSON\.stringify/);
+});
+
+test('clearAllPersonalSessionCaches physically clears every registered personal memory cache on lock/reset', () => {
+  const registry = loadTsModule('src/services/personalSessionCleanup.ts');
+  const sharedMocks = {
+    '../services/personalSessionCleanup': registry,
+    './personalSessionCleanup': registry,
+    '../../services/personalSessionCleanup': registry,
+    'react-native': {
+      InteractionManager: { runAfterInteractions: (fn) => { fn(); return { cancel: () => {} }; } },
+    },
+    react: {
+      useCallback: (fn) => fn,
+      useEffect: () => {},
+      useRef: (v) => ({ current: v }),
+      useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+      useMemo: (fn) => fn(),
+      useSyncExternalStore: (_sub, snap) => snap(),
+    },
+    '../utils/perfMetrics': {
+      perfRecordBackNavQuery: () => {},
+      perfRecordBackNavSkeleton: () => {},
+    },
+    '../database': {
+      runWithDatabaseSpace: async () => null,
+      settingsRepository: {},
+    },
+    '../services/imagePaletteService': {
+      extractAndPersistIpPalette: async () => null,
+      extractImagePaletteFromUri: async () => [],
+      getCachedImagePaletteForUri: () => null,
+      isSolidNeutralColor: () => false,
+      parseStoredPaletteHexes: () => [],
+      pickDominantColorFromSwatches: () => null,
+      selectDisplayPaletteHexes: () => [],
+    },
+    '../utils/immersivePalette': {
+      DEFAULT_SOFT_MIST_THEME: {},
+      buildImmersiveTheme: () => ({}),
+      buildSoftMistTheme: () => ({}),
+    },
+    '../services/dockColorCache': {
+      getCachedDockHex: () => null,
+      setCachedDockHex: () => {},
+    },
+    '../design/tokens': {
+      colors: { accent: '#000000' },
+    },
+  };
+
+  const screenLoad = loadTsModule('src/hooks/useScreenLoad.ts', sharedMocks);
+  const mediaReaderCache = loadTsModule('src/media/mediaReaderSessionCache.ts', sharedMocks);
+  const softMist = loadTsModule('src/hooks/useSoftMistBackdrop.ts', sharedMocks);
+  const dockDominant = loadTsModule('src/hooks/useDockDominantHex.ts', sharedMocks);
+  const aiMutations = loadTsModule('src/services/aiHomeMutationEvents.ts', sharedMocks);
+  const assetMutations = loadTsModule('src/services/assetMutationEvents.ts', sharedMocks);
+  const fileStorage = loadTsModule('src/services/fileStorageService.ts', {
+    ...sharedMocks,
+    'expo-file-system/legacy': {
+      documentDirectory: 'file:///mock-doc/',
+      getInfoAsync: async () => ({ exists: true, isDirectory: true }),
+      makeDirectoryAsync: async () => {},
+    },
+    '../native/pixoryMediaModule': {
+      copyUriToFileWithProgress: async () => {},
+    },
+  });
+
+  // Seed personal memory caches
+  mediaReaderCache.setMediaReaderOrderedIdsSession('personal', 'personal:ip-all:1', 0, [101, 102]);
+  mediaReaderCache.setMediaReaderOrderedIdsSession('normal', 'normal:ip-all:1', 0, [1, 2]);
+  aiMutations.markAllAiHomeDomainsMutated('personal');
+  aiMutations.markAiThreadsMutated('normal');
+  assetMutations.emitAssetDeleted('personal', 88);
+  assetMutations.emitRecentViewedMutated('personal');
+  assert.deepEqual(mediaReaderCache.getMediaReaderOrderedIdsSession('personal', 'personal:ip-all:1', 0), [101, 102]);
+  assert.equal(aiMutations.getAiThreadsMutationVersion('personal'), 1);
+  assert.equal(assetMutations.getAssetMutationVersion('personal'), 1);
+  assert.equal(assetMutations.getRecentViewedMutationVersion('personal'), 1);
+
+  // Verify lock/reset wires clearAllPersonalSessionCaches and in-flight personal hooks guard isDatabaseSpaceActive
+  const appSource = readProjectFile('App.tsx');
+  const personalSvcSource = readProjectFile('src/services/personalSystemService.ts');
+  const softMistSource = readProjectFile('src/hooks/useSoftMistBackdrop.ts');
+  const dockDominantSource = readProjectFile('src/hooks/useDockDominantHex.ts');
+  assert.match(appSource, /clearAllPersonalSessionCaches\(\)/);
+  assert.match(personalSvcSource, /clearAllPersonalSessionCaches\(\)/);
+  assert.match(softMistSource, /isDatabaseSpaceActive\('personal'\)/);
+  assert.match(dockDominantSource, /isDatabaseSpaceActive\('personal'\)/);
+
+  // Execute unified cleanup
+  registry.clearAllPersonalSessionCaches();
+
+  // Personal caches must all be empty / reset, while normal space stays intact
+  assert.equal(mediaReaderCache.getMediaReaderOrderedIdsSession('personal', 'personal:ip-all:1', 0), undefined);
+  assert.deepEqual(mediaReaderCache.getMediaReaderOrderedIdsSession('normal', 'normal:ip-all:1', 0), [1, 2]);
+  assert.equal(screenLoad.hasPersonalScreenLoadCacheEntries(), false);
+  assert.equal(softMist.getCachedSoftMistAvatarUri('personal'), undefined);
+  assert.equal(dockDominant.getCachedPersonalDockDominantHex(), undefined);
+  assert.equal(fileStorage.isAppDirectoriesEnsured('personal'), false);
+  assert.equal(aiMutations.getAiThreadsMutationVersion('personal'), 0);
+  assert.equal(aiMutations.getImThreadsMutationVersion('personal'), 0);
+  assert.equal(aiMutations.getRoleCardsMutationVersion('personal'), 0);
+  assert.equal(aiMutations.getAiAppearanceMutationVersion('personal'), 0);
+  assert.equal(aiMutations.getAiThreadsMutationVersion('normal'), 1);
+  assert.equal(assetMutations.getAssetMutationVersion('personal'), 0);
+  assert.equal(assetMutations.getRecentViewedMutationVersion('personal'), 0);
 });

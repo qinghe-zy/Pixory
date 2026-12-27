@@ -25,6 +25,15 @@ export interface UseImThreadFeedResult extends ImFeedResult {
   markBatchRead: (threads: ImThreadListItem[]) => Promise<void>;
 }
 
+function buildImThreadFeedSignature(items: ImThreadListItem[]): string {
+  return items
+    .map(
+      (t) =>
+        `${t.id}|${t.title}|${t.lastMessagePreview ?? ''}|${t.updatedAt}|${t.unreadCount ?? 0}|${t.isPinned ? 1 : 0}|${t.isFolded ? 1 : 0}|${t.isHiddenFromList ? 1 : 0}|${t.avatarUri ?? ''}`
+    )
+    .join('\n');
+}
+
 export function useImThreadFeed(
   space: PixorySpace,
   refreshTrigger?: number,
@@ -33,10 +42,12 @@ export function useImThreadFeed(
   const [threads, setThreads] = useState<ImThreadListItem[]>([]);
   const [initialLoading, setInitialLoading] = useState(enabled);
   const spaceRef = useRef(space);
+  const lastThreadsSignatureRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (spaceRef.current !== space) {
       spaceRef.current = space;
+      lastThreadsSignatureRef.current = null;
       setThreads([]);
       setInitialLoading(enabled);
     }
@@ -50,7 +61,11 @@ export function useImThreadFeed(
     try {
       const items = await listImThreads(requestSpace, { onlyChatted: true });
       if (spaceRef.current === requestSpace) {
-        setThreads(items);
+        const nextSig = buildImThreadFeedSignature(items);
+        if (lastThreadsSignatureRef.current !== nextSig) {
+          lastThreadsSignatureRef.current = nextSig;
+          setThreads(items);
+        }
       }
     } catch (err) {
       console.warn('[useImThreadFeed] listImThreads failed:', err);

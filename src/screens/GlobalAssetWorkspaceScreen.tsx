@@ -25,6 +25,7 @@ import { AssetFilterDrawer, FilterOptionChip } from '../components/AssetFilterDr
 import { AssetPeekModal } from '../components/AssetPeekModal';
 import { BatchImageOrganizePanel } from '../components/BatchImageOrganizePanel';
 import { ChromaticConstellationModal } from '../components/gallery/ChromaticConstellationModal';
+import { ContactSheetLoupeModal } from '../components/gallery/ContactSheetLoupeModal';
 import { SwissColorSlabMixerSheet } from '../components/gallery/SwissColorSlabMixerSheet';
 import { useRouteFocus } from '../components/RootOverlayPortal';
 import { ChromaticRibbon } from '../components/ChromaticRibbon';
@@ -93,6 +94,7 @@ import {
 import { useScreenLoad } from '../hooks/useScreenLoad';
 import { useStableBottomInset, useStableTopInset } from '../hooks/useStableTopInset';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { openViewerFromGallery, type OpenImageViewerFn } from '../navigation/openViewerFromGallery';
 import { useOrganizePageStylePreference } from '../services/aiChatPreferences';
 import { useAssetListPreferences } from '../services/assetListPreferences';
 import { emitAssetPatched } from '../services/assetMutationEvents';
@@ -160,12 +162,7 @@ export interface GlobalAssetWorkspaceScreenProps {
   initialTagIds?: number[];
   onBack?: () => void;
   onChanged?: () => void;
-  onOpenImage: (
-    imageId: number,
-    context: ImageViewerContext,
-    heroOriginRect?: HeroSourceRect | null,
-    heroScopeKey?: string,
-  ) => void;
+  onOpenImage: OpenImageViewerFn;
   onOpenImageDetail: (imageId: number) => void;
   onSelectionModeChange?: (active: boolean) => void;
   onSendToAi?: (images: ImageListItem[]) => void;
@@ -216,6 +213,7 @@ export function GlobalAssetWorkspaceScreen({
   const [isFilterDrawerOpen, setIsFilterDrawerOpen] = useState(false);
   const [isColorSlabMixerOpen, setIsColorSlabMixerOpen] = useState(false);
   const [isConstellationOpen, setIsConstellationOpen] = useState(false);
+  const [isContactSheetVisible, setIsContactSheetVisible] = useState(false);
   const [recipeMatchMeta, setRecipeMatchMeta] = useState<{ exactCount: number; fallbackCount: number }>({
     exactCount: 0,
     fallbackCount: 0,
@@ -733,25 +731,14 @@ export function GlobalAssetWorkspaceScreen({
       orderBy: sortOrder,
     };
 
-    void (collectionRef.current?.measureAssetRect(imageId) ?? Promise.resolve(null))
-      .catch(() => null)
-      .then((heroRect) => {
-        const thumbnailUri = asset?.coverThumbnailFileUri ?? asset?.thumbnailFileUri ?? null;
-        onOpenImage(
-          imageId,
-          viewerContext,
-          heroRect
-            ? {
-                ...heroRect,
-                thumbnailUri,
-                assetWidth: asset?.width,
-                assetHeight: asset?.height,
-                dominantHex: asset?.dominantHex,
-              }
-            : null,
-          heroScopeKey,
-        );
-      });
+    openViewerFromGallery({
+      imageId,
+      asset,
+      viewerContext,
+      collectionRef,
+      heroScopeKey,
+      onOpenImage,
+    });
   }
 
   function handleOpenImage(imageId: number) {
@@ -798,7 +785,6 @@ export function GlobalAssetWorkspaceScreen({
       );
       setPeekImage((prev) => (prev && prev.id === target.id ? { ...prev, isFavorite: nextFavorite } : prev));
       emitAssetPatched(space, target.id, { isFavorite: nextFavorite });
-      onChanged?.();
     } catch (error) {
       showToast(`收藏状态更新失败：${error instanceof Error ? error.message : '未知错误'}`);
     }
@@ -1288,6 +1274,7 @@ export function GlobalAssetWorkspaceScreen({
             onChangeDensityState={setDensityState}
             onChangeSortOrder={handleChangeSortOrder}
             onChangeViewMode={setViewMode}
+            onOpenContactSheet={images.length > 0 ? () => setIsContactSheetVisible(true) : undefined}
             onToggleCardPresentation={toggleCardPresentation}
             onToggleSelectAll={multiSelect.toggleSelectAll}
             onToggleSelectionMode={handleToggleSelectionMode}
@@ -1847,6 +1834,29 @@ export function GlobalAssetWorkspaceScreen({
           visible={isColorSlabMixerOpen}
         />
       ) : null}
+
+      <ContactSheetLoupeModal
+        enableBatchManagement
+        hasMore={media.hasMore}
+        images={images}
+        isLoadingMore={media.isLoadingMore}
+        onChanged={() => {
+          reloadAll();
+          onChanged?.();
+        }}
+        onClose={() => setIsContactSheetVisible(false)}
+        onDeleted={() => {
+          reloadAll();
+          onChanged?.();
+        }}
+        onLoadMore={media.loadMore}
+        onSelectImage={(targetId) => handleOpenImageRef.current(targetId)}
+        onSendToAi={onSendToAi}
+        onToast={showToast}
+        space={space}
+        title="全部素材 · 35MM 接触表"
+        visible={isContactSheetVisible}
+      />
 
       {isEmbeddedOrganizeTab ? (
         <ChromaticConstellationModal

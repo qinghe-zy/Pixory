@@ -6,6 +6,7 @@ import {
   type AiProviderRecord,
   type PixorySpace,
 } from '../database';
+import { invalidateActiveProviderConfigCache } from '../core/llm-transport/secureApiKey';
 import { BUILT_IN_PROVIDERS } from './aiConstants';
 import { hashPromptCacheText } from './aiPromptCache';
 import { builtInModelsForProvider } from './providerRegistry';
@@ -237,6 +238,7 @@ export async function getSavedProviderApiKey(providerId: string, space: PixorySp
 
 export async function saveProviderBaseUrl(space: PixorySpace, providerId: string, baseUrl: string | null): Promise<void> {
   await runWithDatabaseSpace(space, (db) => aiProviderRepository.updateProviderBaseUrl(db, providerId, baseUrl ? normalizeBaseUrl(baseUrl) || null : null));
+  invalidateActiveProviderConfigCache(space);
 }
 
 export async function saveProviderEmbeddingBaseUrl(space: PixorySpace, providerId: string, embeddingBaseUrl: string | null): Promise<void> {
@@ -252,6 +254,7 @@ export async function saveProviderDefaultModels(
   defaults: { defaultChatModelId?: string | null; defaultEmbeddingModelId?: string | null }
 ): Promise<void> {
   await runWithDatabaseSpace(space, (db) => aiProviderRepository.updateProviderDefaults(db, providerId, defaults));
+  invalidateActiveProviderConfigCache(space);
   if (defaults.defaultEmbeddingModelId !== undefined) {
     invalidateRagEngineCache(space);
   }
@@ -290,6 +293,7 @@ function withTimeoutSignal(ms: number): { cancel: () => void; signal: AbortSigna
 
 export async function selectProvider(space: PixorySpace, providerId: string): Promise<void> {
   await runWithDatabaseSpace(space, (db) => settingsRepository.setDefaultAiProviderId(db, providerId));
+  invalidateActiveProviderConfigCache(space);
 }
 
 export async function getDefaultChatProviderId(space: PixorySpace): Promise<string | null> {
@@ -314,6 +318,7 @@ export async function saveManualChatModel(space: PixorySpace, providerId: string
     }
     await aiProviderRepository.updateProviderDefaults(db, provider.id, { defaultChatModelId: trimmedModelId });
   });
+  invalidateActiveProviderConfigCache(space);
 }
 
 export async function saveManualChatModelCandidate(space: PixorySpace, providerId: string, modelId: string): Promise<void> {
@@ -334,6 +339,7 @@ export async function saveManualChatModelCandidate(space: PixorySpace, providerI
     }
   }
   await runWithDatabaseSpace(space, (db) => aiProviderRepository.upsertModels(db, provider.id, [manualModelRecord(provider, trimmedModelId)]));
+  invalidateActiveProviderConfigCache(space);
 }
 
 export async function recordSuccessfulProviderModel(space: PixorySpace, providerId: string, modelId: string): Promise<void> {
@@ -347,6 +353,7 @@ export async function recordSuccessfulProviderModel(space: PixorySpace, provider
   }
   const successfulModelRecord = await buildSuccessfulModelRecord(space, providerId, provider, trimmedModelId);
   await runWithDatabaseSpace(space, (db) => aiProviderRepository.upsertModels(db, provider.id, [successfulModelRecord]));
+  invalidateActiveProviderConfigCache(space);
 }
 
 export async function saveManualEmbeddingModel(space: PixorySpace, providerId: string, modelId: string): Promise<void> {
@@ -381,6 +388,7 @@ export async function deleteProviderModel(space: PixorySpace, providerId: string
     throw new Error('内置模型不能删除。');
   }
   await runWithDatabaseSpace(space, (db) => aiProviderRepository.deleteProviderModelAndCleanup(db, providerId, modelId));
+  invalidateActiveProviderConfigCache(space);
 }
 
 export async function deleteProviderModels(

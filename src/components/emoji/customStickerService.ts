@@ -25,6 +25,12 @@ import {
   joinStoragePath,
 } from '../../services/fileStorageService';
 import { ALL_COMPANION_STICKERS } from './emojiCatalog';
+import { getPresetStickerRemoteUriById } from './stickerPackDownloadService';
+import { hydrateBuiltinStickerCache } from './stickerLocalCache';
+import {
+  registerRemoteStickerLocalUri,
+  unregisterRemoteStickerLocalUriByLocalUri,
+} from './stickerUriCache';
 import {
   registerCustomStickers,
   unregisterCustomSticker,
@@ -159,21 +165,24 @@ export const CustomStickerService = {
     const db = await getDatabase(space);
     await customStickerRepository.insertCustomSticker(db, record);
 
-    // 实时挂载到 AI 认知引擎
-    registerCustomStickers([
-      {
-        id: record.id,
-        name: record.name,
-        animatedUri: record.uri,
-        previewUri: record.previewUri || undefined,
-        packId: record.packId || undefined,
-        width: record.width || 140,
-        height: record.height || 140,
-        bucket: (record.emotionBucket as CoreEmotionBucket) || 'laugh',
-        keywords: record.keywords,
-        tags: record.keywords,
-      },
-    ]);
+    // 实时挂载到当前空间的 AI 认知引擎
+    registerCustomStickers(
+      [
+        {
+          id: record.id,
+          name: record.name,
+          animatedUri: record.uri,
+          previewUri: record.previewUri || undefined,
+          packId: record.packId || undefined,
+          width: record.width || 140,
+          height: record.height || 140,
+          bucket: (record.emotionBucket as CoreEmotionBucket) || 'laugh',
+          keywords: record.keywords,
+          tags: record.keywords,
+        },
+      ],
+      space
+    );
 
     return record;
   },
@@ -352,8 +361,8 @@ export const CustomStickerService = {
       await customStickerRepository.insertStickerPack(db, packRecord);
       await customStickerRepository.batchInsertCustomStickers(db, stickerRecords);
 
-      // 6. 批量注册至 AI 认知引擎
-      registerCustomStickers(resolvableItems);
+      // 6. 批量注册至当前空间的 AI 认知引擎
+      registerCustomStickers(resolvableItems, space);
 
       return {
         success: true,
@@ -373,7 +382,23 @@ export const CustomStickerService = {
    */
   async hydrateCustomStickers(space: PixorySpace = 'normal'): Promise<CustomStickerRecord[]> {
     try {
-      // 1. 先注入预置的多元伴侣贴纸 (萌宠、道具、手势)
+      // 0. 扫描已缓存的内置动态表情目录
+      await hydrateBuiltinStickerCache(space);
+
+      // 1. 从数据库查询用户自定义和导入/下载的表情，先注册远程->本地 URI 映射
+      const db = await getDatabase(space);
+      const records = await customStickerRepository.listCustomStickers(db, space);
+
+      for (const r of records) {
+        if (r.packId) {
+          const remoteUri = getPresetStickerRemoteUriById(r.id);
+          if (remoteUri && r.uri && !/^https?:\/\//i.test(r.uri)) {
+            registerRemoteStickerLocalUri(space, remoteUri, r.uri, r.packId);
+          }
+        }
+      }
+
+      // 2. 注入预置的多元伴侣贴纸（保留规范远程 URL，避免把空间专属本地路径写入语义引擎；发送/渲染时再按 space 解析本地缓存）
       const presetResolvables: ResolvableStickerItem[] = ALL_COMPANION_STICKERS.map((s) => ({
         id: s.id,
         name: s.name,
@@ -385,11 +410,7 @@ export const CustomStickerService = {
         keywords: [s.name, s.emotionBucket || ''].filter(Boolean),
         tags: [s.category || 'prop'],
       }));
-      registerCustomStickers(presetResolvables);
-
-      // 2. 从数据库查询用户自定义和导入的表情
-      const db = await getDatabase(space);
-      const records = await customStickerRepository.listCustomStickers(db, space);
+      registerCustomStickers(presetResolvables, space);
 
       if (records.length > 0) {
         const userResolvables: ResolvableStickerItem[] = records.map((r) => ({
@@ -404,7 +425,7 @@ export const CustomStickerService = {
           keywords: r.keywords,
           tags: r.keywords,
         }));
-        registerCustomStickers(userResolvables);
+        registerCustomStickers(userResolvables, space);
       }
 
       return records;
@@ -422,8 +443,12 @@ export const CustomStickerService = {
     const existing = await customStickerRepository.getCustomStickerById(db, id);
     if (existing) {
       await customStickerRepository.deleteCustomSticker(db, id);
-      unregisterCustomSticker(id);
+      unregisterCustomSticker(id, space);
+      unregisterRemoteStickerLocalUriByLocalUri(space, existing.uri);
       void FileSystem.deleteAsync(existing.uri, { idempotent: true }).catch(() => {});
+      if (existing.previewUri && existing.previewUri !== existing.uri) {
+        void FileSystem.deleteAsync(existing.previewUri, { idempotent: true }).catch(() => {});
+      }
     }
   },
 };

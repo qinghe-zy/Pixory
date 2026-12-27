@@ -95,6 +95,29 @@ export const colors = {
     matPureWhite: '#F7F7F5',
     matObsidian: '#111113',
   },
+  list: {
+    // Four-tier editorial ink hierarchy for light cotton-paper surfaces
+    inkPrimary: '#18181B',
+    inkBody: '#26262B',
+    inkSecondary: '#6E6E77',
+    inkMuted: '#9898A2',
+    hairline: 'rgba(24, 24, 27, 0.06)',
+    borderSubtle: 'rgba(24, 24, 27, 0.08)',
+    borderMedium: 'rgba(24, 24, 27, 0.14)',
+    paperCanvas: '#FAFAF8',
+    paperCard: 'rgba(255, 253, 250, 0.84)',
+    paperPlate: '#F4F2EC',
+    paperStamp: '#EFECE6',
+    paperWarmIcon: '#F2EFE9',
+    rowPressed: 'rgba(24, 24, 27, 0.035)',
+    rowPinned: 'rgba(24, 24, 27, 0.024)',
+    terracotta: '#B8503C',
+    terracottaSoft: 'rgba(184, 80, 60, 0.12)',
+    darkroomCard: 'rgba(26, 25, 29, 0.90)',
+    darkroomBorder: 'rgba(244, 241, 234, 0.14)',
+    darkroomInk: '#F4F1EA',
+    darkroomMuted: 'rgba(244, 241, 234, 0.68)',
+  },
 } as const;
 
 export type Colors = typeof colors;

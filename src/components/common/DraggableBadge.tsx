@@ -29,6 +29,10 @@ export interface DraggableBadgeProps {
   style?: StyleProp<ViewStyle>;
   /** 无障碍描述 */
   accessibilityLabel?: string;
+  /** 可选外部共享锁定信号：手指落入角标热区时立即置 true，用于高优先级屏蔽底栏横向 Pan */
+  externalActiveSV?: SharedValue<boolean>;
+  /** 可选回调：仅在真正触发拖拽（onStart 激活）并结束时调用，用于写入底栏防误触抑制窗口；轻点不调用 */
+  onDragEndSuppress?: () => void;
 }
 
 const SNAP_DISTANCE = 50; // 拉断水滴的距离阈值 (dp)
@@ -106,6 +110,8 @@ export function DraggableBadge({
   textColor = '#FFFFFF',
   style,
   accessibilityLabel,
+  externalActiveSV,
+  onDragEndSuppress,
 }: DraggableBadgeProps) {
   if (count <= 0) {
     return null;
@@ -119,10 +125,25 @@ export function DraggableBadge({
     onDismissRef.current = onDismiss;
   }, [onDismiss]);
 
+  const onDragEndSuppressRef = useRef(onDragEndSuppress);
+  useEffect(() => {
+    onDragEndSuppressRef.current = onDragEndSuppress;
+  }, [onDragEndSuppress]);
+
+  // Guard against unmount/interruption leaving parent bottom-bar pan permanently locked
+  useEffect(() => {
+    return () => {
+      if (externalActiveSV) {
+        externalActiveSV.value = false;
+      }
+    };
+  }, [externalActiveSV]);
+
   // Reanimated 共享驱动值
   const tx = useSharedValue(0);
   const ty = useSharedValue(0);
   const isDragging = useSharedValue(false);
+  const didActivateDragSV = useSharedValue(false);
   const hasSnapped = useSharedValue(false);
   const isExploding = useSharedValue(false);
   const explodeProgress = useSharedValue(0);
@@ -139,11 +160,23 @@ export function DraggableBadge({
     onDismissRef.current?.();
   }, []);
 
+  const handleDragEndSuppress = useCallback(() => {
+    onDragEndSuppressRef.current?.();
+  }, []);
+
   const panGesture = useMemo(() => {
     return Gesture.Pan()
       .activeOffsetX([-6, 6])
       .activeOffsetY([-6, 6])
+      .onBegin(() => {
+        // 仅抢占锁屏蔽底栏横向 Pan，绝不在此处写点击抑制（轻点须正常透传给伴聊 Tab）
+        didActivateDragSV.value = false;
+        if (externalActiveSV) {
+          externalActiveSV.value = true;
+        }
+      })
       .onStart(() => {
+        didActivateDragSV.value = true;
         isDragging.value = true;
         hasSnapped.value = false;
         isExploding.value = false;
@@ -197,11 +230,31 @@ export function DraggableBadge({
         }
       })
       .onFinalize(() => {
+        if (externalActiveSV) {
+          externalActiveSV.value = false;
+        }
+        if (didActivateDragSV.value) {
+          didActivateDragSV.value = false;
+          runOnJS(handleDragEndSuppress)();
+        }
         if (!hasSnapped.value && !isExploding.value) {
           isDragging.value = false;
         }
       });
-  }, [explodeProgress, handleDismissComplete, hasSnapped, isDragging, isExploding, triggerSnapHaptic, triggerSuccessHaptic, tx, ty]);
+  }, [
+    didActivateDragSV,
+    explodeProgress,
+    externalActiveSV,
+    handleDismissComplete,
+    handleDragEndSuppress,
+    hasSnapped,
+    isDragging,
+    isExploding,
+    triggerSnapHaptic,
+    triggerSuccessHaptic,
+    tx,
+    ty,
+  ]);
 
   // 外层容器动态层级提升（拖拽时提升至 9999 避免被列表兄弟行或图标遮挡）
   const animatedContainerStyle = useAnimatedStyle(() => {
@@ -329,19 +382,18 @@ export function DraggableBadge({
         />
       ))}
 
-      {/* 1. 手指跟随的主体徽标 */}
+      {/* 1. 手指跟随的主体徽标（底栏态显式提供 36x36dp 优先捕获热区） */}
       <GestureDetector gesture={panGesture}>
         <Animated.View
+          collapsable={false}
           hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-          style={[
-            styles.badgePill,
-            { backgroundColor: badgeColor },
-            animatedHeadStyle,
-          ]}
+          style={[isBottomTab && styles.bottomTabCaptureTarget, animatedHeadStyle]}
         >
-          <Text numberOfLines={1} style={[styles.badgeText, { color: textColor }]}>
-            {displayText}
-          </Text>
+          <View style={[styles.badgePill, { backgroundColor: badgeColor }]}>
+            <Text allowFontScaling={false} numberOfLines={1} style={[styles.badgeText, { color: textColor }]}>
+              {displayText}
+            </Text>
+          </View>
         </Animated.View>
       </GestureDetector>
     </Animated.View>
@@ -359,9 +411,15 @@ const styles = StyleSheet.create({
   },
   bottomTabPosition: {
     position: 'absolute',
-    top: -4,
-    right: -10,
+    top: -14,
+    right: -20,
     zIndex: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bottomTabCaptureTarget: {
+    width: 36,
+    height: 36,
     alignItems: 'center',
     justifyContent: 'center',
   },

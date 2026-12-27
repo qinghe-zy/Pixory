@@ -22,6 +22,7 @@ import { ImDocumentMinimalViewer } from '../../components/document/ImDocumentMin
 import { exportDocumentToShare } from '../utils/documentExport';
 import { useImChatSession } from '../hooks/useImChatSession';
 import { AppDialog } from '../../components/AppDialog';
+import { LazyMountedOverlay } from '../../components/LazyMountedOverlay';
 import { resolveAttachmentKind } from '../../utils/attachmentKind';
 import type { ChatImageViewerState } from '../../utils/chatImageGallery';
 import { buildImImageViewerState } from '../utils/imImageGallery';
@@ -33,7 +34,7 @@ export interface ImChatScreenProps {
   roleCardId: string;
   roleName: string;
   roleAvatarUri?: string | null; initialLeftOpen?: boolean; initialRightOpen?: boolean;
-  onBack: () => void;
+  onBack: () => void; onOpenProviderSettings?: () => void;
   onOpenRoleDetail?: (roleCardId: string) => void;
   onNewRole?: () => void;
   onImportRole?: () => void;
@@ -52,7 +53,7 @@ export function ImChatScreen({
   roleAvatarUri,
   initialLeftOpen,
   initialRightOpen,
-  onBack, onOpenRoleDetail, onNewRole, onImportRole, onSwitchCompanion,
+  onBack, onOpenProviderSettings, onOpenRoleDetail, onNewRole, onImportRole, onSwitchCompanion,
 }: ImChatScreenProps) {
   const [leftOpen, setLeftOpen] = useState(initialLeftOpen ?? false);
   const [rightOpen, setRightOpen] = useState(initialRightOpen ?? false);
@@ -73,14 +74,14 @@ export function ImChatScreen({
 
   const {
     messages, isInitialLoading, initialUnreadCount, subText, livingState, userAvatarUri, companionName, companionAvatarUri,
-    threadSettings, actionMenuVisible, activeMessageForMenu, menuAnchor, handleActionMenuClose,
-    handleDeleteMessage, handleEditResend, handleToggleVoiceTranscript, handleSpeakMessage, handleRetryMessage, handleSend, handleSendVoice, handleSendSticker, handleCamera, handlePhoto,
+    threadSettings, actionMenuVisible, activeMessageForMenu, menuAnchor, handleActionMenuClose, canRegenerateActiveMessage,
+    handleDeleteMessage, handleEditResend, handleRegenerateAssistantTurn, handleToggleVoiceTranscript, handleSpeakMessage, handleRetryMessage, handleSend, handleSendVoice, handleSendSticker, handleCamera, handlePhoto,
     handleFile, handleIpSend, handleLongPress, handleClear, handleNudge, handleNudgeSelf,
     handleUpdateSettings, handleSetAvatarUri, handleSetBackgroundUri,
     handlePickAvatarFromAlbum, handleClearAvatar, handlePickBackgroundFromAlbum, handleClearBackground,
     handleExportHistory, handleImportHistory, handleDraftChange, handleStartDiaryResonance,
     fillDraftText, reloadMessages, sessionDialog, closeSessionDialog,
-  } = useImChatSession({ space, threadId, roleCardId, initialRoleName: roleName, initialRoleAvatarUri: roleAvatarUri });
+  } = useImChatSession({ space, threadId, roleCardId, initialRoleName: roleName, initialRoleAvatarUri: roleAvatarUri, onOpenProviderSettings });
 
   const activeTheme = buildImThemeFromPreferences(
     undefined,
@@ -128,16 +129,16 @@ export function ImChatScreen({
           <ImInputBar fillDraftText={fillDraftText} onCameraPress={() => void handleCamera()} onInputGestureActiveChange={handleInputGestureActiveChange} onSelectFile={() => void handleFile()} onSelectImage={() => void handlePhoto()} onSelectIp={() => setIpTarget('chat')} onSend={(text) => { chatListRef.current?.scrollToBottom(true); void handleSend(text); }} onSendVoice={(voice) => { chatListRef.current?.scrollToBottom(true); void handleSendVoice(voice); }} onSendSticker={(sticker) => void handleSendSticker(sticker)} onTextChange={handleDraftChange} ref={inputBarRef} space={space} />
         </View>
       </ImPushScaleDrawerStage>
-      <ImImageViewerModal images={viewerState?.images} initialIndex={viewerState?.initialIndex} onClose={() => setViewerState(null)} space={space} visible={Boolean(viewerState)} />
-      <ImDiaryBookModal companionAvatarUri={companionAvatarUri} companionName={companionName} onChatWithDiary={handleStartDiaryResonance} onClose={() => { setDiaryOpen(false); void reloadMessages(); }} onDiaryGenerated={reloadMessages} roleCardId={roleCardId} space={space} threadId={threadId} visible={diaryOpen} />
-      <ImIpAssetPickerModal onClose={() => setIpTarget(null)} onConfirmSend={(asset) => { if (ipTarget === 'chat') void handleIpSend(asset); else if (ipTarget === 'avatar') void handleSetAvatarUri(asset.images[0]?.uri || null); else if (ipTarget === 'background') void handleSetBackgroundUri(asset.images[0]?.uri || null); setIpTarget(null); }} space={space} visible={Boolean(ipTarget)} />
-      <ImModelPickerModal currentModelId={threadSettings.modelId} currentProviderId={threadSettings.providerId} onClose={() => setModelOpen(false)} onSelect={(pId, mId) => { void handleUpdateSettings({ providerId: pId, modelId: mId }); setModelOpen(false); }} space={space} visible={modelOpen} />
-      <ImMessageSearchModal companionAvatarUri={companionAvatarUri} companionName={companionName} onClose={() => setSearchOpen(false)} onSelectMessage={(id) => setHighlightedMessageId(id)} space={space} threadId={threadId} userAvatarUri={userAvatarUri} visible={searchOpen} />
-      <ImMessageActionMenu anchorX={menuAnchor.x} anchorY={menuAnchor.y} message={activeMessageForMenu} onClose={handleActionMenuClose} onDelete={(m) => void handleDeleteMessage(m)} onEditResend={(m) => void handleEditResend(m)} onSelectText={(m) => setSelectedTextMessage(m)} onSpeakMessage={(m) => void handleSpeakMessage(m)} onToggleVoiceTranscript={(m) => void handleToggleVoiceTranscript(m)} visible={actionMenuVisible} />
-      <MessageTextSelectionModal content={cleanSelectedContent} onClose={() => setSelectedTextMessage(null)} onOpenSandbox={(s) => setActiveSandbox(s)} visible={Boolean(selectedTextMessage)} />
-      <AiSandboxViewerModal code={activeSandbox?.code || ''} language={activeSandbox?.language} onClose={() => setActiveSandbox(null)} title={activeSandbox?.title} visible={Boolean(activeSandbox)} />
-      <ImDocumentMinimalViewer content={activeDocument?.content} documentTitle={activeDocument?.title} documentUri={activeDocument?.uri} initialMode={activeDocument?.mode || 'clean'} onClose={() => setActiveDocument(null)} onExport={activeDocument ? () => void exportDocumentToShare(activeDocument) : undefined} visible={Boolean(activeDocument)} />
-      <AppDialog appearance="opaqueMonochrome" visible={Boolean(sessionDialog?.visible)} title={sessionDialog?.title || ''} message={sessionDialog?.message} danger={sessionDialog?.danger} primaryLabel={sessionDialog?.primaryLabel || '确定'} onPrimary={() => sessionDialog?.onPrimary?.()} secondaryLabel={sessionDialog?.secondaryLabel} tertiaryLabel={sessionDialog?.tertiaryLabel} onTertiary={sessionDialog?.onTertiary} actionLayout={sessionDialog?.actionLayout || 'horizontal'} onClose={closeSessionDialog} />
+      <LazyMountedOverlay visible={Boolean(viewerState)}><ImImageViewerModal images={viewerState?.images} initialIndex={viewerState?.initialIndex} onClose={() => setViewerState(null)} space={space} visible={Boolean(viewerState)} /></LazyMountedOverlay>
+      <LazyMountedOverlay visible={diaryOpen}><ImDiaryBookModal companionAvatarUri={companionAvatarUri} companionName={companionName} onChatWithDiary={handleStartDiaryResonance} onClose={() => { setDiaryOpen(false); void reloadMessages(); }} onDiaryGenerated={reloadMessages} roleCardId={roleCardId} space={space} threadId={threadId} visible={diaryOpen} /></LazyMountedOverlay>
+      <LazyMountedOverlay visible={Boolean(ipTarget)}><ImIpAssetPickerModal onClose={() => setIpTarget(null)} onConfirmSend={(asset) => { if (ipTarget === 'chat') void handleIpSend(asset); else if (ipTarget === 'avatar') void handleSetAvatarUri(asset.images[0]?.uri || null); else if (ipTarget === 'background') void handleSetBackgroundUri(asset.images[0]?.uri || null); setIpTarget(null); }} space={space} visible={Boolean(ipTarget)} /></LazyMountedOverlay>
+      <LazyMountedOverlay visible={modelOpen}><ImModelPickerModal currentModelId={threadSettings.modelId} currentProviderId={threadSettings.providerId} onClose={() => setModelOpen(false)} onSelect={(pId, mId) => { void handleUpdateSettings({ providerId: pId, modelId: mId }); setModelOpen(false); }} space={space} visible={modelOpen} /></LazyMountedOverlay>
+      <LazyMountedOverlay visible={searchOpen}><ImMessageSearchModal companionAvatarUri={companionAvatarUri} companionName={companionName} onClose={() => setSearchOpen(false)} onSelectMessage={(id) => setHighlightedMessageId(id)} space={space} threadId={threadId} userAvatarUri={userAvatarUri} visible={searchOpen} /></LazyMountedOverlay>
+      <LazyMountedOverlay visible={actionMenuVisible}><ImMessageActionMenu anchorX={menuAnchor.x} anchorY={menuAnchor.y} canRegenerate={canRegenerateActiveMessage} message={activeMessageForMenu} onClose={handleActionMenuClose} onDelete={(m) => void handleDeleteMessage(m)} onEditResend={(m) => void handleEditResend(m)} onRegenerate={(m) => void handleRegenerateAssistantTurn(m)} onSelectText={(m) => setSelectedTextMessage(m)} onSpeakMessage={(m) => void handleSpeakMessage(m)} onToggleVoiceTranscript={(m) => void handleToggleVoiceTranscript(m)} visible={actionMenuVisible} /></LazyMountedOverlay>
+      <LazyMountedOverlay visible={Boolean(selectedTextMessage)}><MessageTextSelectionModal content={cleanSelectedContent} onClose={() => setSelectedTextMessage(null)} onOpenSandbox={(s) => setActiveSandbox(s)} visible={Boolean(selectedTextMessage)} /></LazyMountedOverlay>
+      <LazyMountedOverlay visible={Boolean(activeSandbox)}><AiSandboxViewerModal code={activeSandbox?.code || ''} language={activeSandbox?.language} onClose={() => setActiveSandbox(null)} title={activeSandbox?.title} visible={Boolean(activeSandbox)} /></LazyMountedOverlay>
+      <LazyMountedOverlay visible={Boolean(activeDocument)}><ImDocumentMinimalViewer content={activeDocument?.content} documentTitle={activeDocument?.title} documentUri={activeDocument?.uri} initialMode={activeDocument?.mode || 'clean'} onClose={() => setActiveDocument(null)} onExport={activeDocument ? () => void exportDocumentToShare(activeDocument) : undefined} visible={Boolean(activeDocument)} /></LazyMountedOverlay>
+      <LazyMountedOverlay visible={Boolean(sessionDialog?.visible)}><AppDialog appearance="opaqueMonochrome" visible={Boolean(sessionDialog?.visible)} title={sessionDialog?.title || ''} message={sessionDialog?.message} danger={sessionDialog?.danger} primaryLabel={sessionDialog?.primaryLabel || '确定'} onPrimary={() => sessionDialog?.onPrimary?.()} secondaryLabel={sessionDialog?.secondaryLabel} tertiaryLabel={sessionDialog?.tertiaryLabel} onTertiary={sessionDialog?.onTertiary} actionLayout={sessionDialog?.actionLayout || 'horizontal'} onClose={closeSessionDialog} /></LazyMountedOverlay>
     </ImThemeProvider>
   );
 }

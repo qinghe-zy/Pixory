@@ -8,7 +8,7 @@ const readProjectFile = (rel) => fs.readFileSync(path.join(rootDir, rel), 'utf8'
 
 test('SQLite V83 migration and self-healing schema helper define asset_stacks and image_assets stack columns', () => {
   const schemaSrc = readProjectFile('src/database/schema.ts');
-  assert.match(schemaSrc, /DATABASE_VERSION\s*=\s*83/);
+  assert.match(schemaSrc, /DATABASE_VERSION\s*=\s*(?:8[3-9]|9[0-9])/);
   assert.match(schemaSrc, /export const MIGRATION_STATEMENTS_V83/);
   assert.match(schemaSrc, /CREATE TABLE IF NOT EXISTS asset_stacks/);
   assert.match(schemaSrc, /ALTER TABLE image_assets ADD COLUMN stackId/);

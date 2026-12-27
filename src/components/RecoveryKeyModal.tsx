@@ -195,8 +195,8 @@ const styles = StyleSheet.create({
   charText: {
     color: colors.text.primary,
     fontSize: 28,
-    fontWeight: '700',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontWeight: '400',
+    fontFamily: typography.family.monoBold,
     marginBottom: 4,
   },
   cursor: {
@@ -211,8 +211,8 @@ const styles = StyleSheet.create({
   customHyphen: {
     color: colors.text.primary,
     fontSize: 28,
-    fontWeight: '700',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontWeight: '400',
+    fontFamily: typography.family.monoBold,
     marginHorizontal: spacing[1],
   },
   hiddenInput: {
@@ -281,9 +281,9 @@ const styles = StyleSheet.create({
   keyText: {
     color: colors.text.primary,
     fontSize: 32,
-    fontWeight: '700',
+    fontWeight: '400',
     letterSpacing: 4,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: typography.family.monoBold,
   },
   actions: {
     flexDirection: 'row',
@@ -314,6 +314,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: 4,
     textAlign: 'center',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: typography.family.mono,
   },
 });

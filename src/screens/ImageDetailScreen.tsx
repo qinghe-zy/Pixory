@@ -45,13 +45,14 @@ import {
   readAssetHeaderMetadata,
   type ParsedAssetHeaderMetadata,
 } from '../services/assetMetadataParser';
-import { emitAssetDeleted, emitAssetPatched } from '../services/assetMutationEvents';
+import { emitAssetDeleted, emitAssetPatched, emitAssetRestored } from '../services/assetMutationEvents';
 import { getFileInfo } from '../services/fileStorageService';
 import { setLastViewedAssetId } from '../services/globalViewState';
 import { saveImageToSystemAlbum } from '../services/mediaLibraryService';
 import { devLog } from '../utils/dev';
 import { formatDateTime, formatFileSize, formatImageDimensions } from '../utils/formatters';
 import { formatImageAssetCode } from '../utils/imageAssetCode';
+import { formatFrameTimecode } from '../utils/videoJogWheelMath';
 
 interface ImageDetailScreenProps {
   imageId: number;
@@ -67,6 +68,7 @@ interface ImageDetailScreenProps {
   onOpenIp?: (ipId: number) => void;
   onOpenGroup?: (ipId: number, groupId: number) => void;
   onOpenTag?: (tagId: number) => void;
+  onOpenSourceVideo?: (videoId: number, timestampMs: number) => void;
   onDeleted: () => void;
 }
 
@@ -109,6 +111,7 @@ export function ImageDetailScreen({
   onOpenIp,
   onOpenGroup,
   onOpenTag,
+  onOpenSourceVideo,
   onDeleted,
 }: ImageDetailScreenProps) {
   const insets = useSafeAreaInsets();
@@ -136,6 +139,7 @@ export function ImageDetailScreen({
   const [isSavingToAlbum, setIsSavingToAlbum] = useState(false);
   const [isUpdatingFavorite, setIsUpdatingFavorite] = useState(false);
   const isUpdatingFavoriteRef = useRef(false);
+  const [sourceVideoActive, setSourceVideoActive] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const onRefreshedRef = useRef(onRefreshed);
@@ -148,6 +152,7 @@ export function ImageDetailScreen({
     let isMounted = true;
     setHeaderMetadata(null);
     setStackInfo(null);
+    setSourceVideoActive(false);
     setIsNoteExpanded(false);
 
     async function load() {
@@ -170,7 +175,7 @@ export function ImageDetailScreen({
           throw new Error('没有找到这张图片。');
         }
 
-        const [groupItems, contextItems, loadedStack, originalInfo, thumbnailInfo] =
+        const [groupItems, contextItems, loadedStack, activeSourceVideo, originalInfo, thumbnailInfo] =
           await Promise.all([
             runWithDatabaseSpace(routeSpace, (db) =>
               imageRepository.findGroupsByImageId(db, imageId),
@@ -180,6 +185,13 @@ export function ImageDetailScreen({
               ? runWithDatabaseSpace(routeSpace, (db) =>
                   assetStackRepository.findStackWithMembers(db, detail.stackId!),
                 )
+              : Promise.resolve(null),
+            detail.sourceVideoAssetId
+              ? runWithDatabaseSpace(routeSpace, (db) =>
+                  imageRepository.findDetailById(db, detail.sourceVideoAssetId!, {
+                    mediaType: 'video',
+                  }),
+                ).catch(() => null)
               : Promise.resolve(null),
             getFileInfo(detail.originalFileUri),
             detail.thumbnailFileUri
@@ -192,6 +204,7 @@ export function ImageDetailScreen({
         }
 
         setImage(detail);
+        setSourceVideoActive(Boolean(activeSourceVideo && !activeSourceVideo.deletedAt));
         setTags(tagItems);
         setGroups(groupItems);
         setContextImages(contextItems);
@@ -276,7 +289,6 @@ export function ImageDetailScreen({
           updatedAt: updated.updatedAt,
         });
         emitAssetPatched(routeSpace, image.id, { isFavorite: updated.isFavorite });
-        onRefreshedRef.current();
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : '未知错误';
@@ -311,7 +323,7 @@ export function ImageDetailScreen({
             await runWithDatabaseSpace(routeSpace, (db) =>
               imageRepository.restoreMany(db, [image.id]),
             );
-            onRefreshedRef.current();
+            emitAssetRestored(routeSpace, image.id);
             showToast('已恢复');
           })();
         },
@@ -610,6 +622,25 @@ export function ImageDetailScreen({
                       : '原图文件缺失，请检查本地存储或恢复备份'}
                   </Text>
                 </View>
+              ) : null}
+              {image.sourceVideoAssetId && sourceVideoActive && onOpenSourceVideo ? (
+                <Pressable
+                  accessibilityLabel="跳回源视频对应时间点"
+                  accessibilityRole="button"
+                  onPress={() =>
+                    onOpenSourceVideo(
+                      image.sourceVideoAssetId!,
+                      image.sourceVideoTimestampMs ?? 0,
+                    )
+                  }
+                  style={({ pressed }) => [styles.sourceVideoPill, pressed && styles.pressed]}
+                >
+                  <Ionicons color={colors.gallery.inkPrimary} name="film-outline" size={13} />
+                  <Text style={styles.sourceVideoPillText}>
+                    {`源自视频 · ${formatFrameTimecode(image.sourceVideoTimestampMs ?? 0)} 跳回原片`}
+                  </Text>
+                  <Ionicons color={colors.gallery.inkSecondary} name="arrow-forward" size={12} />
+                </Pressable>
               ) : null}
             </View>
 
@@ -1065,6 +1096,25 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     flexDirection: 'row',
     gap: spacing[1.5],
+  },
+  sourceVideoPill: {
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    backgroundColor: 'rgba(23, 22, 20, 0.05)',
+    borderColor: 'rgba(23, 22, 20, 0.14)',
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 6,
+    marginTop: spacing[1.5],
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  sourceVideoPillText: {
+    color: colors.gallery.inkPrimary,
+    fontFamily: typography.family.mono,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
   },
   integrityDot: {
     borderRadius: 3,

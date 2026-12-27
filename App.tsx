@@ -5,27 +5,55 @@ import * as SplashScreen from 'expo-splash-screen';
 import * as Updates from 'expo-updates';
 import { useFonts, PlayfairDisplay_400Regular, PlayfairDisplay_400Regular_Italic } from '@expo-google-fonts/playfair-display';
 import { JetBrainsMono_400Regular, JetBrainsMono_700Bold } from '@expo-google-fonts/jetbrains-mono';
-import { NotoSansSC_400Regular } from '@expo-google-fonts/noto-sans-sc/400Regular';
-import { NotoSansSC_500Medium } from '@expo-google-fonts/noto-sans-sc/500Medium';
 import { MaShanZheng_400Regular } from '@expo-google-fonts/ma-shan-zheng';
-import { ZCOOLXiaoWei_400Regular } from '@expo-google-fonts/zcool-xiaowei';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, AppState, BackHandler, InteractionManager, Linking, Platform, ScrollView, StyleSheet, Text, View, Dimensions } from 'react-native';
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentType } from 'react';
+import { Alert, AppState, BackHandler, InteractionManager, Linking, Platform, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
-import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import Animated, { useSharedValue, useAnimatedStyle, withTiming, type SharedValue } from 'react-native-reanimated';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+import Animated, { Easing, cancelAnimation, useAnimatedStyle, useReducedMotion, useSharedValue, withDelay, withSequence, withSpring, withTiming, type SharedValue } from 'react-native-reanimated';
 import type { SQLiteDatabase } from 'expo-sqlite';
 
+function createLazyScreen<TComponent extends ComponentType<any>>(
+  loader: () => TComponent
+): TComponent {
+  let CachedComponent: TComponent | null = null;
+  const LazyScreen = (props: ComponentProps<TComponent>) => {
+    if (!CachedComponent) {
+      CachedComponent = loader();
+    }
+    const Resolved = CachedComponent as ComponentType<any>;
+    return <Resolved {...props} />;
+  };
+  return LazyScreen as unknown as TComponent;
+}
+
+function useFocusedRefreshToken(rawToken: number, focused: boolean): number {
+  const [syncedToken, setSyncedToken] = useState(rawToken);
+  useEffect(() => {
+    if (focused && syncedToken !== rawToken) {
+      setSyncedToken(rawToken);
+    }
+  }, [focused, rawToken, syncedToken]);
+  return focused ? rawToken : syncedToken;
+}
+
 import { AppDialog } from './src/components/AppDialog';
+import { LazyMountedOverlay } from './src/components/LazyMountedOverlay';
 import { AppScreen, FloatingFooterContext } from './src/components/AppScreen';
 import { AppToastProvider, useToast } from './src/components/AppToast';
 import { RootOverlayHost, RootOverlayProvider, RouteFocusProvider } from './src/components/RootOverlayPortal';
-import { ArchiveReaderScreen } from './src/screens/ArchiveReaderScreen';
-import { BackupExportManagerScreen } from './src/screens/BackupExportManagerScreen';
-import { BackupScreen } from './src/screens/BackupScreen';
-import { BottomTabBar, type RootTabKey } from './src/components/BottomTabBar';
-import { StrictPager } from './src/components/StrictPager';
+const ArchiveReaderScreen = createLazyScreen<typeof import('./src/screens/ArchiveReaderScreen').ArchiveReaderScreen>(() => require('./src/screens/ArchiveReaderScreen').ArchiveReaderScreen);
+const BackupExportManagerScreen = createLazyScreen<typeof import('./src/screens/BackupExportManagerScreen').BackupExportManagerScreen>(() => require('./src/screens/BackupExportManagerScreen').BackupExportManagerScreen);
+const BackupScreen = createLazyScreen<typeof import('./src/screens/BackupScreen').BackupScreen>(() => require('./src/screens/BackupScreen').BackupScreen);
+import { BottomTabBar, resolveFloatingBottomBarMetrics, type RootTabKey } from './src/components/BottomTabBar';
+import {
+  BottomTabBarQuickSwitcher,
+  type BottomTabBarQuickSwitcherHandle,
+  type BottomTabBarQuickSwitcherResult,
+} from './src/components/tabBar/BottomTabBarQuickSwitcher';
+import { resolveBottomBarStyleExtraHeight } from './src/components/tabBar/tabBarShared';
+import { ROOT_PAGER_SPRING, StrictPager } from './src/components/StrictPager';
 import { PersonalStealthCurtain } from './src/components/PersonalStealthCurtain';
 import { PersonalUnlockModal } from './src/components/PersonalUnlockModal';
 import { PrimaryButton } from './src/components/PrimaryButton';
@@ -42,6 +70,7 @@ import { pauseColorExtractionForBackground, resumeColorExtractionFromBackground 
 import type { ImageColorHueBucket } from './src/utils/colorSpectrum';
 import type { PaletteToneVariant, VisualSimilarityMode } from './src/utils/visualSimilarity';
 import { colors, spacing, typography, componentTokens, layout, radius, shadows } from './src/design/tokens';
+import { markGalleryDisplayFontLoaded } from './src/design/tokens/fontConfig';
 import { imageRepository, initDatabase, resetDatabaseSpaceCache, runWithDatabaseSpace, settingsRepository, type IpLibraryFilter, type PixorySpace } from './src/database';
 import { AllImagesScreen } from './src/screens/AllImagesScreen';
 import { BatchManageImagesScreen } from './src/screens/BatchManageImagesScreen';
@@ -58,15 +87,15 @@ import { GlobalSearchScreen } from './src/screens/GlobalSearchScreen';
 import { GroupImagesScreen } from './src/screens/GroupImagesScreen';
 import { GroupCoverPickerScreen } from './src/screens/GroupCoverPickerScreen';
 import { GroupOverviewScreen } from './src/screens/GroupOverviewScreen';
-import { AboutScreen } from './src/screens/AboutScreen';
+const AboutScreen = createLazyScreen<typeof import('./src/screens/AboutScreen').AboutScreen>(() => require('./src/screens/AboutScreen').AboutScreen);
 import { clearFastMediaBytesCache, HomeLibraryScreen } from './src/screens/HomeLibraryScreen';
 import { clearSpaceStorageSnapshotCache } from './src/services/storageUsageSnapshotCache';
 import { GlobalHeartbeatEngine } from './src/im/heartbeat/globalHeartbeatEngine';
-import { AiBranchTreeScreen } from './src/screens/AiBranchTreeScreen';
+const AiBranchTreeScreen = createLazyScreen<typeof import('./src/screens/AiBranchTreeScreen').AiBranchTreeScreen>(() => require('./src/screens/AiBranchTreeScreen').AiBranchTreeScreen);
 import { AiChatScreen } from './src/screens/AiChatScreen';
 import { FileTransferScreen } from './src/screens/FileTransferScreen';
 import { AiChatSearchScreen } from './src/screens/AiChatSearchScreen';
-import { AiDocumentReaderScreen } from './src/screens/AiDocumentReaderScreen';
+const AiDocumentReaderScreen = createLazyScreen<typeof import('./src/screens/AiDocumentReaderScreen').AiDocumentReaderScreen>(() => require('./src/screens/AiDocumentReaderScreen').AiDocumentReaderScreen);
 import { AiHistoryScreen } from './src/screens/AiHistoryScreen';
 import { AiHomeScreen, clearAiHomeMemoryCache, preloadAiHomeData } from './src/screens/AiHomeScreen';
 import { clearCachedRoleCards } from './src/components/ai/AiRoleCardRail';
@@ -75,22 +104,22 @@ import { AiKnowledgeBaseScreen } from './src/screens/AiKnowledgeBaseScreen';
 import { AiMaterialImportScreen } from './src/screens/AiMaterialImportScreen';
 import { AiMaterialListScreen } from './src/screens/AiMaterialListScreen';
 import { AiMemoryBoardScreen } from './src/screens/AiMemoryBoardScreen';
-import { AiProviderSettingsScreen } from './src/screens/AiProviderSettingsScreen';
+const AiProviderSettingsScreen = createLazyScreen<typeof import('./src/screens/AiProviderSettingsScreen').AiProviderSettingsScreen>(() => require('./src/screens/AiProviderSettingsScreen').AiProviderSettingsScreen);
 import { AiRoleCardEditorScreen } from './src/screens/AiRoleCardEditorScreen';
 import { AiRoleCardDetailScreen } from './src/screens/AiRoleCardDetailScreen';
 import { AiRoleLibraryScreen } from './src/screens/AiRoleLibraryScreen';
 import { AiSessionConfigScreen } from './src/screens/AiSessionConfigScreen';
-import { VoiceSettingsScreen } from './src/voice/ui/VoiceSettingsScreen';
+const VoiceSettingsScreen = createLazyScreen<typeof import('./src/voice/ui/VoiceSettingsScreen').VoiceSettingsScreen>(() => require('./src/voice/ui/VoiceSettingsScreen').VoiceSettingsScreen);
 import { ImChatScreen } from './src/im/screens/ImChatScreen';
 import { ImHomeScreen } from './src/im/screens/ImHomeScreen';
 import { ImCompanionSettingsScreen } from './src/im/screens/ImCompanionSettingsScreen';
 import { getOrCreateImThread, getTotalImUnreadCount, clearAllImUnread } from './src/im/repository/imThreadRepository';
 import { exportRoleContinuityPackage } from './src/ai/aiRoleCardContinuityExportService';
 import { listRoleCards } from './src/ai/aiRoleCardService';
-import { DiaryReaderScreen } from './src/screens/DiaryReaderScreen';
-import { DreamReaderScreen } from './src/screens/DreamReaderScreen';
-import { CompanionInnerLifeScreen } from './src/screens/CompanionInnerLifeScreen';
-import { CompanionRuntimeManagerScreen } from './src/screens/CompanionRuntimeManagerScreen';
+const DiaryReaderScreen = createLazyScreen<typeof import('./src/screens/DiaryReaderScreen').DiaryReaderScreen>(() => require('./src/screens/DiaryReaderScreen').DiaryReaderScreen);
+const DreamReaderScreen = createLazyScreen<typeof import('./src/screens/DreamReaderScreen').DreamReaderScreen>(() => require('./src/screens/DreamReaderScreen').DreamReaderScreen);
+const CompanionInnerLifeScreen = createLazyScreen<typeof import('./src/screens/CompanionInnerLifeScreen').CompanionInnerLifeScreen>(() => require('./src/screens/CompanionInnerLifeScreen').CompanionInnerLifeScreen);
+const CompanionRuntimeManagerScreen = createLazyScreen<typeof import('./src/screens/CompanionRuntimeManagerScreen').CompanionRuntimeManagerScreen>(() => require('./src/screens/CompanionRuntimeManagerScreen').CompanionRuntimeManagerScreen);
 import { applyRoleCardToThread, createNormalThreadFromRoleCard, type AiMessageFavoriteListItem } from './src/ai/aiChatService';
 import { adoptBranchSelection } from './src/ai/aiBranchTreeService';
 import type { ComposerEntranceReason } from './src/ai/aiComposerEntrancePolicy';
@@ -107,19 +136,22 @@ import type { AiBranchScope } from './src/database/repositories/aiThreadReposito
 import { ImageDetailScreen } from './src/screens/ImageDetailScreen';
 import { ImageViewerScreen } from './src/screens/ImageViewerScreen';
 import type { HeroSourceRect } from './src/components/SharedAssetHeroOverlay';
+import { IpHeroTransitionOverlay } from './src/components/IpHeroTransitionOverlay';
+import { triggerReverseIpHeroTransition } from './src/navigation/ipHeroCoordinator';
 import type { AiComposerAttachment } from './src/components/ai/AiChatComposer';
 import type { ImageListItem } from './src/database';
 import { toAiComposerAttachments } from './src/utils/assetActions';
-import { ImportDevelopmentScreen } from './src/screens/ImportDevelopmentScreen';
-import { DuplicateReviewScreen } from './src/screens/DuplicateReviewScreen';
-import { ImportBatchHistoryScreen } from './src/screens/ImportBatchHistoryScreen';
-import { ImportBatchReviewScreen, type BatchInitialMode } from './src/screens/ImportBatchReviewScreen';
+const ImportDevelopmentScreen = createLazyScreen<typeof import('./src/screens/ImportDevelopmentScreen').ImportDevelopmentScreen>(() => require('./src/screens/ImportDevelopmentScreen').ImportDevelopmentScreen);
+const DuplicateReviewScreen = createLazyScreen<typeof import('./src/screens/DuplicateReviewScreen').DuplicateReviewScreen>(() => require('./src/screens/DuplicateReviewScreen').DuplicateReviewScreen);
+const ImportBatchHistoryScreen = createLazyScreen<typeof import('./src/screens/ImportBatchHistoryScreen').ImportBatchHistoryScreen>(() => require('./src/screens/ImportBatchHistoryScreen').ImportBatchHistoryScreen);
+import type { BatchInitialMode } from './src/screens/ImportBatchReviewScreen';
+const ImportBatchReviewScreen = createLazyScreen<typeof import('./src/screens/ImportBatchReviewScreen').ImportBatchReviewScreen>(() => require('./src/screens/ImportBatchReviewScreen').ImportBatchReviewScreen);
 import { ImportImagesScreen } from './src/screens/ImportImagesScreen';
 import { IpDetailScreen } from './src/screens/IpDetailScreen';
 import { IpCoverPickerScreen } from './src/screens/IpCoverPickerScreen';
-import { IpStorageDetailScreen } from './src/screens/IpStorageDetailScreen';
+const IpStorageDetailScreen = createLazyScreen<typeof import('./src/screens/IpStorageDetailScreen').IpStorageDetailScreen>(() => require('./src/screens/IpStorageDetailScreen').IpStorageDetailScreen);
 import { MeScreen } from './src/screens/MeScreen';
-import { DiagnosticsSettingsScreen } from './src/screens/DiagnosticsSettingsScreen';
+const DiagnosticsSettingsScreen = createLazyScreen<typeof import('./src/screens/DiagnosticsSettingsScreen').DiagnosticsSettingsScreen>(() => require('./src/screens/DiagnosticsSettingsScreen').DiagnosticsSettingsScreen);
 import { NotificationSettingsScreen } from './src/screens/NotificationSettingsScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { SystemSessionsSettingsScreen } from './src/screens/SystemSessionsSettingsScreen';
@@ -129,13 +161,13 @@ import { ChatAppearanceSettingsScreen } from './src/screens/ChatAppearanceSettin
 import { ProfileInfoScreen } from './src/screens/ProfileInfoScreen';
 import { PerformanceSettingsScreen } from './src/screens/PerformanceSettingsScreen';
 import { PasswordAndSecurityScreen } from './src/screens/PasswordAndSecurityScreen';
-import { DeveloperModeSettingsScreen } from './src/screens/DeveloperModeSettingsScreen';
+const DeveloperModeSettingsScreen = createLazyScreen<typeof import('./src/screens/DeveloperModeSettingsScreen').DeveloperModeSettingsScreen>(() => require('./src/screens/DeveloperModeSettingsScreen').DeveloperModeSettingsScreen);
 import { initializeDiagnostics } from './src/diagnostics/diagnosticLogger';
 import { MoveImageGroupScreen } from './src/screens/MoveImageGroupScreen';
-import { OriginalStorageScreen } from './src/screens/OriginalStorageScreen';
+const OriginalStorageScreen = createLazyScreen<typeof import('./src/screens/OriginalStorageScreen').OriginalStorageScreen>(() => require('./src/screens/OriginalStorageScreen').OriginalStorageScreen);
 import { OrganizeScreen } from './src/screens/OrganizeScreen';
 import { PlaceholderScreen } from './src/screens/PlaceholderScreen';
-import { ProductDocumentationScreen } from './src/screens/ProductDocumentationScreen';
+const ProductDocumentationScreen = createLazyScreen<typeof import('./src/screens/ProductDocumentationScreen').ProductDocumentationScreen>(() => require('./src/screens/ProductDocumentationScreen').ProductDocumentationScreen);
 import { QuickOrganizeScreen } from './src/screens/QuickOrganizeScreen';
 import { RecentViewedScreen } from './src/screens/RecentViewedScreen';
 import { TagResultScreen } from './src/screens/TagResultScreen';
@@ -164,6 +196,7 @@ import {
   generateAndSetRecoveryKey,
   forceResetPersonalPassword,
   getPersonalBackgroundLockTimeoutMs,
+  isPersonalScopedCacheKey,
   subscribePersonalBackgroundLockTimeout,
   getPersonalLockStatus,
   subscribePersonalLockStatus,
@@ -181,18 +214,35 @@ import {
   type NativeShareItem,
 } from './src/native/pixoryMediaModule';
 import { ShareCollectScreen } from './src/screens/ShareCollectScreen';
-import { StorageUsageScreen } from './src/screens/StorageUsageScreen';
-import { ChatStorageUsageScreen } from './src/screens/ChatStorageUsageScreen';
-import { MilestonesDetailScreen } from './src/screens/MilestonesDetailScreen';
+const StorageUsageScreen = createLazyScreen<typeof import('./src/screens/StorageUsageScreen').StorageUsageScreen>(() => require('./src/screens/StorageUsageScreen').StorageUsageScreen);
+const ChatStorageUsageScreen = createLazyScreen<typeof import('./src/screens/ChatStorageUsageScreen').ChatStorageUsageScreen>(() => require('./src/screens/ChatStorageUsageScreen').ChatStorageUsageScreen);
+const MilestonesDetailScreen = createLazyScreen<typeof import('./src/screens/MilestonesDetailScreen').MilestonesDetailScreen>(() => require('./src/screens/MilestonesDetailScreen').MilestonesDetailScreen);
 import type { AiDocumentReaderLocator } from './src/ai/readers/readerTypes';
 import {
+  getBottomTabBarLongPressHintSeen,
+  getBottomTabBarSwitcherTipSeen,
   getCachedAiSidebarStyleMode,
+  markBottomTabBarLongPressHintSeen,
+  markBottomTabBarSwitcherTipSeen,
+  preloadBottomTabBarStylePreference,
+  useBottomTabBarStylePreference,
   useHomePageStylePreference,
   useOrganizePageStylePreference,
 } from './src/services/aiChatPreferences';
 import { useUserSoftMistBackdrop } from './src/hooks/useSoftMistBackdrop';
+import { useDockDominantHex } from './src/hooks/useDockDominantHex';
 import { clearAssetListPreferencesCache } from './src/services/assetListPreferences';
 import { resumeColorExtraction, suspendColorExtraction } from './src/services/colorExtractionService';
+import { clearAllPersonalSessionCaches } from './src/services/personalSessionCleanup';
+import { markAiThreadsMutated } from './src/services/aiHomeMutationEvents';
+import { preloadImageViewerPreferences } from './src/services/mediaExperiencePreferences';
+import {
+  perfMarkBackNavStart,
+  perfMarkPersonalDbReady,
+  perfMarkPersonalUnlockStart,
+  perfMarkTabSwitchPagerStart,
+  perfMarkTabSwitchStart,
+} from './src/utils/perfMetrics';
 
 void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
@@ -228,12 +278,15 @@ type AppRoute =
       name: 'all-images';
       ipId: number;
       space: PixorySpace;
+      initialFavoriteOnly?: boolean;
       initialHueBucket?: ImageColorHueBucket | null;
       initialIncludeSecondaryPalette?: boolean;
       initialSimilarSeedImage?: ImageListItem | null;
       initialSimilarityMode?: VisualSimilarityMode;
       initialPaletteToneVariant?: PaletteToneVariant;
       initialRecipeSwatches?: PaletteSwatch[] | null;
+      initialSelectionMode?: boolean;
+      initialSelectedImageIds?: number[];
     }
   | {
       name: 'global-assets';
@@ -254,13 +307,14 @@ type AppRoute =
       context: ImageViewerContext;
       heroOriginRect?: HeroSourceRect | null;
       heroScopeKey?: string;
+      initialImage?: ImageListItem | null;
       sessionMode?: 'primary' | 'similar';
       sessionLabel?: string;
       routeKey?: string;
     }
   | { name: 'image-detail'; imageId: number; space: PixorySpace; context?: ImageViewerContext }
   | { name: 'video-detail'; videoId: number; space: PixorySpace }
-  | { name: 'video-player'; videoId: number; space: PixorySpace }
+  | { name: 'video-player'; videoId: number; space: PixorySpace; initialPlaybackTimeMs?: number }
   | { name: 'external-video-player'; uri: string; fileName: string; mimeType?: string | null; fileSize?: number | null }
   | { name: 'archive-reader'; uri: string; fileName: string }
   | { name: 'external-package-placeholder'; fileName: string }
@@ -644,34 +698,53 @@ function getUpdateVersionKey(update: AppUpdateInfo): string {
 }
 
 export default function App() {
+  const { width: windowWidth } = useWindowDimensions();
+  const sw = Math.max(1, Math.round(windowWidth));
+  const swRef = useRef(sw);
+  swRef.current = sw;
   const globalScrollOffset = useSharedValue(0);
+  const rootPagerTargetIndexSV = useSharedValue(0);
 
   const [fontsLoaded, fontError] = useFonts({
-    NotoSansSC_400Regular,
-    NotoSansSC_500Medium,
+    // Only lightweight Latin/Mono accent fonts (~586 KB total) load on frame 1;
+    // regular CJK UI and IM/AI chat follow the device's native system font (saves 20.6 MB cold-start block).
     JetBrainsMono_400Regular,
     JetBrainsMono_700Bold,
+    PlayfairDisplay_400Regular,
+    PlayfairDisplay_400Regular_Italic,
   });
   const [isReady, setIsReady] = useState(false);
   const [routeStack, setRouteStack] = useState<AppRoute[]>([INITIAL_ROUTE]);
   const routeStackRef = useRef(routeStack);
-  const [libraryRefreshToken, setLibraryRefreshToken] = useState(0);
+  const [libraryRefreshTokens, setLibraryRefreshTokens] = useState<Record<PixorySpace, number>>({
+    normal: 0,
+    personal: 0,
+  });
   const [initializationError, setInitializationError] = useState<string | null>(null);
   const [initializationKey, setInitializationKey] = useState(0);
   const [checkingFixUpdate, setCheckingFixUpdate] = useState(false);
 
+  const bumpLibraryRefreshToken = useCallback((space: PixorySpace | 'both' = 'both') => {
+    setLibraryRefreshTokens((current) => {
+      if (space === 'both') {
+        return { normal: current.normal + 1, personal: current.personal + 1 };
+      }
+      return { ...current, [space]: current[space] + 1 };
+    });
+  }, []);
+
   useEffect(() => {
     const unsubNormal = subscribeTaxonomyChanged('normal', () => {
-      setLibraryRefreshToken((current) => current + 1);
+      bumpLibraryRefreshToken('normal');
     });
     const unsubPersonal = subscribeTaxonomyChanged('personal', () => {
-      setLibraryRefreshToken((current) => current + 1);
+      bumpLibraryRefreshToken('personal');
     });
     return () => {
       unsubNormal();
       unsubPersonal();
     };
-  }, []);
+  }, [bumpLibraryRefreshToken]);
 
   // 初始化失败时（此时常规更新检查尚未运行）主动拉取 OTA 修复包，避免用户被困在失败页。
   const handleCheckFixUpdate = useCallback(async (silent = false) => {
@@ -703,7 +776,6 @@ export default function App() {
       void handleCheckFixUpdate(true);
     }
   }, [handleCheckFixUpdate, initializationError]);
-  const [globalSearchQuery, setGlobalSearchQuery] = useState('');
   const [personalSessionState, setPersonalSessionState] = useState<PersonalSessionState>('locked');
   const [personalSession, setPersonalSession] = useState<SpaceSession | null>(null);
   const [personalCredentialAvailable, setPersonalCredentialAvailable] = useState<boolean | null>(null);
@@ -724,6 +796,9 @@ export default function App() {
 
   const currentRoute = routeStack[routeStack.length - 1] ?? INITIAL_ROUTE;
   const activeSpace = personalSessionState === 'unlocked' ? 'personal' : 'normal';
+  const activeSpaceRef = useRef<PixorySpace>(activeSpace);
+  activeSpaceRef.current = activeSpace;
+  const libraryRefreshToken = libraryRefreshTokens[activeSpace];
   const currentTab = currentRoute.name === 'root' ? currentRoute.tab : undefined;
   const [renderedTabs, setRenderedTabs] = useState<Set<RootTabKey>>(
     new Set([currentTab ?? 'home'])
@@ -736,8 +811,15 @@ export default function App() {
     if (!isReady) {
       return;
     }
-    void initializeDiagnostics(activeSpace).catch(() => undefined);
     GlobalHeartbeatEngine.shared.start();
+    let diagInteraction: ReturnType<typeof InteractionManager.runAfterInteractions> | null = null;
+    const diagTimer = setTimeout(() => {
+      diagInteraction = InteractionManager.runAfterInteractions(() => {
+        void initializeDiagnostics(activeSpace).catch(() => undefined);
+        void preloadImageViewerPreferences().catch(() => undefined);
+      });
+    }, activeSpace === 'personal' ? 1200 : 400);
+
     let interaction: ReturnType<typeof InteractionManager.runAfterInteractions> | null = null;
     const preloadDelayMs = activeSpace === 'personal' ? 5000 : 1600;
     const timer = setTimeout(() => {
@@ -748,6 +830,8 @@ export default function App() {
       });
     }, preloadDelayMs);
     return () => {
+      clearTimeout(diagTimer);
+      diagInteraction?.cancel();
       clearTimeout(timer);
       interaction?.cancel();
     };
@@ -756,10 +840,27 @@ export default function App() {
   const currentRouteRef = useRef(currentRoute);
   currentRouteRef.current = currentRoute;
 
-  // Incremented when the user navigates back to root from an overlay (e.g.
-  // chat). Causes AiHomeScreen to refresh its thread list without unmounting.
+  // Incremented only when leaving AI/IM routes or on explicit refreshLibrary so closing gallery/viewer never reloads AI/IM tabs.
   const [aiHomeRefreshToken, setAiHomeRefreshToken] = useState(0);
-  const prevOverlayDepthRef = useRef(routeStack.length);
+  const isRootFocused = currentRoute.name === 'root';
+  const rootLibraryRefreshToken = useFocusedRefreshToken(libraryRefreshToken, isRootFocused);
+  const rootAiHomeRefreshToken = useFocusedRefreshToken(aiHomeRefreshToken, isRootFocused);
+  const routeRefreshTokenCacheRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const activeKeys = new Set(
+      routeStack.map((route, index) =>
+        route.name === 'image-viewer' && route.routeKey
+          ? `${route.routeKey}-${index}`
+          : `${route.name}-${index}`
+      )
+    );
+    for (const key of routeRefreshTokenCacheRef.current.keys()) {
+      if (!activeKeys.has(key)) {
+        routeRefreshTokenCacheRef.current.delete(key);
+      }
+    }
+  }, [routeStack]);
 
   useEffect(() => {
     if (currentRoute.name !== 'root' || !currentTab) {
@@ -810,32 +911,17 @@ export default function App() {
     if (currentRoute.name !== 'root' || !currentTab) {
       return;
     }
-    const mountCurrentTab = () => {
-      setRenderedTabs((prev) => {
-        if (prev.has(currentTab)) return prev;
-        const next = new Set(prev);
-        next.add(currentTab);
-        return next;
-      });
-    };
-    // Tap navigation or already-mounted tabs render immediately; rapid swipe skips unvisited
-    // intermediate tabs unless the user settles on the tab for 140ms.
-    if (tabSwitchSourceRef.current === 'tap' || renderedTabsRef.current.has(currentTab)) {
-      mountCurrentTab();
+    if (renderedTabsRef.current.has(currentTab)) {
       return;
     }
-    const timer = setTimeout(mountCurrentTab, 140);
-    return () => clearTimeout(timer);
+    // StrictPager.onChange only fires after swipe release settles, so mount target tab immediately with zero blank delay.
+    setRenderedTabs((prev) => {
+      if (prev.has(currentTab)) return prev;
+      const next = new Set(prev);
+      next.add(currentTab);
+      return next;
+    });
   }, [currentRoute.name, currentTab]);
-
-  // Refresh AI home data when returning from any overlay to root.
-  useEffect(() => {
-    const depth = routeStack.length;
-    if (depth === 1 && prevOverlayDepthRef.current > 1) {
-      setAiHomeRefreshToken((t) => t + 1);
-    }
-    prevOverlayDepthRef.current = depth;
-  }, [routeStack.length]);
 
   async function checkRemoteNotices(isStillActive: () => boolean = () => true) {
     const activeRoute = routeStackRef.current[routeStackRef.current.length - 1] ?? INITIAL_ROUTE;
@@ -942,6 +1028,23 @@ export default function App() {
           });
         }, 1400);
 
+        // Guard cold-start bottom bar preload with try/catch + 600ms timeout so SQLite contention never blocks splash
+        let preloadTimer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            preloadBottomTabBarStylePreference('normal'),
+            new Promise<void>((resolve) => {
+              preloadTimer = setTimeout(resolve, 600);
+            }),
+          ]);
+        } catch {
+          // Safe fallback to cached default 'ink_ribbon'
+        } finally {
+          if (preloadTimer !== null) {
+            clearTimeout(preloadTimer);
+          }
+        }
+
         if (isMounted) {
           setIsReady(true);
         }
@@ -967,16 +1070,16 @@ export default function App() {
     }
     const interaction = InteractionManager.runAfterInteractions(() => {
       void Font.loadAsync({
-        PlayfairDisplay_400Regular,
-        PlayfairDisplay_400Regular_Italic,
-        ZCOOLXiaoWei_400Regular,
         DiaryHandwriting: MaShanZheng_400Regular,
-        DiaryKai: ZCOOLXiaoWei_400Regular,
-      }).catch((error) => {
-        console.warn('Pixory deferred diary font load failed.', {
-          message: error instanceof Error ? error.message : 'unknown diary font load error',
+      })
+        .then(() => {
+          markGalleryDisplayFontLoaded();
+        })
+        .catch((error) => {
+          console.warn('Pixory deferred diary font load failed.', {
+            message: error instanceof Error ? error.message : 'unknown diary font load error',
+          });
         });
-      });
     });
     return () => interaction.cancel();
   }, [isReady]);
@@ -1112,14 +1215,15 @@ export default function App() {
         const match = rawUrl.match(/threadId=([^&]+)/);
         if (match && match[1]) {
           const targetThreadId = decodeURIComponent(match[1]);
-          let db = await initDatabase(activeSpace);
+          const currentSpace = activeSpaceRef.current;
+          let db = await initDatabase(currentSpace);
           let thread = await db.getFirstAsync<{ id: string; roleCardId: string | null; title: string; space: PixorySpace }>(
             'SELECT id, roleCardId, title, space FROM ai_threads WHERE id = ? LIMIT 1;',
             [targetThreadId]
           );
 
           // 跨空间健壮性兜底: 系统通知源于普通空间，若用户当前处于隐私空间，转查普通空间
-          if (!thread && activeSpace !== 'normal') {
+          if (!thread && currentSpace !== 'normal') {
             db = await initDatabase('normal');
             thread = await db.getFirstAsync<{ id: string; roleCardId: string | null; title: string; space: PixorySpace }>(
               'SELECT id, roleCardId, title, space FROM ai_threads WHERE id = ? LIMIT 1;',
@@ -1155,7 +1259,7 @@ export default function App() {
       mounted = false;
       subscription.remove();
     };
-  }, [activeSpace]);
+  }, []);
 
   useEffect(() => {
     if (personalSessionState !== 'unlocked' && isPersonalRoute(currentRoute)) {
@@ -1223,8 +1327,12 @@ export default function App() {
       if (!result.ok) {
         throw new Error(result.message ?? '隐私模式验证失败。');
       }
-      await ensureAppDirectories('personal');
-      const db = await initDatabase('personal');
+      perfMarkPersonalUnlockStart();
+      const [, db] = await Promise.all([
+        ensureAppDirectories('personal'),
+        initDatabase('personal'),
+      ]);
+      perfMarkPersonalDbReady();
       const generation = personalGenerationRef.current + 1;
       personalGenerationRef.current = generation;
       const sessionId = `${Date.now()}-${generation}`;
@@ -1253,7 +1361,6 @@ export default function App() {
       resumeDiaryBackgroundTasks('personal');
       GlobalHeartbeatEngine.shared.setPersonalSpaceUnlocked(true);
       setPersonalUnlockVisible(false);
-      setLibraryRefreshToken((current) => current + 1);
       setTimeout(() => {
         if (taskToken.isActive()) {
           InteractionManager.runAfterInteractions(() => {
@@ -1359,7 +1466,6 @@ export default function App() {
     personalGenerationRef.current += 1;
     setPersonalSession(null);
     setPersonalUnlockVisible(false);
-    setGlobalSearchQuery('');
     clearThreadMessagePrefetch('personal');
 
     const cleanupResults = await Promise.allSettled([
@@ -1370,12 +1476,13 @@ export default function App() {
       cleanupOldTempFiles('personal', 0),
       resetDatabaseSpaceCache('personal'),
     ]);
-    clearPagedScreenCache((key) => key.includes('"personal"'));
-    clearScreenLoadCache((key) => key.includes('"personal"'));
+    clearPagedScreenCache(isPersonalScopedCacheKey);
+    clearScreenLoadCache(isPersonalScopedCacheKey);
     clearAiHomeMemoryCache('personal');
     clearCachedRoleCards('personal');
     clearSpaceStorageSnapshotCache('personal');
     clearFastMediaBytesCache('personal');
+    clearAllPersonalSessionCaches();
     for (const cleanupResult of cleanupResults) {
       if (cleanupResult.status === 'rejected') {
         console.warn('Pixory personal lock cleanup failed.', {
@@ -1386,7 +1493,8 @@ export default function App() {
 
     setPersonalSessionState('locked');
     personalSessionStateRef.current = 'locked';
-    setLibraryRefreshToken((current) => current + 1);
+    // Only bump personal refresh token; keep normal space token untouched so returning to normal is an instant cache hit.
+    bumpLibraryRefreshToken('personal');
   }
 
   function pushRoute(route: AppRoute) {
@@ -1463,8 +1571,17 @@ export default function App() {
   function popRoute() {
     const current = routeStackRef.current;
     if (current.length > 1) {
-      scheduleAiChatMemoryMaintenanceForRoute(current[current.length - 1], 'leave_chat');
-      setAiHomeRefreshToken((c) => c + 1);
+      const closingRoute = current[current.length - 1];
+      const previousRoute = current[current.length - 2];
+      if (
+        closingRoute.name === 'ip-detail' &&
+        previousRoute?.name === 'root' &&
+        previousRoute.tab === 'home'
+      ) {
+        triggerReverseIpHeroTransition(closingRoute.space, closingRoute.ipId);
+      }
+      perfMarkBackNavStart(closingRoute.name);
+      scheduleAiChatMemoryMaintenanceForRoute(closingRoute, 'leave_chat');
     }
     setRouteStack((currentStack) => (currentStack.length > 1 ? popRouteStack(currentStack) : currentStack));
   }
@@ -1524,7 +1641,17 @@ export default function App() {
         return false;
       }
 
-      scheduleAiChatMemoryMaintenanceForRoute(current[current.length - 1], 'leave_chat');
+      const closingRoute = current[current.length - 1];
+      const previousRoute = current.length > 1 ? current[current.length - 2] : null;
+      if (
+        closingRoute.name === 'ip-detail' &&
+        previousRoute?.name === 'root' &&
+        previousRoute.tab === 'home'
+      ) {
+        triggerReverseIpHeroTransition(closingRoute.space, closingRoute.ipId);
+      }
+      perfMarkBackNavStart(closingRoute.name);
+      scheduleAiChatMemoryMaintenanceForRoute(closingRoute, 'leave_chat');
       routeStackRef.current = nextRouteStack;
       setRouteStack(nextRouteStack);
       return true;
@@ -1534,12 +1661,21 @@ export default function App() {
   }, []);
 
   function popAndRefresh() {
-    setLibraryRefreshToken((current) => current + 1);
+    const closing = routeStackRef.current[routeStackRef.current.length - 1];
+    const targetSpace = closing && 'space' in closing ? closing.space : activeSpaceRef.current;
+    bumpLibraryRefreshToken(targetSpace);
     popRoute();
   }
 
-  function refreshLibrary() {
-    setLibraryRefreshToken((current) => current + 1);
+  function refreshLibrary(space?: PixorySpace) {
+    const targetSpace: PixorySpace =
+      space === 'normal' || space === 'personal' ? space : activeSpaceRef.current;
+    bumpLibraryRefreshToken(targetSpace);
+    markAiThreadsMutated(targetSpace);
+  }
+
+  function refreshAllSpacesLibrary() {
+    bumpLibraryRefreshToken('both');
     setAiHomeRefreshToken((current) => current + 1);
   }
 
@@ -1659,8 +1795,8 @@ export default function App() {
   }, []);
 
   const handleViewerRefreshed = useCallback(() => {
-    setLibraryRefreshToken((current) => current + 1);
-  }, []);
+    bumpLibraryRefreshToken(viewerSpaceRef.current);
+  }, [bumpLibraryRefreshToken]);
 
   const handleViewerSendToAi = useCallback((image: ImageListItem) => {
     viewerActionsRef.current.openAiChatWithImages(viewerSpaceRef.current, [image]);
@@ -1668,19 +1804,42 @@ export default function App() {
 
   function resetHome(filter: IpLibraryFilter = 'all') {
     tabSwitchSourceRef.current = 'tap';
+    rootPagerTargetIndexSV.value = 0;
+    globalScrollOffset.value = withSpring(0, ROOT_PAGER_SPRING);
     setRouteStack([{ name: 'root', tab: 'home', initialFilter: filter }]);
   }
 
-  function switchRootTab(tab: RootTabKey, source: 'tap' | 'swipe' = 'tap') {
-    tabSwitchSourceRef.current = source;
-    setRouteStack([{ name: 'root', tab }]);
-  }
+  const switchRootTab = useCallback(
+    (tab: RootTabKey, source: 'tap' | 'swipe' = 'tap') => {
+      tabSwitchSourceRef.current = source;
+      const targetIndex = ROOT_TABS.indexOf(tab);
+      if (source === 'tap' && targetIndex >= 0) {
+        perfMarkTabSwitchStart(tab);
+        rootPagerTargetIndexSV.value = targetIndex;
+        globalScrollOffset.value = withSpring(-targetIndex * swRef.current, ROOT_PAGER_SPRING);
+        perfMarkTabSwitchPagerStart(tab);
+      }
+      startTransition(() => {
+        setRouteStack([{ name: 'root', tab }]);
+        if (!renderedTabsRef.current.has(tab)) {
+          setRenderedTabs((prev) => {
+            if (prev.has(tab)) return prev;
+            const next = new Set(prev);
+            next.add(tab);
+            return next;
+          });
+        }
+      });
+    },
+    [globalScrollOffset, rootPagerTargetIndexSV],
+  );
 
   function openImageViewer(
     imageId: number,
     context: ImageViewerContext,
     heroOriginRect?: HeroSourceRect | null,
     heroScopeKey?: string,
+    initialImage?: ImageListItem | null,
   ) {
     const top = routeStackRef.current[routeStackRef.current.length - 1];
     if (top?.name === 'image-viewer' && top.imageId === imageId && top.space === context.space) {
@@ -1693,6 +1852,7 @@ export default function App() {
       context,
       heroOriginRect,
       heroScopeKey,
+      initialImage: initialImage ?? null,
       sessionMode: 'primary',
       routeKey: `viewer-primary-${Date.now()}-${imageId}`,
     });
@@ -1969,6 +2129,158 @@ export default function App() {
     });
   }
 
+  const rootActionsRef = useRef({
+    pushRoute,
+    openImageViewer,
+    openImageDetail,
+    openAiChatRoute,
+    openAiChatWithImages,
+    refreshLibrary,
+    startChatWithRoleCard,
+    handleExportRole,
+    lockPersonalSpace,
+    switchRootTab,
+  });
+  rootActionsRef.current = {
+    pushRoute,
+    openImageViewer,
+    openImageDetail,
+    openAiChatRoute,
+    openAiChatWithImages,
+    refreshLibrary,
+    startChatWithRoleCard,
+    handleExportRole,
+    lockPersonalSpace,
+    switchRootTab,
+  };
+
+  // Stable callbacks for all 5 memoized root tab screens (prevents React.memo invalidation on tab switch / route push)
+  const handleRootCreateIp = useCallback(() => rootActionsRef.current.pushRoute({ name: 'create-ip', space: activeSpaceRef.current }), []);
+  const handleRootOpenGlobalAssets = useCallback(() => rootActionsRef.current.pushRoute({ name: 'global-assets', space: activeSpaceRef.current }), []);
+  const handleRootOpenGlobalSearch = useCallback(() => {
+    rootActionsRef.current.pushRoute({ name: 'global-search', query: '', space: activeSpaceRef.current });
+  }, []);
+  const handleRootOpenNeedsOrganizing = useCallback(() => rootActionsRef.current.pushRoute({ name: 'quick-organize', space: activeSpaceRef.current }), []);
+  const handleRootImportIp = useCallback((ipId: number) => rootActionsRef.current.pushRoute({ name: 'import-images', ipId, space: activeSpaceRef.current }), []);
+  const handleRootEditIp = useCallback((ipId: number) => rootActionsRef.current.pushRoute({ name: 'edit-ip', ipId, space: activeSpaceRef.current }), []);
+  const handleRootOpenIp = useCallback((ipId: number) => rootActionsRef.current.pushRoute({ name: 'ip-detail', ipId, space: activeSpaceRef.current }), []);
+  const handleRootOpenImage = useCallback(
+    (
+      imageId: number,
+      context: ImageViewerContext,
+      heroOriginRect?: HeroSourceRect | null,
+      heroScopeKey?: string,
+      initialImage?: ImageListItem | null,
+    ) => rootActionsRef.current.openImageViewer(imageId, context, heroOriginRect, heroScopeKey, initialImage),
+    [],
+  );
+  const handleRootOpenImageDetail = useCallback(
+    (imageId: number, context?: ImageViewerContext) => rootActionsRef.current.openImageDetail(imageId, context),
+    [],
+  );
+  const handleRootStartChatWithIp = useCallback(
+    (ipId: number, ipName: string) =>
+      rootActionsRef.current.pushRoute({
+        name: 'ai-chat',
+        contextTitle: ipName,
+        contextType: 'ip',
+        includeIpDocuments: true,
+        ipId,
+        space: activeSpaceRef.current,
+      }),
+    [],
+  );
+  const handleRootRefreshLibrary = useCallback(() => rootActionsRef.current.refreshLibrary(activeSpaceRef.current), []);
+  const handleRootCreateGroup = useCallback((ipId?: number) => rootActionsRef.current.pushRoute({ name: 'create-group', ipId, space: activeSpaceRef.current }), []);
+  const handleRootOpenGroupCoverPicker = useCallback((ipId: number, groupId: number) => rootActionsRef.current.pushRoute({ name: 'group-cover-picker', ipId, groupId, space: activeSpaceRef.current }), []);
+  const handleRootEditGroup = useCallback((ipId: number, groupId: number) => rootActionsRef.current.pushRoute({ name: 'edit-group', ipId, groupId, space: activeSpaceRef.current }), []);
+  const handleRootImportImagesToGroup = useCallback((ipId: number, groupId: number) => rootActionsRef.current.pushRoute({ name: 'import-images', ipId, groupId, initialMediaPicker: 'images', space: activeSpaceRef.current }), []);
+  const handleRootImportVideosToGroup = useCallback((ipId: number, groupId: number) => rootActionsRef.current.pushRoute({ name: 'import-images', ipId, groupId, initialMediaPicker: 'videos', space: activeSpaceRef.current }), []);
+  const handleRootOpenGroup = useCallback((ipId: number, groupId: number) => rootActionsRef.current.pushRoute({ name: 'group-images', ipId, groupId, space: activeSpaceRef.current }), []);
+  const handleRootOpenTag = useCallback((tagId: number) => rootActionsRef.current.pushRoute({ name: 'tag-result', tagId, space: activeSpaceRef.current }), []);
+  const handleRootSendToAi = useCallback((images: ImageListItem[]) => rootActionsRef.current.openAiChatWithImages(activeSpaceRef.current, images), []);
+  const handleRootCreateRoleIm = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-role-card-editor', space: activeSpaceRef.current, origin: 'im' }), []);
+  const handleRootImportRoleIm = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-role-card-editor', space: activeSpaceRef.current, autoImport: true, origin: 'im' }), []);
+  const handleRootOpenImChat = useCallback(async (thread: { roleCardId: string; title: string; avatarUri?: string | null }) => {
+    try {
+      const targetSpace = activeSpaceRef.current;
+      const effective = await getOrCreateImThread(targetSpace, thread.roleCardId, {
+        defaultTitle: thread.title,
+      });
+      rootActionsRef.current.pushRoute({
+        name: 'im-chat',
+        space: targetSpace,
+        threadId: effective.id,
+        roleCardId: thread.roleCardId,
+        roleName: thread.title,
+        roleAvatarUri: effective.avatarUri ?? thread.avatarUri,
+      });
+    } catch {
+      // Ignore failed launch so the drawer/list stays responsive without an unhandled promise rejection.
+    }
+  }, []);
+  const handleRootOpenRoleLibrary = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-role-library', space: activeSpaceRef.current }), []);
+  const handleRootOpenRoleCardDetail = useCallback((roleCardId: string) => rootActionsRef.current.pushRoute({ name: 'ai-role-card-detail', roleCardId, space: activeSpaceRef.current }), []);
+  const handleRootOpenGlobalMaterials = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-material-list', space: activeSpaceRef.current }), []);
+  const handleRootOpenHistory = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-history', space: activeSpaceRef.current }), []);
+  const handleRootOpenAiSearch = useCallback(() => rootActionsRef.current.pushRoute({ name: 'global-search', space: activeSpaceRef.current }), []);
+  const handleRootOpenIpChatPicker = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-ip-picker', space: activeSpaceRef.current }), []);
+  const handleRootOpenKnowledgeBase = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-knowledge-base', space: activeSpaceRef.current }), []);
+  const handleRootOpenProviderSettings = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-provider-settings', space: activeSpaceRef.current }), []);
+  const handleRootOpenAiThread = useCallback(
+    (thread: { id: string; title: string; contextType: 'normal' | 'ip' | 'knowledge_base'; includeIpDocuments: boolean; boundIpId?: number | null; boundKnowledgeBaseId?: string | null }) =>
+      rootActionsRef.current.openAiChatRoute({
+        name: 'ai-chat',
+        composerEntranceReason: 'open_thread',
+        contextTitle: thread.title,
+        contextType: thread.contextType,
+        includeIpDocuments: thread.includeIpDocuments,
+        ipId: thread.boundIpId ?? undefined,
+        knowledgeBaseId: thread.boundKnowledgeBaseId ?? undefined,
+        space: activeSpaceRef.current,
+        threadId: thread.id,
+      }),
+    [],
+  );
+  const handleRootStartNormalChat = useCallback(
+    () =>
+      rootActionsRef.current.pushRoute({
+        name: 'ai-chat',
+        contextTitle: '普通聊天',
+        contextType: 'normal',
+        space: activeSpaceRef.current,
+      }),
+    [],
+  );
+  const handleRootStartChatWithRole = useCallback((roleCardId: string) => rootActionsRef.current.startChatWithRoleCard(activeSpaceRef.current, roleCardId), []);
+  const handleRootCreateRoleAi = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-role-card-editor', space: activeSpaceRef.current, origin: 'ai' }), []);
+  const handleRootImportRoleAi = useCallback(() => rootActionsRef.current.pushRoute({ name: 'ai-role-card-editor', space: activeSpaceRef.current, autoImport: true, origin: 'ai' }), []);
+  const handleRootExportRole = useCallback(() => {
+    void rootActionsRef.current.handleExportRole();
+  }, []);
+  const handleRootOpenFavorites = useCallback(() => rootActionsRef.current.pushRoute({ name: 'favorites', space: activeSpaceRef.current }), []);
+  const handleRootOpenBackup = useCallback(() => rootActionsRef.current.pushRoute({ name: 'backup', space: activeSpaceRef.current }), []);
+  const handleRootOpenDuplicateReview = useCallback(() => rootActionsRef.current.pushRoute({ name: 'duplicate-review', space: activeSpaceRef.current }), []);
+  const handleRootOpenAbout = useCallback(() => rootActionsRef.current.pushRoute({ name: 'about', space: activeSpaceRef.current }), []);
+  const handleRootOpenSettings = useCallback(() => rootActionsRef.current.pushRoute({ name: 'settings', space: activeSpaceRef.current }), []);
+  const handleRootOpenProfileInfo = useCallback(() => rootActionsRef.current.pushRoute({ name: 'profile-info-settings', space: activeSpaceRef.current }), []);
+  const handleRootOpenChatAppearance = useCallback(() => rootActionsRef.current.pushRoute({ name: 'chat-appearance-settings', space: activeSpaceRef.current }), []);
+  const handleRootOpenStorageUsage = useCallback(() => rootActionsRef.current.pushRoute({ name: 'storage-usage', space: activeSpaceRef.current }), []);
+  const handleRootRequestPersonalUnlock = useCallback(() => setPersonalUnlockVisible(true), []);
+  const handleRootLockPersonalSpace = useCallback(() => {
+    void rootActionsRef.current.lockPersonalSpace('manual');
+  }, []);
+  const handleRootOpenRecentViewed = useCallback(() => rootActionsRef.current.pushRoute({ name: 'recent-viewed', space: activeSpaceRef.current }), []);
+  const handleRootOpenTrash = useCallback(() => rootActionsRef.current.pushRoute({ name: 'trash', space: activeSpaceRef.current }), []);
+  const handleRootPagerChange = useCallback((index: number) => {
+    const tab = ROOT_TABS[index];
+    const base = routeStackRef.current[0];
+    if (tab && (base?.name !== 'root' || base.tab !== tab)) {
+      rootActionsRef.current.switchRootTab(tab, 'swipe');
+    }
+  }, []);
+  const rootPageStyle = useMemo(() => ({ width: sw, flex: 1 }), [sw]);
+
   if (!isReady || (!fontsLoaded && !fontError)) {
     return (
       <SafeAreaProvider>
@@ -2000,170 +2312,118 @@ export default function App() {
   const baseRootRoute = baseRoute?.name === 'root'
     ? (baseRoute as Extract<AppRoute, { name: 'root' }>)
     : null;
-  const sw = Dimensions.get('window').width;
 
   // Always-mounted root tab pager. Stays alive while overlay screens are shown
   // on top, eliminating the mount/unmount flash on every back-navigation.
   const rootTabContent = baseRootRoute ? (
-    <FloatingFooterProvider>
+    <FloatingFooterProvider space={activeSpace}>
       <StrictPager
         activeIndex={baseRootRoute.tab ? ROOT_TABS.indexOf(baseRootRoute.tab) : 0}
         enabled={!isImSecondFloorActive && !isOrganizeSelectionActive}
-        onChange={(index) => {
-          const tab = ROOT_TABS[index];
-          if (tab && baseRootRoute.tab !== tab) {
-            switchRootTab(tab, 'swipe');
-          }
-        }}
+        onChange={handleRootPagerChange}
+        pageWidth={sw}
         scrollOffset={globalScrollOffset}
+        targetIndexSV={rootPagerTargetIndexSV}
       >
-        <View style={{ width: sw, flex: 1 }}>
+        <View style={rootPageStyle}>
           {renderedTabs.has('home') ? (
             <HomeLibraryScreen
               initialFilter={baseRootRoute.initialFilter ?? 'all'}
               isActive={currentTab === 'home'}
-              onCreateIp={() => pushRoute({ name: 'create-ip', space: activeSpace })}
-              onOpenGlobalAssets={() => pushRoute({ name: 'global-assets', space: activeSpace })}
-              onOpenGlobalSearch={() => {
-                setGlobalSearchQuery('');
-                pushRoute({ name: 'global-search', space: activeSpace });
-              }}
-              onOpenNeedsOrganizing={() => pushRoute({ name: 'quick-organize', space: activeSpace })}
-                onImportIp={(ipId) => pushRoute({ name: 'import-images', ipId, space: activeSpace })}
-                onEditIp={(ipId) => pushRoute({ name: 'edit-ip', ipId, space: activeSpace })}
-              onOpenIp={(ipId) => pushRoute({ name: 'ip-detail', ipId, space: activeSpace })}
-              onOpenImage={openImageViewer}
-              onStartChatWithIp={(ipId, ipName) =>
-                pushRoute({
-                  name: 'ai-chat',
-                  contextTitle: ipName,
-                  contextType: 'ip',
-                  includeIpDocuments: true,
-                  ipId,
-                  space: activeSpace,
-                })
-              }
-              refreshKey={libraryRefreshToken}
+              onCreateIp={handleRootCreateIp}
+              onOpenGlobalAssets={handleRootOpenGlobalAssets}
+              onOpenGlobalSearch={handleRootOpenGlobalSearch}
+              onOpenNeedsOrganizing={handleRootOpenNeedsOrganizing}
+              onImportIp={handleRootImportIp}
+              onEditIp={handleRootEditIp}
+              onOpenIp={handleRootOpenIp}
+              onOpenImage={handleRootOpenImage}
+              onStartChatWithIp={handleRootStartChatWithIp}
+              refreshKey={rootLibraryRefreshToken}
               space={activeSpace}
             />
           ) : null}
         </View>
-        <View style={{ width: sw, flex: 1 }}>
+        <View style={rootPageStyle}>
           {renderedTabs.has('organize') ? (
             <OrganizeScreen
               isActive={currentTab === 'organize'}
               space={activeSpace}
-              onChanged={refreshLibrary}
-              onCreateFirstIp={() => pushRoute({ name: 'create-ip', space: activeSpace })}
-              onCreateGroup={(ipId) => pushRoute({ name: 'create-group', ipId, space: activeSpace })}
-              onOpenCoverPicker={(ipId, groupId) => pushRoute({ name: 'group-cover-picker', ipId, groupId, space: activeSpace })}
-              onEditGroup={(ipId, groupId) => pushRoute({ name: 'edit-group', ipId, groupId, space: activeSpace })}
-              onImportImagesToGroup={(ipId, groupId) => pushRoute({ name: 'import-images', ipId, groupId, initialMediaPicker: 'images', space: activeSpace })}
-              onImportVideosToGroup={(ipId, groupId) => pushRoute({ name: 'import-images', ipId, groupId, initialMediaPicker: 'videos', space: activeSpace })}
-              onOpenGroup={(ipId, groupId) => pushRoute({ name: 'group-images', ipId, groupId, space: activeSpace })}
-              onOpenImage={openImageViewer}
-              onOpenImageDetail={openImageDetail}
-              onOpenTag={(tagId) => pushRoute({ name: 'tag-result', tagId, space: activeSpace })}
+              onChanged={handleRootRefreshLibrary}
+              onCreateFirstIp={handleRootCreateIp}
+              onCreateGroup={handleRootCreateGroup}
+              onOpenCoverPicker={handleRootOpenGroupCoverPicker}
+              onEditGroup={handleRootEditGroup}
+              onImportImagesToGroup={handleRootImportImagesToGroup}
+              onImportVideosToGroup={handleRootImportVideosToGroup}
+              onOpenGroup={handleRootOpenGroup}
+              onOpenImage={handleRootOpenImage}
+              onOpenImageDetail={handleRootOpenImageDetail}
+              onOpenNeedsOrganizing={handleRootOpenNeedsOrganizing}
+              onOpenTag={handleRootOpenTag}
               onSelectionModeChange={setIsOrganizeSelectionActive}
-              onSendToAi={(images) => openAiChatWithImages(activeSpace, images)}
-              refreshToken={libraryRefreshToken}
+              onSendToAi={handleRootSendToAi}
+              refreshToken={rootLibraryRefreshToken}
             />
           ) : null}
         </View>
-        <View style={{ width: sw, flex: 1 }}>
+        <View style={rootPageStyle}>
           {renderedTabs.has('im') ? (
             <ImHomeScreen
               isActive={currentTab === 'im'}
-              onCreateRole={() => pushRoute({ name: 'ai-role-card-editor', space: activeSpace, origin: 'im' })}
-              onImportRole={() => pushRoute({ name: 'ai-role-card-editor', space: activeSpace, autoImport: true, origin: 'im' })}
-              onOpenImChat={async (thread) => {
-                try {
-                  const effective = await getOrCreateImThread(activeSpace, thread.roleCardId, {
-                    defaultTitle: thread.title,
-                  });
-                  pushRoute({
-                    name: 'im-chat',
-                    space: activeSpace,
-                    threadId: effective.id,
-                    roleCardId: thread.roleCardId,
-                    roleName: thread.title,
-                    roleAvatarUri: effective.avatarUri ?? thread.avatarUri,
-                  });
-                } catch {
-                  // Ignore failed launch so the drawer/list stays responsive without an unhandled promise rejection.
-                }
-              }}
-              onOpenRoleLibrary={() => pushRoute({ name: 'ai-role-library', space: activeSpace })}
-              onOpenRoleCardDetail={(roleCardId) => pushRoute({ name: 'ai-role-card-detail', roleCardId, space: activeSpace })}
+              onCreateRole={handleRootCreateRoleIm}
+              onImportRole={handleRootImportRoleIm}
+              onOpenImChat={handleRootOpenImChat}
+              onOpenRoleLibrary={handleRootOpenRoleLibrary}
+              onOpenRoleCardDetail={handleRootOpenRoleCardDetail}
               onSecondFloorStateChange={setIsImSecondFloorActive}
-              refreshToken={aiHomeRefreshToken}
+              refreshToken={rootAiHomeRefreshToken}
               space={activeSpace}
             />
           ) : null}
         </View>
-        <View style={{ width: sw, flex: 1 }}>
+        <View style={rootPageStyle}>
           {renderedTabs.has('ai') ? (
             <AiHomeScreen
               isActive={currentTab === 'ai'}
-              onOpenGlobalMaterials={() => pushRoute({ name: 'ai-material-list', space: activeSpace })}
-              onOpenHistory={() => pushRoute({ name: 'ai-history', space: activeSpace })}
-              onOpenSearch={() => pushRoute({ name: 'global-search', space: activeSpace })}
-              onOpenIpChatPicker={() => pushRoute({ name: 'ai-ip-picker', space: activeSpace })}
-              onOpenKnowledgeBase={() => pushRoute({ name: 'ai-knowledge-base', space: activeSpace })}
-              onOpenProviderSettings={() => pushRoute({ name: 'ai-provider-settings', space: activeSpace })}
-              onOpenRoleLibrary={() => pushRoute({ name: 'ai-role-library', space: activeSpace })}
-              onOpenThread={(thread) =>
-                openAiChatRoute({
-                  name: 'ai-chat',
-                  composerEntranceReason: 'open_thread',
-                  contextTitle: thread.title,
-                  contextType: thread.contextType,
-                  includeIpDocuments: thread.includeIpDocuments,
-                  ipId: thread.boundIpId ?? undefined,
-                  knowledgeBaseId: thread.boundKnowledgeBaseId ?? undefined,
-                  space: activeSpace,
-                  threadId: thread.id,
-                })
-              }
-              onStartNormalChat={() =>
-                pushRoute({
-                  name: 'ai-chat',
-                  contextTitle: '普通聊天',
-                  contextType: 'normal',
-                  space: activeSpace,
-                })
-              }
-              onStartChatWithRole={(roleCardId) => startChatWithRoleCard(activeSpace, roleCardId)}
-              onCreateRole={() => pushRoute({ name: 'ai-role-card-editor', space: activeSpace, origin: 'ai' })}
-              onImportRole={() => pushRoute({ name: 'ai-role-card-editor', space: activeSpace, autoImport: true, origin: 'ai' })}
-              onExportRole={() => void handleExportRole()}
-              refreshToken={aiHomeRefreshToken}
+              onOpenGlobalMaterials={handleRootOpenGlobalMaterials}
+              onOpenHistory={handleRootOpenHistory}
+              onOpenSearch={handleRootOpenAiSearch}
+              onOpenIpChatPicker={handleRootOpenIpChatPicker}
+              onOpenKnowledgeBase={handleRootOpenKnowledgeBase}
+              onOpenProviderSettings={handleRootOpenProviderSettings}
+              onOpenRoleLibrary={handleRootOpenRoleLibrary}
+              onOpenThread={handleRootOpenAiThread}
+              onStartNormalChat={handleRootStartNormalChat}
+              onStartChatWithRole={handleRootStartChatWithRole}
+              onCreateRole={handleRootCreateRoleAi}
+              onImportRole={handleRootImportRoleAi}
+              onExportRole={handleRootExportRole}
+              refreshToken={rootAiHomeRefreshToken}
               space={activeSpace}
             />
           ) : null}
         </View>
-        <View style={{ width: sw, flex: 1 }}>
+        <View style={rootPageStyle}>
           {renderedTabs.has('me') ? (
             <MeScreen
               isActive={currentTab === 'me'}
               space={activeSpace}
-              onOpenFavorites={() => pushRoute({ name: 'favorites', space: activeSpace })}
-              onOpenBackup={() => pushRoute({ name: 'backup', space: activeSpace })}
-              onOpenDuplicateReview={() => pushRoute({ name: 'duplicate-review', space: activeSpace })}
-              onOpenAbout={() => pushRoute({ name: 'about', space: activeSpace })}
-              onOpenSettings={() => pushRoute({ name: 'settings', space: activeSpace })}
-              onOpenProfileInfo={() => pushRoute({ name: 'profile-info-settings', space: activeSpace })}
-              onOpenChatAppearance={() => pushRoute({ name: 'chat-appearance-settings', space: activeSpace })}
-              onOpenStorageUsage={() => pushRoute({ name: 'storage-usage', space: activeSpace })}
-              onRequestPersonalUnlock={() => setPersonalUnlockVisible(true)}
-              onLockPersonalSpace={() => {
-                void lockPersonalSpace('manual');
-              }}
-              onOpenRecentViewed={() => pushRoute({ name: 'recent-viewed', space: activeSpace })}
-              onOpenTrash={() => pushRoute({ name: 'trash', space: activeSpace })}
+              onOpenFavorites={handleRootOpenFavorites}
+              onOpenBackup={handleRootOpenBackup}
+              onOpenDuplicateReview={handleRootOpenDuplicateReview}
+              onOpenAbout={handleRootOpenAbout}
+              onOpenSettings={handleRootOpenSettings}
+              onOpenProfileInfo={handleRootOpenProfileInfo}
+              onOpenChatAppearance={handleRootOpenChatAppearance}
+              onOpenStorageUsage={handleRootOpenStorageUsage}
+              onRequestPersonalUnlock={handleRootRequestPersonalUnlock}
+              onLockPersonalSpace={handleRootLockPersonalSpace}
+              onOpenRecentViewed={handleRootOpenRecentViewed}
+              onOpenTrash={handleRootOpenTrash}
               personalSessionState={personalSessionState}
               personalLockedUntil={personalLockedUntil}
-              refreshToken={libraryRefreshToken}
+              refreshToken={rootLibraryRefreshToken}
             />
           ) : null}
         </View>
@@ -2171,7 +2431,7 @@ export default function App() {
     </FloatingFooterProvider>
   ) : null;
 
-  const renderRouteContent = (currentRoute: AppRoute, routeIndex: number) => {
+  const renderRouteContent = (currentRoute: AppRoute, routeIndex: number, libraryRefreshToken: number) => {
   const isTop = routeIndex === routeStack.length - 1;
   let content;
 
@@ -2190,7 +2450,7 @@ export default function App() {
         space={currentRoute.space}
         onCancel={() => popRoute()}
         onCreated={(ipId) => {
-          setLibraryRefreshToken((current) => current + 1);
+          bumpLibraryRefreshToken(currentRoute.space);
           replaceCurrentRoute({ name: 'ip-detail', ipId, space: currentRoute.space });
         }}
       />
@@ -2206,6 +2466,14 @@ export default function App() {
         onEditGroup={(groupId) => pushRoute({ name: 'edit-group', ipId: currentRoute.ipId, groupId, space: currentRoute.space })}
         onImportImages={() => pushRoute({ name: 'import-images', ipId: currentRoute.ipId, space: currentRoute.space })}
         onOpenAllImages={() => pushRoute({ name: 'all-images', ipId: currentRoute.ipId, space: currentRoute.space })}
+        onOpenFavorites={() =>
+          pushRoute({
+            name: 'all-images',
+            ipId: currentRoute.ipId,
+            space: currentRoute.space,
+            initialFavoriteOnly: true,
+          })
+        }
         onOpenAllImagesByColor={(hueBucket) =>
           pushRoute({
             name: 'all-images',
@@ -2215,13 +2483,13 @@ export default function App() {
             initialIncludeSecondaryPalette: true,
           })
         }
-        onOpenBatchManagement={(imageId) =>
+        onEnterGalleryMultiSelect={(imageId) =>
           pushRoute({
-            name: 'batch-manage-images',
+            name: 'all-images',
             ipId: currentRoute.ipId,
             space: currentRoute.space,
-            source: 'ip-detail',
-            initialSelectedImageIds: imageId ? [imageId] : undefined,
+            initialSelectionMode: true,
+            initialSelectedImageIds: [imageId],
           })
         }
         onOpenImportBatches={() => pushRoute({ name: 'import-batch-history', ipId: currentRoute.ipId, space: currentRoute.space })}
@@ -2309,16 +2577,6 @@ export default function App() {
             ipId: currentRoute.ipId,
             groupId: currentRoute.groupId,
             space: currentRoute.space,
-          })
-        }
-        onStartBatchManagement={(imageId) =>
-          pushRoute({
-            name: 'batch-manage-images',
-            ipId: currentRoute.ipId,
-            space: currentRoute.space,
-            source: 'group-images',
-            groupId: currentRoute.groupId,
-            initialSelectedImageIds: [imageId],
           })
         }
         onOpenImage={openImageViewer}
@@ -2431,25 +2689,19 @@ export default function App() {
       <AllImagesScreen
         ipId={currentRoute.ipId}
         space={currentRoute.space}
+        initialFavoriteOnly={currentRoute.initialFavoriteOnly}
         initialHueBucket={currentRoute.initialHueBucket ?? null}
         initialIncludeSecondaryPalette={currentRoute.initialIncludeSecondaryPalette}
         initialPaletteToneVariant={currentRoute.initialPaletteToneVariant}
         initialRecipeSwatches={currentRoute.initialRecipeSwatches ?? null}
         initialSimilarSeedImage={currentRoute.initialSimilarSeedImage ?? null}
         initialSimilarityMode={currentRoute.initialSimilarityMode}
+        initialSelectionMode={currentRoute.initialSelectionMode}
+        initialSelectedImageIds={currentRoute.initialSelectedImageIds}
         onBack={popRoute}
         onChanged={refreshLibrary}
         onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images, currentRoute.ipId)}
         onImportImages={() => pushRoute({ name: 'import-images', ipId: currentRoute.ipId, space: currentRoute.space })}
-        onStartBatchManagement={(imageId) =>
-          pushRoute({
-            name: 'batch-manage-images',
-            ipId: currentRoute.ipId,
-            space: currentRoute.space,
-            source: 'all-images',
-            initialSelectedImageIds: [imageId],
-          })
-        }
         onOpenImage={openImageViewer}
         onOpenImageDetail={openImageDetail}
         refreshToken={libraryRefreshToken}
@@ -2482,6 +2734,7 @@ export default function App() {
         heroOriginRect={currentRoute.heroOriginRect}
         heroScopeKey={currentRoute.heroScopeKey}
         imageId={currentRoute.imageId}
+        initialImage={currentRoute.initialImage}
         isFocused={isTop}
         onBack={handleViewerBack}
         onExploreColorInGallery={handleViewerExploreColor}
@@ -2491,6 +2744,14 @@ export default function App() {
         onOpenGroup={handleViewerOpenGroup}
         onOpenIp={handleViewerOpenIp}
         onOpenSimilarSession={handleViewerOpenSimilarSession}
+        onOpenSourceVideo={(videoId, timestampMs) =>
+          pushRoute({
+            name: 'video-player',
+            videoId,
+            space: currentRoute.context.space,
+            initialPlaybackTimeMs: timestampMs,
+          })
+        }
         onOpenTag={handleViewerOpenTag}
         onRefreshed={handleViewerRefreshed}
         onSendToAi={handleViewerSendToAi}
@@ -2506,21 +2767,29 @@ export default function App() {
         space={currentRoute.space}
         context={currentRoute.context}
         onBack={popRoute}
-        onDeleted={popAndRefresh}
+        onDeleted={popRoute}
         onEdit={(imageId) => pushRoute({ name: 'edit-image', imageId, space: currentRoute.space })}
         onMoveGroup={(imageId) => pushRoute({ name: 'move-image-group', imageId, space: currentRoute.space })}
         onNavigateImage={(imageId, context) => replaceCurrentRoute({ name: 'image-detail', imageId, space: context?.space ?? currentRoute.space, context })}
         onOpenGroup={(ipId, groupId) => pushRoute({ name: 'group-images', ipId, groupId, space: currentRoute.space })}
         onOpenIp={(ipId) => pushRoute({ name: 'ip-detail', ipId, space: currentRoute.space })}
         onOpenTag={(tagId) => pushRoute({ name: 'tag-result', tagId, space: currentRoute.space })}
+        onOpenSourceVideo={(videoId, timestampMs) =>
+          pushRoute({
+            name: 'video-player',
+            videoId,
+            space: currentRoute.space,
+            initialPlaybackTimeMs: timestampMs,
+          })
+        }
         onOpenViewer={(imageId, context) =>
           openImageViewer(
             imageId,
             context ?? { type: 'image-scope', space: currentRoute.space, imageIds: [imageId] },
           )
         }
-        onRefreshed={() => setLibraryRefreshToken((current) => current + 1)}
-        refreshToken={libraryRefreshToken}
+        onRefreshed={() => bumpLibraryRefreshToken(currentRoute.space)}
+        refreshToken={libraryRefreshTokens[currentRoute.space]}
       />
     );
   } else if (currentRoute.name === 'video-detail') {
@@ -2549,6 +2818,7 @@ export default function App() {
   } else if (currentRoute.name === 'video-player') {
     content = (
       <VideoPlayerScreen
+        initialPlaybackTimeMs={currentRoute.initialPlaybackTimeMs}
         videoId={currentRoute.videoId}
         space={currentRoute.space}
         onBack={popRoute}
@@ -2611,15 +2881,6 @@ export default function App() {
         onOpenImage={openImageViewer}
         onOpenImageDetail={openImageDetail}
         onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images)}
-        onStartBatchManagement={(ipId, imageId) =>
-          pushRoute({
-            name: 'batch-manage-images',
-            ipId,
-            space: currentRoute.space,
-            source: 'all-images',
-            initialSelectedImageIds: [imageId],
-          })
-        }
         refreshToken={libraryRefreshToken}
         space={currentRoute.space}
         tagId={currentRoute.tagId}
@@ -2636,15 +2897,6 @@ export default function App() {
         onOpenImage={openImageViewer}
         onOpenImageDetail={openImageDetail}
         onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images)}
-        onStartBatchManagement={(ipId, imageId) =>
-          pushRoute({
-            name: 'batch-manage-images',
-            ipId,
-            space: currentRoute.space,
-            source: 'all-images',
-            initialSelectedImageIds: [imageId],
-          })
-        }
         refreshToken={libraryRefreshToken}
         space={currentRoute.space}
       />
@@ -2657,15 +2909,6 @@ export default function App() {
         onOpenImageDetail={openImageDetail}
         onRefreshed={refreshLibrary}
         onSendToAi={(images) => openAiChatWithImages(currentRoute.space, images)}
-        onStartBatchManagement={(ipId, imageId) =>
-          pushRoute({
-            name: 'batch-manage-images',
-            ipId,
-            space: currentRoute.space,
-            source: 'all-images',
-            initialSelectedImageIds: [imageId],
-          })
-        }
         refreshToken={libraryRefreshToken}
         space={currentRoute.space}
       />
@@ -2687,7 +2930,6 @@ export default function App() {
       <GlobalSearchScreen
         space={currentRoute.space}
         onBack={popRoute}
-        onChangeQuery={setGlobalSearchQuery}
         onOpenGroup={(ipId, groupId) => pushRoute({ name: 'group-images', ipId, groupId, space: currentRoute.space })}
         onOpenImage={openImageViewer}
         onOpenImageDetail={(imageId) => openImageDetail(imageId, { type: 'image-scope', imageIds: [imageId], label: '搜索结果', space: currentRoute.space })}
@@ -2697,7 +2939,7 @@ export default function App() {
         onOpenRoleCard={(roleCardId) => pushRoute({ name: 'ai-role-card-detail', roleCardId, space: currentRoute.space })}
         onOpenHistory={() => pushRoute({ name: 'global-search-history', space: currentRoute.space })}
         onOpenRoute={(routeName, params) => pushRoute({ name: routeName as any, ...params, space: currentRoute.space })}
-        query={globalSearchQuery}
+        query={currentRoute.query ?? ''}
         isTop={isTop}
       />
     );
@@ -2707,8 +2949,7 @@ export default function App() {
         space={currentRoute.space}
         onBack={popRoute}
         onUseItem={(keyword) => {
-          setGlobalSearchQuery(keyword);
-          pushRoute({ name: 'global-search', space: currentRoute.space });
+          pushRoute({ name: 'global-search', query: keyword, space: currentRoute.space });
         }}
       />
     );
@@ -2793,8 +3034,8 @@ export default function App() {
     content = (
       <BackupExportManagerScreen
         onBack={popRoute}
-        onChanged={refreshLibrary}
-        refreshToken={libraryRefreshToken}
+        onChanged={refreshAllSpacesLibrary}
+        refreshToken={libraryRefreshTokens[currentRoute.space]}
         space={currentRoute.space}
       />
     );
@@ -3040,6 +3281,7 @@ export default function App() {
         onOpenAdvancedSettings={() => pushRoute({ name: 'advanced-settings', space: currentRoute.space })}
         onOpenPerformanceSettings={() => pushRoute({ name: 'performance-settings', space: currentRoute.space })}
         onOpenAppearanceSettings={() => pushRoute({ name: 'appearance-settings', space: currentRoute.space })}
+        onOpenChatAppearance={() => pushRoute({ name: 'chat-appearance-settings', space: currentRoute.space })}
         onOpenProviderSettings={() => pushRoute({ name: 'ai-provider-settings', space: currentRoute.space })}
         onOpenProfileInfo={() => pushRoute({ name: 'profile-info-settings', space: currentRoute.space })}
         onOpenImCompanionSettings={() => pushRoute({ name: 'im-companion-settings', space: currentRoute.space })}
@@ -3055,7 +3297,7 @@ export default function App() {
   } else if (currentRoute.name === 'notification-settings') {
     content = <NotificationSettingsScreen onBack={popRoute} space={currentRoute.space} />;
   } else if (currentRoute.name === 'password-security-settings') {
-    content = <PasswordAndSecurityScreen onBack={popRoute} isPersonalUnlocked={personalSessionState === 'unlocked'} />;
+    content = <PasswordAndSecurityScreen onBack={popRoute} space={currentRoute.space} isPersonalUnlocked={personalSessionState === 'unlocked'} />;
   } else if (currentRoute.name === 'developer-mode-settings') {
     content = <DeveloperModeSettingsScreen onBack={popRoute} space={currentRoute.space} />;
   } else if (currentRoute.name === 'diagnostics-settings') {
@@ -3116,6 +3358,12 @@ export default function App() {
         initialRightOpen={currentRoute.initialRightOpen}
         key={`im-chat-${currentRoute.threadId}-${currentRoute.roleCardId}`}
         onBack={popRoute}
+        onOpenProviderSettings={() =>
+          pushRoute({
+            name: 'ai-provider-settings',
+            space: currentRoute.space,
+          })
+        }
         onImportRole={() =>
           pushRoute({
             name: 'ai-role-card-editor',
@@ -3331,18 +3579,31 @@ export default function App() {
           {/* Scoped overlay host for root tabs (above BottomTabBar, physically below pushed routeStack) */}
           <RootOverlayHost scope="root" style={{ zIndex: 9 }} />
           
-          {/* Overlays: stack of pushed screens sit on top via absoluteFill */}
+          {/* Overlays: keep top-2 routes (plus active chat routes) live-mounted; suspend deeper buried screens to cap memory */}
           {routeStack.map((route, index) => {
             const isTop = index === routeStack.length - 1;
-            const routeContent = renderRouteContent(route, index);
-            if (routeContent == null) return null;
+            const shouldMountRoute =
+              index >= routeStack.length - 2 ||
+              route.name === 'ai-chat' ||
+              route.name === 'im-chat';
+            if (!shouldMountRoute) return null;
             const routeWrapperKey =
               route.name === 'image-viewer' && route.routeKey
                 ? `${route.routeKey}-${index}`
                 : `${route.name}-${index}`;
+            const routeSpace: PixorySpace = 'space' in route ? route.space : activeSpace;
+            const liveToken = libraryRefreshTokens[routeSpace];
+            const effectiveRefreshToken = isTop
+              ? liveToken
+              : (routeRefreshTokenCacheRef.current.get(routeWrapperKey) ?? liveToken);
+            if (isTop) {
+              routeRefreshTokenCacheRef.current.set(routeWrapperKey, liveToken);
+            }
+            const routeContent = renderRouteContent(route, index, effectiveRefreshToken);
+            if (routeContent == null) return null;
             return (
               <View
-                collapsable={false}
+                collapsable={isTop ? false : undefined}
                 key={routeWrapperKey}
                 style={[StyleSheet.absoluteFill, { zIndex: 10 + index }]}
                 pointerEvents={isTop ? 'auto' : 'none'}
@@ -3350,94 +3611,105 @@ export default function App() {
                 <RouteFocusProvider focused={isTop} overlayScope={routeWrapperKey}>
                   {routeContent}
                 </RouteFocusProvider>
-                <RootOverlayHost scope={routeWrapperKey} style={{ zIndex: 5 }} />
+                <RootOverlayHost scope={routeWrapperKey} style={{ zIndex: 500 }} />
               </View>
             );
           })}
-          {/* Tab bar: only show when no overlay is covering the base layer */}
-          {currentRoute.name === 'root' && baseRootRoute ? (
+          {/* Tab bar: kept mounted (hidden off-root) so exiting IP Detail never remounts Skia Canvas or hitches */}
+          {baseRootRoute ? (
             <FloatingRootFooter
               activeTab={baseRootRoute.tab}
+              appReady={isReady}
               hidden={
+                currentRoute.name !== 'root' ||
                 (isImSecondFloorActive && baseRootRoute.tab === 'im') ||
                 (isOrganizeSelectionActive && baseRootRoute.tab === 'organize')
               }
               onSelectTab={switchRootTab}
+              refreshToken={rootLibraryRefreshToken}
               scrollOffset={globalScrollOffset}
               space={activeSpace}
             />
           ) : null}
+          {/* Same stacking context: close flight (zIndex: 2) tucks strictly BEHIND FloatingRootFooter (zIndex: 4); open flight (zIndex: 18) rides above routeStack */}
+          <IpHeroTransitionOverlay />
         </View>
         <RootOverlayHost measureOrigin />
-        <PersonalUnlockModal
-          hasCredential={personalCredentialAvailable}
-          loading={personalAuthBusy}
-          lockedUntil={personalLockedUntil}
-          onChangePassword={updatePersonalPassword}
-          onClose={() => setPersonalUnlockVisible(false)}
-          onResetPersonalData={resetPersonalDataFromSettings}
-          onSetup={setupPersonalSpace}
-          onUnlock={unlockPersonalSpace}
-          visible={personalUnlockVisible}
-        />
-        <AppDialog
-          actionLayout="primaryThenSplit"
-          backgroundVariant="home"
-          compactActions
-          message={availableUpdate?.message}
-          onClose={() => setAvailableUpdate(null)}
-          onPrimary={openAvailableUpdate}
-          primaryLabel="去更新"
-          secondaryLabel="稍后"
-          tertiaryLabel="跳过此版本"
-          onTertiary={skipAvailableUpdate}
-          title={availableUpdate?.title ?? '发现 Pixory 新版本'}
-          visible={Boolean(availableUpdate)}
-        >
-          {availableUpdate?.releaseNotes.length ? (
-            <ScrollView
-              bounces={false}
-              contentContainerStyle={styles.updateNotes}
-              nestedScrollEnabled={true}
-              showsVerticalScrollIndicator={true}
-              style={styles.updateNotesScroll}
-            >
+        <LazyMountedOverlay visible={personalUnlockVisible}>
+          <PersonalUnlockModal
+            hasCredential={personalCredentialAvailable}
+            loading={personalAuthBusy}
+            lockedUntil={personalLockedUntil}
+            onChangePassword={updatePersonalPassword}
+            onClose={() => setPersonalUnlockVisible(false)}
+            onResetPersonalData={resetPersonalDataFromSettings}
+            onSetup={setupPersonalSpace}
+            onUnlock={unlockPersonalSpace}
+            visible={personalUnlockVisible}
+          />
+        </LazyMountedOverlay>
+        <LazyMountedOverlay visible={Boolean(availableUpdate)}>
+          <AppDialog
+            actionLayout="primaryThenSplit"
+            backgroundVariant="home"
+            compactActions
+            message={availableUpdate?.message}
+            onClose={() => setAvailableUpdate(null)}
+            onPrimary={openAvailableUpdate}
+            primaryLabel="去更新"
+            secondaryLabel="稍后"
+            tertiaryLabel="跳过此版本"
+            onTertiary={skipAvailableUpdate}
+            title={availableUpdate?.title ?? '发现 Pixory 新版本'}
+            visible={Boolean(availableUpdate)}
+          >
+            {availableUpdate?.releaseNotes.length ? (
+              <ScrollView
+                bounces={false}
+                contentContainerStyle={styles.updateNotes}
+                nestedScrollEnabled={true}
+                showsVerticalScrollIndicator={true}
+                style={styles.updateNotesScroll}
+              >
+                <Text style={styles.updateVersion}>最新版本 {availableUpdate.version}</Text>
+                {availableUpdate.releaseNotes.map((note, index) => (
+                  <Text key={`${note}-${index}`} style={styles.updateNote}>
+                    {note}
+                  </Text>
+                ))}
+              </ScrollView>
+            ) : availableUpdate ? (
               <Text style={styles.updateVersion}>最新版本 {availableUpdate.version}</Text>
-              {availableUpdate.releaseNotes.map((note, index) => (
-                <Text key={`${note}-${index}`} style={styles.updateNote}>
-                  {note}
-                </Text>
-              ))}
-            </ScrollView>
-          ) : availableUpdate ? (
-            <Text style={styles.updateVersion}>最新版本 {availableUpdate.version}</Text>
-          ) : null}
-        </AppDialog>
-        <AppDialog
-          message={availableAnnouncement?.message}
-          onClose={dismissAvailableAnnouncement}
-          onPrimary={dismissAvailableAnnouncement}
-          primaryLabel={availableAnnouncement?.actionLabel ?? '知道了'}
-          secondaryLabel="关闭"
-          title={availableAnnouncement?.title ?? '公告'}
-          visible={Boolean(availableAnnouncement) && !availableUpdate}
-        >
-          {availableAnnouncement?.detailLines.length ? (
-            <ScrollView
-              bounces={false}
-              contentContainerStyle={styles.updateNotes}
-              nestedScrollEnabled={true}
-              showsVerticalScrollIndicator={true}
-              style={styles.updateNotesScroll}
-            >
-              {availableAnnouncement.detailLines.map((line, index) => (
-                <Text key={`${line}-${index}`} style={styles.updateNote}>
-                  {line}
-                </Text>
-              ))}
-            </ScrollView>
-          ) : null}
-        </AppDialog>
+            ) : null}
+          </AppDialog>
+        </LazyMountedOverlay>
+        <LazyMountedOverlay visible={Boolean(availableAnnouncement) && !availableUpdate}>
+          <AppDialog
+            message={availableAnnouncement?.message}
+            onClose={dismissAvailableAnnouncement}
+            onPrimary={dismissAvailableAnnouncement}
+            primaryLabel={availableAnnouncement?.actionLabel ?? '知道了'}
+            secondaryLabel="关闭"
+            title={availableAnnouncement?.title ?? '公告'}
+            visible={Boolean(availableAnnouncement) && !availableUpdate}
+          >
+            {availableAnnouncement?.detailLines.length ? (
+              <ScrollView
+                bounces={false}
+                contentContainerStyle={styles.updateNotes}
+                nestedScrollEnabled={true}
+                showsVerticalScrollIndicator={true}
+                style={styles.updateNotesScroll}
+              >
+                {availableAnnouncement.detailLines.map((line, index) => (
+                  <Text key={`${line}-${index}`} style={styles.updateNote}>
+                    {line}
+                  </Text>
+                ))}
+              </ScrollView>
+            ) : null}
+          </AppDialog>
+        </LazyMountedOverlay>
         <PersonalStealthCurtain
           space={activeSpace === 'personal' || (currentRoute.name !== 'root' && 'space' in currentRoute && currentRoute.space === 'personal') ? 'personal' : 'normal'}
         />
@@ -3450,33 +3722,74 @@ export default function App() {
   );
 }
 
-function FloatingFooterProvider({ children }: { children: React.ReactNode }) {
+function FloatingFooterProvider({
+  children,
+  space = 'normal',
+}: {
+  children: React.ReactNode;
+  space?: PixorySpace;
+}) {
   const stableBottomInset = useStableBottomInset();
-  const floatingFooterHeight = 46 + Math.max(stableBottomInset, 4);
-  return <FloatingFooterContext.Provider value={floatingFooterHeight}>{children}</FloatingFooterContext.Provider>;
+  const { resolvedStyle } = useBottomTabBarStylePreference(space);
+  const { totalFooterHeight } = resolveFloatingBottomBarMetrics(stableBottomInset);
+  const effectiveFooterHeight =
+    totalFooterHeight + resolveBottomBarStyleExtraHeight(resolvedStyle);
+  return <FloatingFooterContext.Provider value={effectiveFooterHeight}>{children}</FloatingFooterContext.Provider>;
 }
 
 function FloatingRootFooter({
   activeTab,
+  appReady = false,
   onSelectTab,
+  refreshToken = 0,
   scrollOffset,
   space,
   hidden = false,
 }: {
   activeTab: RootTabKey;
+  appReady?: boolean;
   onSelectTab: (tab: RootTabKey) => void;
+  refreshToken?: number;
   scrollOffset?: SharedValue<number>;
   space: PixorySpace;
   hidden?: boolean;
 }) {
+  const { showToast } = useToast();
   const [imUnread, setImUnread] = useState(0);
+  const [switcherVisible, setSwitcherVisible] = useState(false);
+  const [holdScrubActive, setHoldScrubActive] = useState(false);
+  const [showPressHintCaption, setShowPressHintCaption] = useState(false);
+  const switcherRef = useRef<BottomTabBarQuickSwitcherHandle | null>(null);
+  const hintDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hintStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hintResolvedRef = useRef(false);
+  const hintInFlightRef = useRef(false);
   const [homeStyleMode] = useHomePageStylePreference(space);
   const [organizeStyleMode] = useOrganizePageStylePreference(space);
+  const {
+    resolvedStyle: bottomBarStyleMode,
+    autoRandomEnabled,
+    dampingLevel,
+    applySwitcherSelection,
+  } = useBottomTabBarStylePreference(space);
   const isSoftMistTab = activeTab === 'im' || activeTab === 'ai' || activeTab === 'me';
+  const isGalleryAccentTab = activeTab === 'home' || activeTab === 'organize';
   const { theme: softMistTheme } = useUserSoftMistBackdrop(space, { enabled: isSoftMistTab });
-  const footerTranslateY = useSharedValue(0);
-  // 底部导航栏全站统一透明样式，按所在板块叠加对应底色 0%→92% 渐隐防列表滚动撞车
+  const dockDominantHex = useDockDominantHex({
+    space,
+    enabled: isGalleryAccentTab,
+    refreshToken,
+  });
+  const reducedMotion = useReducedMotion();
+  const footerTranslateY = useSharedValue(hidden ? 120 : 0);
+  const footerOpacity = useSharedValue(hidden ? 0 : 1);
+  const hintPressYSV = useSharedValue(0);
+  const hintPressScaleSV = useSharedValue(1);
+  const hintCaptionOpacitySV = useSharedValue(0);
+  // 底部导航栏全站统一透明样式，按所在板块叠加对应底色贴底半高渐隐防底缝露字
   const bottomBarSurfaceTone = 'transparent' as const;
+  // Normal space unifies all 5 root tabs onto warm translucent white glass; darkroom smoked glass is strictly Personal space.
+  const bottomBarVisualMode = space === 'personal' ? 'dark' : 'light';
   const bottomBarFadeMaskColor =
     activeTab === 'organize' && organizeStyleMode === 'immersive'
       ? undefined
@@ -3486,14 +3799,187 @@ function FloatingRootFooter({
           ? '#FAFAF8'
           : '#F6F6F7';
 
+  const cancelFirstLaunchHint = useCallback(() => {
+    if (hintStartTimerRef.current !== null) {
+      clearTimeout(hintStartTimerRef.current);
+      hintStartTimerRef.current = null;
+    }
+    if (hintDismissTimerRef.current !== null) {
+      clearTimeout(hintDismissTimerRef.current);
+      hintDismissTimerRef.current = null;
+    }
+    cancelAnimation(hintPressYSV);
+    cancelAnimation(hintPressScaleSV);
+    cancelAnimation(hintCaptionOpacitySV);
+    hintPressYSV.value = withTiming(0, { duration: 140 });
+    hintPressScaleSV.value = withTiming(1, { duration: 140 });
+    hintCaptionOpacitySV.value = withTiming(0, { duration: 160 });
+    setShowPressHintCaption(false);
+  }, [hintCaptionOpacitySV, hintPressScaleSV, hintPressYSV]);
+
   useEffect(() => {
-    footerTranslateY.value = withTiming(hidden ? 120 : 0, { duration: 250 });
-  }, [hidden, footerTranslateY]);
+    return () => {
+      if (hintStartTimerRef.current !== null) clearTimeout(hintStartTimerRef.current);
+      if (hintDismissTimerRef.current !== null) clearTimeout(hintDismissTimerRef.current);
+    };
+  }, []);
+
+  // One-time subtle first-launch press-down breathing hint on the bottom bar (never repeats once shown)
+  useEffect(() => {
+    if (!appReady || hidden || switcherVisible || hintResolvedRef.current || hintInFlightRef.current) {
+      return;
+    }
+    hintInFlightRef.current = true;
+    let cancelled = false;
+    void getBottomTabBarLongPressHintSeen()
+      .then((seen) => {
+        hintInFlightRef.current = false;
+        if (seen) {
+          hintResolvedRef.current = true;
+          return;
+        }
+        if (cancelled) return;
+        hintStartTimerRef.current = setTimeout(() => {
+          hintStartTimerRef.current = null;
+          if (cancelled || hintResolvedRef.current) return;
+          hintResolvedRef.current = true;
+          markBottomTabBarLongPressHintSeen();
+          setShowPressHintCaption(true);
+          if (reducedMotion) {
+            hintCaptionOpacitySV.value = withSequence(
+              withTiming(0.75, { duration: 220 }),
+              withDelay(2400, withTiming(0, { duration: 300 })),
+            );
+          } else {
+            // Two calm, gentle downward breathing press cues inviting long-press discovery
+            hintPressYSV.value = withSequence(
+              withTiming(2.8, { duration: 360, easing: Easing.inOut(Easing.quad) }),
+              withDelay(180, withTiming(0, { duration: 340, easing: Easing.out(Easing.cubic) })),
+              withDelay(320, withTiming(2.8, { duration: 360, easing: Easing.inOut(Easing.quad) })),
+              withDelay(180, withTiming(0, { duration: 340, easing: Easing.out(Easing.cubic) })),
+            );
+            hintPressScaleSV.value = withSequence(
+              withTiming(0.984, { duration: 360, easing: Easing.inOut(Easing.quad) }),
+              withDelay(180, withTiming(1, { duration: 340, easing: Easing.out(Easing.cubic) })),
+              withDelay(320, withTiming(0.984, { duration: 360, easing: Easing.inOut(Easing.quad) })),
+              withDelay(180, withTiming(1, { duration: 340, easing: Easing.out(Easing.cubic) })),
+            );
+            hintCaptionOpacitySV.value = withSequence(
+              withTiming(0.76, { duration: 300, easing: Easing.out(Easing.cubic) }),
+              withDelay(2300, withTiming(0, { duration: 420, easing: Easing.in(Easing.cubic) })),
+            );
+          }
+          hintDismissTimerRef.current = setTimeout(() => {
+            hintDismissTimerRef.current = null;
+            setShowPressHintCaption(false);
+          }, 3200);
+        }, 1200);
+      })
+      .catch(() => {
+        hintInFlightRef.current = false;
+      });
+    return () => {
+      cancelled = true;
+      if (hintStartTimerRef.current !== null) {
+        clearTimeout(hintStartTimerRef.current);
+        hintStartTimerRef.current = null;
+      }
+    };
+  }, [
+    appReady,
+    hidden,
+    hintCaptionOpacitySV,
+    hintPressScaleSV,
+    hintPressYSV,
+    reducedMotion,
+    switcherVisible,
+  ]);
+
+  // Auto-close switcher if user navigates away from root or footer becomes hidden
+  useEffect(() => {
+    if (hidden && switcherVisible) {
+      setSwitcherVisible(false);
+      setHoldScrubActive(false);
+    }
+  }, [hidden, switcherVisible]);
+
+  useEffect(() => {
+    cancelAnimation(footerTranslateY);
+    cancelAnimation(footerOpacity);
+    if (reducedMotion) {
+      footerTranslateY.value = hidden ? 120 : 0;
+      footerOpacity.value = hidden ? 0 : 1;
+      return;
+    }
+    footerTranslateY.value = withTiming(hidden ? 120 : 0, {
+      duration: 210,
+      easing: Easing.out(Easing.cubic),
+    });
+    footerOpacity.value = withTiming(hidden ? 0 : 1, {
+      duration: 170,
+      easing: Easing.out(Easing.cubic),
+    });
+  }, [footerOpacity, footerTranslateY, hidden, reducedMotion]);
 
   const animatedFooterStyle = useAnimatedStyle(() => ({
-    transform: [{ translateY: footerTranslateY.value }],
-    opacity: withTiming(hidden ? 0 : 1, { duration: 200 }),
+    opacity: switcherVisible ? 0 : footerOpacity.value,
+    transform: [
+      { translateY: footerTranslateY.value + hintPressYSV.value },
+      { scale: hintPressScaleSV.value },
+    ],
   }));
+
+  const hintCaptionAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: hintCaptionOpacitySV.value,
+  }));
+
+  const handleLongPressBar = useCallback(() => {
+    hintResolvedRef.current = true;
+    cancelFirstLaunchHint();
+    markBottomTabBarLongPressHintSeen();
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    switcherRef.current?.beginScrub(autoRandomEnabled ? 'random' : bottomBarStyleMode);
+    setHoldScrubActive(true);
+    setSwitcherVisible(true);
+  }, [autoRandomEnabled, bottomBarStyleMode, cancelFirstLaunchHint]);
+
+  const handleLongPressScrubDelta = useCallback((dx: number) => {
+    switcherRef.current?.scrubByDelta(dx);
+  }, []);
+
+  const handleLongPressScrubEnd = useCallback(() => {
+    setHoldScrubActive(false);
+    switcherRef.current?.endScrub();
+  }, []);
+
+  const handleSwitcherCancel = useCallback(() => {
+    setSwitcherVisible(false);
+    setHoldScrubActive(false);
+  }, []);
+
+  const handleSwitcherConfirm = useCallback(
+    (result: BottomTabBarQuickSwitcherResult) => {
+      setSwitcherVisible(false);
+      setHoldScrubActive(false);
+      if (result.changed) {
+        applySwitcherSelection({
+          resolvedStyle: result.resolvedStyle,
+          autoRandomEnabled: result.autoRandomEnabled,
+          dampingLevel: result.dampingLevel,
+        });
+        void getBottomTabBarSwitcherTipSeen().then((seen) => {
+          if (seen) return;
+          markBottomTabBarSwitcherTipSeen();
+          showToast({
+            message: '底栏样式与自由滑动可在「我的 - 设置 - 外观设置」中调整',
+            tone: 'info',
+            durationMs: 3600,
+          });
+        });
+      }
+    },
+    [applySwitcherSelection, showToast],
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -3524,28 +4010,83 @@ function FloatingRootFooter({
     }
   }, [space]);
 
+  const footerPointerEvents =
+    hidden || (switcherVisible && !holdScrubActive) ? 'none' : 'box-none';
+
   return (
-    <Animated.View
-      pointerEvents={hidden ? 'none' : 'box-none'}
-      style={[
-        {
-          position: 'absolute',
-          bottom: 0,
-          left: 0,
-          right: 0,
-        },
-        animatedFooterStyle,
-      ]}
-    >
-      <BottomTabBar
+    <>
+      <Animated.View
+        importantForAccessibility={hidden || switcherVisible ? 'no-hide-descendants' : 'auto'}
+        pointerEvents={footerPointerEvents}
+        style={[
+          {
+            position: 'absolute',
+            bottom: 0,
+            left: 0,
+            right: 0,
+            zIndex: 4,
+          },
+          animatedFooterStyle,
+        ]}
+      >
+        {showPressHintCaption && !switcherVisible ? (
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              {
+                alignItems: 'center',
+                marginBottom: 6,
+              },
+              hintCaptionAnimatedStyle,
+            ]}
+          >
+            <Text
+              allowFontScaling={false}
+              style={{
+                color: bottomBarVisualMode === 'dark' ? 'rgba(244, 241, 234, 0.72)' : 'rgba(24, 24, 27, 0.56)',
+                fontSize: 11,
+                fontWeight: '500',
+                letterSpacing: 0.4,
+              }}
+            >
+              长按底栏可切换样式
+            </Text>
+          </Animated.View>
+        ) : null}
+        <BottomTabBar
+          activeTab={activeTab}
+          barStyle={bottomBarStyleMode}
+          dampingLevel={dampingLevel}
+          dominantHex={dockDominantHex}
+          fadeMaskColor={bottomBarFadeMaskColor}
+          imUnreadCount={switcherVisible ? 0 : imUnread}
+          onClearAllImUnread={handleClearAllImUnread}
+          onLongPressBar={handleLongPressBar}
+          onLongPressScrubDelta={handleLongPressScrubDelta}
+          onLongPressScrubEnd={handleLongPressScrubEnd}
+          onSelectTab={onSelectTab}
+          onUserInteract={cancelFirstLaunchHint}
+          space={space}
+          surfaceTone={bottomBarSurfaceTone}
+          visualMode={bottomBarVisualMode}
+        />
+      </Animated.View>
+
+      <BottomTabBarQuickSwitcher
         activeTab={activeTab}
+        dominantHex={dockDominantHex}
         fadeMaskColor={bottomBarFadeMaskColor}
-        imUnreadCount={imUnread}
-        onClearAllImUnread={handleClearAllImUnread}
-        onSelectTab={onSelectTab}
-        surfaceTone={bottomBarSurfaceTone}
+        initialAutoRandom={autoRandomEnabled}
+        initialDamping={dampingLevel}
+        initialStyle={bottomBarStyleMode}
+        onCancel={handleSwitcherCancel}
+        onConfirm={handleSwitcherConfirm}
+        ref={switcherRef}
+        space={space}
+        visible={switcherVisible}
+        visualMode={bottomBarVisualMode}
       />
-    </Animated.View>
+    </>
   );
 }
 

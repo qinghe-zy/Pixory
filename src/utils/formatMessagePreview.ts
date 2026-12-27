@@ -20,6 +20,92 @@ const VOICE_TAG_REGEX = /^\[(?:语音(?:消息)?|VOICE)(?:\s*(\d+)["'秒]?)?\]\s
 const EMOJI_PREFIX_REGEX = /^\[表情\]\s*(.+)$/;
 const STICKER_TAG_REGEX = /^\[STICKER:\s*([^\]]+)\]$/i;
 
+// Markdown pure-text preview cleaning patterns (linear-time, ReDoS-safe, truncation-tolerant)
+const MD_FENCED_CODE_REGEX = /```[a-zA-Z0-9_+-]*[ \t]*\n?([\s\S]*?)```/g;
+const MD_UNCLOSED_FENCED_CODE_REGEX = /```[a-zA-Z0-9_+-]*[ \t]*\n?([\s\S]*)$/;
+const MD_IMAGE_REGEX = /!\[([^\]]*)\]\([^)\n]*\)/g;
+const MD_TRUNCATED_IMAGE_REGEX = /!\[([^\]]*)\]\([^)\n]*$/;
+const MD_LINK_REGEX = /\[([^\]]+)\]\([^)\n]*\)/g;
+const MD_TRUNCATED_LINK_REGEX = /\[([^\]]+)\]\([^)\n]*$/;
+const MD_HEADING_LINE_REGEX = /^[ \t]{0,3}#{1,6}[ \t]+/gm;
+const MD_BLOCKQUOTE_LINE_REGEX = /^[ \t]*>[ \t]?/gm;
+const MD_HR_LINE_REGEX = /^[ \t]*(?:[-*_][ \t]*){3,}$/gm;
+// Strictly strip list markers ONLY at line start when immediately followed by whitespace (preserves -5, -0.3, 3.14)
+const MD_LIST_MARKER_LINE_REGEX = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/gm;
+const MD_INLINE_CODE_REGEX = /`([^`\n]+)`/g;
+const MD_BOLD_ITALIC_STAR_REGEX = /\*\*\*([^*\n]+?)\*\*\*/g;
+const MD_BOLD_STAR_REGEX = /\*\*([^*\n]+?)\*\*/g;
+const MD_BOLD_UNDER_REGEX = /(^|[^\w])__([^_\n]+?)__(?=$|[^\w])/g;
+const MD_STRIKE_REGEX = /~~([^~\n]+?)~~/g;
+// Require non-space boundaries inside single *...* so arithmetic like "3 * 4 * 5" is preserved
+const MD_ITALIC_STAR_REGEX = /\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*/g;
+// Require non-word boundaries outside _..._ so snake_case identifiers like user_id_name are preserved
+const MD_ITALIC_UNDER_REGEX = /(^|[^\w])_([^\s_\n](?:[^_\n]*?[^\s_\n])?)_(?=$|[^\w])/g;
+// Unclosed marker fragments caused by 80-char SQLite preview truncation (zero ES2018 lookbehind for Hermes safety)
+// Strips unmatched ** / *** even after Chinese punctuation ("你好，**重点") while preserving numeric exponents like 2**8
+const MD_DANGLING_STAR_BOLD_REGEX = /(^|[^\d])\*{2,3}/g;
+const MD_DANGLING_UNDER_BOLD_REGEX = /(^|[^\w])__|__(?=$|[^\w])/g;
+const MD_DANGLING_STRIKE_REGEX = /~~/g;
+const MD_DANGLING_BACKTICK_REGEX = /`/g;
+
+/**
+ * 剥离常见 Markdown 原始标记，将富文本回复净化为适合单行列表摘要阅读的纯文本。
+ * 兼容 SQLite `.slice(0, 80)` 截断导致的未闭合加粗、行内代码、代码块与链接残片，
+ * 同时保护负数（-5）、小数（3.14）、算式（3 * 4）与下划线标识符（user_id）。
+ */
+export function stripMarkdownForPreview(input: string): string {
+  if (!input) return '';
+  let text = input.replace(/\r\n?/g, '\n');
+
+  // 1. 围栏代码块（完整与截断未闭合）
+  text = text.replace(MD_FENCED_CODE_REGEX, (_, body: string) => {
+    const snippet = (body ?? '').trim();
+    return snippet ? snippet : '[代码]';
+  });
+  text = text.replace(MD_UNCLOSED_FENCED_CODE_REGEX, (_, body: string) => {
+    const snippet = (body ?? '').trim();
+    return snippet ? snippet : '[代码]';
+  });
+
+  // 2. Markdown 图片与链接（含截断未闭合形态）
+  text = text.replace(MD_IMAGE_REGEX, (_, alt: string) => {
+    const cleanAlt = (alt ?? '').trim();
+    return cleanAlt || '[图片]';
+  });
+  text = text.replace(MD_TRUNCATED_IMAGE_REGEX, (_, alt: string) => {
+    const cleanAlt = (alt ?? '').trim();
+    return cleanAlt || '[图片]';
+  });
+  text = text.replace(MD_LINK_REGEX, '$1');
+  text = text.replace(MD_TRUNCATED_LINK_REGEX, '$1');
+
+  // 3. 块级行首符号（分隔线、标题、引用、无序/有序列表）
+  text = text
+    .replace(MD_HR_LINE_REGEX, ' ')
+    .replace(MD_BLOCKQUOTE_LINE_REGEX, '')
+    .replace(MD_HEADING_LINE_REGEX, '')
+    .replace(MD_LIST_MARKER_LINE_REGEX, '');
+
+  // 4. 行内代码与行内强调语法
+  text = text
+    .replace(MD_INLINE_CODE_REGEX, '$1')
+    .replace(MD_BOLD_ITALIC_STAR_REGEX, '$1')
+    .replace(MD_BOLD_STAR_REGEX, '$1')
+    .replace(MD_BOLD_UNDER_REGEX, '$1$2')
+    .replace(MD_STRIKE_REGEX, '$1')
+    .replace(MD_ITALIC_STAR_REGEX, '$1')
+    .replace(MD_ITALIC_UNDER_REGEX, '$1$2')
+    .replace(MD_DANGLING_STAR_BOLD_REGEX, '$1')
+    .replace(MD_DANGLING_UNDER_BOLD_REGEX, '$1')
+    .replace(MD_DANGLING_STRIKE_REGEX, '')
+    .replace(MD_DANGLING_BACKTICK_REGEX, '');
+
+  // 5. 兜底清理截断残留的行首单一星号强调（如 "*A languid evening..."）
+  text = text.replace(/(^|\s)\*(?=[^\s*])/g, '$1');
+
+  return text.replace(WHITESPACE_COLLAPSE_REGEX, ' ').trim();
+}
+
 function parseJsonSafely(str: string): any {
   try {
     return JSON.parse(str);
@@ -261,7 +347,7 @@ export function formatMessagePreview<T extends string | null = string>(
     }
   }
 
-  cleaned = cleaned.replace(WHITESPACE_COLLAPSE_REGEX, ' ').trim();
+  cleaned = stripMarkdownForPreview(cleaned);
 
   return cleaned || fallbackText;
 }

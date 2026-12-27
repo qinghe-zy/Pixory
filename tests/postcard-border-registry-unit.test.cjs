@@ -77,7 +77,7 @@ const sampleSquare = {
   createdAt: '2026-05-06T00:00:00.000Z',
 };
 
-test('WP1: all 11 parametric SVG craft borders generate valid closed paths across all 4 aspects with zero NaN', () => {
+test('WP1: all 12 parametric SVG craft borders (including dual-track deckle-edge) generate valid closed paths across all 4 aspects with zero NaN', () => {
   const aspects = [
     ['3:4', 280, 373, 0],
     ['3:2', 320, 213, 0],
@@ -86,7 +86,7 @@ test('WP1: all 11 parametric SVG craft borders generate valid closed paths acros
   ];
 
   const svgPlugins = POSTCARD_CRAFT_REGISTRY.filter((p) => p.renderMode === 'parametric-svg');
-  assert.equal(svgPlugins.length, 11);
+  assert.equal(svgPlugins.length, 12);
 
   for (const plugin of svgPlugins) {
     for (const [aspect, w, h, topSafe] of aspects) {
@@ -150,23 +150,25 @@ test('WP1: airmail-editorial clamps neon artwork colors strictly into OKLCh C in
   const [fb1, fb2] = resolveAirmailPigments(['#222222', '#EEEEEE'], false);
   assert.equal(fb1, '#6E6A63');
   assert.equal(fb2, '#4A525A');
-  assert.equal(resolveMatteFrameColor(false), '#16161A');
-  assert.equal(resolveMatteFrameColor(true), '#EAE6DF');
+  assert.equal(resolveMatteFrameColor(false), '#0F1013');
+  assert.equal(resolveMatteFrameColor(true), '#E6E1D7');
 });
 
-test('WP1: Skia deckle-edge is strictly gated off on non-Skia OTA clients and smart aspect/craft sync works', () => {
-  // Non-Skia OTA client -> deckle-edge MUST NOT appear
+test('WP1: dual-track deckle-edge unlocks on both OTA and Skia builds with deterministic 3-freq paths and smart aspect/craft sync works', () => {
+  // Both OTA (SVG 3-freq dual-pulp fallback) and Skia APK unlock deckle-edge cleanly
   const otaCrafts = getEligibleCraftPlugins([samplePortrait], '3:4', { skiaAvailable: false });
-  assert.equal(otaCrafts.some((p) => p.id === 'deckle-edge'), false);
-  assert.equal(getDiscoverableCraftPlugins([samplePortrait], { skiaAvailable: false }).some((p) => p.id === 'deckle-edge'), false);
+  assert.equal(otaCrafts.some((p) => p.id === 'deckle-edge'), true);
+  assert.equal(getDiscoverableCraftPlugins([samplePortrait], { skiaAvailable: false }).some((p) => p.id === 'deckle-edge'), true);
 
-  // Skia-enabled APK client -> deckle-edge unlocks with deterministic seed
+  // Skia-enabled APK client -> identical deterministic 3-frequency seed & paths
   const apkCrafts = getEligibleCraftPlugins([samplePortrait], '3:4', { skiaAvailable: true });
   assert.equal(apkCrafts.some((p) => p.id === 'deckle-edge'), true);
   const deckle = getCraftPluginById('deckle-edge');
   const dA = deckle.resolveBorderGeometry({ width: 280, height: 373, aspect: '3:4', isDarkPaper: false, borderInkColor: '#000', mutedInkColor: '#666', seed: 99 });
   const dB = deckle.resolveBorderGeometry({ width: 280, height: 373, aspect: '3:4', isDarkPaper: false, borderInkColor: '#000', mutedInkColor: '#666', seed: 99 });
   assert.deepEqual(dA.deckleConfig, dB.deckleConfig);
+  assert.equal(dA.outerClipPathD, dB.outerClipPathD);
+  assert.ok(dA.deckleConfig.vertexCount > 60 && dA.deckleConfig.vertexCount < 200);
 
   // Eligibility: 6-image contact sheet excludes stamp & ticket-stub
   const sixFrames = Array.from({ length: 6 }, (_, i) => ({ ...sampleSquare, id: 500 + i }));

@@ -43,6 +43,11 @@ import {
 } from "../database";
 import { colors, metrics, radius, spacing, typography } from "../design/tokens";
 import { useToast } from "../components/AppToast";
+import { VideoColorBarcodeTrack } from "../components/video/VideoColorBarcodeTrack";
+import { VideoJogWheelDeck } from "../components/video/VideoJogWheelDeck";
+import { VideoOpticalStage } from "../components/video/VideoOpticalStage";
+import { VideoStoryboardSheetModal } from "../components/video/VideoStoryboardSheetModal";
+import { useVideoLabController } from "../hooks/useVideoLabController";
 import {
   importVideosToIp,
   saveVideoToSystemAlbum,
@@ -135,6 +140,7 @@ interface VideoPlayerScreenProps {
   videoId?: number;
   externalSource?: PickedVideoAsset;
   space?: PixorySpace;
+  initialPlaybackTimeMs?: number;
   refreshToken: number;
   onBack: () => void;
   onOpenDetail?: (videoId: number) => void;
@@ -172,12 +178,14 @@ export function VideoPlayerScreen({
   videoId,
   externalSource,
   space = "normal",
+  initialPlaybackTimeMs,
   refreshToken,
   onBack,
   onOpenDetail,
 }: VideoPlayerScreenProps) {
   const insets = useSafeAreaInsets();
   const { showToast } = useToast();
+  const initialSeekConsumedRef = useRef(false);
   const wasPlayingRef = useRef(false);
   const [activeVideoId, setActiveVideoId] = useState(videoId ?? 0);
   const [video, setVideo] = useState<ImageDetailRecord | null>(null);
@@ -352,6 +360,30 @@ export function VideoPlayerScreen({
     applyPitchPreservingRate(instance, speed);
     instance.loop = true;
   });
+
+  const videoLab = useVideoLabController({
+    player,
+    video,
+    space,
+    durationSec: getEffectiveDuration(),
+    currentTimeRef,
+    externalSourceActive: Boolean(externalSource),
+    onSeekToTime: (t) => seekToTimeCommitted(t),
+    onSeekPreviewFrame: (t) => seekToTimeJogPreview(t),
+    onSeekPausedFrame: (t) => seekToTimePaused(t),
+    onPlayPlayer: () => safePlayPlayer(),
+    onPausePlayer: () => safePausePlayer(),
+    onToast: (msg) => showToast(msg),
+    onKeepControlsAlive: () => resetHideTimer(),
+  });
+  const handleTimeUpdateForAbLoopRef = useRef(videoLab.handleTimeUpdateForAbLoop);
+  handleTimeUpdateForAbLoopRef.current = videoLab.handleTimeUpdateForAbLoop;
+  const pendingInitialSeekSecRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    initialSeekConsumedRef.current = false;
+    pendingInitialSeekSecRef.current = null;
+  }, [videoId, initialPlaybackTimeMs]);
 
   const isExternal = Boolean(externalSource);
   const currentIndex = queue.findIndex((item) => item.id === activeVideoId);
@@ -628,17 +660,26 @@ export function VideoPlayerScreen({
     const loadVersion = sourceLoadVersionRef.current + 1;
     sourceLoadVersionRef.current = loadVersion;
     safePausePlayer();
+    const useExplicitInitialSeek =
+      !externalSource &&
+      !initialSeekConsumedRef.current &&
+      typeof initialPlaybackTimeMs === "number" &&
+      Number.isFinite(initialPlaybackTimeMs) &&
+      initialPlaybackTimeMs > 0;
     const initialDisplayTime = !externalSource
-      ? resolveInitialPlaybackTimeSeconds(
-          activeVideoSource?.lastPlaybackPositionMs,
-          activeVideoSource?.durationMs,
-        )
+      ? useExplicitInitialSeek
+        ? Math.max(0, (initialPlaybackTimeMs as number) / 1000)
+        : resolveInitialPlaybackTimeSeconds(
+            activeVideoSource?.lastPlaybackPositionMs,
+            activeVideoSource?.durationMs,
+          )
       : 0;
     currentTimeRef.current = initialDisplayTime;
     setCurrentTime(initialDisplayTime);
     setDuration(0);
     committedSeekTargetRef.current = initialDisplayTime;
     committedSeekStartedAtRef.current = Date.now();
+    pendingInitialSeekSecRef.current = initialDisplayTime > 0 ? initialDisplayTime : null;
     setIsPlaying(false);
     // Optimistic no-cover: for local files the first frame typically arrives
     // within COVER_SHOW_GRACE_MS, so the cover never appears and there is no
@@ -664,9 +705,14 @@ export function VideoPlayerScreen({
         if (!isActive || sourceLoadVersionRef.current !== loadVersion) {
           return;
         }
+        if (useExplicitInitialSeek) {
+          initialSeekConsumedRef.current = true;
+        }
         player.timeUpdateEventInterval = 0.25;
         applyPitchPreservingRate(player, speedRef.current);
-        player.loop = Boolean(externalSource) || queue.length <= 1;
+        player.loop =
+          (Boolean(externalSource) || queueRef.current.length <= 1) &&
+          !videoLab.abLoopRef.current;
         if (initialDisplayTime > 0) {
           player.currentTime = initialDisplayTime;
           currentTimeRef.current = initialDisplayTime;
@@ -697,16 +743,17 @@ export function VideoPlayerScreen({
   }, [
     activeVideoSource?.id,
     externalSource,
+    initialPlaybackTimeMs,
     player,
-    queue.length,
     reloadToken,
     showToast,
     sourceUri,
   ]);
 
   useEffect(() => {
-    player.loop = Boolean(externalSource) || queue.length <= 1;
-  }, [externalSource, player, queue.length]);
+    player.loop =
+      (Boolean(externalSource) || queue.length <= 1) && !videoLab.abLoop;
+  }, [externalSource, player, queue.length, videoLab.abLoop]);
 
   useEffect(() => {
     applyPitchPreservingRate(player, speed);
@@ -735,6 +782,9 @@ export function VideoPlayerScreen({
       if (shouldIgnoreStaleTimeUpdate(payload.currentTime)) {
         return;
       }
+      if (handleTimeUpdateForAbLoopRef.current(payload.currentTime)) {
+        return;
+      }
       currentTimeRef.current = payload.currentTime;
       setCurrentTime(payload.currentTime);
       setDuration((prevDuration) =>
@@ -752,6 +802,18 @@ export function VideoPlayerScreen({
     );
     const sourceSubscription = player.addListener("sourceLoad", (payload) => {
       setDuration(payload.duration);
+      const pendingSeek = pendingInitialSeekSecRef.current;
+      if (pendingSeek != null && payload.duration > 0) {
+        pendingInitialSeekSecRef.current = null;
+        const clamped = Math.min(payload.duration, Math.max(0, pendingSeek));
+        if (Math.abs(player.currentTime - clamped) > 0.25) {
+          player.currentTime = clamped;
+          currentTimeRef.current = clamped;
+          setCurrentTime(clamped);
+          committedSeekTargetRef.current = clamped;
+          committedSeekStartedAtRef.current = Date.now();
+        }
+      }
     });
     const playToEndSubscription = player.addListener("playToEnd", () => {
       handlePlayToEndRef.current?.();
@@ -827,6 +889,7 @@ export function VideoPlayerScreen({
           setPersonalExportConfirmVisible(false);
           setMoreVisible(false);
           setQueueVisible(false);
+          videoLab.purgeStoryboardArtifacts();
         }
       } else if (
         space !== "personal" &&
@@ -1800,14 +1863,60 @@ export function VideoPlayerScreen({
     setCurrentTime(clampedTime);
   }
 
+  function seekToTimeCommitted(nextTime: number) {
+    const effectiveDuration = getEffectiveDuration();
+    if (effectiveDuration <= 0) {
+      return;
+    }
+    const clampedTime = Math.min(effectiveDuration, Math.max(0, nextTime));
+    committedSeekTargetRef.current = clampedTime;
+    committedSeekStartedAtRef.current = Date.now();
+    player.currentTime = clampedTime;
+    currentTimeRef.current = clampedTime;
+    setCurrentTime(clampedTime);
+  }
+
+  function seekToTimeJogPreview(nextTime: number) {
+    const effectiveDuration = getEffectiveDuration();
+    if (effectiveDuration <= 0) {
+      return;
+    }
+    const clampedTime = Math.min(effectiveDuration, Math.max(0, nextTime));
+    committedSeekTargetRef.current = null;
+    currentTimeRef.current = clampedTime;
+    setCurrentTime(clampedTime);
+    schedulePreviewSeek(clampedTime);
+  }
+
+  function seekToTimePaused(nextTime: number) {
+    const effectiveDuration = getEffectiveDuration();
+    if (effectiveDuration <= 0) {
+      return;
+    }
+    clearPreviewSeekTimer();
+    const clampedTime = Math.min(effectiveDuration, Math.max(0, nextTime));
+    // Clear committedSeekTargetRef while paused so resuming >1.4s later never snaps backward.
+    committedSeekTargetRef.current = null;
+    player.currentTime = clampedTime;
+    currentTimeRef.current = clampedTime;
+    setCurrentTime(clampedTime);
+  }
+
   function shouldIgnoreStaleTimeUpdate(nextTime: number) {
     const targetTime = committedSeekTargetRef.current;
     if (targetTime == null) {
       return false;
     }
 
-    const isSettled =
-      Math.abs(nextTime - targetTime) <= COMMITTED_SEEK_TOLERANCE_SECONDS;
+    const activeAb = videoLab.abLoopRef.current;
+    const tolerance = activeAb
+      ? Math.min(
+          COMMITTED_SEEK_TOLERANCE_SECONDS,
+          Math.max(0.08, (activeAb.endSec - activeAb.startSec) * 0.4),
+        )
+      : COMMITTED_SEEK_TOLERANCE_SECONDS;
+
+    const isSettled = Math.abs(nextTime - targetTime) <= tolerance;
     if (isSettled) {
       committedSeekTargetRef.current = null;
       return false;
@@ -2179,7 +2288,13 @@ export function VideoPlayerScreen({
   }
 
   function handlePlayToEnd() {
-    if (externalSource || queue.length <= 1 || isReplacingRef.current) {
+    if (isReplacingRef.current) {
+      return;
+    }
+    if (videoLab.handlePlayToEndForAbLoop()) {
+      return;
+    }
+    if (externalSource || queue.length <= 1) {
       return;
     }
     // Reject ghost playToEnd events from the previous video
@@ -2443,16 +2558,35 @@ export function VideoPlayerScreen({
         {/* Adjacent video covers sit one screen above/below, visible only during manual drag */}
         {renderAdjacentSwitchCover(previousSwitchVideo, -surfaceHeight)}
         {renderAdjacentSwitchCover(nextSwitchVideo, surfaceHeight)}
-        <VideoView
-          allowsPictureInPicture={false}
-          contentFit={videoContentFit}
-          fullscreenOptions={VIDEO_FULLSCREEN_OPTIONS}
-          nativeControls={false}
-          onFirstFrameRender={handleVideoFirstFrameRender}
-          player={player}
-          startsPictureInPictureAutomatically={false}
-          style={styles.videoView}
-        />
+        {videoLab.opticalEnabled ? (
+          <VideoOpticalStage
+            contentFit={videoContentFit}
+            disabled={isPlayerLocked}
+            height={surfaceHeight}
+            onClose={() => videoLab.setOpticalEnabled(false)}
+            onFirstFrameRender={handleVideoFirstFrameRender}
+            onSingleTap={() => {
+              if (isPlayerLocked) {
+                showControls();
+              } else {
+                toggleControls();
+              }
+            }}
+            player={player}
+            width={surfaceWidth}
+          />
+        ) : (
+          <VideoView
+            allowsPictureInPicture={false}
+            contentFit={videoContentFit}
+            fullscreenOptions={VIDEO_FULLSCREEN_OPTIONS}
+            nativeControls={false}
+            onFirstFrameRender={handleVideoFirstFrameRender}
+            player={player}
+            startsPictureInPictureAutomatically={false}
+            style={styles.videoView}
+          />
+        )}
         {(loadingCoverVideo?.coverThumbnailFileUri ??
         loadingCoverVideo?.thumbnailFileUri) ? (
           <Animated.View
@@ -2470,10 +2604,12 @@ export function VideoPlayerScreen({
             />
           </Animated.View>
         ) : null}
-        <View
-          {...surfacePanResponder.panHandlers}
-          style={styles.videoGestureLayer}
-        />
+        {!videoLab.opticalEnabled ? (
+          <View
+            {...surfacePanResponder.panHandlers}
+            style={styles.videoGestureLayer}
+          />
+        ) : null}
       </Animated.View>
 
       {playbackError ? (
@@ -2750,6 +2886,32 @@ export function VideoPlayerScreen({
                 },
               ]}
             >
+              <VideoJogWheelDeck
+                abLoop={videoLab.abLoop}
+                abPointASec={videoLab.abPointASec}
+                currentTimeSec={displayTime}
+                durationSec={getEffectiveDuration()}
+                isCapturingStill={videoLab.isCapturingStill}
+                isExtractingStoryboard={videoLab.isExtractingStoryboard}
+                onCaptureStill={() => void videoLab.handleCaptureStill()}
+                onClearAbLoop={videoLab.handleClearAbLoop}
+                onClose={() => videoLab.setJogDeckVisible(false)}
+                onJogActiveChange={(active) => {
+                  if (active) clearHideTimer();
+                  else resetHideTimer();
+                }}
+                onOpenStoryboard={videoLab.handleOpenStoryboard}
+                onSeekFrame={videoLab.handleSeekFrame}
+                onSeekPreview={videoLab.handlePreviewSeekFrame}
+                onSetAbPointA={videoLab.handleSetAbPointA}
+                onSetAbPointB={videoLab.handleSetAbPointB}
+                onToggleOptical={() => {
+                  videoLab.setOpticalEnabled((v) => !v);
+                  showControls();
+                }}
+                opticalEnabled={videoLab.opticalEnabled}
+                visible={videoLab.jogDeckVisible}
+              />
               <View style={styles.scrubberTouchzone}>
                 <View style={styles.scrubberHeader}>
                   <View style={styles.scrubberHeaderLeft}>
@@ -2797,14 +2959,13 @@ export function VideoPlayerScreen({
                   }
                   style={styles.progressHitArea}
                 >
-                  <View style={styles.progressTrackBg}>
-                    <View
-                      style={[
-                        styles.progressTrackFill,
-                        { width: `${progress * 100}%` },
-                      ]}
-                    />
-                  </View>
+                  <VideoColorBarcodeTrack
+                    abLoop={videoLab.abLoop}
+                    abPointASec={videoLab.abPointASec}
+                    colorsHex={videoLab.barcodeColors}
+                    durationSec={getEffectiveDuration()}
+                    progress={progress}
+                  />
                   <View
                     style={[
                       styles.progressKnobWrap,
@@ -2834,6 +2995,27 @@ export function VideoPlayerScreen({
                     style={styles.hudButton}
                   >
                     <MaterialIcons name="aspect-ratio" size={22} color="#fff" />
+                  </Pressable>
+                  <Pressable
+                    accessibilityLabel="电影飞轮实验室"
+                    accessibilityRole="button"
+                    hitSlop={HUD_BUTTON_HIT_SLOP}
+                    onPress={() => {
+                      videoLab.setJogDeckVisible((v) => !v);
+                      setSpeedMenuVisible(false);
+                      setQueueVisible(false);
+                      showControls();
+                    }}
+                    style={[
+                      styles.hudButton,
+                      videoLab.jogDeckVisible && styles.hudButtonActive,
+                    ]}
+                  >
+                    <Ionicons
+                      color={videoLab.jogDeckVisible ? "#000" : "#fff"}
+                      name="film-outline"
+                      size={20}
+                    />
                   </Pressable>
                 </View>
                 <View style={styles.dockCenter} pointerEvents="box-none">
@@ -3048,6 +3230,19 @@ export function VideoPlayerScreen({
           </Pressable>
         ) : null}
       </Animated.View>
+
+      <VideoStoryboardSheetModal
+        count={videoLab.storyboardCount}
+        isExtracting={videoLab.isExtractingStoryboard}
+        onChangeCount={videoLab.handleChangeStoryboardCount}
+        onClose={videoLab.handleCloseStoryboard}
+        onSaved={(message) => showToast(message)}
+        onToast={(message) => showToast(message)}
+        samples={videoLab.storyboardSamples}
+        space={space}
+        videoAsset={video}
+        visible={videoLab.storyboardVisible}
+      />
 
       <AppActionSheet
         items={[

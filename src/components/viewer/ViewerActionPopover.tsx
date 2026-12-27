@@ -33,13 +33,12 @@ export interface ViewerActionPopoverProps {
   isDeletingImage: boolean;
   canSendToAi: boolean;
   canLightboxCompare: boolean;
-  canTactileInspect?: boolean;
   canDelete: boolean;
   onSaveToAlbum: () => void;
   onOpenDetail: () => void;
   onSendToAi?: () => void;
-  onOpenTactileArtifact?: () => void;
   onOpenLightboxCompare?: () => void;
+  onOpenWallpaperStudio?: () => void;
   onOpenCurationSheet: () => void;
   onRequestDelete?: () => void;
   onClose: () => void;
@@ -57,13 +56,12 @@ export const ViewerActionPopover = memo(function ViewerActionPopover({
   isDeletingImage,
   canSendToAi,
   canLightboxCompare,
-  canTactileInspect,
   canDelete,
   onSaveToAlbum,
   onOpenDetail,
   onSendToAi,
-  onOpenTactileArtifact,
   onOpenLightboxCompare,
+  onOpenWallpaperStudio,
   onOpenCurationSheet,
   onRequestDelete,
   onClose,
@@ -202,20 +200,6 @@ export const ViewerActionPopover = memo(function ViewerActionPopover({
           <View style={styles.dividerH} />
 
           {/* Concise single-line list rows (44dp each) */}
-          {canTactileInspect && onOpenTactileArtifact ? (
-            <Pressable
-              accessibilityLabel="实体把玩"
-              accessibilityRole="button"
-              onPress={() => runAndClose(onOpenTactileArtifact)}
-              style={({ pressed }) => [styles.menuRow, pressed && styles.pressedRow]}
-            >
-              <Ionicons color={colors.gallery.darkroomInk} name="cube-outline" size={17} />
-              <Text numberOfLines={1} style={styles.menuRowLabel}>
-                实体把玩
-              </Text>
-            </Pressable>
-          ) : null}
-
           {canLightboxCompare && onOpenLightboxCompare ? (
             <Pressable
               accessibilityLabel="灯箱对比"
@@ -241,6 +225,20 @@ export const ViewerActionPopover = memo(function ViewerActionPopover({
               色板找同频
             </Text>
           </Pressable>
+
+          {onOpenWallpaperStudio ? (
+            <Pressable
+              accessibilityLabel="壁纸试衣间"
+              accessibilityRole="button"
+              onPress={() => runAndClose(onOpenWallpaperStudio)}
+              style={({ pressed }) => [styles.menuRow, pressed && styles.pressedRow]}
+            >
+              <Ionicons color={colors.gallery.darkroomInk} name="phone-portrait-outline" size={17} />
+              <Text numberOfLines={1} style={styles.menuRowLabel}>
+                壁纸试衣间
+              </Text>
+            </Pressable>
+          ) : null}
 
           {canDelete && onRequestDelete ? (
             <>

@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import React, { useCallback, useLayoutEffect } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
-import { ActivityIndicator, Image, LayoutAnimation, Linking, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
+import { ActivityIndicator, LayoutAnimation, Linking, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
+import { Image as ExpoImage } from 'expo-image';
 import { WebView } from 'react-native-webview';
 import { LinearGradient } from 'expo-linear-gradient';
 
@@ -13,6 +14,12 @@ import { detectStandaloneArtifactCandidate, isExecutableSandboxCode } from '../.
 import { parseStreamingArtifactSegments } from '../../services/sandbox/streamingArtifactSplitter';
 import { parseOrderedInlineSegments } from '../../services/sandbox/inlineContentSegments';
 import { splitStreamingParagraphs } from '../../utils/streamingParagraphSplitter';
+import {
+  buildSameHueBottomFade,
+  CODE_TOKEN_COLORS,
+  computeMarkdownTableColumnWidths,
+  tokenizeCodeText,
+} from '../../utils/codeSyntaxHighlight';
 import { aiLightColors, aiLightDisplayFont } from './aiLightTheme';
 import { AiInlineFeedback } from './AiInlineFeedback';
 import { AiMathBlock } from './AiMathBlock';
@@ -56,6 +63,7 @@ export interface AiMessageContentProps {
   disableInlineArtifactSplit?: boolean;
   defaultExpanded?: boolean;
   space?: PixorySpace;
+  surfaceColor?: string;
   isSandboxModalOpen?: boolean;
   messageId?: string;
   onAnchorShift?: (offsetDelta: number) => void;
@@ -954,7 +962,7 @@ function extractImageHostLabel(uri: string): string {
   }
 }
 
-function AiMarkdownImage({ alt, uri }: { alt: string; uri: string }) {
+function AiMarkdownImage({ alt, space = 'normal', uri }: { alt: string; space?: PixorySpace; uri: string }) {
   const [loadFailed, setLoadFailed] = useState(false);
   const [remoteApproved, setRemoteApproved] = useState(() => !isRemoteHttpImageUri(uri));
 
@@ -983,7 +991,15 @@ function AiMarkdownImage({ alt, uri }: { alt: string; uri: string }) {
   }
   return (
     <View style={styles.imageBlock}>
-      <Image onError={() => setLoadFailed(true)} resizeMode="cover" source={{ uri }} style={styles.markdownImage} />
+      <ExpoImage
+        allowDownscaling
+        cachePolicy={space === 'personal' ? 'memory' : 'memory-disk'}
+        contentFit="cover"
+        onError={() => setLoadFailed(true)}
+        recyclingKey={uri}
+        source={{ uri }}
+        style={styles.markdownImage}
+      />
       {alt ? <Text numberOfLines={2} style={styles.imageCaption}>{alt}</Text> : null}
     </View>
   );
@@ -1027,11 +1043,13 @@ const FrozenStreamingParagraphs = React.memo(
 interface AiCodeBlockViewProps {
   accessibilityLabel?: string;
   code: string;
+  gestureScopeId?: string;
   language?: string;
   style?: StyleProp<ViewStyle>;
   trailingInline?: ReactNode;
   streaming?: boolean;
   onFeedback?: (message: string, tone: 'success' | 'error' | 'info') => void;
+  onHorizontalGestureActiveChange?: (gestureId: string, active: boolean) => void;
   onOpenSandbox?: (params: { code: string; language?: string; title?: string }) => void;
   onRequestTweak?: (params: { code: string; language?: string; title?: string }) => void;
 }
@@ -1039,11 +1057,13 @@ interface AiCodeBlockViewProps {
 const AiCodeBlockView = React.memo(function AiCodeBlockView({
   accessibilityLabel = '复制代码块',
   code,
+  gestureScopeId,
   language,
   style,
   trailingInline,
   streaming = false,
   onFeedback,
+  onHorizontalGestureActiveChange,
   onOpenSandbox,
   onRequestTweak,
 }: AiCodeBlockViewProps) {
@@ -1058,6 +1078,10 @@ const AiCodeBlockView = React.memo(function AiCodeBlockView({
   const displayCode = shouldFoldCode && !codeExpanded
     ? code.split('\n').slice(0, 8).join('\n')
     : code;
+  const highlightedTokens = useMemo(
+    () => (streaming ? null : tokenizeCodeText(displayCode || ' ', language)),
+    [displayCode, language, streaming],
+  );
 
   useEffect(() => {
     return () => {
@@ -1065,8 +1089,11 @@ const AiCodeBlockView = React.memo(function AiCodeBlockView({
         clearTimeout(copyTimeoutRef.current);
         copyTimeoutRef.current = null;
       }
+      if (gestureScopeId) {
+        onHorizontalGestureActiveChange?.(gestureScopeId, false);
+      }
     };
-  }, []);
+  }, [gestureScopeId, onHorizontalGestureActiveChange]);
 
   async function handleCopy() {
     try {
@@ -1128,14 +1155,45 @@ const AiCodeBlockView = React.memo(function AiCodeBlockView({
             onPress={() => void handleCopy()}
             style={({ pressed }) => [styles.codeCopyButton, pressed && styles.pressed]}
           >
-            <Ionicons color={aiLightColors.onDark} name={copied ? 'checkmark' : 'copy-outline'} size={14} />
+            <Ionicons color={copied ? '#34D399' : aiLightColors.onDark} name={copied ? 'checkmark' : 'copy-outline'} size={13} />
+            <Text style={[styles.codeCopyLabel, copied && styles.codeCopyLabelDone]}>
+              {copied ? '已复制' : '复制'}
+            </Text>
           </Pressable>
         </View>
       </View>
-      <Text style={styles.codeText}>
-        {displayCode || ' '}
-        {trailingInline}
-      </Text>
+      <ScrollView
+        horizontal
+        nestedScrollEnabled
+        onMomentumScrollEnd={() => gestureScopeId && onHorizontalGestureActiveChange?.(gestureScopeId, false)}
+        onScrollEndDrag={() => gestureScopeId && onHorizontalGestureActiveChange?.(gestureScopeId, false)}
+        onTouchCancel={() => gestureScopeId && onHorizontalGestureActiveChange?.(gestureScopeId, false)}
+        onTouchEnd={() => gestureScopeId && onHorizontalGestureActiveChange?.(gestureScopeId, false)}
+        onTouchStart={() => gestureScopeId && onHorizontalGestureActiveChange?.(gestureScopeId, true)}
+        showsHorizontalScrollIndicator
+        contentContainerStyle={styles.codeScrollContent}
+      >
+        <Text style={styles.codeText}>
+          {highlightedTokens
+            ? highlightedTokens.map((token, tokenIdx) =>
+                token.kind === 'plain' ? (
+                  token.text
+                ) : (
+                  <Text
+                    key={tokenIdx}
+                    style={{
+                      color: CODE_TOKEN_COLORS[token.kind],
+                      fontStyle: token.kind === 'comment' ? 'italic' : 'normal',
+                    }}
+                  >
+                    {token.text}
+                  </Text>
+                ),
+              )
+            : (displayCode || ' ')}
+          {trailingInline}
+        </Text>
+      </ScrollView>
       {shouldFoldCode ? (
         <Pressable
           accessibilityLabel={codeExpanded ? '收起代码' : `展开全部代码 · ${codeLines} 行`}
@@ -1255,11 +1313,17 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
     defaultExpanded = false,
     isSandboxModalOpen = false,
     messageId,
+    surfaceColor = aiLightColors.canvas,
     onAnchorShift,
     onHorizontalGestureActiveChange,
     onOpenSandbox,
     onRequestTweak,
   } = props;
+
+  const foldedFadeColors = useMemo(
+    () => buildSameHueBottomFade(surfaceColor),
+    [surfaceColor],
+  );
 
   const { fontSize, lineHeight, letterSpacing, paragraphSpacing } = useChatTypographyPreferences(props.space);
 
@@ -1565,7 +1629,9 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
   }
 
   if (streaming) {
-    if (!disableInlineArtifactSplit) {
+    const mayContainInlineArtifact =
+      !disableInlineArtifactSplit && (content.includes('```') || content.includes('<'));
+    if (mayContainInlineArtifact) {
       const ordered = parseOrderedInlineSegments(content, streaming, messageId ?? 'stream');
       if (ordered.hasPendingSniff && !ordered.hasInlineCard) {
         const preText = ordered.segments
@@ -1754,7 +1820,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
           {isFolded ? (
             <LinearGradient
               pointerEvents="none"
-              colors={['rgba(255, 255, 255, 0)', 'rgba(255, 255, 255, 0.85)', '#FFFFFF']}
+              colors={foldedFadeColors}
               style={styles.foldedFadeBottom}
             />
           ) : null}
@@ -1927,10 +1993,10 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
             return <AiMathBlock key={key} math={block.math} />;
           }
           if (block.type === 'linkCard') {
-            return <AiLinkPreviewCard key={key} url={block.url} />;
+            return <AiLinkPreviewCard key={key} space={props.space} url={block.url} />;
           }
           if (block.type === 'image') {
-            return <AiMarkdownImage alt={block.alt} key={key} uri={block.uri} />;
+            return <AiMarkdownImage alt={block.alt} key={key} space={props.space} uri={block.uri} />;
           }
           if (block.type === 'code') {
             const candidate = getCachedArtifactCandidate(block) || detectStandaloneArtifactCandidate(block.text, block.language);
@@ -2035,9 +2101,11 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
               <AiCodeBlockView
                 accessibilityLabel="复制代码块"
                 code={block.text}
+                gestureScopeId={`code:${messageId ?? 'msg'}:${key}`}
                 key={key}
                 language={block.language}
                 onFeedback={handleFeedback}
+                onHorizontalGestureActiveChange={onHorizontalGestureActiveChange}
                 onOpenSandbox={onOpenSandbox}
                 onRequestTweak={onRequestTweak}
                 streaming={streaming}
@@ -2048,6 +2116,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
           }
           if (block.type === 'table') {
             const tableGestureId = `table:${messageId ?? 'msg'}:${key}`;
+            const colWidths = computeMarkdownTableColumnWidths(block.rows);
             return (
               <ScrollView
                 horizontal
@@ -2058,17 +2127,26 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
                 onTouchCancel={() => onHorizontalGestureActiveChange?.(tableGestureId, false)}
                 onTouchEnd={() => onHorizontalGestureActiveChange?.(tableGestureId, false)}
                 onTouchStart={() => onHorizontalGestureActiveChange?.(tableGestureId, true)}
-                showsHorizontalScrollIndicator={false}
+                showsHorizontalScrollIndicator
                 style={styles.tableBlock}
               >
-                <View style={{ minWidth: '100%' }}>
+                <View>
                   {block.rows.map((row, rowIndex) => (
-                    <View key={`${key}-${rowIndex}`} style={[styles.tableRow, rowIndex === 0 && styles.tableHeaderRow]}>
+                    <View
+                      key={`${key}-${rowIndex}`}
+                      style={[
+                        styles.tableRow,
+                        rowIndex === 0 && styles.tableHeaderRow,
+                        rowIndex > 0 && rowIndex % 2 === 0 && styles.tableAltRow,
+                      ]}
+                    >
                       {row.map((cell, cellIndex) => (
                         <Text
                           key={`${key}-${rowIndex}-${cellIndex}`}
                           style={[
                             styles.tableCell,
+                            { width: colWidths[cellIndex] ?? 108 },
+                            cellIndex === row.length - 1 && styles.tableCellLast,
                             block.alignments[cellIndex] === 'center' && styles.tableCellCenter,
                             block.alignments[cellIndex] === 'right' && styles.tableCellRight,
                             rowIndex === 0 && styles.tableHeaderCell,
@@ -2102,7 +2180,7 @@ function AiComplexMessageContent(props: AiMessageContentProps) {
         {isFolded ? (
           <LinearGradient
             pointerEvents="none"
-            colors={['rgba(255, 255, 255, 0)', 'rgba(255, 255, 255, 0.85)', '#FFFFFF']}
+            colors={foldedFadeColors}
             style={styles.foldedFadeBottom}
           />
         ) : null}
@@ -2187,12 +2265,11 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   body: {
-    ...typography.textStyles.body,
-    fontSize: 15,
-    lineHeight: 24,
+    ...typography.textStyles.chatProse,
+    color: aiLightColors.ink,
   },
   assistantText: {
-    color: aiLightColors.ink,
+    color: '#26262B',
   },
   userText: {
     color: aiLightColors.onDark,
@@ -2207,13 +2284,14 @@ const styles = StyleSheet.create({
     marginTop: spacing[1.5],
   },
   smallHeading: {
+    fontFamily: typography.family.sansMedium,
     fontSize: typography.size.body,
     fontWeight: '600',
     lineHeight: 22,
     marginTop: spacing[1],
   },
   inlineMath: {
-    fontFamily: 'serif',
+    fontFamily: typography.family.serif,
     color: aiLightColors.primaryActive,
   },
   inlineCode: {
@@ -2224,6 +2302,8 @@ const styles = StyleSheet.create({
     lineHeight: 22,
   },
   boldText: {
+    // Native OS bold weight on system chat font (avoids mismatched custom-font synthetic bold)
+    fontFamily: typography.family.sansMedium,
     fontWeight: '700',
   },
   italicText: {
@@ -2357,13 +2437,16 @@ const styles = StyleSheet.create({
     gap: rhythm.microGap,
     maxWidth: '100%',
     overflow: 'hidden',
-    padding: spacing[2],
+    padding: spacing[3],
   },
   codeHeader: {
     alignItems: 'center',
+    borderBottomColor: 'rgba(255, 255, 255, 0.08)',
+    borderBottomWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     gap: rhythm.inlineGap,
     justifyContent: 'space-between',
+    paddingBottom: spacing[1.5],
   },
   codeLanguage: {
     ...typography.textStyles.micro,
@@ -2374,9 +2457,24 @@ const styles = StyleSheet.create({
   codeCopyButton: {
     alignItems: 'center',
     borderRadius: radius.sm,
-    height: spacing[6],
+    flexDirection: 'row',
+    gap: 4,
+    minHeight: spacing[6],
     justifyContent: 'center',
-    width: spacing[6],
+    paddingHorizontal: spacing[1.5],
+  },
+  codeCopyLabel: {
+    ...typography.textStyles.micro,
+    color: aiLightColors.onDark,
+    opacity: 0.8,
+  },
+  codeCopyLabelDone: {
+    color: '#34D399',
+    opacity: 1,
+  },
+  codeScrollContent: {
+    minWidth: '100%',
+    paddingVertical: spacing[1],
   },
   codeHeaderActions: {
     alignItems: 'center',
@@ -2445,20 +2543,27 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   tableRow: {
+    borderBottomColor: aiLightColors.hairline,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
   },
   tableHeaderRow: {
-    backgroundColor: aiLightColors.surface,
+    backgroundColor: aiLightColors.underlaySurface,
+  },
+  tableAltRow: {
+    backgroundColor: 'rgba(0, 0, 0, 0.018)',
   },
   tableCell: {
     ...typography.textStyles.caption,
     borderColor: aiLightColors.hairline,
     borderRightWidth: StyleSheet.hairlineWidth,
     color: aiLightColors.ink,
-    flex: 1,
-    minWidth: 0,
-    paddingHorizontal: spacing[2],
-    paddingVertical: spacing[1],
+    lineHeight: 20,
+    paddingHorizontal: spacing[3],
+    paddingVertical: spacing[2],
+  },
+  tableCellLast: {
+    borderRightWidth: 0,
   },
   tableHeaderCell: {
     fontWeight: '600',

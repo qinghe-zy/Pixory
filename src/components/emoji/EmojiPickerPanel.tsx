@@ -15,6 +15,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -39,13 +40,20 @@ import {
   EMOJI_TABS,
   SUPER_STICKERS,
 } from './emojiCatalog';
+import { getBuiltinStickerPreview } from './builtinStickerPreviews';
 import { EmojiRecentService } from './recentEmojiService';
 import { CustomStickerService } from './customStickerService';
 import { StickerMarketModal } from './StickerMarketModal';
-import { PRESET_STICKER_PACKS } from './stickerPackDownloadService';
+import {
+  PRESET_STICKER_PACKS,
+  backfillPackThumbnails,
+  getPresetStickerRemoteUriById,
+} from './stickerPackDownloadService';
+import { resolveLocalStickerUri } from './stickerUriCache';
 
 const GRID_COLUMNS = 7;
 const PRESET_PACK_ID_SET = new Set(PRESET_STICKER_PACKS.map((p) => p.id));
+const SUPER_STICKER_REMOTE_URI_SET = new Set(SUPER_STICKERS.map((s) => s.animatedUri));
 
 interface EmojiCellProps {
   item: AnyEmojiItem;
@@ -68,6 +76,16 @@ const EmojiCell = React.memo(function EmojiCell({ item, cellSize, cachePolicy, o
     onLongPress?.(item);
   }, [onLongPress, item]);
 
+  const builtinPreview = animItem ? getBuiltinStickerPreview(animItem.id) : undefined;
+  const hasSeparatePreview = Boolean(
+    animItem && animItem.previewUri && animItem.previewUri !== animItem.animatedUri
+  );
+  const animatedDisplayUri = animItem
+    ? hasSeparatePreview
+      ? animItem.previewUri!
+      : animItem.animatedUri
+    : '';
+
   return (
     <Pressable
       accessibilityLabel={item.name}
@@ -81,14 +99,25 @@ const EmojiCell = React.memo(function EmojiCell({ item, cellSize, cachePolicy, o
       ]}
     >
       {isAnimated && animItem ? (
-        <Image
-          autoplay
-          cachePolicy={cachePolicy}
-          contentFit="contain"
-          recyclingKey={animItem.animatedUri}
-          source={{ uri: animItem.animatedUri }}
-          style={styles.cellAnimatedImage}
-        />
+        builtinPreview !== undefined ? (
+          <Image
+            autoplay={false}
+            cachePolicy="memory"
+            contentFit="contain"
+            recyclingKey={animItem.id}
+            source={builtinPreview}
+            style={styles.cellAnimatedImage}
+          />
+        ) : (
+          <Image
+            autoplay={false}
+            cachePolicy={cachePolicy}
+            contentFit="contain"
+            recyclingKey={animatedDisplayUri}
+            source={{ uri: animatedDisplayUri }}
+            style={styles.cellAnimatedImage}
+          />
+        )
       ) : (
         <Text style={styles.cellStaticChar}>{staticItem?.char}</Text>
       )}
@@ -111,6 +140,7 @@ export const EmojiPickerPanel = React.memo(function EmojiPickerPanel({
   const kaomojiWidth = useMemo(() => Math.floor((screenWidth - 24 - 16) / 3), [screenWidth]);
 
   const [activeTabId, setActiveTabId] = useState<string>('fluent_emoji');
+  const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set(['fluent_emoji']));
   const [recentItems, setRecentItems] = useState<AnyEmojiItem[]>([]);
   const [customStickers, setCustomStickers] = useState<CustomStickerRecord[]>([]);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
@@ -130,13 +160,23 @@ export const EmojiPickerPanel = React.memo(function EmojiPickerPanel({
     };
   }, []);
 
-  // 水合加载最近使用与自定义表情
+  // 水合加载最近使用与自定义表情（按 space 严格隔离，并对旧版无缩略图扩展包后台静默补全 96px WebP 缩略图）
   const loadData = useCallback(() => {
-    void EmojiRecentService.getRecentEmojis().then((items) => {
+    void EmojiRecentService.getRecentEmojis(space).then((items) => {
       if (isMountedRef.current) setRecentItems(items);
     });
     void CustomStickerService.hydrateCustomStickers(space).then((stickers) => {
-      if (isMountedRef.current) setCustomStickers(stickers);
+      if (!isMountedRef.current) return;
+      setCustomStickers(stickers);
+      void backfillPackThumbnails(space, stickers, (updatedMap) => {
+        if (!isMountedRef.current || updatedMap.size === 0) return;
+        setCustomStickers((prev) =>
+          prev.map((item) => {
+            const nextPreview = updatedMap.get(item.id);
+            return nextPreview ? { ...item, previewUri: nextPreview } : item;
+          })
+        );
+      });
     });
   }, [space]);
 
@@ -144,30 +184,44 @@ export const EmojiPickerPanel = React.memo(function EmojiPickerPanel({
     loadData();
   }, [loadData]);
 
+  const switchToTab = useCallback((tabId: string) => {
+    setActiveTabId(tabId);
+    setVisitedTabs((prev) => {
+      if (prev.has(tabId)) return prev;
+      const next = new Set(prev);
+      next.add(tabId);
+      return next;
+    });
+  }, []);
+
   const triggerHaptic = useCallback(() => {
     try {
       void Haptics.selectionAsync();
     } catch {}
   }, []);
 
-  // 统一点击调度
+  // 统一点击调度（发送时升级到本地文件 URI，最近使用记录保留规范项避免卸载扩展包后失效或串空间）
   const handleItemPress = useCallback(
     (item: AnyEmojiItem) => {
       triggerHaptic();
       if (item.type === 'animated') {
-        onSelectAnimatedEmoji(item as AnimatedEmojiItem);
+        const anim = item as AnimatedEmojiItem;
+        const localUri = resolveLocalStickerUri(anim.animatedUri, space, anim.id);
+        const resolvedItem: AnimatedEmojiItem =
+          localUri !== anim.animatedUri ? { ...anim, animatedUri: localUri } : anim;
+        onSelectAnimatedEmoji(resolvedItem);
       } else if (item.type === 'static') {
         onSelectStaticEmoji((item as StaticEmojiItem).char);
       } else if (item.type === 'kaomoji') {
         onSelectKaomoji((item as any).text);
       }
-      void EmojiRecentService.recordRecent(item).then((updated) => {
+      void EmojiRecentService.recordRecent(item, space).then((updated) => {
         if (isMountedRef.current) {
           setRecentItems(updated);
         }
       });
     },
-    [onSelectAnimatedEmoji, onSelectStaticEmoji, onSelectKaomoji, triggerHaptic]
+    [onSelectAnimatedEmoji, onSelectStaticEmoji, onSelectKaomoji, space, triggerHaptic]
   );
 
   // 点击颜文字
@@ -258,8 +312,17 @@ export const EmojiPickerPanel = React.memo(function EmojiPickerPanel({
           text: '删除',
           style: 'destructive',
           onPress: async () => {
-            await CustomStickerService.deleteSticker(item.id, space);
-            setCustomStickers((prev) => prev.filter((s) => s.id !== item.id));
+            try {
+              await CustomStickerService.deleteSticker(item.id, space);
+              const updatedRecent = await EmojiRecentService.removeRecent(item.id, space);
+              if (!isMountedRef.current) return;
+              setCustomStickers((prev) => prev.filter((s) => s.id !== item.id));
+              setRecentItems(updatedRecent);
+            } catch (err: any) {
+              if (isMountedRef.current) {
+                Alert.alert('删除失败', err?.message || '操作异常');
+              }
+            }
           },
         },
         { text: '取消', style: 'cancel' },
@@ -271,10 +334,14 @@ export const EmojiPickerPanel = React.memo(function EmojiPickerPanel({
   // 实事求是最近使用：最大展示 14 个（2 行）
   const displayedRecentItems = useMemo(() => recentItems.slice(0, 14), [recentItems]);
 
-  // 下载的超级表情（来源于官方扩展市场包 packId）
+  // 下载的超级表情（来源于官方扩展市场包 packId，自动过滤与内置 49 款重复的同图资源）
   const downloadedSuperStickers: AnimatedEmojiItem[] = useMemo(() => {
     return customStickers
-      .filter((c) => Boolean(c.packId && PRESET_PACK_ID_SET.has(c.packId)))
+      .filter((c) => {
+        if (!c.packId || !PRESET_PACK_ID_SET.has(c.packId)) return false;
+        const remoteUri = getPresetStickerRemoteUriById(c.id);
+        return !(remoteUri && SUPER_STICKER_REMOTE_URI_SET.has(remoteUri));
+      })
       .map((c) => ({
         id: c.id,
         type: 'animated' as const,
@@ -287,10 +354,72 @@ export const EmojiPickerPanel = React.memo(function EmojiPickerPanel({
       }));
   }, [customStickers]);
 
-  // Tab 2 全量超级表情：内置 49 款 + 下载的超级表情，纯净瀑布流无缝展示
+  const downloadedSuperStickerIdSet = useMemo(
+    () => new Set(downloadedSuperStickers.map((d) => d.id)),
+    [downloadedSuperStickers]
+  );
+
+  // Tab 2 全量超级表情：内置 49 款（本地瞬开缩略图 + 重叠项发送自动升级本地文件）+ 去重后的已下载扩展表情
   const fullSuperStickers = useMemo(() => {
     return [...SUPER_STICKERS, ...downloadedSuperStickers];
   }, [downloadedSuperStickers]);
+
+  const renderSuperStickerItem = useCallback(
+    ({ item }: { item: AnimatedEmojiItem }) => {
+      const isDownloaded = downloadedSuperStickerIdSet.has(item.id);
+      return (
+        <EmojiCell
+          cachePolicy={imageCachePolicy}
+          cellSize={cellSize}
+          item={item}
+          onLongPress={isDownloaded ? handleLongPressCustomSticker : undefined}
+          onPress={handleItemPress}
+        />
+      );
+    },
+    [
+      cellSize,
+      downloadedSuperStickerIdSet,
+      handleItemPress,
+      handleLongPressCustomSticker,
+      imageCachePolicy,
+    ]
+  );
+
+  const getSuperStickerItemLayout = useCallback(
+    (_data: ArrayLike<AnimatedEmojiItem> | null | undefined, index: number) => ({
+      length: cellSize,
+      offset: cellSize * index + 8,
+      index,
+    }),
+    [cellSize]
+  );
+
+  const keyExtractorSticker = useCallback((item: AnimatedEmojiItem) => item.id, []);
+
+  const fetchMoreFooter = useMemo(
+    () => (
+      <Pressable
+        accessibilityLabel="获取更多表情"
+        accessibilityRole="button"
+        onPress={() => {
+          triggerHaptic();
+          setMarketModalVisible(true);
+        }}
+        style={({ pressed }) => [
+          styles.fetchMoreCard,
+          pressed && styles.fetchMoreCardPressed,
+        ]}
+      >
+        <View style={styles.fetchMoreLeft}>
+          <Ionicons color="#111827" name="add-circle-outline" size={20} />
+          <Text style={styles.fetchMoreText}>获取更多表情</Text>
+        </View>
+        <Ionicons color="#9CA3AF" name="chevron-forward" size={16} />
+      </Pressable>
+    ),
+    [triggerHaptic]
+  );
 
   // Tab 4 我的表情包：用户自主拍照、相册选图制作及用户导入的 ZIP 包等个性化专属表情
   const userCreatedCustomItems: AnimatedEmojiItem[] = useMemo(() => {
@@ -324,10 +453,7 @@ export const EmojiPickerPanel = React.memo(function EmojiPickerPanel({
                 key={tab.id}
                 onPress={() => {
                   triggerHaptic();
-                  setActiveTabId(tab.id);
-                  if (tab.id === 'custom_stickers' || tab.id === 'companion_stickers') {
-                    loadData();
-                  }
+                  switchToTab(tab.id);
                 }}
                 style={({ pressed }) => [
                   styles.tabIconButton,
@@ -369,239 +495,242 @@ export const EmojiPickerPanel = React.memo(function EmojiPickerPanel({
         )}
       </View>
 
-      {/* 主展示内容区 */}
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-      >
+      {/* 主展示内容区（已访问 Tab 保活切换，杜绝反复挂载与重解码） */}
+      <View style={styles.tabContentHost}>
         {/* Tab 1: 主菜单加经典表情 */}
-        {activeTabId === 'fluent_emoji' && (
-          <View style={styles.mainTabContent}>
-            {/* 1. 最近使用区：实事求是，发了几个展示几个（最多 14 个，未发则完全不展示） */}
-            {displayedRecentItems.length > 0 && (
-              <View style={styles.recentSection}>
-                <View style={styles.sectionHeader}>
-                  <Text style={styles.sectionTitle}>最近使用</Text>
-                  <Pressable
-                    accessibilityLabel="清空最近使用"
-                    accessibilityRole="button"
-                    hitSlop={8}
-                    onPress={() => {
-                      triggerHaptic();
-                      void EmojiRecentService.resetRecent().then(setRecentItems);
-                    }}
-                  >
-                    <Ionicons color="#9CA3AF" name="trash-outline" size={15} />
-                  </Pressable>
-                </View>
-                <View style={styles.gridContainer}>
-                  {displayedRecentItems.map((item) => (
-                    <EmojiCell
-                      cachePolicy={imageCachePolicy}
-                      cellSize={cellSize}
-                      item={item}
-                      key={`recent_${item.id}`}
-                      onPress={handleItemPress}
-                    />
-                  ))}
-                </View>
-              </View>
-            )}
-
-            {/* 2. 超级表情区：主菜单严格展示 5 行（前 34 格展示表情，第 35 格为更多按钮） */}
-            <View style={[styles.sectionHeader, { marginTop: displayedRecentItems.length > 0 ? 12 : 2 }]}>
-              <Text style={styles.sectionTitle}>超级表情</Text>
-              <Text style={styles.sectionSubtitle}>点击直接单发</Text>
-            </View>
-            <View style={styles.gridContainer}>
-              {ANIMATED_EMOJIS.slice(0, 34).map((item) => (
-                <EmojiCell
-                  cachePolicy={imageCachePolicy}
-                  cellSize={cellSize}
-                  item={item}
-                  key={item.id}
-                  onPress={handleItemPress}
-                />
-              ))}
-
-              {/* 第 35 格（第 5 行最后一个）：横向三圆点更多按钮，点击切换到 Tab 2 超级表情 */}
-              <Pressable
-                accessibilityLabel="获取更多超级表情"
-                accessibilityRole="button"
-                onPress={() => {
-                  triggerHaptic();
-                  setActiveTabId('companion_stickers');
-                }}
-                style={({ pressed }) => [
-                  styles.gridCell,
-                  styles.moreButtonCell,
-                  { width: cellSize, height: cellSize },
-                  pressed && styles.cellPressed,
-                ]}
-              >
-                <Ionicons color="#6B7280" name="ellipsis-horizontal" size={22} />
-              </Pressable>
-            </View>
-
-            {/* 3. 经典表情区：105 格静态 Emoji 纯粹平铺 */}
-            <View style={[styles.sectionHeader, { marginTop: 14 }]}>
-              <Text style={styles.sectionTitle}>经典表情</Text>
-              <Text style={styles.sectionSubtitle}>可伴随文字混排</Text>
-            </View>
-            <View style={styles.gridContainer}>
-              {STATIC_EMOJIS.map((item) => (
-                <EmojiCell
-                  cachePolicy={imageCachePolicy}
-                  cellSize={cellSize}
-                  item={item}
-                  key={item.id}
-                  onPress={handleItemPress}
-                />
-              ))}
-            </View>
-          </View>
-        )}
-
-        {/* Tab 2: 超级表情模块 (emoticon-cool-outline 酷炫墨镜笑脸，内置 + 下载超级表情统一瀑布流展示) */}
-        {activeTabId === 'companion_stickers' && (
-          <View style={styles.mainTabContent}>
-            <View style={styles.gridContainer}>
-              {fullSuperStickers.map((item) => {
-                const isDownloaded = downloadedSuperStickers.some((d) => d.id === item.id);
-                return (
-                  <EmojiCell
-                    cachePolicy={imageCachePolicy}
-                    cellSize={cellSize}
-                    item={item}
-                    key={item.id}
-                    onLongPress={isDownloaded ? handleLongPressCustomSticker : undefined}
-                    onPress={handleItemPress}
-                  />
-                );
-              })}
-            </View>
-
-            {/* 底部按需下载扩展卡片：纯净无 Emoji 修饰 */}
-            <Pressable
-              accessibilityLabel="获取更多表情"
-              accessibilityRole="button"
-              onPress={() => {
-                triggerHaptic();
-                setMarketModalVisible(true);
-              }}
-              style={({ pressed }) => [
-                styles.fetchMoreCard,
-                pressed && styles.fetchMoreCardPressed,
-              ]}
+        {visitedTabs.has('fluent_emoji') && (
+          <View style={activeTabId === 'fluent_emoji' ? styles.tabPaneVisible : styles.tabPaneHidden}>
+            <ScrollView
+              contentContainerStyle={styles.scrollContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
             >
-              <View style={styles.fetchMoreLeft}>
-                <Ionicons color="#111827" name="add-circle-outline" size={20} />
-                <Text style={styles.fetchMoreText}>获取更多表情</Text>
-              </View>
-              <Ionicons color="#9CA3AF" name="chevron-forward" size={16} />
-            </Pressable>
-          </View>
-        )}
+              <View style={styles.mainTabContent}>
+                {/* 1. 最近使用区：实事求是，发了几个展示几个（最多 14 个，未发则完全不展示） */}
+                {displayedRecentItems.length > 0 && (
+                  <View style={styles.recentSection}>
+                    <View style={styles.sectionHeader}>
+                      <Text style={styles.sectionTitle}>最近使用</Text>
+                      <Pressable
+                        accessibilityLabel="清空最近使用"
+                        accessibilityRole="button"
+                        hitSlop={8}
+                        onPress={() => {
+                          triggerHaptic();
+                          void EmojiRecentService.resetRecent(space).then((cleared) => {
+                            if (isMountedRef.current) setRecentItems(cleared);
+                          });
+                        }}
+                      >
+                        <Ionicons color="#9CA3AF" name="trash-outline" size={15} />
+                      </Pressable>
+                    </View>
+                    <View style={styles.gridContainer}>
+                      {displayedRecentItems.map((item) => (
+                        <EmojiCell
+                          cachePolicy={imageCachePolicy}
+                          cellSize={cellSize}
+                          item={item}
+                          key={`recent_${item.id}`}
+                          onPress={handleItemPress}
+                        />
+                      ))}
+                    </View>
+                  </View>
+                )}
 
-        {/* Tab 3: 精选颜文字 (固定 3 列对称栅格，居中对齐，告别杂乱) */}
-        {activeTabId === 'kaomoji' && (
-          <View style={styles.kaomojiContainer}>
-            <View style={styles.kaomojiFixedGrid}>
-              {KAOMOJIS.map((k) => (
-                <Pressable
-                  accessibilityLabel={`颜文字：${k.text}`}
-                  accessibilityRole="button"
-                  key={k.id}
-                  onPress={() => handleKaomojiPress(k.text)}
-                  style={({ pressed }) => [
-                    styles.kaomojiFixedCell,
-                    { width: kaomojiWidth },
-                    pressed && styles.kaomojiPressed,
-                  ]}
-                >
-                  <Text numberOfLines={1} style={styles.kaomojiFixedText}>
-                    {k.text}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          </View>
-        )}
-
-        {/* Tab 4: 自定义与导入表情包专区 (三独立平铺按钮免弹窗直达) */}
-        {activeTabId === 'custom_stickers' && (
-          <View style={styles.mainTabContent}>
-            {/* 顶栏独立三按钮：纯文字与中性线框，无 Emoji 符号 */}
-            <View style={styles.customActionRow}>
-              <Pressable
-                accessibilityLabel="拍照制作"
-                accessibilityRole="button"
-                disabled={isProcessing}
-                onPress={() => void handleDirectCreateSticker('camera')}
-                style={({ pressed }) => [styles.actionButton, pressed && styles.actionButtonPressed]}
-              >
-                <Ionicons color="#111827" name="camera-outline" size={16} />
-                <Text style={styles.actionButtonText}>拍照制作</Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityLabel="相册选图"
-                accessibilityRole="button"
-                disabled={isProcessing}
-                onPress={() => void handleDirectCreateSticker('library')}
-                style={({ pressed }) => [styles.actionButton, pressed && styles.actionButtonPressed]}
-              >
-                <Ionicons color="#111827" name="images-outline" size={16} />
-                <Text style={styles.actionButtonText}>相册选图</Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityLabel="导入 ZIP 包"
-                accessibilityRole="button"
-                disabled={isProcessing}
-                onPress={() => void handleImportZip()}
-                style={({ pressed }) => [styles.actionButton, pressed && styles.actionButtonPressed]}
-              >
-                <Ionicons color="#111827" name="folder-open-outline" size={16} />
-                <Text style={styles.actionButtonText}>导入 ZIP 包</Text>
-              </Pressable>
-
-              {isProcessing && <ActivityIndicator color="#111827" size="small" style={{ marginLeft: 4 }} />}
-            </View>
-
-            {/* 表情网格或空状态 */}
-            {userCreatedCustomItems.length > 0 ? (
-              <>
-                <View style={[styles.sectionHeader, { marginTop: 12 }]}>
-                  <Text style={styles.sectionTitle}>我的表情 ({userCreatedCustomItems.length})</Text>
-                  <Text style={styles.sectionSubtitle}>长按可删除</Text>
+                {/* 2. 超级表情区：主菜单严格展示 5 行（前 34 格展示表情，第 35 格为更多按钮） */}
+                <View style={[styles.sectionHeader, { marginTop: displayedRecentItems.length > 0 ? 12 : 2 }]}>
+                  <Text style={styles.sectionTitle}>超级表情</Text>
+                  <Text style={styles.sectionSubtitle}>点击直接单发</Text>
                 </View>
                 <View style={styles.gridContainer}>
-                  {userCreatedCustomItems.map((item) => (
+                  {ANIMATED_EMOJIS.slice(0, 34).map((item) => (
                     <EmojiCell
                       cachePolicy={imageCachePolicy}
                       cellSize={cellSize}
                       item={item}
                       key={item.id}
-                      onLongPress={handleLongPressCustomSticker}
+                      onPress={handleItemPress}
+                    />
+                  ))}
+
+                  {/* 第 35 格（第 5 行最后一个）：横向三圆点更多按钮，点击切换到 Tab 2 超级表情 */}
+                  <Pressable
+                    accessibilityLabel="获取更多超级表情"
+                    accessibilityRole="button"
+                    onPress={() => {
+                      triggerHaptic();
+                      switchToTab('companion_stickers');
+                    }}
+                    style={({ pressed }) => [
+                      styles.gridCell,
+                      styles.moreButtonCell,
+                      { width: cellSize, height: cellSize },
+                      pressed && styles.cellPressed,
+                    ]}
+                  >
+                    <Ionicons color="#6B7280" name="ellipsis-horizontal" size={22} />
+                  </Pressable>
+                </View>
+
+                {/* 3. 经典表情区：105 格静态 Emoji 纯粹平铺 */}
+                <View style={[styles.sectionHeader, { marginTop: 14 }]}>
+                  <Text style={styles.sectionTitle}>经典表情</Text>
+                  <Text style={styles.sectionSubtitle}>可伴随文字混排</Text>
+                </View>
+                <View style={styles.gridContainer}>
+                  {STATIC_EMOJIS.map((item) => (
+                    <EmojiCell
+                      cachePolicy={imageCachePolicy}
+                      cellSize={cellSize}
+                      item={item}
+                      key={item.id}
                       onPress={handleItemPress}
                     />
                   ))}
                 </View>
-              </>
-            ) : (
-              <View style={styles.customEmptyContainer}>
-                <Ionicons color="#9CA3AF" name="images-outline" size={38} />
-                <Text style={styles.customEmptyTitle}>暂无自定义表情</Text>
-                <Text style={styles.customEmptySubtitle}>
-                  点击上方按钮通过拍照、选图或导入 ZIP 制作专属表情包，AI 也能认出并自主发送！
-                </Text>
               </View>
-            )}
+            </ScrollView>
           </View>
         )}
-      </ScrollView>
+
+        {/* Tab 2: 超级表情模块 (虚拟化 FlatList 懒渲染，内置 + 去重后的已下载超级表情统一瀑布流) */}
+        {visitedTabs.has('companion_stickers') && (
+          <View style={activeTabId === 'companion_stickers' ? styles.tabPaneVisible : styles.tabPaneHidden}>
+            <FlatList
+              contentContainerStyle={styles.scrollContent}
+              data={fullSuperStickers}
+              getItemLayout={getSuperStickerItemLayout}
+              initialNumToRender={7}
+              keyboardShouldPersistTaps="handled"
+              keyExtractor={keyExtractorSticker}
+              ListFooterComponent={fetchMoreFooter}
+              maxToRenderPerBatch={7}
+              numColumns={GRID_COLUMNS}
+              removeClippedSubviews={false}
+              renderItem={renderSuperStickerItem}
+              showsVerticalScrollIndicator={false}
+              updateCellsBatchingPeriod={32}
+              windowSize={3}
+            />
+          </View>
+        )}
+
+        {/* Tab 3: 精选颜文字 (固定 3 列对称栅格，居中对齐，告别杂乱) */}
+        {visitedTabs.has('kaomoji') && (
+          <View style={activeTabId === 'kaomoji' ? styles.tabPaneVisible : styles.tabPaneHidden}>
+            <ScrollView
+              contentContainerStyle={styles.scrollContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={styles.kaomojiContainer}>
+                <View style={styles.kaomojiFixedGrid}>
+                  {KAOMOJIS.map((k) => (
+                    <Pressable
+                      accessibilityLabel={`颜文字：${k.text}`}
+                      accessibilityRole="button"
+                      key={k.id}
+                      onPress={() => handleKaomojiPress(k.text)}
+                      style={({ pressed }) => [
+                        styles.kaomojiFixedCell,
+                        { width: kaomojiWidth },
+                        pressed && styles.kaomojiPressed,
+                      ]}
+                    >
+                      <Text numberOfLines={1} style={styles.kaomojiFixedText}>
+                        {k.text}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            </ScrollView>
+          </View>
+        )}
+
+        {/* Tab 4: 自定义与导入表情包专区 (三独立平铺按钮免弹窗直达) */}
+        {visitedTabs.has('custom_stickers') && (
+          <View style={activeTabId === 'custom_stickers' ? styles.tabPaneVisible : styles.tabPaneHidden}>
+            <ScrollView
+              contentContainerStyle={styles.scrollContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={styles.mainTabContent}>
+                {/* 顶栏独立三按钮：纯文字与中性线框，无 Emoji 符号 */}
+                <View style={styles.customActionRow}>
+                  <Pressable
+                    accessibilityLabel="拍照制作"
+                    accessibilityRole="button"
+                    disabled={isProcessing}
+                    onPress={() => void handleDirectCreateSticker('camera')}
+                    style={({ pressed }) => [styles.actionButton, pressed && styles.actionButtonPressed]}
+                  >
+                    <Ionicons color="#111827" name="camera-outline" size={16} />
+                    <Text style={styles.actionButtonText}>拍照制作</Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityLabel="相册选图"
+                    accessibilityRole="button"
+                    disabled={isProcessing}
+                    onPress={() => void handleDirectCreateSticker('library')}
+                    style={({ pressed }) => [styles.actionButton, pressed && styles.actionButtonPressed]}
+                  >
+                    <Ionicons color="#111827" name="images-outline" size={16} />
+                    <Text style={styles.actionButtonText}>相册选图</Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityLabel="导入 ZIP 包"
+                    accessibilityRole="button"
+                    disabled={isProcessing}
+                    onPress={() => void handleImportZip()}
+                    style={({ pressed }) => [styles.actionButton, pressed && styles.actionButtonPressed]}
+                  >
+                    <Ionicons color="#111827" name="folder-open-outline" size={16} />
+                    <Text style={styles.actionButtonText}>导入 ZIP 包</Text>
+                  </Pressable>
+
+                  {isProcessing && <ActivityIndicator color="#111827" size="small" style={{ marginLeft: 4 }} />}
+                </View>
+
+                {/* 表情网格或空状态 */}
+                {userCreatedCustomItems.length > 0 ? (
+                  <>
+                    <View style={[styles.sectionHeader, { marginTop: 12 }]}>
+                      <Text style={styles.sectionTitle}>我的表情 ({userCreatedCustomItems.length})</Text>
+                      <Text style={styles.sectionSubtitle}>长按可删除</Text>
+                    </View>
+                    <View style={styles.gridContainer}>
+                      {userCreatedCustomItems.map((item) => (
+                        <EmojiCell
+                          cachePolicy={imageCachePolicy}
+                          cellSize={cellSize}
+                          item={item}
+                          key={item.id}
+                          onLongPress={handleLongPressCustomSticker}
+                          onPress={handleItemPress}
+                        />
+                      ))}
+                    </View>
+                  </>
+                ) : (
+                  <View style={styles.customEmptyContainer}>
+                    <Ionicons color="#9CA3AF" name="images-outline" size={38} />
+                    <Text style={styles.customEmptyTitle}>暂无自定义表情</Text>
+                    <Text style={styles.customEmptySubtitle}>
+                      点击上方按钮通过拍照、选图或导入 ZIP 制作专属表情包，AI 也能认出并自主发送！
+                    </Text>
+                  </View>
+                )}
+              </View>
+            </ScrollView>
+          </View>
+        )}
+      </View>
 
       {/* 按需下载扩展表情中心弹窗 */}
       <StickerMarketModal
@@ -674,6 +803,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingTop: 8,
     paddingBottom: 24,
+  },
+  tabContentHost: {
+    flex: 1,
+    width: '100%',
+  },
+  tabPaneVisible: {
+    flex: 1,
+    width: '100%',
+  },
+  tabPaneHidden: {
+    display: 'none',
   },
   mainTabContent: {
     width: '100%',

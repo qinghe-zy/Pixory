@@ -15,6 +15,8 @@ export interface ImMessageActionMenuProps {
   onClose: () => void;
   onDelete: (message: ImMessage) => void;
   onEditResend?: (message: ImMessage) => void;
+  canRegenerate?: boolean;
+  onRegenerate?: (message: ImMessage) => void;
   onSelectText?: (message: ImMessage) => void;
   onToggleVoiceTranscript?: (message: ImMessage) => void;
   onSpeakMessage?: (message: ImMessage) => void;
@@ -28,6 +30,8 @@ export function ImMessageActionMenu({
   onClose,
   onDelete,
   onEditResend,
+  canRegenerate = false,
+  onRegenerate,
   onSelectText,
   onToggleVoiceTranscript,
   onSpeakMessage,
@@ -102,7 +106,7 @@ export function ImMessageActionMenu({
     });
   }
 
-  // 5. 重新编辑操作
+  // 5. 重新编辑（用户） / 换个说法（伴侣最新回合整组重生成）
   if (isUserMessage && onEditResend) {
     actions.push({
       key: 'edit',
@@ -110,6 +114,16 @@ export function ImMessageActionMenu({
       label: '重新编辑',
       onPress: () => {
         onEditResend(message);
+        onClose();
+      },
+    });
+  } else if (!isUserMessage && canRegenerate && onRegenerate) {
+    actions.push({
+      key: 'regenerate',
+      icon: 'refresh-outline',
+      label: '换个说法',
+      onPress: () => {
+        onRegenerate(message);
         onClose();
       },
     });

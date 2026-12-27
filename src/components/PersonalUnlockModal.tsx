@@ -1,16 +1,11 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useState } from 'react';
-import { Image, Pressable, StyleSheet, Text, TextInput, View, ToastAndroid, Platform, ActivityIndicator } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
+import * as Haptics from 'expo-haptics';
 import * as SecureStore from 'expo-secure-store';
-import * as LocalAuthentication from 'expo-local-authentication';
+import { useEffect, useRef, useState } from 'react';
+import { Platform, Pressable, StyleSheet, Text, TextInput, ToastAndroid, View } from 'react-native';
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 
 import { colors, radius, spacing, typography } from '../design/tokens';
-import { AppDialog } from './AppDialog';
-import { InWindowModal } from './InWindowModal';
-import { PasswordInput } from './PasswordInput';
-import { PrimaryButton } from './PrimaryButton';
-import { SecurityUnlockModule } from './SecurityUnlockModule';
 import {
   authenticatePersonalBiometric,
   formatPersonalLockCountdown,
@@ -21,11 +16,15 @@ import {
   PersonalLockStatus,
   resetPasswordWithRecoveryKey,
   subscribePersonalLockStatus,
-  verifyPersonalPassword,
   verifyRecoveryKey,
 } from '../services/personalSystemService';
-
-const unlockPatternImage = require('../../assets/black.png');
+import { AppDialog } from './AppDialog';
+import { InWindowModal } from './InWindowModal';
+import { PasswordInput } from './PasswordInput';
+import { PersonalAuthFullscreenShell } from './personal-auth/PersonalAuthFullscreenShell';
+import { PersonalChangePasswordModal } from './personal-auth/PersonalChangePasswordModal';
+import { PrimaryButton } from './PrimaryButton';
+import { SecurityUnlockModule, type PatternUnlockStatus } from './SecurityUnlockModule';
 
 interface PersonalUnlockModalProps {
   hasCredential: boolean | null;
@@ -34,11 +33,17 @@ interface PersonalUnlockModalProps {
   lockedUntil?: string | null;
   title?: string;
   description?: string;
+  biometricPromptTitle?: string;
   hideActions?: boolean;
+  topActionIcon?: 'close' | 'back';
   onClose: () => void;
   onSetup: (secret: string, method?: 'password' | 'pattern') => Promise<void>;
   onUnlock: (secret: string) => Promise<void>;
-  onChangePassword: (currentSecret: string, nextSecret: string, method?: 'password' | 'pattern') => Promise<void>;
+  onChangePassword: (
+    currentSecret: string,
+    nextSecret: string,
+    method?: 'password' | 'pattern'
+  ) => Promise<void>;
   onResetPersonalData: () => Promise<void>;
 }
 
@@ -49,7 +54,9 @@ export function PersonalUnlockModal({
   lockedUntil: externalLockedUntil,
   title,
   description,
+  biometricPromptTitle,
   hideActions,
+  topActionIcon = 'close',
   onClose,
   onSetup,
   onUnlock,
@@ -58,22 +65,20 @@ export function PersonalUnlockModal({
 }: PersonalUnlockModalProps) {
   const [secret, setSecret] = useState('');
   const [confirmSecret, setConfirmSecret] = useState('');
-  
-  // Setup Pattern state
+
+  // Setup state
   const [setupPatternMethod, setSetupPatternMethod] = useState<'password' | 'pattern' | null>(null);
   const [firstPattern, setFirstPattern] = useState('');
 
-  const [currentSecret, setCurrentSecret] = useState('');
-  const [nextSecret, setNextSecret] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [changePasswordErrorMessage, setChangePasswordErrorMessage] = useState<string | null>(null);
   const [changePasswordVisible, setChangePasswordVisible] = useState(false);
   const [resetConfirmVisible, setResetConfirmVisible] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [unlockMethod, setUnlockMethod] = useState<'password' | 'pattern'>('pattern');
   const [patternError, setPatternError] = useState(false);
+  const [patternStatus, setPatternStatus] = useState<PatternUnlockStatus>('idle');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // New states
   const [config, setConfig] = useState<PersonalCredentialConfig | null>(null);
   const [lockStatus, setLockStatus] = useState<PersonalLockStatus>({
     isLocked: false,
@@ -83,13 +88,6 @@ export function PersonalUnlockModal({
     remainingAttempts: MAX_PERSONAL_UNLOCK_FAILURES,
   });
   const [lockRemainingMs, setLockRemainingMs] = useState(0);
-  
-  // Change Password flow states
-  type ChangePasswordStep = 'verify_old' | 'choose_new' | 'enter_new_digital' | 'enter_new_pattern' | 'confirm_new_pattern';
-  const [changePasswordStep, setChangePasswordStep] = useState<ChangePasswordStep>('verify_old');
-  const [changePasswordOldMethod, setChangePasswordOldMethod] = useState<'password' | 'pattern'>('pattern');
-  const [changePasswordMethod, setChangePasswordMethod] = useState<'password' | 'pattern'>('password');
-  const [changePasswordFirstPattern, setChangePasswordFirstPattern] = useState('');
 
   // Recovery flow states
   type RecoveryStep = 'enter_key' | 'enter_new_pattern' | 'confirm_new_pattern';
@@ -99,7 +97,29 @@ export function PersonalUnlockModal({
   const [recoveryFirstPattern, setRecoveryFirstPattern] = useState('');
   const [recoveryErrorMessage, setRecoveryErrorMessage] = useState<string | null>(null);
   const [recoveryPatternError, setRecoveryPatternError] = useState(false);
+  const [recoveryPatternStatus, setRecoveryPatternStatus] = useState<PatternUnlockStatus>('idle');
   const [recoveryLoading, setRecoveryLoading] = useState(false);
+
+  const passwordInputRef = useRef<TextInput | null>(null);
+  const recoveryInputRef = useRef<TextInput | null>(null);
+  const biometricDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mismatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const biometricInFlightRef = useRef(false);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const [updatePromptSeen, setUpdatePromptSeen] = useState(true);
+
+  const clearMismatchTimer = () => {
+    if (mismatchTimerRef.current) {
+      clearTimeout(mismatchTimerRef.current);
+      mismatchTimerRef.current = null;
+    }
+  };
+
+  const busy = loading || isSubmitting;
+  const needsSetup = hasCredential === false;
+  const effectiveLockedUntil = lockStatus.lockedUntil ?? externalLockedUntil ?? null;
+  const isLockoutActive = lockRemainingMs > 0;
 
   useEffect(() => {
     const unsubscribe = subscribePersonalLockStatus((status) => {
@@ -108,8 +128,11 @@ export function PersonalUnlockModal({
     return unsubscribe;
   }, []);
 
-  const effectiveLockedUntil = lockStatus.lockedUntil ?? externalLockedUntil ?? null;
-  const isLockoutActive = lockRemainingMs > 0;
+  useEffect(() => {
+    void SecureStore.getItemAsync('pixory.personal.updatePromptSeen').then((val) => {
+      setUpdatePromptSeen(val === 'true');
+    });
+  }, []);
 
   useEffect(() => {
     if (!effectiveLockedUntil) {
@@ -144,13 +167,17 @@ export function PersonalUnlockModal({
   }, [effectiveLockedUntil]);
 
   useEffect(() => {
+    if (biometricDelayTimerRef.current) {
+      clearTimeout(biometricDelayTimerRef.current);
+      biometricDelayTimerRef.current = null;
+    }
+
+    clearMismatchTimer();
     if (!visible) {
+      biometricInFlightRef.current = false;
       setSecret('');
       setConfirmSecret('');
-      setCurrentSecret('');
-      setNextSecret('');
       setErrorMessage(null);
-      setChangePasswordErrorMessage(null);
       setChangePasswordVisible(false);
       setResetConfirmVisible(false);
       setRecoveryModalVisible(false);
@@ -159,32 +186,88 @@ export function PersonalUnlockModal({
       setRecoveryFirstPattern('');
       setRecoveryErrorMessage(null);
       setRecoveryPatternError(false);
+      setRecoveryPatternStatus('idle');
       setShowPassword(false);
       setUnlockMethod('pattern');
       setPatternError(false);
+      setPatternStatus('idle');
       setSetupPatternMethod(null);
       setFirstPattern('');
-    } else {
-      void Promise.all([getPersonalCredentialConfig(), getPersonalLockStatus()]).then(([cfg, status]) => {
+      setIsSubmitting(false);
+      return;
+    }
+
+    let cancelled = false;
+    void Promise.all([getPersonalCredentialConfig(), getPersonalLockStatus()]).then(
+      ([cfg, status]) => {
+        if (cancelled) return;
         setConfig(cfg);
         setLockStatus(status);
         if (cfg.hasCredential) {
           setUnlockMethod(cfg.defaultMethod);
           if (cfg.fingerprintEnabled && !status.isLocked) {
-            void triggerBiometric();
+            // Wait for the InWindowModal 160ms fade-in before launching system biometric sheet
+            biometricDelayTimerRef.current = setTimeout(() => {
+              if (!cancelled) {
+                void triggerBiometric();
+              }
+            }, 200);
           }
         }
-      });
-    }
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      clearMismatchTimer();
+      if (biometricDelayTimerRef.current) {
+        clearTimeout(biometricDelayTimerRef.current);
+        biometricDelayTimerRef.current = null;
+      }
+    };
   }, [visible]);
 
-  const needsSetup = hasCredential === false;
+  // Smoothly focus password input after modal fade-in or method toggle
+  useEffect(() => {
+    if (!visible || isLockoutActive || changePasswordVisible || recoveryModalVisible) {
+      return;
+    }
+    const isPasswordScreen =
+      (needsSetup && setupPatternMethod === 'password') ||
+      (!needsSetup && unlockMethod === 'password' && !config?.fingerprintEnabled);
+    if (!isPasswordScreen) return;
+
+    const timer = setTimeout(() => {
+      passwordInputRef.current?.focus();
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [
+    changePasswordVisible,
+    config?.fingerprintEnabled,
+    isLockoutActive,
+    needsSetup,
+    recoveryModalVisible,
+    setupPatternMethod,
+    unlockMethod,
+    visible,
+  ]);
+
+  useEffect(() => {
+    if (!recoveryModalVisible || recoveryStep !== 'enter_key') {
+      return;
+    }
+    const timer = setTimeout(() => {
+      recoveryInputRef.current?.focus();
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [recoveryModalVisible, recoveryStep]);
 
   async function submitPrimary() {
-    if (isLockoutActive) {
+    if (isLockoutActive || busy) {
       return;
     }
     setErrorMessage(null);
+    setIsSubmitting(true);
     try {
       if (needsSetup) {
         if (setupPatternMethod === 'password') {
@@ -193,17 +276,18 @@ export function PersonalUnlockModal({
             return;
           }
           await onSetup(secret, 'password');
-        } else {
-          // the pattern setup is handled in handlePatternUnlock
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
         }
       } else {
         await onUnlock(secret);
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
       }
     } catch (error) {
       const status = await getPersonalLockStatus().catch(() => null);
       if (status) {
         setLockStatus(status);
       }
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
       if (status?.isLocked) {
         setErrorMessage('密码错误次数过多，隐私系统已暂时锁定。');
       } else if (status && status.failedAttempts > 0) {
@@ -211,67 +295,105 @@ export function PersonalUnlockModal({
       } else {
         setErrorMessage(error instanceof Error ? error.message : '隐私模式操作失败');
       }
+      passwordInputRef.current?.focus();
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
-  const triggerBiometric = async () => {
-    if (isLockoutActive) {
+  async function triggerBiometric() {
+    if (isLockoutActive || busy || biometricInFlightRef.current) {
       return;
     }
+    biometricInFlightRef.current = true;
     try {
-      const result = await authenticatePersonalBiometric(title || '验证指纹进入隐私空间');
+      const result = await authenticatePersonalBiometric(
+        biometricPromptTitle || title || '验证指纹进入隐私空间'
+      );
+      if (!visibleRef.current) {
+        return;
+      }
       if (result.ok) {
         await handleBiometricUnlock();
-      } else {
-        if (result.errorCode === 'BIOMETRIC_ENROLLMENT_CHANGED' || result.errorCode === 'BIOMETRIC_KEY_MISSING') {
-          const cfg = await getPersonalCredentialConfig();
-          setConfig(cfg);
-          setErrorMessage(result.message || '指纹授权已失效，请输入隐私密码。');
-        } else if (result.errorCode && result.errorCode !== 'user_cancel') {
-          setErrorMessage(result.message || '指纹/面容验证未通过');
-        }
+      } else if (
+        result.errorCode === 'BIOMETRIC_ENROLLMENT_CHANGED' ||
+        result.errorCode === 'BIOMETRIC_KEY_MISSING'
+      ) {
+        const cfg = await getPersonalCredentialConfig();
+        if (!visibleRef.current) return;
+        setConfig(cfg);
+        setErrorMessage(result.message || '指纹授权已失效，请输入隐私密码。');
+      } else if (result.errorCode && result.errorCode !== 'user_cancel') {
+        setErrorMessage(result.message || '指纹/面容验证未通过');
       }
     } catch (e) {
-      setErrorMessage(e instanceof Error ? e.message : '指纹验证失败');
+      if (visibleRef.current) {
+        setErrorMessage(e instanceof Error ? e.message : '指纹验证失败');
+      }
+    } finally {
+      biometricInFlightRef.current = false;
     }
-  };
+  }
 
   async function handlePatternUnlock(patternStr: string) {
-    if (isLockoutActive) {
+    if (isLockoutActive || busy) {
       return;
     }
     setErrorMessage(null);
     setPatternError(false);
-    
+
     if (needsSetup && setupPatternMethod === 'pattern') {
       if (!firstPattern) {
         setFirstPattern(patternStr);
-        setErrorMessage('请再次绘制以确认');
-      } else {
-        if (firstPattern === patternStr) {
-          try {
-            await onSetup(patternStr, 'pattern');
-          } catch (error) {
-            setErrorMessage(error instanceof Error ? error.message : '创建失败');
-            setPatternError(true);
-            setFirstPattern('');
-          }
-        } else {
-          setErrorMessage('两次绘制的图案不一致，请重试');
-          setPatternError(true);
+        setPatternStatus('idle');
+        return;
+      }
+      if (firstPattern !== patternStr) {
+        setErrorMessage('两次绘制的图案不一致，请重新绘制');
+        setPatternError(true);
+        setPatternStatus('error');
+        clearMismatchTimer();
+        mismatchTimerRef.current = setTimeout(() => {
           setFirstPattern('');
-        }
+          setPatternError(false);
+          setPatternStatus('idle');
+        }, 620);
+        return;
+      }
+      setIsSubmitting(true);
+      setPatternStatus('verifying');
+      try {
+        await onSetup(patternStr, 'pattern');
+        setPatternStatus('success');
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+      } catch (error) {
+        setErrorMessage(error instanceof Error ? error.message : '创建失败');
+        setPatternError(true);
+        setPatternStatus('error');
+        clearMismatchTimer();
+        mismatchTimerRef.current = setTimeout(() => {
+          setFirstPattern('');
+          setPatternError(false);
+          setPatternStatus('idle');
+        }, 620);
+      } finally {
+        setIsSubmitting(false);
       }
       return;
     }
 
+    setIsSubmitting(true);
+    setPatternStatus('verifying');
     try {
       await onUnlock(patternStr);
+      setPatternStatus('success');
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
     } catch (error) {
       const status = await getPersonalLockStatus().catch(() => null);
       if (status) {
         setLockStatus(status);
       }
+      const isAuthFailure = Boolean(status?.isLocked || (status && status.failedAttempts > 0));
       if (status?.isLocked) {
         setErrorMessage('图案错误次数过多，隐私系统已暂时锁定。');
       } else if (status && status.failedAttempts > 0) {
@@ -279,63 +401,57 @@ export function PersonalUnlockModal({
       } else {
         setErrorMessage(error instanceof Error ? error.message : '验证失败');
       }
-      setPatternError(true);
+      if (isAuthFailure) {
+        setPatternError(true);
+        setPatternStatus('error');
+      } else {
+        setPatternStatus('idle');
+      }
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
   async function handleBiometricUnlock() {
+    if (busy) return;
     setErrorMessage(null);
     setPatternError(false);
+    setIsSubmitting(true);
     try {
       await onUnlock('__BIOMETRIC_PASSTHROUGH__');
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : '验证失败');
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
-
-  function closeChangePasswordDialog() {
-    setChangePasswordVisible(false);
-    setCurrentSecret('');
-    setNextSecret('');
-    setChangePasswordFirstPattern('');
-    setChangePasswordErrorMessage(null);
-    setPatternError(false);
-  }
-
-  async function submitChangePassword() {
-    setChangePasswordErrorMessage(null);
+  async function handleVerifyRecoveryKey() {
+    const normalizedKey = recoveryKeyInput.trim();
+    if (recoveryLoading || !normalizedKey) return;
+    setRecoveryLoading(true);
+    setRecoveryErrorMessage(null);
     try {
-      await onChangePassword(currentSecret, nextSecret, changePasswordMethod);
-      closeChangePasswordDialog();
-    } catch (error) {
-      setChangePasswordErrorMessage(error instanceof Error ? error.message : '修改密码失败');
+      const ok = await verifyRecoveryKey(normalizedKey);
+      if (ok) {
+        setRecoveryStep('enter_new_pattern');
+      } else {
+        setRecoveryErrorMessage('恢复密钥不正确，请重新输入');
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
+      }
+    } catch (e) {
+      setRecoveryErrorMessage(e instanceof Error ? e.message : '验证失败');
+    } finally {
+      setRecoveryLoading(false);
     }
   }
-
-  // Effect to load red dot states
-  const [updatePromptSeen, setUpdatePromptSeen] = useState(true);
-  useEffect(() => {
-    SecureStore.getItemAsync('pixory.personal.updatePromptSeen').then(val => {
-      setUpdatePromptSeen(val === 'true');
-    });
-  }, []);
 
   function openChangePasswordDialog() {
     if (!updatePromptSeen) {
-       setUpdatePromptSeen(true);
-       SecureStore.setItemAsync('pixory.personal.updatePromptSeen', 'true').catch(console.error);
+      setUpdatePromptSeen(true);
+      SecureStore.setItemAsync('pixory.personal.updatePromptSeen', 'true').catch(() => undefined);
     }
-    setCurrentSecret('');
-    setNextSecret('');
-    setChangePasswordFirstPattern('');
-    setChangePasswordErrorMessage(null);
-    setPatternError(false);
-    const preferredOld = (config?.hasPattern && !config?.hasPassword)
-      ? 'pattern'
-      : (config?.defaultMethod || 'pattern');
-    setChangePasswordOldMethod(preferredOld);
-    setChangePasswordStep('verify_old');
     setChangePasswordVisible(true);
   }
 
@@ -345,658 +461,510 @@ export function PersonalUnlockModal({
     setRecoveryFirstPattern('');
     setRecoveryErrorMessage(null);
     setRecoveryPatternError(false);
+    setRecoveryPatternStatus('idle');
     setRecoveryLoading(false);
     setRecoveryModalVisible(true);
   }
 
   function closeRecoveryModal() {
+    clearMismatchTimer();
     setRecoveryModalVisible(false);
     setRecoveryKeyInput('');
     setRecoveryStep('enter_key');
     setRecoveryFirstPattern('');
     setRecoveryErrorMessage(null);
     setRecoveryPatternError(false);
+    setRecoveryPatternStatus('idle');
     setRecoveryLoading(false);
   }
 
+  const mainTitle = needsSetup
+    ? setupPatternMethod === 'pattern'
+      ? firstPattern
+        ? '再次绘制以确认'
+        : '设置图案密码'
+      : setupPatternMethod === 'password'
+      ? '设置数字/字母密码'
+      : '创建隐私模式密码'
+    : title || '进入隐私模式';
+
+  const mainDescription = needsSetup
+    ? '隐私数据保存在独立 SQLite 和独立本地文件目录中。'
+    : description || '隐私数据保存在独立 SQLite 和独立本地文件目录中。';
+
+  const mainStepLabel =
+    needsSetup && setupPatternMethod === 'pattern'
+      ? firstPattern
+        ? '确认 2 / 2'
+        : '绘制 1 / 2'
+      : undefined;
+
+  const mainFeedbackSlot = isLockoutActive ? (
+    <View style={styles.lockoutBanner}>
+      <Ionicons color={colors.semantic.danger} name="time-outline" size={16} />
+      <Text style={styles.lockoutBannerText}>
+        {`尝试次数过多，请 ${formatPersonalLockCountdown(lockRemainingMs)} 后重试`}
+      </Text>
+    </View>
+  ) : errorMessage ? (
+    <Text style={styles.errorText}>{errorMessage}</Text>
+  ) : needsSetup && setupPatternMethod === 'pattern' ? (
+    <Text style={styles.hintText}>
+      {firstPattern ? '请再次绘制相同的图案' : '请连接至少 4 个点'}
+    </Text>
+  ) : !needsSetup && unlockMethod === 'pattern' ? (
+    <Text style={styles.hintText}>请绘制隐私图案解锁</Text>
+  ) : null;
+
+  const mainFooterSlot = (
+    <>
+      {!needsSetup && config?.hasPassword && config?.hasPattern ? (
+        <Pressable
+          hitSlop={8}
+          onPress={() => {
+            setErrorMessage(null);
+            setPatternError(false);
+            setPatternStatus('idle');
+            setUnlockMethod((m) => (m === 'pattern' ? 'password' : 'pattern'));
+          }}
+          style={({ pressed }) => [styles.toggleMethodButton, pressed && styles.pressed]}
+        >
+          <Text style={styles.toggleMethodText}>
+            {unlockMethod === 'pattern' ? '切换为数字/字母密码' : '切换为图案解锁'}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {needsSetup && setupPatternMethod !== null ? (
+        <Pressable
+          hitSlop={8}
+          onPress={() => {
+            clearMismatchTimer();
+            setSetupPatternMethod(null);
+            setFirstPattern('');
+            setSecret('');
+            setConfirmSecret('');
+            setErrorMessage(null);
+            setPatternError(false);
+            setPatternStatus('idle');
+          }}
+          style={({ pressed }) => [styles.toggleMethodButton, pressed && styles.pressed]}
+        >
+          <Text style={styles.toggleMethodText}>返回选择其他方式</Text>
+        </Pressable>
+      ) : null}
+
+      {hasCredential && !hideActions ? (
+        <View style={styles.textActions}>
+          <View>
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              hitSlop={8}
+              onPress={openChangePasswordDialog}
+              style={({ pressed }) => [styles.textActionButton, pressed && styles.pressed]}
+            >
+              <Text style={styles.updatePasswordText}>更新密码</Text>
+            </Pressable>
+            {(!updatePromptSeen || (!config?.hasPattern && !config?.fingerprintEnabled)) ? (
+              <View pointerEvents="none" style={styles.redDot} />
+            ) : null}
+          </View>
+          <View style={styles.textActionDivider} />
+          <Pressable
+            accessibilityRole="button"
+            disabled={busy}
+            hitSlop={8}
+            onPress={openRecoveryModal}
+            style={({ pressed }) => [styles.textActionButton, pressed && styles.pressed]}
+          >
+            <Text style={styles.forgotPasswordText}>忘记密码</Text>
+          </Pressable>
+        </View>
+      ) : null}
+    </>
+  );
+
+  const recoveryTitle =
+    recoveryStep === 'enter_key'
+      ? '找回隐私密码'
+      : recoveryStep === 'enter_new_pattern'
+      ? '设置新图案密码'
+      : '再次绘制以确认';
+
+  const recoveryDescription =
+    recoveryStep === 'enter_key'
+      ? '请输入 6 位恢复密钥以重置图案密码。'
+      : '请绘制新的隐私空间图案密码。';
+
   return (
     <>
-    <InWindowModal animationType="fade" onRequestClose={onClose} overlayOrder={200} statusBarTranslucent transparent visible={visible}>
-      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
-        <View style={styles.backdrop}>
-          <View style={styles.panel}>
-          <Image resizeMode="stretch" source={unlockPatternImage} style={styles.patternImage} />
-          <View style={styles.header}>
-            <View style={styles.iconWrap}>
-              <Ionicons color={colors.primary.active} name="lock-closed-outline" size={22} />
-            </View>
-            <View style={styles.titleCopy}>
-              <Text style={styles.title}>{needsSetup ? '创建隐私模式密码' : (title || '进入隐私模式')}</Text>
-              <Text style={styles.description}>{needsSetup ? '隐私数据保存在独立 SQLite 和独立本地文件目录中。' : (description || '隐私数据保存在独立 SQLite 和独立本地文件目录中。')}</Text>
-            </View>
-            <Pressable hitSlop={10} onPress={onClose} style={({ pressed }) => [styles.closeButton, pressed && styles.pressed]}>
-              <Ionicons color={colors.text.secondary} name="close" size={18} />
-            </Pressable>
-          </View>
-
-          {needsSetup ? (
-            setupPatternMethod === null ? (
-              <View style={{ gap: spacing[3], marginTop: spacing[2] }}>
-                <PrimaryButton label="设置图案密码" onPress={() => setSetupPatternMethod('pattern')} />
-                <PrimaryButton label="设置数字/字母密码" onPress={() => setSetupPatternMethod('password')} />
-              </View>
-            ) : setupPatternMethod === 'password' ? (
-              <>
-                <PasswordInput
-                  onChangeText={setSecret}
-                  placeholder="设置数字/字母密码"
-                  secureTextEntry={!showPassword}
-                  showPassword={showPassword}
-                  onToggleShowPassword={() => setShowPassword((current) => !current)}
-                  value={secret}
-                />
-                <PasswordInput
-                  onChangeText={setConfirmSecret}
-                  placeholder="再次输入密码"
-                  secureTextEntry={!showPassword}
-                  showPassword={showPassword}
-                  onToggleShowPassword={() => setShowPassword((current) => !current)}
-                  value={confirmSecret}
-                />
-                {errorMessage ? <Text style={styles.errorText}>{errorMessage}</Text> : null}
-                <PrimaryButton
-                  disabled={loading || !secret.trim() || !confirmSecret.trim()}
-                  label="创建并进入"
-                  loading={loading}
-                  onPress={() => {
-                    void submitPrimary();
-                  }}
-                />
-              </>
-            ) : (
-              <>
-                <SecurityUnlockModule 
-                  key={firstPattern ? 'setup-confirm' : 'setup-first'}
-                  onUnlockAttempt={handlePatternUnlock}
-                  onBiometricSuccess={handleBiometricUnlock}
-                  onUnlockErrorHint={(hint) => setErrorMessage(hint)}
-                  isError={patternError}
-                  size={260}
-                  disableBiometric={true}
-                />
-                {errorMessage ? (
-                  <Text style={styles.errorText}>{errorMessage}</Text>
-                ) : (
-                  <Text style={{ marginTop: spacing[2], ...typography.textStyles.caption, color: colors.text.secondary, textAlign: 'center' }}>
-                    {firstPattern ? '请再次绘制以确认' : '请连接至少 4 个点'}
-                  </Text>
-                )}
-              </>
-            )
-          ) : (
-            <>
-              {isLockoutActive ? (
-                <View style={styles.lockoutBanner}>
-                  <Ionicons color={colors.semantic.danger} name="time-outline" size={16} />
-                  <Text style={styles.lockoutBannerText}>
-                    {`尝试次数过多，已锁定，请 ${formatPersonalLockCountdown(lockRemainingMs)} 后重试`}
-                  </Text>
+      <InWindowModal
+        animationType="fade"
+        onRequestClose={() => {
+          if (!busy) onClose();
+        }}
+        overlayOrder={200}
+        statusBarTranslucent
+        transparent
+        visible={visible}
+      >
+        <KeyboardAvoidingView behavior="padding" style={styles.flex}>
+          <PersonalAuthFullscreenShell
+            description={mainDescription}
+            feedbackSlot={mainFeedbackSlot}
+            footerSlot={mainFooterSlot}
+            iconName={needsSetup ? 'shield-outline' : 'lock-closed-outline'}
+            onTopAction={() => {
+              if (!busy) onClose();
+            }}
+            stepLabel={mainStepLabel}
+            title={mainTitle}
+            topActionDisabled={busy}
+            topActionIcon={topActionIcon}
+          >
+            {needsSetup ? (
+              setupPatternMethod === null ? (
+                <View style={styles.formStack}>
+                  <PrimaryButton
+                    label="设置图案密码"
+                    onPress={() => setSetupPatternMethod('pattern')}
+                  />
+                  <PrimaryButton
+                    label="设置数字/字母密码"
+                    onPress={() => setSetupPatternMethod('password')}
+                    variant="outline"
+                  />
                 </View>
-              ) : null}
-
-              {unlockMethod === 'password' ? (
-                <>
+              ) : setupPatternMethod === 'password' ? (
+                <View style={styles.formStack}>
                   <PasswordInput
-                    editable={!isLockoutActive}
-                    onChangeText={setSecret}
-                    placeholder="输入隐私模式密码"
+                    clearable
+                    editable={!busy}
+                    inputRef={passwordInputRef}
+                    isError={Boolean(errorMessage)}
+                    onChangeText={(val) => {
+                      setSecret(val);
+                      if (errorMessage) setErrorMessage(null);
+                    }}
+                    onToggleShowPassword={() => setShowPassword((current) => !current)}
+                    placeholder="设置数字/字母密码"
+                    returnKeyType="next"
                     secureTextEntry={!showPassword}
                     showPassword={showPassword}
-                    onToggleShowPassword={() => setShowPassword((current) => !current)}
+                    size="lg"
                     value={secret}
                   />
-                  {errorMessage && !isLockoutActive ? <Text style={styles.errorText}>{errorMessage}</Text> : null}
-                  <PrimaryButton
-                    disabled={loading || isLockoutActive || !secret.trim()}
-                    label={isLockoutActive ? `请等待 ${formatPersonalLockCountdown(lockRemainingMs)}` : '验证进入'}
-                    loading={loading}
-                    onPress={() => {
-                      void submitPrimary();
-                    }}
-                  />
-                  {hasCredential && config?.fingerprintEnabled && !isLockoutActive ? (
-                    <View style={{ alignItems: 'center', marginTop: spacing[2] }}>
-                      <Pressable onPress={() => void triggerBiometric()} style={({pressed}) => [{ alignItems: 'center', gap: spacing[1], padding: spacing[2] }, pressed && { opacity: 0.7 }]}>
-                        <Ionicons name="finger-print" size={42} color={colors.primary.default} />
-                        <Text style={{ ...typography.textStyles.caption, color: colors.text.secondary }}>使用指纹/面容解锁</Text>
-                      </Pressable>
-                    </View>
-                  ) : null}
-                </>
-              ) : (
-                <>
-                  <SecurityUnlockModule 
-                    key="unlock-pattern"
-                    disabled={isLockoutActive}
-                    onUnlockAttempt={handlePatternUnlock}
-                    onBiometricSuccess={handleBiometricUnlock}
-                    onBiometricError={(errMsg) => {
-                      setErrorMessage(errMsg);
-                      void getPersonalCredentialConfig().then(setConfig);
-                    }}
-                    onUnlockErrorHint={(hint) => setErrorMessage(hint)}
-                    isError={patternError}
-                    size={260}
-                    disableBiometric={!config?.fingerprintEnabled || isLockoutActive}
-                  />
-                  {errorMessage && !isLockoutActive ? <Text style={styles.errorText}>{errorMessage}</Text> : null}
-                </>
-              )}
-
-              {config?.hasPassword && config?.hasPattern ? (
-                <Pressable
-                  onPress={() => setUnlockMethod(m => m === 'pattern' ? 'password' : 'pattern')}
-                  style={styles.toggleMethodButton}
-                >
-                  <Text style={styles.toggleMethodText}>
-                    {unlockMethod === 'pattern' ? '切换为数字/字母密码' : '切换为图案解锁'}
-                  </Text>
-                </Pressable>
-              ) : null}
-            </>
-          )}
-
-          {hasCredential && !hideActions ? (
-            <View style={styles.textActions}>
-              <View>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={loading}
-                  hitSlop={8}
-                  onPress={openChangePasswordDialog}
-                  style={({ pressed }) => [styles.textActionButton, pressed && styles.pressed]}
-                >
-                  <Text style={styles.updatePasswordText}>更新密码</Text>
-                </Pressable>
-                {(!updatePromptSeen || (!config?.hasPattern && !config?.fingerprintEnabled)) && (
-                  <View style={{ position: 'absolute', top: 0, right: -4, width: 6, height: 6, borderRadius: 3, backgroundColor: colors.semantic.danger }} pointerEvents="none" />
-                )}
-              </View>
-              <View style={styles.textActionDivider} />
-              <Pressable
-                accessibilityRole="button"
-                disabled={loading}
-                hitSlop={8}
-                onPress={openRecoveryModal}
-                style={({ pressed }) => [styles.textActionButton, pressed && styles.pressed]}
-              >
-                <Text style={styles.forgotPasswordText}>忘记密码</Text>
-              </Pressable>
-            </View>
-          ) : null}
-        </View>
-      </View>
-      </KeyboardAvoidingView>
-    </InWindowModal>
-    <InWindowModal animationType="fade" onRequestClose={closeChangePasswordDialog} overlayOrder={210} statusBarTranslucent transparent visible={changePasswordVisible}>
-      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
-      <View style={styles.backdrop}>
-        <View style={styles.panel}>
-          <Image resizeMode="stretch" source={unlockPatternImage} style={styles.patternImage} />
-          <View style={styles.header}>
-            <View style={styles.iconWrap}>
-              <Ionicons color={colors.primary.active} name="lock-closed-outline" size={22} />
-            </View>
-            <View style={styles.titleCopy}>
-              <Text style={styles.title}>
-                {changePasswordStep === 'verify_old' ? '验证当前隐私密码' :
-                 changePasswordStep === 'choose_new' ? '选择新验证方式' :
-                 changePasswordStep === 'enter_new_digital' ? '设置新数字密码' :
-                 changePasswordStep === 'enter_new_pattern' ? '设置新图案密码' :
-                 '请再次绘制以确认'}
-              </Text>
-              <Text style={styles.description}>请完成安全验证。</Text>
-            </View>
-            <Pressable hitSlop={10} onPress={closeChangePasswordDialog} style={({ pressed }) => [styles.closeButton, pressed && styles.pressed]}>
-              <Ionicons color={colors.text.secondary} name="close" size={18} />
-            </Pressable>
-          </View>
-
-          {changePasswordStep === 'verify_old' && (
-            <>
-              {changePasswordOldMethod === 'password' && config?.hasPassword ? (
-                <>
                   <PasswordInput
-                    onChangeText={setCurrentSecret}
-                    placeholder="当前数字/字母密码"
+                    clearable
+                    editable={!busy}
+                    isError={Boolean(errorMessage)}
+                    onChangeText={(val) => {
+                      setConfirmSecret(val);
+                      if (errorMessage) setErrorMessage(null);
+                    }}
+                    onSubmitEditing={() => void submitPrimary()}
+                    onToggleShowPassword={() => setShowPassword((current) => !current)}
+                    placeholder="再次输入密码"
+                    returnKeyType="done"
                     secureTextEntry={!showPassword}
                     showPassword={showPassword}
-                    onToggleShowPassword={() => setShowPassword((current) => !current)}
-                    value={currentSecret}
+                    size="lg"
+                    value={confirmSecret}
                   />
-                  {changePasswordErrorMessage ? <Text style={styles.errorText}>{changePasswordErrorMessage}</Text> : null}
                   <PrimaryButton
-                    disabled={loading || !currentSecret.trim()}
-                    label="验证"
-                    loading={loading}
-                    onPress={() => {
-                      verifyPersonalPassword(currentSecret).then(result => {
-                        if (result.ok) {
-                          setChangePasswordStep('choose_new');
-                          setChangePasswordErrorMessage(null);
-                          setPatternError(false);
-                        } else {
-                          setChangePasswordErrorMessage(result.message || '密码不正确');
-                        }
-                      }).catch(() => setChangePasswordErrorMessage('验证失败'));
-                    }}
+                    disabled={busy || !secret.trim() || !confirmSecret.trim()}
+                    label="创建并进入"
+                    loading={busy}
+                    onPress={() => void submitPrimary()}
                   />
-                  {config?.hasPattern ? (
-                    <Pressable onPress={() => setChangePasswordOldMethod('pattern')} style={{ marginTop: spacing[2], alignItems: 'center' }}>
-                      <Text style={styles.toggleMethodText}>切换为图案验证</Text>
-                    </Pressable>
-                  ) : null}
-                </>
-              ) : (
-                <View style={{ alignItems: 'center' }}>
-                  <SecurityUnlockModule 
-                    key="change-verify-old-pattern"
-                    onUnlockAttempt={(str) => {
-                      verifyPersonalPassword(str).then(result => {
-                        if (result.ok) {
-                          setCurrentSecret(str);
-                          if (!config?.hasPassword) {
-                            setChangePasswordMethod('pattern');
-                            setChangePasswordStep('enter_new_pattern');
-                          } else {
-                            setChangePasswordStep('choose_new');
-                          }
-                          setChangePasswordErrorMessage(null);
-                          setPatternError(false);
-                        } else {
-                          setChangePasswordErrorMessage(result.message || '图案不正确');
-                          setPatternError(true);
-                        }
-                      }).catch(() => { setChangePasswordErrorMessage('验证失败'); setPatternError(true); });
-                    }}
-                    onBiometricSuccess={() => {
-                       setCurrentSecret('__BIOMETRIC_PASSTHROUGH__');
-                       if (!config?.hasPassword) {
-                         setChangePasswordMethod('pattern');
-                         setChangePasswordStep('enter_new_pattern');
-                       } else {
-                         setChangePasswordStep('choose_new');
-                       }
-                       setChangePasswordErrorMessage(null);
-                       setPatternError(false);
-                    }} 
-                    isError={patternError}
-                    disableBiometric={!config?.fingerprintEnabled} 
-                    size={260} 
-                  />
-                  {changePasswordErrorMessage ? <Text style={styles.errorText}>{changePasswordErrorMessage}</Text> : null}
-                  {config?.hasPassword ? (
-                    <Pressable onPress={() => setChangePasswordOldMethod('password')} style={{ marginTop: spacing[3], alignItems: 'center' }}>
-                      <Text style={styles.toggleMethodText}>切换为数字验证</Text>
-                    </Pressable>
-                  ) : null}
                 </View>
-              )}
-            </>
-          )}
-
-          {changePasswordStep === 'choose_new' && (
-            <View style={{ gap: spacing[3], marginTop: spacing[2] }}>
-              <PrimaryButton label="设置图案密码" onPress={() => { setChangePasswordMethod('pattern'); setChangePasswordStep('enter_new_pattern'); setChangePasswordErrorMessage(null); setPatternError(false); }} />
-              <PrimaryButton label="设置数字/字母密码" onPress={() => { setChangePasswordMethod('password'); setChangePasswordStep('enter_new_digital'); setChangePasswordErrorMessage(null); setPatternError(false); }} />
-            </View>
-          )}
-
-          {changePasswordStep === 'enter_new_digital' && (
-            <>
-              <PasswordInput
-                onChangeText={setNextSecret}
-                placeholder="新密码"
-                secureTextEntry={!showPassword}
-                showPassword={showPassword}
-                onToggleShowPassword={() => setShowPassword((current) => !current)}
-                value={nextSecret}
-              />
-              {changePasswordErrorMessage ? <Text style={styles.errorText}>{changePasswordErrorMessage}</Text> : null}
-              <PrimaryButton
-                disabled={loading || !nextSecret.trim()}
-                label="确认修改"
-                loading={loading}
-                onPress={() => submitChangePassword()}
-              />
-            </>
-          )}
-
-          {changePasswordStep === 'enter_new_pattern' && (
-            <View style={{ alignItems: 'center' }}>
-              <SecurityUnlockModule 
-                key="change-enter-new-pattern"
-                onUnlockAttempt={(str) => {
-                  setChangePasswordFirstPattern(str);
-                  setChangePasswordStep('confirm_new_pattern');
-                  setChangePasswordErrorMessage(null);
-                  setPatternError(false);
-                }} 
-                onUnlockErrorHint={(hint) => setChangePasswordErrorMessage(hint)}
-                onBiometricSuccess={() => {}} 
-                disableBiometric 
-                size={260} 
-              />
-              <Text style={{ marginTop: spacing[2], ...typography.textStyles.caption, color: colors.text.secondary }}>请绘制新图案</Text>
-            </View>
-          )}
-
-          {changePasswordStep === 'confirm_new_pattern' && (
-            <View style={{ alignItems: 'center' }}>
-              <SecurityUnlockModule 
-                key="change-confirm-new-pattern"
-                onUnlockAttempt={(str) => {
-                  if (str === changePasswordFirstPattern) {
-                    setNextSecret(str);
-                    setChangePasswordErrorMessage(null);
-                    onChangePassword(currentSecret, str, 'pattern')
-                      .then(() => {
-                        closeChangePasswordDialog();
-                        getPersonalCredentialConfig().then(setConfig);
-                      })
-                      .catch((err) => {
-                        setChangePasswordErrorMessage(err instanceof Error ? err.message : '修改密码失败');
-                        setPatternError(true);
-                      });
-                  } else {
-                    setChangePasswordErrorMessage('两次绘制的图案不一致，请重试');
-                    setPatternError(true);
-                    setChangePasswordFirstPattern('');
-                    setChangePasswordStep('enter_new_pattern');
-                  }
-                }} 
-                onUnlockErrorHint={(hint) => setChangePasswordErrorMessage(hint)}
-                onBiometricSuccess={() => {}} 
-                disableBiometric 
-                isError={patternError}
-                size={260} 
-              />
-              {changePasswordErrorMessage ? (
-                <Text style={styles.errorText}>{changePasswordErrorMessage}</Text>
               ) : (
-                <Text style={{ marginTop: spacing[2], ...typography.textStyles.caption, color: colors.text.secondary }}>请再次绘制图案以确认</Text>
-              )}
-            </View>
-          )}
-        </View>
-      </View>
-      </KeyboardAvoidingView>
-    </InWindowModal>
-    <InWindowModal animationType="fade" onRequestClose={closeRecoveryModal} overlayOrder={210} statusBarTranslucent transparent visible={recoveryModalVisible}>
-      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
-      <View style={styles.backdrop}>
-        <View style={styles.panel}>
-          <Image resizeMode="stretch" source={unlockPatternImage} style={styles.patternImage} />
-          <View style={styles.header}>
-            <View style={styles.iconWrap}>
-              <Ionicons color={colors.primary.active} name="key-outline" size={22} />
-            </View>
-            <View style={styles.titleCopy}>
-              <Text style={styles.title}>
-                {recoveryStep === 'enter_key' ? '找回隐私密码' :
-                 recoveryStep === 'enter_new_pattern' ? '设置新图案密码' : '请再次绘制确认'}
-              </Text>
-              <Text style={styles.description}>
-                {recoveryStep === 'enter_key' ? '请输入 6 位恢复密钥以重置图案密码。' : '请绘制新的隐私空间图案密码。'}
-              </Text>
-            </View>
-            <Pressable hitSlop={10} onPress={closeRecoveryModal} style={({ pressed }) => [styles.closeButton, pressed && styles.pressed]}>
-              <Ionicons color={colors.text.secondary} name="close" size={18} />
-            </Pressable>
-          </View>
-
-          {recoveryStep === 'enter_key' && (
-            <View style={{ gap: spacing[3] }}>
-              <TextInput
-                autoCapitalize="characters"
-                maxLength={7}
-                onChangeText={(text) => {
-                  setRecoveryKeyInput(text.toUpperCase());
-                  setRecoveryErrorMessage(null);
-                }}
-                placeholder="6 位恢复密钥（如 AB2-C3D）"
-                placeholderTextColor={colors.text.placeholder}
-                style={[styles.input, { letterSpacing: 2, textAlign: 'center', fontSize: 18, fontWeight: '600' }]}
-                value={recoveryKeyInput}
-              />
-              {recoveryErrorMessage ? <Text style={styles.errorText}>{recoveryErrorMessage}</Text> : null}
-              <PrimaryButton
-                disabled={recoveryLoading || !recoveryKeyInput.trim()}
-                label="验证恢复密钥"
-                loading={recoveryLoading}
-                onPress={async () => {
-                  setRecoveryLoading(true);
-                  setRecoveryErrorMessage(null);
-                  try {
-                    const ok = await verifyRecoveryKey(recoveryKeyInput);
-                    if (ok) {
-                      setRecoveryStep('enter_new_pattern');
-                    } else {
-                      setRecoveryErrorMessage('恢复密钥不正确，请重新输入');
-                    }
-                  } catch (e) {
-                    setRecoveryErrorMessage(e instanceof Error ? e.message : '验证失败');
-                  } finally {
-                    setRecoveryLoading(false);
+                <SecurityUnlockModule
+                  disableBiometric
+                  disabled={busy}
+                  isError={patternError}
+                  key={firstPattern ? 'setup-confirm' : 'setup-first'}
+                  onDrawStart={() => {
+                    if (errorMessage) setErrorMessage(null);
+                    setPatternError(false);
+                    setPatternStatus('idle');
+                  }}
+                  onUnlockAttempt={(str) => void handlePatternUnlock(str)}
+                  onUnlockErrorHint={(hint) => setErrorMessage(hint)}
+                  status={patternStatus}
+                />
+              )
+            ) : unlockMethod === 'password' ? (
+              <View style={styles.formStack}>
+                <PasswordInput
+                  clearable
+                  editable={!isLockoutActive && !busy}
+                  inputRef={passwordInputRef}
+                  isError={Boolean(errorMessage && !isLockoutActive)}
+                  onChangeText={(val) => {
+                    setSecret(val);
+                    if (errorMessage) setErrorMessage(null);
+                  }}
+                  onSubmitEditing={() => void submitPrimary()}
+                  onToggleShowPassword={() => setShowPassword((current) => !current)}
+                  placeholder="输入隐私模式密码"
+                  returnKeyType="done"
+                  secureTextEntry={!showPassword}
+                  showPassword={showPassword}
+                  size="lg"
+                  value={secret}
+                />
+                <PrimaryButton
+                  disabled={busy || isLockoutActive || !secret.trim()}
+                  label={
+                    isLockoutActive
+                      ? `请等待 ${formatPersonalLockCountdown(lockRemainingMs)}`
+                      : '验证进入'
                   }
-                }}
-              />
-              <Pressable
-                onPress={() => {
-                  closeRecoveryModal();
-                  setResetConfirmVisible(true);
-                }}
-                style={{ alignItems: 'center', marginTop: spacing[1] }}
-              >
-                <Text style={{ ...typography.textStyles.caption, color: colors.semantic.danger }}>
-                  遗失了恢复密钥？清空并重置隐私数据
-                </Text>
-              </Pressable>
-            </View>
-          )}
-
-          {recoveryStep === 'enter_new_pattern' && (
-            <View style={{ alignItems: 'center' }}>
+                  loading={busy}
+                  onPress={() => void submitPrimary()}
+                />
+                {hasCredential && config?.fingerprintEnabled && !isLockoutActive ? (
+                  <Pressable
+                    disabled={busy}
+                    onPress={() => void triggerBiometric()}
+                    style={({ pressed }) => [styles.biometricInlineButton, pressed && styles.pressed]}
+                  >
+                    <View style={styles.biometricInlineCircle}>
+                      <Ionicons color={colors.primary.default} name="finger-print" size={28} />
+                    </View>
+                    <Text style={styles.hintText}>使用指纹/面容解锁</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : (
               <SecurityUnlockModule
+                disableBiometric={!config?.fingerprintEnabled || isLockoutActive || busy}
+                disabled={isLockoutActive || busy}
+                isError={patternError}
+                key="unlock-pattern"
+                onBiometricError={(errMsg) => {
+                  setErrorMessage(errMsg);
+                  void getPersonalCredentialConfig().then(setConfig);
+                }}
+                onBiometricSuccess={() => void handleBiometricUnlock()}
+                onDrawStart={() => {
+                  if (errorMessage && !isLockoutActive) setErrorMessage(null);
+                  setPatternError(false);
+                  setPatternStatus('idle');
+                }}
+                onUnlockAttempt={(str) => void handlePatternUnlock(str)}
+                onUnlockErrorHint={(hint) => setErrorMessage(hint)}
+                status={patternStatus}
+              />
+            )}
+          </PersonalAuthFullscreenShell>
+        </KeyboardAvoidingView>
+      </InWindowModal>
+
+      <PersonalChangePasswordModal
+        config={config}
+        loading={loading}
+        onClose={() => setChangePasswordVisible(false)}
+        onConfigChange={setConfig}
+        onSubmit={async (curr, next, method) => {
+          await onChangePassword(curr, next, method);
+        }}
+        overlayOrder={210}
+        requireConfirmForDigital
+        visible={changePasswordVisible}
+      />
+
+      <InWindowModal
+        animationType="fade"
+        onRequestClose={() => {
+          if (!recoveryLoading) closeRecoveryModal();
+        }}
+        overlayOrder={210}
+        statusBarTranslucent
+        transparent
+        visible={recoveryModalVisible}
+      >
+        <KeyboardAvoidingView behavior="padding" style={styles.flex}>
+          <PersonalAuthFullscreenShell
+            description={recoveryDescription}
+            feedbackSlot={
+              recoveryErrorMessage ? (
+                <Text style={styles.errorText}>{recoveryErrorMessage}</Text>
+              ) : recoveryStep !== 'enter_key' ? (
+                <Text style={styles.hintText}>
+                  {recoveryStep === 'enter_new_pattern'
+                    ? '请连接至少 4 个点'
+                    : '请再次绘制相同的图案'}
+                </Text>
+              ) : null
+            }
+            footerSlot={
+              recoveryStep === 'enter_key' ? (
+                <Pressable
+                  hitSlop={8}
+                  onPress={() => {
+                    closeRecoveryModal();
+                    setResetConfirmVisible(true);
+                  }}
+                  style={({ pressed }) => [styles.toggleMethodButton, pressed && styles.pressed]}
+                >
+                  <Text style={styles.forgotPasswordText}>遗失了恢复密钥？清空并重置隐私数据</Text>
+                </Pressable>
+              ) : null
+            }
+            iconName="key-outline"
+            onTopAction={() => {
+              if (!recoveryLoading) closeRecoveryModal();
+            }}
+            stepLabel={
+              recoveryStep === 'enter_new_pattern'
+                ? '绘制 1 / 2'
+                : recoveryStep === 'confirm_new_pattern'
+                ? '确认 2 / 2'
+                : undefined
+            }
+            title={recoveryTitle}
+            topActionDisabled={recoveryLoading}
+          >
+            {recoveryStep === 'enter_key' ? (
+              <View style={styles.formStack}>
+                <TextInput
+                  autoCapitalize="characters"
+                  maxLength={7}
+                  onChangeText={(text) => {
+                    setRecoveryKeyInput(text.toUpperCase());
+                    setRecoveryErrorMessage(null);
+                  }}
+                  onSubmitEditing={() => void handleVerifyRecoveryKey()}
+                  placeholder="6 位恢复密钥（如 AB2-C3D）"
+                  placeholderTextColor={colors.text.placeholder}
+                  ref={recoveryInputRef}
+                  returnKeyType="done"
+                  style={styles.recoveryInput}
+                  value={recoveryKeyInput}
+                />
+                <PrimaryButton
+                  disabled={recoveryLoading || !recoveryKeyInput.trim()}
+                  label="验证恢复密钥"
+                  loading={recoveryLoading}
+                  onPress={() => void handleVerifyRecoveryKey()}
+                />
+              </View>
+            ) : recoveryStep === 'enter_new_pattern' ? (
+              <SecurityUnlockModule
+                disableBiometric
                 key="rec-enter-new-pattern"
+                onDrawStart={() => {
+                  if (recoveryErrorMessage) setRecoveryErrorMessage(null);
+                  setRecoveryPatternError(false);
+                  setRecoveryPatternStatus('idle');
+                }}
                 onUnlockAttempt={(str) => {
                   setRecoveryFirstPattern(str);
                   setRecoveryStep('confirm_new_pattern');
                   setRecoveryErrorMessage(null);
                   setRecoveryPatternError(false);
+                  setRecoveryPatternStatus('idle');
                 }}
                 onUnlockErrorHint={(hint) => setRecoveryErrorMessage(hint)}
-                onBiometricSuccess={() => {}}
-                disableBiometric
-                size={260}
               />
-              <Text style={{ marginTop: spacing[2], ...typography.textStyles.caption, color: colors.text.secondary }}>请绘制新图案</Text>
-            </View>
-          )}
-
-          {recoveryStep === 'confirm_new_pattern' && (
-            <View style={{ alignItems: 'center' }}>
+            ) : (
               <SecurityUnlockModule
-                key="rec-confirm-new-pattern"
+                disableBiometric
+                disabled={recoveryLoading}
                 isError={recoveryPatternError}
+                key="rec-confirm-new-pattern"
+                onDrawStart={() => {
+                  if (recoveryErrorMessage) setRecoveryErrorMessage(null);
+                  setRecoveryPatternError(false);
+                  setRecoveryPatternStatus('idle');
+                }}
                 onUnlockAttempt={async (str) => {
-                  if (str === recoveryFirstPattern) {
-                    setRecoveryLoading(true);
-                    setRecoveryErrorMessage(null);
-                    try {
-                      await resetPasswordWithRecoveryKey(recoveryKeyInput, str, 'pattern');
-                      closeRecoveryModal();
-                      const cfg = await getPersonalCredentialConfig();
-                      setConfig(cfg);
-                      if (Platform.OS === 'android') {
-                        ToastAndroid.show('图案密码已重置', ToastAndroid.SHORT);
-                      }
-                      await onUnlock(str);
-                    } catch (err) {
-                      setRecoveryErrorMessage(err instanceof Error ? err.message : '重置失败');
-                      setRecoveryPatternError(true);
-                    } finally {
-                      setRecoveryLoading(false);
-                    }
-                  } else {
+                  if (str !== recoveryFirstPattern) {
                     setRecoveryErrorMessage('两次绘制的图案不一致，请重试');
                     setRecoveryPatternError(true);
-                    setRecoveryFirstPattern('');
-                    setRecoveryStep('enter_new_pattern');
+                    setRecoveryPatternStatus('error');
+                    clearMismatchTimer();
+                    mismatchTimerRef.current = setTimeout(() => {
+                      setRecoveryFirstPattern('');
+                      setRecoveryPatternError(false);
+                      setRecoveryPatternStatus('idle');
+                      setRecoveryStep('enter_new_pattern');
+                    }, 620);
+                    return;
+                  }
+                  setRecoveryLoading(true);
+                  setRecoveryErrorMessage(null);
+                  setRecoveryPatternStatus('verifying');
+                  try {
+                    await resetPasswordWithRecoveryKey(recoveryKeyInput.trim(), str, 'pattern');
+                    setRecoveryPatternStatus('success');
+                    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+                    closeRecoveryModal();
+                    const cfg = await getPersonalCredentialConfig();
+                    setConfig(cfg);
+                    if (Platform.OS === 'android') {
+                      ToastAndroid.show('图案密码已重置', ToastAndroid.SHORT);
+                    }
+                    await onUnlock(str);
+                  } catch (err) {
+                    setRecoveryErrorMessage(err instanceof Error ? err.message : '重置失败');
+                    setRecoveryPatternError(true);
+                    setRecoveryPatternStatus('error');
+                  } finally {
+                    setRecoveryLoading(false);
                   }
                 }}
                 onUnlockErrorHint={(hint) => setRecoveryErrorMessage(hint)}
-                onBiometricSuccess={() => {}}
-                disableBiometric
-                size={260}
+                status={recoveryPatternStatus}
               />
-              {recoveryErrorMessage ? (
-                <Text style={styles.errorText}>{recoveryErrorMessage}</Text>
-              ) : (
-                <Text style={{ marginTop: spacing[2], ...typography.textStyles.caption, color: colors.text.secondary }}>请再次绘制图案以确认</Text>
-              )}
-            </View>
-          )}
-        </View>
-      </View>
-      </KeyboardAvoidingView>
-    </InWindowModal>
-    <AppDialog
-      danger
-      message="这只会删除隐私模式的密码、SQLite、原图、缩略图、临时文件和导出文件；普通模式数据不会被删除。"
-      onClose={() => setResetConfirmVisible(false)}
-      onPrimary={() => {
-        setResetConfirmVisible(false);
-        void onResetPersonalData().catch((error) => {
-          setErrorMessage(error instanceof Error ? error.message : '重置隐私数据失败');
-        });
-      }}
-      primaryLabel="确认重置"
-      title="重置隐私数据"
-      visible={resetConfirmVisible}
-    />
+            )}
+          </PersonalAuthFullscreenShell>
+        </KeyboardAvoidingView>
+      </InWindowModal>
+
+      <AppDialog
+        danger
+        message="这只会删除隐私模式的密码、SQLite、原图、缩略图、临时文件和导出文件；普通模式数据不会被删除。"
+        onClose={() => setResetConfirmVisible(false)}
+        onPrimary={() => {
+          setResetConfirmVisible(false);
+          void onResetPersonalData().catch((error) => {
+            setErrorMessage(error instanceof Error ? error.message : '重置隐私数据失败');
+          });
+        }}
+        primaryLabel="确认重置"
+        title="重置隐私数据"
+        visible={resetConfirmVisible}
+      />
     </>
   );
 }
 
-
-
 const styles = StyleSheet.create({
-  backdrop: {
-    ...StyleSheet.absoluteFillObject,
-    alignItems: 'center',
-    backgroundColor: 'rgba(20, 24, 28, 0.42)',
-    justifyContent: 'center',
-    padding: spacing[4],
+  flex: {
+    flex: 1,
   },
-  panel: {
+  formStack: {
+    gap: spacing[3],
+    maxWidth: 320,
+    width: '100%',
+  },
+  recoveryInput: {
+    ...typography.textStyles.body,
     backgroundColor: colors.background.surface,
     borderColor: colors.border.default,
     borderRadius: radius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: spacing[3],
-    maxWidth: 420,
-    overflow: 'hidden',
-    padding: spacing[4],
-    width: '100%',
-  },
-  patternImage: {
-    ...StyleSheet.absoluteFillObject,
-    opacity: 0.24,
-  },
-  header: {
-    alignItems: 'flex-start',
-    flexDirection: 'row',
-    gap: spacing[3],
-  },
-  iconWrap: {
-    alignItems: 'center',
-    backgroundColor: colors.primary.weak,
-    borderRadius: radius.md,
-    height: 40,
-    justifyContent: 'center',
-    width: 40,
-  },
-  titleCopy: {
-    flex: 1,
-    gap: spacing[1],
-  },
-  title: {
-    ...typography.textStyles.sectionTitle,
+    borderWidth: 1,
     color: colors.text.title,
-  },
-  description: {
-    ...typography.textStyles.caption,
-    color: colors.text.secondary,
-  },
-  closeButton: {
-    alignItems: 'center',
-    height: 30,
-    justifyContent: 'center',
-    width: 30,
-  },
-  input: {
-    ...typography.textStyles.body,
-    backgroundColor: colors.background.input,
-    borderColor: colors.border.subtle,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    color: colors.text.title,
-    minHeight: 44,
-    paddingHorizontal: spacing[3],
-  },
-  passwordInput: {
-    ...typography.textStyles.body,
-    color: colors.text.title,
-    flex: 1,
-    minHeight: 44,
-    paddingHorizontal: spacing[3],
-  },
-  passwordToggle: {
-    alignItems: 'center',
-    height: 44,
-    justifyContent: 'center',
-    width: 44,
-  },
-  textActions: {
-    alignItems: 'center',
-    borderTopColor: colors.border.subtle,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: spacing[2],
-    justifyContent: 'center',
-    paddingTop: spacing[3],
-  },
-  textActionButton: {
-    paddingHorizontal: spacing[2],
-    paddingVertical: spacing[1],
-  },
-  textActionDivider: {
-    backgroundColor: colors.border.subtle,
-    height: 14,
-    width: StyleSheet.hairlineWidth,
-  },
-  updatePasswordText: {
-    ...typography.textStyles.caption,
-    color: colors.text.secondary,
-  },
-  forgotPasswordText: {
-    ...typography.textStyles.caption,
-    color: colors.semantic.danger,
-  },
-  errorText: {
-    ...typography.textStyles.caption,
-    color: colors.semantic.danger,
+    fontSize: 18,
+    fontWeight: '600',
+    letterSpacing: 2,
+    minHeight: 52,
+    paddingHorizontal: spacing[4],
+    textAlign: 'center',
   },
   lockoutBanner: {
     alignItems: 'center',
@@ -1010,18 +978,78 @@ const styles = StyleSheet.create({
   lockoutBannerText: {
     ...typography.textStyles.caption,
     color: colors.semantic.danger,
-    flex: 1,
     fontWeight: '600',
   },
+  hintText: {
+    ...typography.textStyles.caption,
+    color: colors.text.secondary,
+    textAlign: 'center',
+  },
+  errorText: {
+    ...typography.textStyles.caption,
+    color: colors.semantic.danger,
+    textAlign: 'center',
+  },
   toggleMethodButton: {
-    alignItems: 'center',
+    paddingHorizontal: spacing[3],
     paddingVertical: spacing[2],
   },
   toggleMethodText: {
     ...typography.textStyles.body,
     color: colors.primary.default,
+    fontSize: typography.size.caption + 1,
+  },
+  textActions: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
+    justifyContent: 'center',
+    paddingVertical: spacing[1],
+  },
+  textActionButton: {
+    paddingHorizontal: spacing[2],
+    paddingVertical: spacing[1],
+  },
+  textActionDivider: {
+    backgroundColor: colors.border.default,
+    height: 12,
+    width: StyleSheet.hairlineWidth,
+  },
+  redDot: {
+    backgroundColor: colors.semantic.danger,
+    borderRadius: radius.pill,
+    height: 6,
+    position: 'absolute',
+    right: -2,
+    top: 2,
+    width: 6,
+  },
+  updatePasswordText: {
+    ...typography.textStyles.caption,
+    color: colors.text.secondary,
+  },
+  forgotPasswordText: {
+    ...typography.textStyles.caption,
+    color: colors.semantic.danger,
+  },
+  biometricInlineButton: {
+    alignItems: 'center',
+    alignSelf: 'center',
+    gap: spacing[2],
+    marginTop: spacing[3],
+    padding: spacing[2],
+  },
+  biometricInlineCircle: {
+    alignItems: 'center',
+    backgroundColor: colors.background.surface,
+    borderColor: colors.border.default,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 52,
+    justifyContent: 'center',
+    width: 52,
   },
   pressed: {
-    opacity: 0.78,
+    opacity: 0.72,
   },
 });

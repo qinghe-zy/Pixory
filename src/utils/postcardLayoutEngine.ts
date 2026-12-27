@@ -11,6 +11,8 @@ import { deltaEOklab, srgbToOklab, type OklabColor } from './oklabColor';
 import type {
   PostcardAspectPreset,
   PostcardBorderGeometry,
+  PostcardCraftBorderId,
+  PostcardStyleCategory,
 } from './postcardBorderRegistry';
 import type { ZineDetailCropAnchor } from './zineCompositionSystem';
 import {
@@ -25,6 +27,8 @@ import {
   ZINE_POSTCARD_STYLES,
   type ZineImageAsset,
   type ZinePage,
+  type ZinePageTemplate,
+  type ZinePageTextOverrides,
   type ZinePaperFinish,
   type ZinePostcardArchitecture,
   type ZinePostcardStyleId,
@@ -146,15 +150,86 @@ export function getPostcardDualSpec(aspect: PostcardAspectPreset): {
   return POSTCARD_DUAL_SPECS['3:4'];
 }
 
-export interface PostcardTextOverrides {
-  /** Custom primary title (`undefined` = default, `''` = hide title). */
-  title?: string;
-  /** Custom date / subtitle line (`undefined` = default, `''` = hide subtitle). */
-  subtitle?: string;
-  /** Custom plate label / eyebrow (`undefined` = default, `''` = hide plate label). */
-  plateLabel?: string;
-  /** Custom back-face text for Dual-side postcards (`undefined` = default image note). */
-  backNote?: string;
+export type PostcardTextOverrides = ZinePageTextOverrides;
+
+export interface ZineStyleImageLimit {
+  minImages: number;
+  maxImages: number;
+  label: string;
+}
+
+const CRAFT_MAX_2_BORDERS = new Set<PostcardCraftBorderId>([
+  'ticket-stub',
+  'slide-mount-120',
+  'cathedral-arch',
+  'archival-hangtag',
+]);
+
+const CRAFT_MAX_3_BORDERS = new Set<PostcardCraftBorderId>([
+  'postage-stamp',
+  'chamfered-exlibris',
+  'octagonal-bevel',
+  'binder-folio',
+]);
+
+const CLASSIC_MAX_6_STYLES = new Set<ZinePostcardStyleId>([
+  'contact-film',
+  'polaroid-archive',
+  'minimal-hairline',
+]);
+
+const DEDICATED_SOLO_TEMPLATES = new Set<ZinePageTemplate>([
+  'colophon-cover',
+  'cover-centered',
+  'detail-study',
+  'full-bleed-edge',
+]);
+
+/**
+ * Resolves the exact minimum and maximum number of images supported by the active
+ * postcard / Zine style or paper-craft border so the editor enforces style-faithful limits.
+ */
+export function resolveZineStyleImageLimit(params: {
+  activeCategory: PostcardStyleCategory;
+  styleId: ZinePostcardStyleId;
+  craftId?: PostcardCraftBorderId;
+  aspectPreset: PostcardAspectPreset;
+  pageTemplate?: ZinePageTemplate;
+}): ZineStyleImageLimit {
+  const { activeCategory, styleId, craftId, aspectPreset, pageTemplate } = params;
+
+  if (activeCategory === 'craft' && craftId) {
+    if (CRAFT_MAX_2_BORDERS.has(craftId)) {
+      return { minImages: 1, maxImages: 2, label: '当前边框最多 2 张' };
+    }
+    if (CRAFT_MAX_3_BORDERS.has(craftId)) {
+      return { minImages: 1, maxImages: 3, label: '当前边框最多 3 张' };
+    }
+    return { minImages: 1, maxImages: 6, label: '当前边框最多 6 张' };
+  }
+
+  if (styleId === 'current-spread' && pageTemplate) {
+    if (DEDICATED_SOLO_TEMPLATES.has(pageTemplate)) {
+      return { minImages: 1, maxImages: 1, label: '当前画册版式固定 1 张' };
+    }
+    if (pageTemplate === 'contact-sheet') {
+      return { minImages: 1, maxImages: 6, label: '印样网格最多 6 张' };
+    }
+  }
+
+  if (CLASSIC_MAX_6_STYLES.has(styleId)) {
+    return { minImages: 1, maxImages: 6, label: '当前样式最多 6 张' };
+  }
+  if (styleId === 'leica-folio' || styleId === 'exhibition-placard') {
+    const maxImages = aspectPreset === '3:4' ? 1 : 3;
+    return { minImages: 1, maxImages, label: `当前样式最多 ${maxImages} 张` };
+  }
+  if (styleId === 'darkroom-film') {
+    const maxImages = aspectPreset === '3:2' ? 2 : 3;
+    return { minImages: 1, maxImages, label: `当前样式最多 ${maxImages} 张` };
+  }
+
+  return { minImages: 1, maxImages: 3, label: '当前样式最多 3 张' };
 }
 
 export interface PostcardLayoutInput {
@@ -778,6 +853,109 @@ function resolveArtBspSlots(
 }
 
 /**
+ * Re-composes a Zine page from an arbitrary edited image sequence (after removals, replacements,
+ * or additions up to 6 images), updating template, BSP topology, architecture compatibility,
+ * and OKLab accent swatches cleanly with ZERO blank slots left behind.
+ */
+export function buildEditedPostcardPage<
+  T extends Pick<
+    ZinePage,
+    | 'template'
+    | 'images'
+    | 'orientationVariant'
+    | 'plateLabel'
+    | 'accentHexes'
+    | 'bspTopology'
+    | 'composition'
+    | 'pageNumber'
+    | 'editorialArchitecture'
+  >,
+>(page: T | null | undefined, editedImages: ReadonlyArray<ZineImageAsset>): T | null {
+  if (!page) return null;
+  const kept = editedImages.length > 0 ? editedImages.slice(0, 6) : page.images.slice(0, 1);
+  if (kept.length === 0) return page;
+
+  const sameSequence =
+    kept.length === page.images.length &&
+    kept.every((img, idx) => img.id === page.images[idx]?.id);
+  if (sameSequence) {
+    return page;
+  }
+
+  let nextTemplate = page.template;
+  let nextBsp: BspTopologyId | undefined = page.bspTopology;
+  let nextArch = page.editorialArchitecture;
+  let nextOrientation = page.orientationVariant;
+
+  if (kept.length === 1) {
+    if (
+      nextTemplate === 'contact-sheet' ||
+      nextTemplate === 'paired-dialogue' ||
+      nextTemplate === 'staggered-diptych' ||
+      nextTemplate === 'anchor-satellite' ||
+      nextTemplate === 'gallery-baseline' ||
+      nextTemplate === 'row-justified-23' ||
+      nextTemplate === 'triptych-contact' ||
+      nextTemplate === 'triptych-strip'
+    ) {
+      nextTemplate = 'optical-mat-solo';
+    }
+    nextBsp = 'solo';
+    nextOrientation = undefined;
+    if (nextArch === 'diptych-folio') {
+      nextArch = 'gallery-magazine';
+    }
+  } else if (kept.length === 2) {
+    if (
+      nextTemplate !== 'paired-dialogue' &&
+      nextTemplate !== 'staggered-diptych' &&
+      nextTemplate !== 'anchor-satellite' &&
+      nextTemplate !== 'row-justified-23' &&
+      nextTemplate !== 'gallery-baseline'
+    ) {
+      nextTemplate = 'paired-dialogue';
+    }
+    const ratios = kept.map((img) => resolveSafeAspectRatio(img.width, img.height));
+    nextBsp = rankFeasibleBspSolutions(ratios)[0]?.solution.topology ?? 'v-2';
+    nextOrientation = nextBsp === 'v-2' ? 'vertical' : 'horizontal';
+  } else if (kept.length === 3) {
+    if (
+      nextTemplate !== 'triptych-contact' &&
+      nextTemplate !== 'triptych-strip' &&
+      nextTemplate !== 'row-justified-23' &&
+      nextTemplate !== 'gallery-baseline'
+    ) {
+      nextTemplate = 'triptych-contact';
+    }
+    const ratios = kept.map((img) => resolveSafeAspectRatio(img.width, img.height));
+    nextBsp = rankFeasibleBspSolutions(ratios)[0]?.solution.topology ?? 'h-l1-r2';
+    nextOrientation = undefined;
+  } else {
+    nextTemplate = 'contact-sheet';
+    nextBsp = undefined;
+    nextOrientation = undefined;
+    if (
+      nextArch &&
+      nextArch !== 'contact-film-strip' &&
+      nextArch !== 'diptych-folio' &&
+      nextArch !== 'silent-border'
+    ) {
+      nextArch = 'contact-film-strip';
+    }
+  }
+
+  return {
+    ...page,
+    template: nextTemplate,
+    images: [...kept],
+    orientationVariant: nextOrientation,
+    bspTopology: nextBsp,
+    editorialArchitecture: nextArch,
+    accentHexes: collectDistinctSwatches({ images: kept, accentHexes: [] }, 5),
+  };
+}
+
+/**
  * Filters user-excluded images from a multi-image (2-3 or 4-6 contact-sheet) page for postcard export,
  * guaranteeing at least 1 image remains and automatically downgrading template & BSP topology so
  * layouts immediately re-compose cleanly with ZERO blank slots left behind.
@@ -801,61 +979,8 @@ export function buildFilteredPostcardPage<
     return page;
   }
   const excludedSet = new Set(excludedImageIds);
-  let kept = page.images.filter((img) => !excludedSet.has(img.id));
-  if (kept.length === 0) {
-    kept = [page.images[0]];
-  }
-  if (kept.length === page.images.length) {
-    return page;
-  }
-
-  let nextTemplate = page.template;
-  let nextBsp: BspTopologyId | undefined = page.bspTopology;
-  let nextArch = page.editorialArchitecture;
-
-  if (kept.length === 1) {
-    if (
-      nextTemplate === 'contact-sheet' ||
-      nextTemplate === 'paired-dialogue' ||
-      nextTemplate === 'staggered-diptych' ||
-      nextTemplate === 'anchor-satellite' ||
-      nextTemplate === 'gallery-baseline' ||
-      nextTemplate === 'row-justified-23' ||
-      nextTemplate === 'triptych-contact' ||
-      nextTemplate === 'triptych-strip'
-    ) {
-      nextTemplate = 'optical-mat-solo';
-    }
-    nextBsp = 'solo';
-    if (nextArch === 'diptych-folio') {
-      nextArch = 'gallery-magazine';
-    }
-  } else if (kept.length === 2) {
-    if (
-      nextTemplate === 'contact-sheet' ||
-      nextTemplate === 'triptych-contact' ||
-      nextTemplate === 'triptych-strip'
-    ) {
-      nextTemplate = 'paired-dialogue';
-    }
-    const ratios = kept.map((img) => resolveSafeAspectRatio(img.width, img.height));
-    nextBsp = rankFeasibleBspSolutions(ratios)[0]?.solution.topology ?? 'v-2';
-  } else if (kept.length === 3) {
-    if (nextTemplate === 'contact-sheet') {
-      nextTemplate = 'triptych-contact';
-    }
-    const ratios = kept.map((img) => resolveSafeAspectRatio(img.width, img.height));
-    nextBsp = rankFeasibleBspSolutions(ratios)[0]?.solution.topology ?? 'h-l1-r2';
-  }
-
-  return {
-    ...page,
-    template: nextTemplate,
-    images: kept,
-    bspTopology: nextBsp,
-    editorialArchitecture: nextArch,
-    accentHexes: collectDistinctSwatches({ images: kept, accentHexes: [] }, 5),
-  };
+  const kept = page.images.filter((img) => !excludedSet.has(img.id));
+  return buildEditedPostcardPage(page, kept.length > 0 ? kept : [page.images[0]]);
 }
 
 export function resolveEffectivePostcardArchitecture(
@@ -871,6 +996,24 @@ export function resolveEffectivePostcardArchitecture(
     return styleSpec.architecture;
   }
 
+  // Dedicated special templates in the Zine reader take precedence over stale editorialArchitecture
+  // so cycling "换一换" onto detail-study / full-bleed-edge / cover / contact-sheet matches export 1:1.
+  if (page.template === 'detail-study' && page.images.length === 1) {
+    return 'gallery-plinth';
+  }
+  if (page.template === 'full-bleed-edge' && page.images.length === 1) {
+    return 'silent-border';
+  }
+  if (page.template === 'contact-sheet' || page.images.length >= 4) {
+    return 'contact-film-strip';
+  }
+  if (page.template === 'colophon-cover' && page.images.length === 1) {
+    return 'gallery-magazine';
+  }
+  if (page.template === 'cover-centered' && page.images.length === 1) {
+    return 'gallery-plinth';
+  }
+
   if (page.editorialArchitecture && page.editorialArchitecture !== 'current-spread') {
     if (page.editorialArchitecture === 'diptych-folio' && page.images.length < 2) {
       return 'museum-exhibition-card';
@@ -878,9 +1021,6 @@ export function resolveEffectivePostcardArchitecture(
     return page.editorialArchitecture;
   }
 
-  if (page.template === 'contact-sheet' || page.images.length >= 4) {
-    return 'contact-film-strip';
-  }
   if (page.images.length >= 2) {
     return 'diptych-folio';
   }
@@ -894,7 +1034,6 @@ export function resolveEffectivePostcardArchitecture(
     case 'asymmetric-editorial':
       return 'editorial-margin';
     case 'full-bleed-editorial':
-    case 'full-bleed-edge':
       return 'silent-border';
     default:
       return resolveDefaultEditorialArchitectureForPage({
@@ -906,9 +1045,26 @@ export function resolveEffectivePostcardArchitecture(
   }
 }
 
+// Pure-TS Latin title detector (matches typography.ts with zero RN imports)
+const PURE_LATIN_LAYOUT_REGEX = /^[A-Za-z0-9\u00C0-\u024F\s\-–—_.,'’"():;\[\]!&?/+·•~#@]+$/;
+const HAS_LATIN_LAYOUT_ALNUM = /[A-Za-z0-9\u00C0-\u024F]/;
+
+export function isPureLatinLayoutText(text: string): boolean {
+  const trimmed = String(text || '').trim();
+  return Boolean(trimmed) && PURE_LATIN_LAYOUT_REGEX.test(trimmed) && HAS_LATIN_LAYOUT_ALNUM.test(trimmed);
+}
+
+/**
+ * Mirrors typography.ts optical size bump for PlayfairDisplay_400Regular so layout width & collision
+ * checks accurately budget the wider rendered Latin title glyphs (zero single-line overflow surprises).
+ */
+export function resolveOpticalLatinLayoutSize(baseFontSize: number): number {
+  return baseFontSize <= 20 ? Number((baseFontSize + 1.5).toFixed(1)) : Math.round(baseFontSize + 2);
+}
+
 /**
  * Conservative cross-platform single-line text pixel width estimator (CJK + monospace/Latin + letterSpacing).
- * Used by both `fitPostcardTextBlocks` and automated zero-ellipsis unit tests.
+ * Accounts for PlayfairDisplay optical size compensation (+1.5/+2dp) and 1.14x serif width safety margin.
  */
 export function estimatePostcardTextWidthPx(
   text: string,
@@ -919,34 +1075,130 @@ export function estimatePostcardTextWidthPx(
   const lines = String(text || '').split(/\r?\n/);
   let maxLineW = 0;
   const isMono = tier !== 'title' && tier !== 'serifDisplay';
+  const isLatinTitle = tier === 'title' && isPureLatinLayoutText(text);
+  const effFontSize = isLatinTitle ? resolveOpticalLatinLayoutSize(fontSize) : fontSize;
   for (const line of lines) {
     let w = 0;
     for (let i = 0; i < line.length; i += 1) {
       const code = line.charCodeAt(i);
       const isWide = code > 0x2e7f; // CJK / full-width punctuation
-      const glyphFactor = isWide ? 1.03 : isMono ? 0.62 : 0.58;
-      w += fontSize * glyphFactor;
+      const glyphFactor = isWide ? 1.03 : isMono ? 0.62 : isLatinTitle ? 0.66 : 0.58;
+      w += effFontSize * glyphFactor;
       if (i > 0) w += letterSpacing;
     }
     if (w > maxLineW) maxLineW = w;
   }
-  return maxLineW * 1.06;
+  return maxLineW * (isLatinTitle ? 1.1 : 1.06);
 }
 
 /**
- * Global Layer-2 Anti-Ellipsis Pass:
- * Guarantees printed metadata & editorial captions never spill into ugly `...` truncation:
+ * True vertical line-height multiplier per typography tier (calibrated to Android PlayfairDisplay
+ * hhea 1.333x and JetBrainsMono 1.32x metrics so descenders and numeral tails never clip).
+ */
+export function resolveSafeTierLineHeightRatio(tier: PostcardTextTier, text: string): number {
+  if (tier === 'serifDisplay') return 1.34;
+  if (tier === 'title') {
+    return isPureLatinLayoutText(text) ? 1.30 : 1.28;
+  }
+  return 1.30; // eyebrow, meta, micro (JetBrainsMono / Roboto Mono)
+}
+
+function countWrappedLines(
+  text: string,
+  maxWidth: number,
+  fontSize: number,
+  letterSpacing: number,
+  tier: PostcardTextTier,
+): { lines: number; maxTokenWidth: number } {
+  const hardLines = text.split('\n');
+  let totalLines = 0;
+  let maxTokenWidth = 0;
+
+  for (const hardLine of hardLines) {
+    const trimmed = hardLine.trim();
+    if (!trimmed) {
+      totalLines += 1;
+      continue;
+    }
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    let currentLineW = 0;
+    let lineCountForHard = 1;
+    const spaceW = estimatePostcardTextWidthPx(' ', fontSize, 0, tier);
+
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tokW = estimatePostcardTextWidthPx(tokens[i], fontSize, letterSpacing, tier);
+      if (tokW > maxTokenWidth) maxTokenWidth = tokW;
+      if (i === 0) {
+        currentLineW = tokW;
+      } else if (currentLineW + spaceW + tokW <= maxWidth) {
+        currentLineW += spaceW + tokW;
+      } else {
+        lineCountForHard += 1;
+        currentLineW = tokW;
+      }
+    }
+    totalLines += lineCountForHard;
+  }
+  return { lines: Math.max(1, totalLines), maxTokenWidth };
+}
+
+/**
+ * Global Layer-2 Smart Auto-Fit Pass (both single-line AND multi-line narrow-column blocks):
+ * Guarantees printed metadata & editorial captions never clip, break mid-date, or spill into `...`:
  * 1. Tightens letterSpacing down to 35% if tight.
- * 2. Scales fontSize & lineHeight down smoothly (up to 0.72x floor) to fit `tb.w`.
- * 3. For system-generated multi-segment metadata (`a · b · c`), drops trailing secondary segments
- *    gracefully rather than letting RN/Canvas chop mid-word with an ellipsis.
+ * 2. Scales fontSize & lineHeight down smoothly to fit `tb.w` (including multi-line token-width & line-count checks).
+ * 3. For system-generated multi-segment single-line metadata (`a · b · c`), drops trailing secondary segments
+ *    gracefully rather than letting RN/PDF chop mid-word.
  */
 export function fitPostcardTextBlocks(
   blocks: ReadonlyArray<PostcardTextBlock>,
   options?: { preserveTitleText?: boolean },
 ): PostcardTextBlock[] {
   return blocks.map((tb) => {
-    if (!tb.text || tb.w <= 8 || tb.maxLines > 1) return tb;
+    if (!tb.text || tb.w <= 8) return tb;
+
+    const safeRatio = resolveSafeTierLineHeightRatio(tb.tier, tb.text);
+
+    // Multi-line auto-fit: ensure every unbroken token (e.g. `2026.05.06`, `25-26`) fits `tb.w`
+    // AND total wrapped lines fit within `tb.maxLines` so PDF/RN never slices off the last digit.
+    if (tb.maxLines > 1) {
+      let nextFontSize = tb.fontSize;
+      let nextLetterSpacing = tb.letterSpacing;
+      let nextLineHeight = Math.max(tb.lineHeight, Math.ceil(nextFontSize * safeRatio));
+      const initialMeasure = countWrappedLines(tb.text, tb.w, nextFontSize, nextLetterSpacing, tb.tier);
+      if (initialMeasure.maxTokenWidth <= tb.w && initialMeasure.lines <= tb.maxLines) {
+        return {
+          ...tb,
+          lineHeight: nextLineHeight,
+          h: Math.max(tb.h, nextLineHeight * initialMeasure.lines),
+        };
+      }
+
+      if (nextLetterSpacing > 0) {
+        nextLetterSpacing = Number((nextLetterSpacing * 0.35).toFixed(2));
+      }
+      const minFont = tb.tier === 'title' ? Math.max(7.5, tb.fontSize * 0.72) : Math.max(5.5, tb.fontSize * 0.65);
+      let measured = countWrappedLines(tb.text, tb.w, nextFontSize, nextLetterSpacing, tb.tier);
+      let guard = 0;
+      while ((measured.maxTokenWidth > tb.w || measured.lines > tb.maxLines) && nextFontSize > minFont && guard < 12) {
+        guard += 1;
+        const tokenScale = measured.maxTokenWidth > tb.w ? (tb.w / measured.maxTokenWidth) * 0.96 : 0.92;
+        const stepRatio = Math.max(0.84, Math.min(0.94, tokenScale));
+        nextFontSize = Number(Math.max(minFont, nextFontSize * stepRatio).toFixed(2));
+        nextLetterSpacing = Number((nextLetterSpacing * stepRatio).toFixed(2));
+        measured = countWrappedLines(tb.text, tb.w, nextFontSize, nextLetterSpacing, tb.tier);
+      }
+      nextLineHeight = Math.max(Math.ceil(nextFontSize * safeRatio), Math.round(tb.lineHeight * (nextFontSize / Math.max(1, tb.fontSize))));
+      const effectiveLines = Math.min(tb.maxLines, Math.max(1, measured.lines));
+      return {
+        ...tb,
+        fontSize: nextFontSize,
+        lineHeight: nextLineHeight,
+        letterSpacing: nextLetterSpacing,
+        h: Math.max(tb.h, nextLineHeight * effectiveLines),
+      };
+    }
+
     const est = estimatePostcardTextWidthPx(tb.text, tb.fontSize, tb.letterSpacing, tb.tier);
     if (est <= tb.w) return tb;
 
@@ -964,7 +1216,7 @@ export function fitPostcardTextBlocks(
     const neededRatio = tb.w / Math.max(1, currentEst);
     const appliedRatio = Math.max(minRatio, Math.min(1, neededRatio * 0.97));
     nextFontSize = Number(Math.max(5.5, tb.fontSize * appliedRatio).toFixed(2));
-    nextLineHeight = Math.max(Math.round(nextFontSize * 1.18), Math.round(tb.lineHeight * appliedRatio));
+    nextLineHeight = Math.max(Math.ceil(nextFontSize * safeRatio), Math.round(tb.lineHeight * appliedRatio));
     nextLetterSpacing = Number((nextLetterSpacing * appliedRatio).toFixed(2));
 
     currentEst = estimatePostcardTextWidthPx(nextText, nextFontSize, nextLetterSpacing, tb.tier);
@@ -999,7 +1251,7 @@ export function fitPostcardTextBlocks(
       if (finalEst > tb.w && tb.tier !== 'title') {
         const extraRatio = Math.max(0.62, (tb.w / finalEst) * 0.96);
         nextFontSize = Number(Math.max(5, nextFontSize * extraRatio).toFixed(2));
-        nextLineHeight = Math.max(Math.round(nextFontSize * 1.16), Math.round(nextLineHeight * extraRatio));
+        nextLineHeight = Math.max(Math.ceil(nextFontSize * safeRatio), Math.round(nextLineHeight * extraRatio));
       }
     }
 
@@ -1018,6 +1270,275 @@ function formatShortDateYY(isoDateLabel: string): string {
   return m ? m[1] : isoDateLabel;
 }
 
+function rectOverlapsWithPad(a: PostcardRect, b: PostcardRect, pad = 0): boolean {
+  return (
+    a.x < b.x + b.w + pad - 0.5 &&
+    a.x + a.w + pad > b.x + 0.5 &&
+    a.y < b.y + b.h + pad - 0.5 &&
+    a.y + a.h + pad > b.y + 0.5
+  );
+}
+
+function getTextPriorityRank(tier: PostcardTextTier): number {
+  if (tier === 'title') return 5;
+  if (tier === 'serifDisplay') return 4;
+  if (tier === 'meta') return 3;
+  if (tier === 'eyebrow') return 2;
+  return 1; // 'micro'
+}
+
+/**
+ * Global Layer-3 Pixel AABB Collision Guard:
+ * Runs after `fitPostcardTextBlocks` across ALL 22 postcard/spread architectures and craft borders so:
+ * 1. `textBlocks` NEVER overlap artwork `slots` or each other (respecting Latin optical lineHeight).
+ * 2. `swatchStrip` NEVER overlaps any `textBlock` or `slot` (nudges cleanly in open margin or hides gracefully).
+ */
+/**
+ * Global Layer-3 Smart Anti-Collision & Auto-Scaling Guard:
+ * Runs after `fitPostcardTextBlocks` across ALL 22 postcard/spread architectures and craft borders so:
+ * 1. Every `textBlock` uses true Android/PDF font metrics (`serifDisplay >= 1.34x`, `mono >= 1.30x`),
+ *    eliminating bottom clipping on Playfair numerals (`25`) and JetBrainsMono banners (`MUSEUM CATALOGUE`).
+ * 2. `onBand` text blocks are auto-fitted and mathematically vertically centered inside their banner band.
+ * 3. `textBlocks` NEVER collide with horizontal divider lines (`chromeElements` lines/rules), artwork `slots`,
+ *    or each other — resolving tight gaps via directional nudge + proportional font auto-shrink before dropping.
+ * 4. `swatchStrip` NEVER overlaps any `textBlock` or `slot`.
+ */
+export function resolvePostcardCollisionGuard(
+  geometry: PostcardLayoutGeometry,
+): PostcardLayoutGeometry {
+  const { cardWidth, cardHeight, outerMarginBottom, outerMarginTop, slots, chromeElements } = geometry;
+  const minY = Math.max(2, outerMarginTop);
+  const maxY = Math.max(minY + 12, cardHeight - Math.max(2, outerMarginBottom));
+
+  const bands = chromeElements.filter((el) => el.kind === 'band' && el.h >= 12);
+  const horizontalRules = chromeElements.filter(
+    (el) => (el.kind === 'line' || el.kind === 'spine-seam') && el.w > el.h * 3 && el.h <= 4,
+  );
+
+  // Step 1: Enforce true vertical font-metric heights & band-centered auto-fit for every block
+  const normalizedBlocks: PostcardTextBlock[] = geometry.textBlocks.map((tb) => {
+    const isLatinTitle = tb.tier === 'title' && isPureLatinLayoutText(tb.text);
+    const effSize = isLatinTitle ? resolveOpticalLatinLayoutSize(tb.fontSize) : tb.fontSize;
+    const safeRatio = resolveSafeTierLineHeightRatio(tb.tier, tb.text);
+    let nextFontSize = tb.fontSize;
+    let nextLineHeight = Math.max(tb.lineHeight, Math.ceil(effSize * safeRatio));
+    const lineCount =
+      tb.maxLines <= 1
+        ? 1
+        : Math.min(tb.maxLines, countWrappedLines(tb.text, tb.w, tb.fontSize, tb.letterSpacing, tb.tier).lines);
+    let nextH = tb.maxLines <= 1 ? Math.max(tb.h, nextLineHeight) : Math.max(tb.h, nextLineHeight * lineCount);
+    let nextY = tb.y;
+
+    // Band-hosted text (e.g. MOMA dark banner): auto-shrink if taller than band and vertically center
+    if (tb.colorRole === 'onBand') {
+      const hostBand = bands.find(
+        (b) => tb.x + tb.w > b.x && tb.x < b.x + b.w && tb.y + tb.h > b.y - 4 && tb.y < b.y + b.h + 4,
+      );
+      if (hostBand) {
+        const maxInsideH = Math.max(8, hostBand.h - 4);
+        if (nextH > maxInsideH) {
+          const shrink = Math.max(0.7, maxInsideH / Math.max(1, nextH));
+          nextFontSize = Number(Math.max(5.5, tb.fontSize * shrink).toFixed(2));
+          nextLineHeight = Math.min(maxInsideH, Math.ceil(nextFontSize * safeRatio));
+          nextH = Math.min(maxInsideH, nextLineHeight);
+        }
+        nextY = Math.round(hostBand.y + (hostBand.h - nextH) * 0.5);
+      }
+    }
+
+    return {
+      ...tb,
+      fontSize: nextFontSize,
+      lineHeight: nextLineHeight,
+      h: nextH,
+      y: nextY,
+    };
+  });
+
+  // Sort processing priority (higher-rank blocks anchor first; lower-rank blocks yield on conflict)
+  const indexed = normalizedBlocks.map((block, originalIndex) => ({
+    block,
+    originalIndex,
+    rank: getTextPriorityRank(block.tier),
+  }));
+  indexed.sort((a, b) => b.rank - a.rank || a.originalIndex - b.originalIndex);
+
+  const accepted: Array<{ block: PostcardTextBlock; originalIndex: number }> = [];
+  const collidesWithAnySlot = (r: PostcardRect) =>
+    slots.some((s) => rectOverlapsWithPad(r, s, 1.5));
+  const collidesWithAccepted = (r: PostcardRect) =>
+    accepted.some((item) => rectOverlapsWithPad(r, item.block, 1.5));
+  const collidesWithHorizontalRule = (r: PostcardRect, colorRole: PostcardColorRole) => {
+    if (colorRole === 'onBand') return false;
+    return horizontalRules.some((rule) => {
+      // Only treat as collision if horizontally overlapping the rule span
+      const horizOverlap = r.x < rule.x + rule.w - 1 && r.x + r.w > rule.x + 1;
+      if (!horizOverlap) return false;
+      return r.y < rule.y + rule.h + 1.5 && r.y + r.h > rule.y - 1.5;
+    });
+  };
+  const hasAnyConflict = (r: PostcardRect, colorRole: PostcardColorRole) =>
+    collidesWithAnySlot(r) || collidesWithAccepted(r) || collidesWithHorizontalRule(r, colorRole);
+
+  const buildScaledBlock = (tb: PostcardTextBlock, scaleRatio: number): PostcardTextBlock => {
+    const nextFontSize = Number(Math.max(5.5, tb.fontSize * scaleRatio).toFixed(2));
+    const safeRatio = resolveSafeTierLineHeightRatio(tb.tier, tb.text);
+    const nextLineHeight = Math.max(Math.ceil(nextFontSize * safeRatio), Math.round(tb.lineHeight * scaleRatio));
+    const lines =
+      tb.maxLines <= 1
+        ? 1
+        : Math.min(tb.maxLines, countWrappedLines(tb.text, tb.w, nextFontSize, tb.letterSpacing * scaleRatio, tb.tier).lines);
+    return {
+      ...tb,
+      fontSize: nextFontSize,
+      lineHeight: nextLineHeight,
+      letterSpacing: Number((tb.letterSpacing * scaleRatio).toFixed(2)),
+      h: nextLineHeight * lines,
+    };
+  };
+
+  for (const entry of indexed) {
+    const cand = { ...entry.block };
+    if (!hasAnyConflict(cand, cand.colorRole)) {
+      accepted.push({ block: cand, originalIndex: entry.originalIndex });
+      continue;
+    }
+
+    // Attempt 1: Deterministic nudge around overlapping blocks, slots, and horizontal divider rules
+    const tryResolveWithNudge = (probe: PostcardTextBlock): PostcardTextBlock | null => {
+      const stepCandidates: number[] = [];
+      for (const blocker of [...accepted.map((a) => a.block), ...slots]) {
+        if (rectOverlapsWithPad(probe, blocker, 1.5)) {
+          stepCandidates.push(Math.ceil(blocker.y + blocker.h + 2));
+          stepCandidates.push(Math.floor(blocker.y - probe.h - 2));
+        }
+      }
+      if (probe.colorRole !== 'onBand') {
+        for (const rule of horizontalRules) {
+          const horizOverlap = probe.x < rule.x + rule.w - 1 && probe.x + probe.w > rule.x + 1;
+          if (horizOverlap && probe.y < rule.y + rule.h + 1.5 && probe.y + probe.h > rule.y - 1.5) {
+            const centerAboveRule = probe.y + probe.h * 0.5 <= rule.y;
+            if (centerAboveRule) {
+              stepCandidates.push(Math.floor(rule.y - probe.h - 2.5));
+              stepCandidates.push(Math.ceil(rule.y + rule.h + 2.5));
+            } else {
+              stepCandidates.push(Math.ceil(rule.y + rule.h + 2.5));
+              stepCandidates.push(Math.floor(rule.y - probe.h - 2.5));
+            }
+          }
+        }
+      }
+      const hostBand =
+        probe.colorRole === 'onBand'
+          ? bands.find(
+              (b) =>
+                probe.x + probe.w > b.x &&
+                probe.x < b.x + b.w &&
+                probe.y + probe.h > b.y - 4 &&
+                probe.y < b.y + b.h + 4,
+            )
+          : undefined;
+      const bandMinY = hostBand ? hostBand.y : minY - 2;
+      const bandMaxY = hostBand ? hostBand.y + hostBand.h : maxY + 4;
+      for (const tryY of stepCandidates) {
+        if (tryY < bandMinY || tryY + probe.h > bandMaxY) continue;
+        const moved: PostcardTextBlock = { ...probe, y: tryY };
+        if (!hasAnyConflict(moved, moved.colorRole)) {
+          return moved;
+        }
+      }
+      return null;
+    };
+
+    let resolved = tryResolveWithNudge(cand);
+
+    // Attempt 2: Progressive proportional auto-shrink (0.90x -> 0.82x -> 0.74x) + nudge
+    if (!resolved) {
+      for (const factor of [0.9, 0.82, 0.74]) {
+        const shrunk = buildScaledBlock(cand, factor);
+        if (!hasAnyConflict(shrunk, shrunk.colorRole)) {
+          resolved = shrunk;
+          break;
+        }
+        const nudgedShrunk = tryResolveWithNudge(shrunk);
+        if (nudgedShrunk) {
+          resolved = nudgedShrunk;
+          break;
+        }
+      }
+    }
+
+    if (resolved) {
+      accepted.push({ block: resolved, originalIndex: entry.originalIndex });
+    } else if (entry.rank >= 4) {
+      // Primary title / serifDisplay: try gentler slot-only fallback (allowing tight rule proximity if space is microscopic)
+      const shrunkPrimary = buildScaledBlock(cand, 0.84);
+      const fallbackPos =
+        !collidesWithAnySlot(shrunkPrimary) && !collidesWithAccepted(shrunkPrimary)
+          ? shrunkPrimary
+          : cand;
+      accepted.push({ block: fallbackPos, originalIndex: entry.originalIndex });
+    }
+    // Lower-priority micro/meta/eyebrow that cannot clear a collision is dropped cleanly rather than overlapping
+  }
+
+  accepted.sort((a, b) => a.originalIndex - b.originalIndex);
+  const finalBlocks = accepted.map((a) => a.block);
+
+  // Guard swatchStrip against ALL surviving textBlocks & slots
+  let finalSwatch = { ...geometry.swatchStrip };
+  if (finalSwatch.visible && finalSwatch.items.length > 0) {
+    const swatchRect: PostcardRect = {
+      x: finalSwatch.x,
+      y: finalSwatch.y,
+      w: finalSwatch.w,
+      h: Math.max(finalSwatch.h, finalSwatch.dotSize),
+    };
+    const swatchBlocked = (r: PostcardRect) =>
+      slots.some((s) => rectOverlapsWithPad(r, s, 2)) ||
+      finalBlocks.some((tb) => rectOverlapsWithPad(r, tb, 2));
+
+    if (swatchBlocked(swatchRect)) {
+      let movedY: number | null = null;
+      const blockers = [
+        ...finalBlocks.filter((tb) => rectOverlapsWithPad(swatchRect, tb, 2)),
+        ...slots.filter((s) => rectOverlapsWithPad(swatchRect, s, 2)),
+      ];
+      const yTries: number[] = [];
+      for (const b of blockers) {
+        yTries.push(Math.ceil(b.y + b.h + 3));
+        yTries.push(Math.floor(b.y - swatchRect.h - 3));
+      }
+      for (const tryY of yTries) {
+        if (tryY < minY || tryY + swatchRect.h > cardHeight - 2) continue;
+        const candidateRect = { ...swatchRect, y: tryY };
+        if (!swatchBlocked(candidateRect)) {
+          movedY = tryY;
+          break;
+        }
+      }
+      if (movedY !== null) {
+        finalSwatch = { ...finalSwatch, y: movedY };
+      } else {
+        finalSwatch = { ...finalSwatch, visible: false };
+      }
+    }
+  }
+
+  // Clamp all text horizontal bounds cleanly inside cardWidth
+  const clampedBlocks = finalBlocks.map((tb) => ({
+    ...tb,
+    x: Math.max(0, tb.x),
+    w: Math.max(8, Math.min(tb.w, cardWidth - Math.max(0, tb.x))),
+  }));
+
+  return {
+    ...geometry,
+    textBlocks: clampedBlocks,
+    swatchStrip: finalSwatch,
+  };
+}
+
 /**
  * Computes normalized pixel geometry shared identically by:
  * - Zine full-screen spread reader (`mode: 'spread'`)
@@ -1027,10 +1548,11 @@ function formatShortDateYY(isoDateLabel: string): string {
 export function computePostcardLayout(input: PostcardLayoutInput): PostcardLayoutGeometry {
   const raw = computePostcardLayoutRaw(input);
   const preserveTitleText = input.textOverrides?.title !== undefined;
-  return {
+  const fitted: PostcardLayoutGeometry = {
     ...raw,
     textBlocks: fitPostcardTextBlocks(raw.textBlocks, { preserveTitleText }),
   };
+  return resolvePostcardCollisionGuard(fitted);
 }
 
 function computePostcardLayoutRaw(input: PostcardLayoutInput): PostcardLayoutGeometry {
@@ -1186,28 +1708,33 @@ function computePostcardLayoutRaw(input: PostcardLayoutInput): PostcardLayoutGeo
           colorRole: 'primary',
           maxLines: 2,
         });
-        const metaY = stubBottom - Math.round(monoSz * 2.3) - dotSize;
-        textBlocks.push({
-          id: 'meta',
-          text: hasCustomSubtitle ? dateLabel : `${aspectText} · ${formatShortDateYY(dateLabel)}`,
-          x: stubX,
-          y: Math.max(titleY + Math.round(titleSz * 2.7), metaY),
-          w: stubW,
-          h: Math.round(monoSz * 1.4),
-          fontSize: monoSz,
-          lineHeight: Math.round(monoSz * 1.25),
-          letterSpacing: 0.4 * scale,
-          tier: 'meta',
-          align: 'left',
-          colorRole: 'secondary',
-          maxLines: 1,
-        });
+        const swatchY = stubBottom - dotSize;
+        const metaH = Math.round(monoSz * 1.4);
+        const preferredMetaY = swatchY - metaH - Math.round(4 * scale);
+        const minMetaY = titleY + Math.round(titleSz * 2.65);
+        if (preferredMetaY >= minMetaY) {
+          textBlocks.push({
+            id: 'meta',
+            text: hasCustomSubtitle ? dateLabel : `${aspectText} · ${formatShortDateYY(dateLabel)}`,
+            x: stubX,
+            y: preferredMetaY,
+            w: stubW,
+            h: metaH,
+            fontSize: monoSz,
+            lineHeight: Math.round(monoSz * 1.25),
+            letterSpacing: 0.4 * scale,
+            tier: 'meta',
+            align: 'left',
+            colorRole: 'secondary',
+            maxLines: 1,
+          });
+        }
 
         const swatchStrip: PostcardSwatchStrip = {
-          visible: swatches.length > 0,
+          visible: swatches.length > 0 && swatchY >= titleY + Math.round(titleSz * 2.65),
           items: swatches.slice(0, 4),
           x: stubX,
-          y: stubBottom - dotSize,
+          y: swatchY,
           w: stubW,
           h: dotSize,
           shape: 'bar',
@@ -1546,13 +2073,14 @@ function computePostcardLayoutRaw(input: PostcardLayoutInput): PostcardLayoutGeo
       colorRole: 'secondary',
       maxLines: 1,
     });
-    ty += Math.round(monoSz * 1.6);
+    ty += Math.round(monoSz * 1.55);
 
+    const maxSwatchY = H - safe.bottom - dotSize;
     const swatchStrip: PostcardSwatchStrip = {
-      visible: swatches.length > 0,
+      visible: swatches.length > 0 && ty <= maxSwatchY,
       items: swatches,
       x: safe.left,
-      y: Math.min(H - safe.bottom - dotSize, ty),
+      y: ty,
       w: innerW,
       h: dotSize,
       shape: 'dot',
@@ -3097,17 +3625,19 @@ function computePostcardLayoutRaw(input: PostcardLayoutInput): PostcardLayoutGeo
       colorRole: 'letterbox',
     });
     const bannerPadX = Math.round(9 * scale);
-    const bannerTextY = outerTop + Math.round((bannerH - monoSz * 1.2) * 0.5);
+    const bannerGapX = Math.round(6 * scale);
+    const bannerTextY = outerTop + Math.round((bannerH - monoSz * 1.3) * 0.5);
+    const bannerLeftW = Math.max(40, Math.round(contentW * 0.52) - bannerPadX - bannerGapX);
     textBlocks.push({
       id: 'moma-banner-left',
       text: 'MUSEUM CATALOGUE',
       x: outerX + bannerPadX,
       y: bannerTextY,
-      w: Math.round(contentW * 0.52),
-      h: Math.round(monoSz * 1.3),
+      w: bannerLeftW,
+      h: Math.round(monoSz * 1.35),
       fontSize: monoSz,
-      lineHeight: Math.round(monoSz * 1.2),
-      letterSpacing: 1.3 * scale,
+      lineHeight: Math.round(monoSz * 1.3),
+      letterSpacing: 1.15 * scale,
       tier: 'micro',
       align: 'left',
       colorRole: 'onBand',
@@ -3119,11 +3649,11 @@ function computePostcardLayoutRaw(input: PostcardLayoutInput): PostcardLayoutGeo
         text: `CAT. ${pagePlateLabel}`,
         x: outerX + Math.round(contentW * 0.54),
         y: bannerTextY,
-        w: Math.round(contentW * 0.46) - bannerPadX,
-        h: Math.round(monoSz * 1.3),
+        w: Math.max(36, Math.round(contentW * 0.46) - bannerPadX),
+        h: Math.round(monoSz * 1.35),
         fontSize: monoSz,
-        lineHeight: Math.round(monoSz * 1.2),
-        letterSpacing: 0.9 * scale,
+        lineHeight: Math.round(monoSz * 1.3),
+        letterSpacing: 0.85 * scale,
         tier: 'eyebrow',
         align: 'right',
         colorRole: 'onBand',
@@ -4599,7 +5129,7 @@ function computePostcardLayoutRaw(input: PostcardLayoutInput): PostcardLayoutGeo
     const footH = Math.round(titleSz * 1.5 + monoSz * 1.5 + (showPlateCode ? plateReserveH * 0.65 : 0));
 
     const contentW = W - outerX * 2;
-    const marginColW = Math.round(contentW * 0.21);
+    const marginColW = Math.round(contentW * 0.25);
     const artZoneW = contentW - marginColW - gutter;
     const artZoneH = Math.max(80, H - outerTop - outerBottom - gutter - footH);
 
@@ -4630,10 +5160,10 @@ function computePostcardLayoutRaw(input: PostcardLayoutInput): PostcardLayoutGeo
         x: railTextX,
         y: outerTop + Math.round(4 * scale),
         w: marginColW,
-        h: Math.round(monoSz * 2.6),
+        h: Math.round(monoSz * 2.8),
         fontSize: monoSz,
-        lineHeight: Math.round(monoSz * 1.25),
-        letterSpacing: 0.7 * scale,
+        lineHeight: Math.round(monoSz * 1.32),
+        letterSpacing: 0.45 * scale,
         tier: 'eyebrow',
         align: 'left',
         colorRole: 'muted',
@@ -4643,14 +5173,14 @@ function computePostcardLayoutRaw(input: PostcardLayoutInput): PostcardLayoutGeo
 
     textBlocks.push({
       id: 'meta-vertical',
-      text: `${aspectText} / ${dateLabel}`,
+      text: dateLabel ? `${aspectText}\n${dateLabel}` : aspectText,
       x: railTextX,
       y: outerTop + Math.round(artZoneH * 0.48),
       w: marginColW,
-      h: Math.round(monoSz * 2.8),
+      h: Math.round(monoSz * 2.9),
       fontSize: monoSz,
-      lineHeight: Math.round(monoSz * 1.3),
-      letterSpacing: 0.5 * scale,
+      lineHeight: Math.round(monoSz * 1.32),
+      letterSpacing: 0.35 * scale,
       tier: 'micro',
       align: 'left',
       colorRole: 'secondary',

@@ -1544,7 +1544,9 @@ const styles = StyleSheet.create({
         shadowRadius: 2,
       },
       android: {
-        elevation: 1,
+        borderColor: 'rgba(17, 24, 39, 0.08)',
+        borderWidth: StyleSheet.hairlineWidth,
+        elevation: 0,
       },
     }),
   },
@@ -1614,7 +1616,9 @@ const styles = StyleSheet.create({
         shadowRadius: 2,
       },
       android: {
-        elevation: 1,
+        borderColor: 'rgba(17, 24, 39, 0.08)',
+        borderWidth: StyleSheet.hairlineWidth,
+        elevation: 0,
       },
     }),
   },

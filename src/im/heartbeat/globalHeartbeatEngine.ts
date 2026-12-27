@@ -101,28 +101,39 @@ export class GlobalHeartbeatEngine {
     return (this.openThreadCounts.get(`${space}:${threadId}`) ?? 0) > 0;
   }
 
-  start(): void {
+  private startPollingTimer(): void {
     if (this.timer) return;
+    // 每 20 秒扫描一次，兼顾省电与脱钩气泡/预约闹钟准时到达；退后台时自动挂起
+    this.timer = setInterval(() => {
+      void this.scanAndReveal();
+    }, 20000);
+  }
+
+  private pausePollingTimer(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  start(): void {
+    if (this.appStateSubscription) return;
 
     this.appStateSubscription = AppState.addEventListener(
       'change',
       this.handleAppStateChange
     );
 
-    // 每 20 秒扫描一次，兼顾省电与脱钩气泡/预约闹钟准时到达
-    this.timer = setInterval(() => {
-      void this.scanAndReveal();
-    }, 20000);
+    if (AppState.currentState === 'active' || AppState.currentState == null) {
+      this.startPollingTimer();
+    }
 
     // 启动时立即扫描一次（杀后台重启后瞬时补偿）
     void this.scanAndReveal();
   }
 
   stop(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    this.pausePollingTimer();
     if (this.appStateSubscription) {
       this.appStateSubscription.remove();
       this.appStateSubscription = null;
@@ -148,7 +159,10 @@ export class GlobalHeartbeatEngine {
 
   private handleAppStateChange = (nextState: AppStateStatus) => {
     if (nextState === 'active') {
+      this.startPollingTimer();
       void this.scanAndReveal(true);
+    } else {
+      this.pausePollingTimer();
     }
   };
 

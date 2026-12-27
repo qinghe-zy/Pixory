@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { typography } from '../../design/tokens';
 
 export const aiLightColors = {
   canvas: '#FFFFFF',
@@ -27,8 +27,4 @@ export const aiLightColors = {
   posterWarmOverlay: 'rgba(0, 0, 0, 0.04)',
 } as const;
 
-export const aiLightDisplayFont = Platform.select({
-  ios: 'Georgia',
-  android: 'serif',
-  default: 'serif',
-});
+export const aiLightDisplayFont = typography.family.sansMedium;

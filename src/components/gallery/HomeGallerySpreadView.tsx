@@ -1,5 +1,5 @@
-import { Feather, Ionicons, MaterialIcons } from '@expo/vector-icons';
-import { memo, useCallback, useMemo, type ReactNode } from 'react';
+import { Ionicons, MaterialIcons } from '@expo/vector-icons';
+import { memo, useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import {
   ActivityIndicator,
   Dimensions,
@@ -12,8 +12,22 @@ import {
   type ListRenderItemInfo,
 } from 'react-native';
 import { FlatList } from 'react-native-gesture-handler';
+import Animated, {
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  type SharedValue,
+} from 'react-native-reanimated';
 
 import { resolvePersonalCoverBlurRadius } from '../../constants/privacy';
+import { getViewerShellOrigin } from '../../navigation/galleryHeroCoordinator';
+import {
+  IP_HERO_FOCAL_POSITION,
+  registerIpHeroCard,
+  registerIpHeroHiddenSharedValue,
+  triggerIpHeroTransition,
+  updateIpHeroCoverAspect,
+} from '../../navigation/ipHeroCoordinator';
 import type {
   IpExhibitionMeta,
   IpLibraryFilter,
@@ -23,9 +37,14 @@ import type {
 } from '../../database';
 import { colors, radius, spacing, typography } from '../../design/tokens';
 import { useStableTopInset } from '../../hooks/useStableTopInset';
-import { formatFileSize, formatUpdatedLabel, getIpInitials } from '../../utils/formatters';
+import {
+  ArchivalMetaText,
+  formatArchivalCompactSize,
+  formatArchivalShortDate,
+} from '../ArchivalMetaText';
 import { HomeEmptyState } from '../HomeEmptyState';
 import { HomeGallerySkeleton } from './HomeGallerySkeleton';
+import { UnprintedPlatePlaceholder } from './UnprintedPlatePlaceholder';
 import { IpSortMenuButton } from '../IpSortMenuButton';
 import { PageStateBlock } from '../PageStateBlock';
 import { ScreenScaffold } from '../ScreenScaffold';
@@ -47,6 +66,7 @@ export interface HomeGallerySpreadViewProps {
   space: PixorySpace;
   isActive: boolean;
   isLoading: boolean;
+  showSkeleton?: boolean;
   isLoadingMore: boolean;
   errorMessage: string | null;
   activeFilter: IpLibraryFilter;
@@ -61,6 +81,7 @@ export interface HomeGallerySpreadViewProps {
   onCreateIp: () => void;
   onOpenGlobalSearch: () => void;
   onOpenGlobalAssets?: () => void;
+  onOpenExhibitionHub?: () => void;
   onOpenDiptych: () => void;
   onOpenNeedsOrganizing: () => void;
   onDismissNeedsPanel: () => void;
@@ -87,6 +108,7 @@ interface EditorialPlateProps {
   meta?: IpExhibitionMeta;
   variant: 'feature' | 'pair';
   isFirst?: boolean;
+  heroHiddenIpIdSV: SharedValue<number>;
   space: PixorySpace;
   onOpenIp: (ipId: number) => void;
   onOptionsPress: (ip: IpListItem, pageX: number, pageY: number) => void;
@@ -97,10 +119,38 @@ const EditorialPlate = memo(function EditorialPlate({
   meta,
   variant,
   isFirst = false,
+  heroHiddenIpIdSV,
   space,
   onOpenIp,
   onOptionsPress,
 }: EditorialPlateProps) {
+  const reducedMotion = useReducedMotion();
+  const coverFrameRef = useRef<View | null>(null);
+  const coverAspectRef = useRef<number | null>(null);
+  const lastOpenTapTsRef = useRef(0);
+
+  // Clear cached natural aspect ratio when cell recycles or cover image changes
+  useEffect(() => {
+    coverAspectRef.current = null;
+  }, [ip.coverThumbnailFileUri, ip.id]);
+  const coverVisibilityStyle = useAnimatedStyle(
+    () => ({
+      opacity: heroHiddenIpIdSV.value === ip.id ? 0 : 1,
+    }),
+    [heroHiddenIpIdSV, ip.id],
+  );
+  const handleCoverLoad = useCallback(
+    (event: { source?: { width?: number; height?: number } }) => {
+      const w = event?.source?.width;
+      const h = event?.source?.height;
+      if (w && h && w > 0 && h > 0) {
+        const ratio = w / h;
+        coverAspectRef.current = ratio;
+        updateIpHeroCoverAspect(space, ip.id, ratio);
+      }
+    },
+    [ip.id, space],
+  );
   const coverBlurRadius =
     space === 'personal' && (ip.coverBlurEnabled ?? true)
       ? resolvePersonalCoverBlurRadius(ip.coverBlurRadius)
@@ -113,6 +163,96 @@ const EditorialPlate = memo(function EditorialPlate({
   const paletteHexes = meta?.paletteHexes ?? [];
   const previewUris = meta?.previewThumbnailUris ?? [];
 
+  const measureCoverFrame = useCallback(
+    () =>
+      new Promise<{ x: number; y: number; width: number; height: number } | null>((resolve) => {
+        const node = coverFrameRef.current;
+        if (!node || typeof node.measureInWindow !== 'function') {
+          resolve(null);
+          return;
+        }
+        node.measureInWindow((x, y, width, height) => {
+          if (width >= 24 && height >= 24) {
+            const origin = getViewerShellOrigin();
+            resolve({
+              x: x - origin.x,
+              y: y - origin.y,
+              width,
+              height,
+            });
+          } else {
+            resolve(null);
+          }
+        });
+      }),
+    [],
+  );
+
+  useEffect(() => registerIpHeroCard(space, ip.id, measureCoverFrame), [ip.id, measureCoverFrame, space]);
+
+  const handleOpenWithHero = useCallback(() => {
+    const now = Date.now();
+    if (now - lastOpenTapTsRef.current < 320) {
+      return;
+    }
+    lastOpenTapTsRef.current = now;
+    if (!reducedMotion && ip.coverThumbnailFileUri && coverFrameRef.current?.measureInWindow) {
+      coverFrameRef.current.measureInWindow((x, y, width, height) => {
+        if (width >= 24 && height >= 24) {
+          const origin = getViewerShellOrigin();
+          triggerIpHeroTransition({
+            direction: 'open',
+            ipId: ip.id,
+            space,
+            coverUri: ip.coverThumbnailFileUri!,
+            coverAspectRatio: coverAspectRef.current,
+            coverBlurRadius,
+            sourceRect: {
+              x: x - origin.x,
+              y: y - origin.y,
+              width,
+              height,
+            },
+            sourceRadius: 4,
+            accentColor: paletteHexes[0],
+            previewIp: {
+              id: ip.id,
+              name: ip.name,
+              description: ip.description,
+              isFavorite: ip.isFavorite,
+              imageCount: ip.imageCount,
+              videoCount: ip.videoCount,
+              groupCount: ip.groupCount,
+              coverThumbnailFileUri: ip.coverThumbnailFileUri,
+              coverBlurEnabled: ip.coverBlurEnabled ?? true,
+              coverBlurRadius: ip.coverBlurRadius ?? null,
+              accentColor: paletteHexes[0] ?? null,
+            },
+          });
+        }
+        onOpenIp(ip.id);
+      });
+      return;
+    }
+    onOpenIp(ip.id);
+  }, [
+    coverBlurRadius,
+    ip.coverBlurEnabled,
+    ip.coverBlurRadius,
+    ip.coverThumbnailFileUri,
+    ip.description,
+    ip.groupCount,
+    ip.id,
+    ip.imageCount,
+    ip.isFavorite,
+    ip.name,
+    ip.videoCount,
+    onOpenIp,
+    paletteHexes,
+    reducedMotion,
+    space,
+  ]);
+
   const handleLongPress = (e: { nativeEvent: { pageX: number; pageY: number } }) => {
     onOptionsPress(ip, e.nativeEvent.pageX, e.nativeEvent.pageY);
   };
@@ -120,36 +260,47 @@ const EditorialPlate = memo(function EditorialPlate({
   if (variant === 'feature') {
     return (
       <View style={[styles.featurePlate, isFirst && styles.featurePlateFirst]}>
-        <Pressable
-          accessibilityLabel={`进入 ${ip.name}，共 ${totalCount} 项`}
-          accessibilityRole="button"
-          onLongPress={handleLongPress}
-          onPress={() => onOpenIp(ip.id)}
-          style={({ pressed }) => [styles.featureImageFrame, pressed && styles.pressedFrame]}
+        <Animated.View
+          collapsable={false}
+          ref={coverFrameRef}
+          style={coverVisibilityStyle}
         >
-          {ip.coverThumbnailFileUri ? (
-            <SecureImage
-              blurRadius={coverBlurRadius}
-              contentFit="cover"
-              decodeFormat="rgb"
-              decodeTargetSize={decodeSize}
-              priority={isFirst ? 'high' : 'normal'}
-              recyclingKey={`gallery-home-f-${space}-${ip.id}:${ip.coverThumbnailFileUri}`}
-              space={space}
-              style={StyleSheet.absoluteFill}
-              uri={ip.coverThumbnailFileUri}
-            />
-          ) : (
-            <View style={styles.fallbackCanvas}>
-              <Text style={styles.fallbackInitials}>{getIpInitials(ip.name)}</Text>
-            </View>
-          )}
-          {ip.isPinned ? (
-            <View pointerEvents="none" style={styles.subtlePinBadge}>
-              <MaterialIcons color={colors.gallery.inkPrimary} name="push-pin" size={11} />
-            </View>
-          ) : null}
-        </Pressable>
+          <Pressable
+            accessibilityLabel={`进入 ${ip.name}，共 ${totalCount} 项`}
+            accessibilityRole="button"
+            android_ripple={null}
+            onLongPress={handleLongPress}
+            onPress={handleOpenWithHero}
+            style={({ pressed }) => [
+              styles.featureImageFrame,
+              pressed && (reducedMotion ? styles.pressedFrameReduced : styles.pressedFrame),
+            ]}
+            unstable_pressDelay={55}
+          >
+            {ip.coverThumbnailFileUri ? (
+              <SecureImage
+                blurRadius={coverBlurRadius}
+                contentFit="cover"
+                contentPosition={IP_HERO_FOCAL_POSITION}
+                decodeFormat="rgb"
+                decodeTargetSize={decodeSize}
+                onLoad={handleCoverLoad}
+                priority={isFirst ? 'high' : 'normal'}
+                recyclingKey={`gallery-home-f-${space}-${ip.id}:${ip.coverThumbnailFileUri}`}
+                space={space}
+                style={StyleSheet.absoluteFill}
+                uri={ip.coverThumbnailFileUri}
+              />
+            ) : (
+              <UnprintedPlatePlaceholder variantSeed={ip.id} />
+            )}
+            {ip.isPinned ? (
+              <View pointerEvents="none" style={styles.subtlePinBadge}>
+                <MaterialIcons color={colors.gallery.inkPrimary} name="push-pin" size={11} />
+              </View>
+            ) : null}
+          </Pressable>
+        </Animated.View>
 
         {/* Continuous 2.5dp pigment spectrum bar extracted from IP assets */}
         {paletteHexes.length > 0 ? (
@@ -164,10 +315,18 @@ const EditorialPlate = memo(function EditorialPlate({
           <View style={styles.captionTitleRow}>
             <Pressable
               onLongPress={handleLongPress}
-              onPress={() => onOpenIp(ip.id)}
+              onPress={handleOpenWithHero}
               style={styles.captionTitleHit}
             >
-              <Text numberOfLines={1} style={styles.featureTitle}>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.featureTitle,
+                  typography.resolveGalleryTitleFontStyle(ip.name, 19, {
+                    allowLatinSerif: true,
+                  }),
+                ]}
+              >
                 {ip.name}
               </Text>
               {ip.isFavorite ? (
@@ -193,7 +352,7 @@ const EditorialPlate = memo(function EditorialPlate({
 
           <View style={styles.featureArchivalRow}>
             <Text numberOfLines={1} style={styles.archivalMono}>
-              {`${totalCount} 项 · ${formatFileSize(ip.totalBytes)} · ${formatUpdatedLabel(ip.updatedAt)}`}
+              {`${totalCount} ${totalCount === 1 ? 'PLATE' : 'PLATES'} · ${formatArchivalCompactSize(ip.totalBytes)} · ${formatArchivalShortDate(ip.updatedAt)}`}
             </Text>
             {previewUris.length > 1 ? (
               <View style={styles.microContactStrip}>
@@ -221,35 +380,46 @@ const EditorialPlate = memo(function EditorialPlate({
 
   return (
     <View style={styles.pairPlate}>
-      <Pressable
-        accessibilityLabel={`进入 ${ip.name}，共 ${totalCount} 项`}
-        accessibilityRole="button"
-        onLongPress={handleLongPress}
-        onPress={() => onOpenIp(ip.id)}
-        style={({ pressed }) => [styles.pairImageFrame, pressed && styles.pressedFrame]}
+      <Animated.View
+        collapsable={false}
+        ref={coverFrameRef}
+        style={coverVisibilityStyle}
       >
-        {ip.coverThumbnailFileUri ? (
-          <SecureImage
-            blurRadius={coverBlurRadius}
-            contentFit="cover"
-            decodeFormat="rgb"
-            decodeTargetSize={decodeSize}
-            recyclingKey={`gallery-home-p-${space}-${ip.id}:${ip.coverThumbnailFileUri}`}
-            space={space}
-            style={StyleSheet.absoluteFill}
-            uri={ip.coverThumbnailFileUri}
-          />
-        ) : (
-          <View style={styles.fallbackCanvas}>
-            <Text style={[styles.fallbackInitials, { fontSize: 22 }]}>{getIpInitials(ip.name)}</Text>
-          </View>
-        )}
-        {ip.isPinned ? (
-          <View pointerEvents="none" style={styles.subtlePinBadge}>
-            <MaterialIcons color={colors.gallery.inkPrimary} name="push-pin" size={10} />
-          </View>
-        ) : null}
-      </Pressable>
+        <Pressable
+          accessibilityLabel={`进入 ${ip.name}，共 ${totalCount} 项`}
+          accessibilityRole="button"
+          android_ripple={null}
+          onLongPress={handleLongPress}
+          onPress={handleOpenWithHero}
+          style={({ pressed }) => [
+            styles.pairImageFrame,
+            pressed && (reducedMotion ? styles.pressedFrameReduced : styles.pressedFrame),
+          ]}
+          unstable_pressDelay={55}
+        >
+          {ip.coverThumbnailFileUri ? (
+            <SecureImage
+              blurRadius={coverBlurRadius}
+              contentFit="cover"
+              contentPosition={IP_HERO_FOCAL_POSITION}
+              decodeFormat="rgb"
+              decodeTargetSize={decodeSize}
+              onLoad={handleCoverLoad}
+              recyclingKey={`gallery-home-p-${space}-${ip.id}:${ip.coverThumbnailFileUri}`}
+              space={space}
+              style={StyleSheet.absoluteFill}
+              uri={ip.coverThumbnailFileUri}
+            />
+          ) : (
+            <UnprintedPlatePlaceholder compact variantSeed={ip.id} />
+          )}
+          {ip.isPinned ? (
+            <View pointerEvents="none" style={styles.subtlePinBadge}>
+              <MaterialIcons color={colors.gallery.inkPrimary} name="push-pin" size={10} />
+            </View>
+          ) : null}
+        </Pressable>
+      </Animated.View>
 
       {paletteHexes.length > 0 ? (
         <View style={styles.dnaHairlineRowCompact}>
@@ -263,10 +433,18 @@ const EditorialPlate = memo(function EditorialPlate({
         <View style={styles.captionTitleRow}>
           <Pressable
             onLongPress={handleLongPress}
-            onPress={() => onOpenIp(ip.id)}
+            onPress={handleOpenWithHero}
             style={styles.captionTitleHit}
           >
-            <Text numberOfLines={1} style={styles.pairTitle}>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.pairTitle,
+                typography.resolveGalleryTitleFontStyle(ip.name, 14.5, {
+                  allowLatinSerif: true,
+                }),
+              ]}
+            >
               {ip.name}
             </Text>
           </Pressable>
@@ -281,7 +459,7 @@ const EditorialPlate = memo(function EditorialPlate({
           </Pressable>
         </View>
         <Text numberOfLines={1} style={styles.archivalMonoCompact}>
-          {`${totalCount} 项 · ${formatFileSize(ip.totalBytes)}`}
+          {`${totalCount} ${totalCount === 1 ? 'PLATE' : 'PLATES'} · ${formatArchivalCompactSize(ip.totalBytes)}`}
         </Text>
       </View>
     </View>
@@ -292,12 +470,13 @@ const EditorialPlate = memo(function EditorialPlate({
  * Achromatic architectural gallery home screen ("画廊模式").
  * UI stays completely color-neutral so the user's artwork carries 100% of the visual chroma.
  */
-export function HomeGallerySpreadView({
+export const HomeGallerySpreadView = memo(function HomeGallerySpreadView({
   items,
   exhibitionMetaById,
   space,
   isActive,
   isLoading,
+  showSkeleton = isLoading,
   isLoadingMore,
   errorMessage,
   activeFilter,
@@ -312,6 +491,7 @@ export function HomeGallerySpreadView({
   onCreateIp,
   onOpenGlobalSearch,
   onOpenGlobalAssets,
+  onOpenExhibitionHub,
   onOpenDiptych,
   onOpenNeedsOrganizing,
   onDismissNeedsPanel,
@@ -321,6 +501,13 @@ export function HomeGallerySpreadView({
   onReload,
 }: HomeGallerySpreadViewProps) {
   const stableTopInset = useStableTopInset();
+  // Pure UI-thread SharedValue hides/reveals active Hero card at 0ms with zero FlatList re-render flash
+  const heroHiddenIpIdSV = useSharedValue(-1);
+
+  useEffect(() => {
+    heroHiddenIpIdSV.value = -1;
+    return registerIpHeroHiddenSharedValue(space, heroHiddenIpIdSV);
+  }, [heroHiddenIpIdSV, space]);
 
   // Editorial rhythm: item 0 is a wide monograph feature, then pairs of 4:5 folios,
   // punctuated every 5th item by another wide feature plate for breathing room.
@@ -377,13 +564,13 @@ export function HomeGallerySpreadView({
             </Pressable>
 
             <Pressable
-              accessibilityLabel="双联对页画册"
+              accessibilityLabel="全库展厅"
               accessibilityRole="button"
               hitSlop={8}
-              onPress={onOpenDiptych}
+              onPress={onOpenExhibitionHub ?? onOpenDiptych}
               style={({ pressed }) => [styles.iconActionButton, pressed && styles.pressed]}
             >
-              <Feather color={colors.gallery.inkPrimary} name="columns" size={17} />
+              <Ionicons color={colors.gallery.inkPrimary} name="easel-outline" size={18} />
             </Pressable>
 
             <Pressable
@@ -445,9 +632,11 @@ export function HomeGallerySpreadView({
           <View style={styles.needsStrip}>
             <Pressable onPress={onOpenNeedsOrganizing} style={styles.needsStripMain}>
               <Text style={styles.needsStripMono}>INBOX</Text>
-              <Text numberOfLines={1} style={styles.needsStripText}>
-                {needsOrganizingCount} 项素材待归档整理
-              </Text>
+              <ArchivalMetaText
+                numberOfLines={1}
+                style={styles.needsStripText}
+                text={`${needsOrganizingCount} 项素材待归档整理`}
+              />
               <Ionicons color={colors.gallery.inkSecondary} name="arrow-forward" size={14} />
             </Pressable>
             <Pressable
@@ -473,6 +662,7 @@ export function HomeGallerySpreadView({
       onCreateIp,
       onDismissNeedsPanel,
       onOpenDiptych,
+      onOpenExhibitionHub,
       onOpenGlobalAssets,
       onOpenGlobalSearch,
       onOpenNeedsOrganizing,
@@ -486,6 +676,7 @@ export function HomeGallerySpreadView({
       if (item.type === 'feature') {
         return (
           <EditorialPlate
+            heroHiddenIpIdSV={heroHiddenIpIdSV}
             ip={item.item}
             isFirst={item.isFirst}
             meta={exhibitionMetaById[item.item.id]}
@@ -501,6 +692,7 @@ export function HomeGallerySpreadView({
         <View style={styles.pairRow}>
           <View style={styles.pairCol}>
             <EditorialPlate
+              heroHiddenIpIdSV={heroHiddenIpIdSV}
               ip={item.items[0]}
               meta={exhibitionMetaById[item.items[0].id]}
               onOpenIp={onOpenIp}
@@ -512,6 +704,7 @@ export function HomeGallerySpreadView({
           <View style={styles.pairCol}>
             {item.items[1] ? (
               <EditorialPlate
+                heroHiddenIpIdSV={heroHiddenIpIdSV}
                 ip={item.items[1]}
                 meta={exhibitionMetaById[item.items[1].id]}
                 onOpenIp={onOpenIp}
@@ -524,7 +717,7 @@ export function HomeGallerySpreadView({
         </View>
       );
     },
-    [exhibitionMetaById, onOpenIp, onOptionsPress, space],
+    [exhibitionMetaById, heroHiddenIpIdSV, onOpenIp, onOptionsPress, space],
   );
 
   return (
@@ -549,7 +742,7 @@ export function HomeGallerySpreadView({
         keyExtractor={(row) => row.id}
         ListEmptyComponent={
           isLoading ? (
-            <HomeGallerySkeleton active={isActive} />
+            showSkeleton ? <HomeGallerySkeleton active={isActive} /> : null
           ) : isLibraryCompletelyEmpty ? (
             <HomeEmptyState onCreate={onCreateIp} />
           ) : isFilterEmpty && activeFilter === 'favorite' ? (
@@ -593,7 +786,7 @@ export function HomeGallerySpreadView({
       />
     </ScreenScaffold>
   );
-}
+});
 
 const styles = StyleSheet.create({
   list: {
@@ -618,11 +811,10 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   brandTitle: {
-    ...typography.textStyles.galleryTitle,
+    ...typography.textStyles.brandWordmark,
+    color: colors.gallery.inkPrimary,
     fontSize: 26,
-    fontWeight: '600',
-    letterSpacing: -0.6,
-    lineHeight: 30,
+    lineHeight: 32,
   },
   brandMono: {
     ...typography.textStyles.galleryMono,
@@ -656,6 +848,7 @@ const styles = StyleSheet.create({
   },
   createOutlineText: {
     color: colors.gallery.paperSurface,
+    fontFamily: typography.family.sansMedium,
     fontSize: 12,
     fontWeight: '600',
   },
@@ -682,11 +875,13 @@ const styles = StyleSheet.create({
   },
   filterTabText: {
     color: colors.gallery.inkMuted,
+    fontFamily: typography.family.sans,
     fontSize: 13,
     fontWeight: '500',
   },
   filterTabTextActive: {
     color: colors.gallery.inkPrimary,
+    fontFamily: typography.family.sansMedium,
     fontWeight: '600',
   },
   filterUnderline: {
@@ -708,6 +903,7 @@ const styles = StyleSheet.create({
   },
   textLinkLabel: {
     color: colors.gallery.inkSecondary,
+    fontFamily: typography.family.sansMedium,
     fontSize: 12,
     fontWeight: '500',
   },
@@ -731,13 +927,15 @@ const styles = StyleSheet.create({
   needsStripMono: {
     ...typography.textStyles.galleryMono,
     color: colors.gallery.inkPrimary,
+    fontFamily: typography.family.monoBold,
     fontSize: 10,
-    fontWeight: '700',
+    fontWeight: '400',
     letterSpacing: 0.8,
   },
   needsStripText: {
     color: colors.gallery.inkSecondary,
     flex: 1,
+    fontFamily: typography.family.sans,
     fontSize: 12,
   },
   needsDismissBtn: {
@@ -792,13 +990,18 @@ const styles = StyleSheet.create({
     paddingRight: 8,
   },
   featureTitle: {
-    ...typography.textStyles.galleryTitle,
+    color: colors.list.inkPrimary,
+    fontFamily: typography.family.sansMedium,
     fontSize: 19,
+    fontWeight: '600',
+    includeFontPadding: false,
     lineHeight: 24,
   },
   featureDescription: {
-    color: colors.gallery.inkSecondary,
+    color: colors.list.inkSecondary,
+    fontFamily: typography.family.sans,
     fontSize: 12.5,
+    includeFontPadding: false,
     lineHeight: 18,
   },
   featureArchivalRow: {
@@ -808,10 +1011,16 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   archivalMono: {
-    ...typography.textStyles.galleryMono,
-    color: colors.gallery.inkMuted,
+    // Pure ASCII archival spec ("58 PLATES · 1.1 GB · 12/16"): crisp JetBrainsMono tabular numerals
+    color: colors.list.inkMuted,
     flex: 1,
-    fontSize: 11,
+    fontFamily: typography.family.mono,
+    fontSize: 10,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '400',
+    includeFontPadding: false,
+    letterSpacing: 0.4,
+    lineHeight: 14,
   },
   microContactStrip: {
     flexDirection: 'row',
@@ -852,28 +1061,24 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   pairTitle: {
-    color: colors.gallery.inkPrimary,
+    color: colors.list.inkPrimary,
+    fontFamily: typography.family.sansMedium,
     fontSize: 14,
     fontWeight: '600',
+    includeFontPadding: false,
     letterSpacing: -0.2,
     lineHeight: 19,
   },
   archivalMonoCompact: {
-    ...typography.textStyles.galleryMono,
-    color: colors.gallery.inkMuted,
-    fontSize: 10.5,
+    // Pure ASCII archival spec ("58 PLATES · 1.1 GB"): crisp JetBrainsMono tabular numerals
+    color: colors.list.inkMuted,
+    fontFamily: typography.family.mono,
+    fontSize: 10,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '400',
+    includeFontPadding: false,
+    letterSpacing: 0.3,
     lineHeight: 14,
-  },
-  fallbackCanvas: {
-    alignItems: 'center',
-    flex: 1,
-    justifyContent: 'center',
-  },
-  fallbackInitials: {
-    color: colors.gallery.inkMuted,
-    fontSize: 32,
-    fontWeight: '500',
-    letterSpacing: 1,
   },
   subtlePinBadge: {
     alignItems: 'center',
@@ -897,6 +1102,9 @@ const styles = StyleSheet.create({
     opacity: 0.65,
   },
   pressedFrame: {
-    opacity: 0.9,
+    transform: [{ scale: 0.985 }],
+  },
+  pressedFrameReduced: {
+    opacity: 0.88,
   },
 });

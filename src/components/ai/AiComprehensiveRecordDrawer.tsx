@@ -3,10 +3,10 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Animated,
   Dimensions,
+  FlatList,
   PanResponder,
   Platform,
   Pressable,
-  ScrollView,
   StatusBar,
   StyleSheet,
   Text,
@@ -40,6 +40,7 @@ interface AiComprehensiveRecordDrawerProps {
   onOpenGlobalMaterials: () => void;
   onOpenProviderSettings: () => void;
   onOpenThread: (thread: AiThreadHistoryItem) => void;
+  onTogglePinThread?: (thread: AiThreadHistoryItem, isPinned: boolean) => Promise<void> | void;
   onRenameThread?: (thread: AiThreadHistoryItem, title: string) => Promise<void> | void;
   onDeleteThread?: (thread: AiThreadHistoryItem) => Promise<void> | void;
   /**
@@ -62,6 +63,7 @@ export function AiComprehensiveRecordDrawer({
   onOpenGlobalMaterials,
   onOpenProviderSettings,
   onOpenThread,
+  onTogglePinThread,
   onRenameThread,
   onDeleteThread,
   onSettingsButtonLayout,
@@ -292,7 +294,22 @@ export function AiComprehensiveRecordDrawer({
     return null;
   }
 
-  const visibleRecents = recentThreads.slice(0, 15);
+  const visibleRecents = recentThreads;
+
+  async function handleTogglePin(thread: AiThreadHistoryItem) {
+    if (!onTogglePinThread) return;
+    setActionThread(null);
+    setBusy(true);
+    try {
+      const nextPinned = !thread.isPinned;
+      await onTogglePinThread(thread, nextPinned);
+      setStatusText(nextPinned ? '已置顶会话。' : '已取消置顶。');
+    } catch (error) {
+      setStatusText(error instanceof Error ? error.message : '操作失败');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   function openRecentActionPopover(thread: AiThreadHistoryItem) {
     setStatusText(null);
@@ -431,89 +448,111 @@ export function AiComprehensiveRecordDrawer({
           {!isPushScale ? <View style={styles.divider} /> : null}
           <Text style={styles.sectionTitle}>最近</Text>
           {statusText ? <Text accessibilityLiveRegion="polite" style={styles.statusText}>{statusText}</Text> : null}
-          <ScrollView
+          <FlatList
+            ListEmptyComponent={<Text style={styles.emptyText}>暂无最近会话</Text>}
             contentContainerStyle={[
               styles.recentList,
               isPushScale && { paddingBottom: Math.max(insets.bottom + spacing[6], spacing[10]) },
             ]}
-            showsVerticalScrollIndicator={false}
-            style={styles.recentScroller}
-          >
-            {visibleRecents.length ? (
-              visibleRecents.map((thread) => {
-                const isActiveThread = thread.id === activeThreadId;
-                const lastChatTime = formatAiHistoryMinute(thread.lastMessageAt ?? thread.updatedAt);
-                return (
-                  <View key={thread.id} style={styles.recentItem}>
-                    <Pressable
-                      accessibilityHint="长按可重命名或移入回收站"
-                      accessibilityRole="button"
-                      onLongPress={() => openRecentActionPopover(thread)}
-                      onPress={() => {
-                        if (actionThread || deleteThread) {
-                          setActionThread(null);
-                          setDeleteThread(null);
-                          return;
-                        }
-                        if (isActiveThread) {
-                          return;
-                        }
-                        onOpenThread(thread);
-                      }}
-                      style={({ pressed }) => [
-                        styles.recentRow,
-                        (isActiveThread || actionThread?.id === thread.id) && styles.recentRowActive,
-                        pressed && !isActiveThread && styles.pressed,
-                      ]}
-                    >
-                      <View style={styles.recentTitleRow}>
-                        <Text numberOfLines={1} style={styles.recentTitle}>
-                          {thread.title}
-                        </Text>
-                        <Text numberOfLines={1} style={styles.recentTime}>{lastChatTime}</Text>
-                      </View>
-                      <View style={styles.recentMetaRow}>
-                        <Text numberOfLines={1} style={styles.recentMeta}>
-                          {formatMessagePreview(thread.lastMessagePreview, '暂无消息')}
-                        </Text>
-                        {isActiveThread ? <Text style={styles.currentThreadBadge}>当前聊天</Text> : null}
-                      </View>
-                      {actionThread?.id === thread.id ? (
-                        <View style={styles.recentActionPopover}>
-                          <Pressable accessibilityLabel="重命名最近会话" accessibilityRole="button" onPress={() => startRenameThread(thread)} style={({ pressed }) => [styles.recentActionButton, pressed && styles.pressed]}>
-                            <Ionicons color={aiLightColors.ink} name="create-outline" size={16} />
-                            <Text style={styles.recentActionText}>重命名</Text>
-                          </Pressable>
-                          <View style={styles.recentActionDivider} />
-                          <Pressable accessibilityLabel="移入回收站最近会话" accessibilityRole="button" onPress={() => startDeleteThread(thread)} style={({ pressed }) => [styles.recentActionButton, pressed && styles.pressed]}>
-                            <Ionicons color={aiLightColors.primaryActive} name="trash-outline" size={16} />
-                            <Text style={[styles.recentActionText, styles.recentActionDangerText]}>回收站</Text>
-                          </Pressable>
-                        </View>
+            data={visibleRecents}
+            initialNumToRender={15}
+            keyExtractor={(thread) => thread.id}
+            renderItem={({ item: thread }) => {
+              const isActiveThread = thread.id === activeThreadId;
+              const lastChatTime = formatAiHistoryMinute(thread.lastMessageAt ?? thread.updatedAt);
+              return (
+                <View style={styles.recentItem}>
+                  <Pressable
+                    accessibilityHint="长按可置顶、重命名或移入回收站"
+                    accessibilityRole="button"
+                    onLongPress={() => openRecentActionPopover(thread)}
+                    onPress={() => {
+                      if (actionThread || deleteThread) {
+                        setActionThread(null);
+                        setDeleteThread(null);
+                        return;
+                      }
+                      if (isActiveThread) {
+                        return;
+                      }
+                      onOpenThread(thread);
+                    }}
+                    style={({ pressed }) => [
+                      styles.recentRow,
+                      (isActiveThread || actionThread?.id === thread.id) && styles.recentRowActive,
+                      pressed && !isActiveThread && styles.pressed,
+                    ]}
+                  >
+                    <View style={styles.recentTitleRow}>
+                      {thread.isPinned ? (
+                        <Ionicons color={aiLightColors.primaryActive} name="pin" size={12} />
                       ) : null}
-                    </Pressable>
-                    {deleteThread?.id === thread.id ? (
-                      <View style={styles.recentDeleteConfirm}>
-                        <Text numberOfLines={2} style={styles.recentDeleteText}>
-                          将「{thread.title}」移入回收站？
-                        </Text>
-                        <View style={styles.recentDeleteActions}>
-                          <Pressable accessibilityLabel="确认移入回收站最近会话" accessibilityRole="button" disabled={busy} onPress={confirmDeleteThread} style={({ pressed }) => [styles.recentDeleteButton, busy && styles.disabled, pressed && !busy && styles.pressed]}>
-                            <Text style={styles.recentDeleteButtonText}>{busy ? '移入中' : '移入回收站'}</Text>
-                          </Pressable>
-                          <Pressable accessibilityLabel="取消移入回收站最近会话" accessibilityRole="button" disabled={busy} onPress={() => setDeleteThread(null)} style={({ pressed }) => [styles.recentCancelButton, busy && styles.disabled, pressed && !busy && styles.pressed]}>
-                            <Text style={styles.recentCancelButtonText}>取消</Text>
-                          </Pressable>
-                        </View>
+                      <Text numberOfLines={1} style={styles.recentTitle}>
+                        {thread.title}
+                      </Text>
+                      <Text numberOfLines={1} style={styles.recentTime}>{lastChatTime}</Text>
+                    </View>
+                    <View style={styles.recentMetaRow}>
+                      <Text numberOfLines={1} style={styles.recentMeta}>
+                        {formatMessagePreview(thread.lastMessagePreview, '暂无消息')}
+                      </Text>
+                      {isActiveThread ? <Text style={styles.currentThreadBadge}>当前聊天</Text> : null}
+                    </View>
+                    {actionThread?.id === thread.id ? (
+                      <View style={styles.recentActionPopover}>
+                        {onTogglePinThread ? (
+                          <>
+                            <Pressable
+                              accessibilityLabel={thread.isPinned ? '取消置顶最近会话' : '置顶最近会话'}
+                              accessibilityRole="button"
+                              onPress={() => void handleTogglePin(thread)}
+                              style={({ pressed }) => [styles.recentActionButton, pressed && styles.pressed]}
+                            >
+                              <Ionicons
+                                color={aiLightColors.ink}
+                                name={thread.isPinned ? 'pin-outline' : 'pin'}
+                                size={16}
+                              />
+                              <Text style={styles.recentActionText}>
+                                {thread.isPinned ? '取消置顶' : '置顶'}
+                              </Text>
+                            </Pressable>
+                            <View style={styles.recentActionDivider} />
+                          </>
+                        ) : null}
+                        <Pressable accessibilityLabel="重命名最近会话" accessibilityRole="button" onPress={() => startRenameThread(thread)} style={({ pressed }) => [styles.recentActionButton, pressed && styles.pressed]}>
+                          <Ionicons color={aiLightColors.ink} name="create-outline" size={16} />
+                          <Text style={styles.recentActionText}>重命名</Text>
+                        </Pressable>
+                        <View style={styles.recentActionDivider} />
+                        <Pressable accessibilityLabel="移入回收站最近会话" accessibilityRole="button" onPress={() => startDeleteThread(thread)} style={({ pressed }) => [styles.recentActionButton, pressed && styles.pressed]}>
+                          <Ionicons color={aiLightColors.primaryActive} name="trash-outline" size={16} />
+                          <Text style={[styles.recentActionText, styles.recentActionDangerText]}>回收站</Text>
+                        </Pressable>
                       </View>
                     ) : null}
-                  </View>
-                );
-              })
-            ) : (
-              <Text style={styles.emptyText}>暂无最近会话</Text>
-            )}
-          </ScrollView>
+                  </Pressable>
+                  {deleteThread?.id === thread.id ? (
+                    <View style={styles.recentDeleteConfirm}>
+                      <Text numberOfLines={2} style={styles.recentDeleteText}>
+                        将「{thread.title}」移入回收站？
+                      </Text>
+                      <View style={styles.recentDeleteActions}>
+                        <Pressable accessibilityLabel="确认移入回收站最近会话" accessibilityRole="button" disabled={busy} onPress={confirmDeleteThread} style={({ pressed }) => [styles.recentDeleteButton, busy && styles.disabled, pressed && !busy && styles.pressed]}>
+                          <Text style={styles.recentDeleteButtonText}>{busy ? '移入中' : '移入回收站'}</Text>
+                        </Pressable>
+                        <Pressable accessibilityLabel="取消移入回收站最近会话" accessibilityRole="button" disabled={busy} onPress={() => setDeleteThread(null)} style={({ pressed }) => [styles.recentCancelButton, busy && styles.disabled, pressed && !busy && styles.pressed]}>
+                          <Text style={styles.recentCancelButtonText}>取消</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : null}
+                </View>
+              );
+            }}
+            showsVerticalScrollIndicator={false}
+            style={styles.recentScroller}
+          />
           {!isPushScale ? (
             <Pressable
               accessibilityLabel="收起面板"

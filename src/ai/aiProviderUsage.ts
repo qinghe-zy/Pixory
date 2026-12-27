@@ -93,19 +93,32 @@ export function normalizeProviderUsage(
     };
   }
 
-  const totalPromptTokens = numberOrNull(usage.prompt_tokens);
+  const totalPromptTokens = numberOrNull(usage.prompt_tokens) ?? numberOrNull(usage.input_tokens);
   const promptTokensDetails = usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object'
     ? usage.prompt_tokens_details as Record<string, unknown>
     : {};
-  const cachedTokenField = numberOrNull(promptTokensDetails.cached_tokens);
-  const cachedInputTokens = cachedTokenField ?? 0;
+  const inputTokensDetails = usage.input_tokens_details && typeof usage.input_tokens_details === 'object'
+    ? usage.input_tokens_details as Record<string, unknown>
+    : {};
+  const cachedTokenField =
+    numberOrNull(promptTokensDetails.cached_tokens) ??
+    numberOrNull(usage.prompt_cache_hit_tokens) ??
+    numberOrNull(usage.cache_read_input_tokens) ??
+    numberOrNull(inputTokensDetails.cached_tokens) ??
+    numberOrNull(usage.cached_tokens) ??
+    numberOrNull(usage.cachedContentTokenCount);
+  const rawCachedInputTokens = cachedTokenField ?? 0;
+  const cachedInputTokens =
+    totalPromptTokens !== null && totalPromptTokens > 0
+      ? Math.min(rawCachedInputTokens, totalPromptTokens)
+      : rawCachedInputTokens;
   return {
     totalPromptTokens,
     promptTokens: totalPromptTokens,
-    completionTokens: numberOrNull(usage.completion_tokens),
+    completionTokens: numberOrNull(usage.completion_tokens) ?? numberOrNull(usage.output_tokens),
     cachedInputTokens,
     cacheMissInputTokens: totalPromptTokens === null ? null : Math.max(totalPromptTokens - cachedInputTokens, 0),
-    cacheCreationInputTokens: 0,
+    cacheCreationInputTokens: numberOrNull(usage.cache_creation_input_tokens) ?? 0,
     cacheReadInputTokens: cachedInputTokens,
     // Keep generic OpenAI-compatible providers unchanged: an absent
     // cached_tokens field still means the legacy zero-cache accounting.

@@ -25,6 +25,7 @@ import {
 import { bumpDataEpoch } from '../../services/dataEpochService';
 import { invalidateVisualFeatureIndex } from '../../services/visualFeatureIndexService';
 import { getRegisteredDatabaseSpace } from '../databaseSpaceRegistry';
+import { buildSafeSqliteInClause } from '../sqlChunkUtils';
 import { settingsRepository } from './settingsRepository';
 
 export interface IpCoverContext {
@@ -41,36 +42,20 @@ export interface IpExhibitionMeta {
   previewThumbnailUris: string[];
 }
 
-const IP_LIBRARY_SELECT = `
-  SELECT
-    ips.id,
-    ips.name,
-    ips.description,
-    ips.isFavorite,
-    ips.isPinned,
-    ips.coverImageAssetId,
-    ips.coverBlurEnabled,
-    ips.coverBlurRadius,
-    ips.deletedAt,
-    ips.createdAt,
-    ips.updatedAt,
-    COUNT(DISTINCT CASE WHEN image_assets.deletedAt IS NULL AND image_assets.mediaType = 'image' THEN image_assets.id END) AS imageCount,
-    COUNT(DISTINCT CASE WHEN image_assets.deletedAt IS NULL AND image_assets.mediaType = 'video' THEN image_assets.id END) AS videoCount,
-    COUNT(DISTINCT groups.id) AS groupCount,
-    COALESCE(SUM(DISTINCT CASE WHEN image_assets.deletedAt IS NULL THEN image_assets.fileSize ELSE 0 END), 0) AS totalBytes,
-    COALESCE(
+function buildCoverSubqueries(ipAlias: string): string {
+  return `COALESCE(
       (
         SELECT customCover.thumbnailFileUri
         FROM image_assets AS customCover
-        WHERE customCover.id = ips.coverImageAssetId
-          AND customCover.ipId = ips.id
+        WHERE customCover.id = ${ipAlias}.coverImageAssetId
+          AND customCover.ipId = ${ipAlias}.id
           AND customCover.deletedAt IS NULL
         LIMIT 1
       ),
       (
         SELECT defaultCover.thumbnailFileUri
         FROM image_assets AS defaultCover
-        WHERE defaultCover.ipId = ips.id
+        WHERE defaultCover.ipId = ${ipAlias}.id
           AND defaultCover.deletedAt IS NULL
           AND defaultCover.thumbnailFileUri IS NOT NULL
         ORDER BY defaultCover.updatedAt DESC, defaultCover.id DESC
@@ -81,79 +66,158 @@ const IP_LIBRARY_SELECT = `
       WHEN EXISTS (
         SELECT 1
         FROM image_assets AS customCover
-        WHERE customCover.id = ips.coverImageAssetId
-          AND customCover.ipId = ips.id
+        WHERE customCover.id = ${ipAlias}.coverImageAssetId
+          AND customCover.ipId = ${ipAlias}.id
           AND customCover.deletedAt IS NULL
       )
       THEN 'custom'
       ELSE 'default'
-    END AS coverSource
-  FROM ips
-  LEFT JOIN image_assets ON image_assets.ipId = ips.id
-  LEFT JOIN groups ON groups.ipId = ips.id
+    END AS coverSource`;
+}
+
+const IP_SINGLE_LIBRARY_SELECT = `
+  WITH target_ips AS (
+    SELECT * FROM ips WHERE ips.id = ? AND ips.deletedAt IS NULL
+  ),
+  image_stats AS (
+    SELECT
+      image_assets.ipId,
+      COUNT(CASE WHEN image_assets.mediaType = 'image' THEN 1 END) AS imageCount,
+      COUNT(CASE WHEN image_assets.mediaType = 'video' THEN 1 END) AS videoCount,
+      COALESCE(SUM(image_assets.fileSize), 0) AS totalBytes
+    FROM image_assets
+    WHERE image_assets.ipId = ?
+      AND image_assets.deletedAt IS NULL
+    GROUP BY image_assets.ipId
+  ),
+  group_stats AS (
+    SELECT groups.ipId, COUNT(*) AS groupCount
+    FROM groups
+    WHERE groups.ipId = ?
+    GROUP BY groups.ipId
+  )
+  SELECT
+    target_ips.id,
+    target_ips.name,
+    target_ips.description,
+    target_ips.isFavorite,
+    target_ips.isPinned,
+    target_ips.coverImageAssetId,
+    target_ips.coverBlurEnabled,
+    target_ips.coverBlurRadius,
+    target_ips.deletedAt,
+    target_ips.createdAt,
+    target_ips.updatedAt,
+    COALESCE(image_stats.imageCount, 0) AS imageCount,
+    COALESCE(image_stats.videoCount, 0) AS videoCount,
+    COALESCE(group_stats.groupCount, 0) AS groupCount,
+    COALESCE(image_stats.totalBytes, 0) AS totalBytes,
+    ${buildCoverSubqueries('target_ips')}
+  FROM target_ips
+  LEFT JOIN image_stats ON image_stats.ipId = target_ips.id
+  LEFT JOIN group_stats ON group_stats.ipId = target_ips.id
 `;
 
-const IP_DETAIL_SELECT = `
+const IP_DETAIL_CTE_SQL = `
+  WITH target_ip AS (
+    SELECT * FROM ips WHERE ips.id = ? AND ips.deletedAt IS NULL
+  ),
+  image_stats AS (
+    SELECT
+      COUNT(CASE WHEN image_assets.mediaType = 'image' THEN 1 END) AS imageCount,
+      COUNT(CASE WHEN image_assets.mediaType = 'video' THEN 1 END) AS videoCount,
+      COALESCE(SUM(image_assets.fileSize), 0) AS totalBytes,
+      MAX(image_assets.updatedAt) AS maxAssetUpdatedAt
+    FROM image_assets
+    WHERE image_assets.ipId = ?
+      AND image_assets.deletedAt IS NULL
+  ),
+  group_stats AS (
+    SELECT
+      COUNT(*) AS groupCount,
+      MAX(groups.updatedAt) AS maxGroupUpdatedAt
+    FROM groups
+    WHERE groups.ipId = ?
+  ),
+  tag_stats AS (
+    SELECT COUNT(DISTINCT image_tags.tagId) AS tagCount
+    FROM image_assets
+    INNER JOIN image_tags ON image_tags.imageAssetId = image_assets.id
+    WHERE image_assets.ipId = ?
+      AND image_assets.deletedAt IS NULL
+  ),
+  resolved_cover AS (
+    SELECT
+      ia.id AS coverResolvedImageAssetId,
+      ia.thumbnailFileUri AS coverThumbnailFileUri,
+      ia.dominantHex AS coverDominantHex,
+      ia.paletteJson AS coverPaletteJson,
+      CASE
+        WHEN target_ip.coverImageAssetId IS NOT NULL AND ia.id = target_ip.coverImageAssetId
+        THEN 'custom'
+        ELSE 'default'
+      END AS coverSource
+    FROM target_ip
+    INNER JOIN image_assets AS ia
+      ON ia.ipId = target_ip.id
+     AND ia.deletedAt IS NULL
+     AND ia.thumbnailFileUri IS NOT NULL
+    ORDER BY CASE WHEN ia.id = target_ip.coverImageAssetId THEN 0 ELSE 1 END, ia.updatedAt DESC, ia.id DESC
+    LIMIT 1
+  )
   SELECT
-    ips.id,
-    ips.name,
-    ips.description,
-    ips.isFavorite,
-    ips.isPinned,
-    ips.coverImageAssetId,
-    ips.coverBlurEnabled,
-    ips.coverBlurRadius,
-    ips.deletedAt,
-    ips.createdAt,
-    ips.updatedAt,
-    COUNT(DISTINCT CASE WHEN image_assets.deletedAt IS NULL AND image_assets.mediaType = 'image' THEN image_assets.id END) AS imageCount,
-    COUNT(DISTINCT CASE WHEN image_assets.deletedAt IS NULL AND image_assets.mediaType = 'video' THEN image_assets.id END) AS videoCount,
-    COUNT(DISTINCT groups.id) AS groupCount,
-    COUNT(DISTINCT CASE WHEN image_assets.deletedAt IS NULL THEN image_tags.tagId END) AS tagCount,
-    COALESCE(SUM(DISTINCT CASE WHEN image_assets.deletedAt IS NULL THEN image_assets.fileSize ELSE 0 END), 0) AS totalBytes,
+    target_ip.id,
+    target_ip.name,
+    target_ip.description,
+    target_ip.isFavorite,
+    target_ip.isPinned,
+    target_ip.coverImageAssetId,
+    target_ip.coverBlurEnabled,
+    target_ip.coverBlurRadius,
+    target_ip.deletedAt,
+    target_ip.createdAt,
+    target_ip.updatedAt,
+    COALESCE(image_stats.imageCount, 0) AS imageCount,
+    COALESCE(image_stats.videoCount, 0) AS videoCount,
+    COALESCE(group_stats.groupCount, 0) AS groupCount,
+    COALESCE(tag_stats.tagCount, 0) AS tagCount,
+    COALESCE(image_stats.totalBytes, 0) AS totalBytes,
     MAX(
-      MAX(
-        COALESCE(image_assets.updatedAt, ips.updatedAt),
-        COALESCE(groups.updatedAt, ips.updatedAt),
-        ips.updatedAt
-      )
-    ) AS recentUpdatedAt
-    ,
-    COALESCE(
-      (
-        SELECT customCover.thumbnailFileUri
-        FROM image_assets AS customCover
-        WHERE customCover.id = ips.coverImageAssetId
-          AND customCover.ipId = ips.id
-          AND customCover.deletedAt IS NULL
-        LIMIT 1
-      ),
-      (
-        SELECT defaultCover.thumbnailFileUri
-        FROM image_assets AS defaultCover
-        WHERE defaultCover.ipId = ips.id
-          AND defaultCover.deletedAt IS NULL
-          AND defaultCover.thumbnailFileUri IS NOT NULL
-        ORDER BY defaultCover.updatedAt DESC, defaultCover.id DESC
-        LIMIT 1
-      )
-    ) AS coverThumbnailFileUri,
-    CASE
-      WHEN EXISTS (
-        SELECT 1
-        FROM image_assets AS customCover
-        WHERE customCover.id = ips.coverImageAssetId
-          AND customCover.ipId = ips.id
-          AND customCover.deletedAt IS NULL
-      )
-      THEN 'custom'
-      ELSE 'default'
-    END AS coverSource
-  FROM ips
-  LEFT JOIN groups ON groups.ipId = ips.id
-  LEFT JOIN image_assets ON image_assets.ipId = ips.id
-  LEFT JOIN image_tags ON image_tags.imageAssetId = image_assets.id
+      COALESCE(image_stats.maxAssetUpdatedAt, target_ip.updatedAt),
+      COALESCE(group_stats.maxGroupUpdatedAt, target_ip.updatedAt),
+      target_ip.updatedAt
+    ) AS recentUpdatedAt,
+    resolved_cover.coverResolvedImageAssetId,
+    resolved_cover.coverThumbnailFileUri,
+    resolved_cover.coverDominantHex,
+    resolved_cover.coverPaletteJson,
+    COALESCE(resolved_cover.coverSource, 'default') AS coverSource
+  FROM target_ip
+  CROSS JOIN image_stats
+  CROSS JOIN group_stats
+  CROSS JOIN tag_stats
+  LEFT JOIN resolved_cover ON 1 = 1
 `;
+
+function extractHexSwatchesFromPaletteJson(paletteJson: string | null | undefined): Array<{ hex: string; weight: number }> {
+  if (!paletteJson) return [];
+  try {
+    const parsed = JSON.parse(paletteJson);
+    if (!Array.isArray(parsed)) return [];
+    const swatches: Array<{ hex: string; weight: number }> = [];
+    for (const item of parsed) {
+      const rawHex = typeof item === 'string' ? item : item?.hex;
+      if (typeof rawHex !== 'string') continue;
+      const hex = rawHex.trim().toUpperCase();
+      if (!/^#[0-9A-F]{6}$/.test(hex)) continue;
+      const weightRaw = typeof item?.weight === 'number' ? item.weight : typeof item?.ratio === 'number' ? item.ratio : 1;
+      swatches.push({ hex, weight: Number.isFinite(weightRaw) && weightRaw > 0 ? weightRaw : 1 });
+    }
+    return swatches;
+  } catch {
+    return [];
+  }
+}
 
 function buildLibraryQuery(query?: IpLibraryQuery): { sql: string; values: Array<number | string> } {
   const values: Array<number | string> = [];
@@ -173,8 +237,6 @@ function buildLibraryQuery(query?: IpLibraryQuery): { sql: string; values: Array
     whereClauses.push('ips.isFavorite = 1');
   }
 
-  const whereStatement = whereClauses.length ? ` WHERE ${whereClauses.join(' AND ')}` : '';
-  
   let orderBy = filter === 'all'
     ? 'ips.sortOrder ASC, ips.name COLLATE NOCASE ASC, ips.updatedAt DESC, ips.id DESC'
     : 'ips.updatedAt DESC, ips.id DESC';
@@ -196,10 +258,52 @@ function buildLibraryQuery(query?: IpLibraryQuery): { sql: string; values: Array
     }
   }
 
-  const orderByStatement = ` ORDER BY ips.isPinned DESC, ${orderBy}`;
-
   return {
-    sql: `${IP_LIBRARY_SELECT}${whereStatement} GROUP BY ips.id${orderByStatement}`,
+    sql: `WITH filtered_ips AS (
+      SELECT ips.*
+      FROM ips
+      WHERE ${whereClauses.join(' AND ')}
+    ),
+    image_stats AS (
+      SELECT
+        image_assets.ipId,
+        COUNT(CASE WHEN image_assets.mediaType = 'image' THEN 1 END) AS imageCount,
+        COUNT(CASE WHEN image_assets.mediaType = 'video' THEN 1 END) AS videoCount,
+        COALESCE(SUM(image_assets.fileSize), 0) AS totalBytes
+      FROM filtered_ips
+      CROSS JOIN image_assets
+      WHERE image_assets.ipId = filtered_ips.id
+        AND image_assets.deletedAt IS NULL
+      GROUP BY image_assets.ipId
+    ),
+    group_stats AS (
+      SELECT groups.ipId, COUNT(*) AS groupCount
+      FROM filtered_ips
+      CROSS JOIN groups
+      WHERE groups.ipId = filtered_ips.id
+      GROUP BY groups.ipId
+    )
+    SELECT
+      filtered_ips.id,
+      filtered_ips.name,
+      filtered_ips.description,
+      filtered_ips.isFavorite,
+      filtered_ips.isPinned,
+      filtered_ips.coverImageAssetId,
+      filtered_ips.coverBlurEnabled,
+      filtered_ips.coverBlurRadius,
+      filtered_ips.deletedAt,
+      filtered_ips.createdAt,
+      filtered_ips.updatedAt,
+      COALESCE(image_stats.imageCount, 0) AS imageCount,
+      COALESCE(image_stats.videoCount, 0) AS videoCount,
+      COALESCE(group_stats.groupCount, 0) AS groupCount,
+      COALESCE(image_stats.totalBytes, 0) AS totalBytes,
+      ${buildCoverSubqueries('filtered_ips')}
+    FROM filtered_ips
+    LEFT JOIN image_stats ON image_stats.ipId = filtered_ips.id
+    LEFT JOIN group_stats ON group_stats.ipId = filtered_ips.id
+    ORDER BY filtered_ips.isPinned DESC, ${orderBy.replaceAll('ips.', 'filtered_ips.')}`,
     values,
   };
 }
@@ -555,8 +659,10 @@ export const ipRepository = {
 
   async findLibraryItemById(db: SQLiteDatabase, id: number): Promise<IpListItem | null> {
     const row = await db.getFirstAsync<IpListItemRow>(
-      `${IP_LIBRARY_SELECT} WHERE ips.id = ? AND ips.deletedAt IS NULL GROUP BY ips.id`,
-      id
+      IP_SINGLE_LIBRARY_SELECT,
+      id,
+      id,
+      id,
     );
     return row ? mapIpListItemRow(row) : null;
   },
@@ -572,8 +678,11 @@ export const ipRepository = {
         recentUpdatedAt: string | null;
         coverThumbnailFileUri: string | null;
         coverSource: 'custom' | 'default' | null;
+        coverResolvedImageAssetId: number | null;
+        coverDominantHex: string | null;
+        coverPaletteJson: string | null;
       }
-    >(`${IP_DETAIL_SELECT} WHERE ips.id = ? AND ips.deletedAt IS NULL GROUP BY ips.id`, id);
+    >(IP_DETAIL_CTE_SQL, id, id, id, id);
     return row ? mapIpDetailRow(row) : null;
   },
 
@@ -585,7 +694,7 @@ export const ipRepository = {
     if (validIds.length === 0) {
       return new Map();
     }
-    const placeholders = validIds.map(() => '?').join(',');
+    const idIn = buildSafeSqliteInClause('ips.id', validIds, { numeric: true });
     const rows = await db.getAllAsync<{ id: number; name: string; coverThumbnailFileUri: string | null }>(
       `SELECT
         ips.id,
@@ -610,8 +719,8 @@ export const ipRepository = {
           )
         ) AS coverThumbnailFileUri
       FROM ips
-      WHERE ips.id IN (${placeholders})`,
-      ...validIds
+      WHERE ${idIn.clause}`,
+      ...idIn.values
     );
     return new Map(rows.map((r) => [r.id, { name: r.name, coverThumbnailFileUri: r.coverThumbnailFileUri }]));
   },
@@ -809,110 +918,154 @@ export const ipRepository = {
       return {};
     }
 
-    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const ipIdIn = buildSafeSqliteInClause('ipId', uniqueIds, { numeric: true });
     const result: Record<number, IpExhibitionMeta> = {};
     for (const id of uniqueIds) {
       result[id] = { ipId: id, paletteHexes: [], previewThumbnailUris: [] };
     }
 
-    // 1. Aggregate top weighted pigment colors per IP from image_palettes (fallback to dominantHex)
+    // 1. Fetch up to 12 recent active assets per IP in a single window pass for thumbnails + rich pigment hexes
     try {
-      const paletteRows = await db.getAllAsync<{
+      const recentAssetRows = await db.getAllAsync<{
         ipId: number;
-        hex: string;
-        totalWeight: number;
+        thumbnailFileUri: string | null;
+        dominantHex: string | null;
+        paletteJson: string | null;
+        rn: number;
       }>(
         `
-          SELECT
-            image_assets.ipId AS ipId,
-            UPPER(image_palettes.hex) AS hex,
-            SUM(image_palettes.weight) AS totalWeight
-          FROM image_palettes
-          INNER JOIN image_assets ON image_assets.id = image_palettes.imageAssetId
-          WHERE image_assets.ipId IN (${placeholders})
-            AND image_assets.deletedAt IS NULL
-            AND image_palettes.hex IS NOT NULL
-            AND LENGTH(image_palettes.hex) >= 7
-          GROUP BY image_assets.ipId, UPPER(image_palettes.hex)
-          ORDER BY image_assets.ipId ASC, totalWeight DESC
+          SELECT ipId, thumbnailFileUri, dominantHex, paletteJson, rn
+          FROM (
+            SELECT
+              ipId,
+              thumbnailFileUri,
+              dominantHex,
+              paletteJson,
+              ROW_NUMBER() OVER (PARTITION BY ipId ORDER BY updatedAt DESC, id DESC) AS rn
+            FROM image_assets
+            WHERE ${ipIdIn.clause}
+              AND deletedAt IS NULL
+          )
+          WHERE rn <= 12
+          ORDER BY ipId ASC, rn ASC
         `,
-        ...uniqueIds,
+        ...ipIdIn.values,
       );
 
-      for (const row of paletteRows) {
+      const weightsByIp = new Map<number, Map<string, number>>();
+      for (const row of recentAssetRows) {
         const entry = result[row.ipId];
-        if (!entry || entry.paletteHexes.length >= 6) continue;
-        const hex = row.hex.trim().toUpperCase();
-        if (/^#[0-9A-F]{6}$/.test(hex) && !entry.paletteHexes.includes(hex)) {
+        if (!entry) continue;
+        if (row.thumbnailFileUri && entry.previewThumbnailUris.length < 3) {
+          entry.previewThumbnailUris.push(row.thumbnailFileUri);
+        }
+        let ipWeights = weightsByIp.get(row.ipId);
+        if (!ipWeights) {
+          ipWeights = new Map<string, number>();
+          weightsByIp.set(row.ipId, ipWeights);
+        }
+        const jsonSwatches = extractHexSwatchesFromPaletteJson(row.paletteJson);
+        if (jsonSwatches.length > 0) {
+          for (const swatch of jsonSwatches) {
+            ipWeights.set(swatch.hex, (ipWeights.get(swatch.hex) ?? 0) + swatch.weight);
+          }
+        } else if (row.dominantHex) {
+          const dom = row.dominantHex.trim().toUpperCase();
+          if (/^#[0-9A-F]{6}$/.test(dom)) {
+            ipWeights.set(dom, (ipWeights.get(dom) ?? 0) + 1);
+          }
+        }
+      }
+
+      for (const [ipIdKey, ipWeights] of weightsByIp.entries()) {
+        const entry = result[ipIdKey];
+        if (!entry) continue;
+        const ranked = [...ipWeights.entries()].sort((a, b) => b[1] - a[1]);
+        for (const [hex] of ranked) {
+          if (entry.paletteHexes.length >= 6) break;
           entry.paletteHexes.push(hex);
         }
       }
     } catch {
-      // Older DBs without image_palettes gracefully fall back to dominantHex below
-    }
-
-    // Fallback to image_assets.dominantHex for any IP still missing palette colors
-    const missingPaletteIds = uniqueIds.filter((id) => result[id].paletteHexes.length === 0);
-    if (missingPaletteIds.length > 0) {
-      try {
-        const fallbackPlaceholders = missingPaletteIds.map(() => '?').join(', ');
-        const domRows = await db.getAllAsync<{ ipId: number; dominantHex: string }>(
-          `
-            SELECT ipId, UPPER(dominantHex) AS dominantHex
-            FROM image_assets
-            WHERE ipId IN (${fallbackPlaceholders})
-              AND deletedAt IS NULL
-              AND dominantHex IS NOT NULL
-            ORDER BY updatedAt DESC, id DESC
-            LIMIT ?
-          `,
-          ...missingPaletteIds,
-          missingPaletteIds.length * 10,
-        );
-        for (const row of domRows) {
-          const entry = result[row.ipId];
-          if (!entry || entry.paletteHexes.length >= 5) continue;
+      // Fallback if window functions are unavailable in a constrained SQLite build
+      const domRows = await db.getAllAsync<{
+        ipId: number;
+        thumbnailFileUri: string | null;
+        dominantHex: string | null;
+      }>(
+        `
+          SELECT ipId, thumbnailFileUri, UPPER(dominantHex) AS dominantHex
+          FROM image_assets
+          WHERE ${ipIdIn.clause}
+            AND deletedAt IS NULL
+          ORDER BY updatedAt DESC, id DESC
+          LIMIT ?
+        `,
+        ...ipIdIn.values,
+        uniqueIds.length * 10,
+      );
+      for (const row of domRows) {
+        const entry = result[row.ipId];
+        if (!entry) continue;
+        if (row.thumbnailFileUri && entry.previewThumbnailUris.length < 3) {
+          entry.previewThumbnailUris.push(row.thumbnailFileUri);
+        }
+        if (row.dominantHex && entry.paletteHexes.length < 5) {
           const hex = row.dominantHex.trim().toUpperCase();
           if (/^#[0-9A-F]{6}$/.test(hex) && !entry.paletteHexes.includes(hex)) {
             entry.paletteHexes.push(hex);
           }
         }
-      } catch {
-        // Ignore gracefully
       }
-    }
-
-    // 2. Fetch up to 3 recent thumbnail URIs per IP for subtle contact preview strip
-    try {
-      const thumbRows = await db.getAllAsync<{ ipId: number; thumbnailFileUri: string }>(
-        `
-          SELECT ipId, thumbnailFileUri
-          FROM (
-            SELECT
-              ipId,
-              thumbnailFileUri,
-              ROW_NUMBER() OVER (PARTITION BY ipId ORDER BY updatedAt DESC, id DESC) AS rn
-            FROM image_assets
-            WHERE ipId IN (${placeholders})
-              AND deletedAt IS NULL
-              AND thumbnailFileUri IS NOT NULL
-          )
-          WHERE rn <= 3
-          ORDER BY ipId ASC, rn ASC
-        `,
-        ...uniqueIds,
-      );
-      for (const row of thumbRows) {
-        const entry = result[row.ipId];
-        if (entry && row.thumbnailFileUri && entry.previewThumbnailUris.length < 3) {
-          entry.previewThumbnailUris.push(row.thumbnailFileUri);
-        }
-      }
-    } catch {
-      // Ignore if window functions unavailable
     }
 
     return result;
+  },
+
+  /**
+   * Aggregates up to `maxColors` top weighted pigment hexes strictly within the provided
+   * space-scoped SQLite database (zero global cache; falls back to dominantHex).
+   */
+  async findSpaceSpectrumHexes(db: SQLiteDatabase, maxColors = 5): Promise<string[]> {
+    const limit = Math.max(1, Math.min(8, Math.floor(maxColors)));
+    const weights = new Map<string, number>();
+
+    try {
+      const domRows = await db.getAllAsync<{
+        dominantHex: string | null;
+        paletteJson: string | null;
+      }>(
+        `
+          SELECT dominantHex, paletteJson
+          FROM image_assets
+          WHERE deletedAt IS NULL
+            AND (dominantHex IS NOT NULL OR paletteJson IS NOT NULL)
+          ORDER BY updatedAt DESC, id DESC
+          LIMIT ?
+        `,
+        limit * 16,
+      );
+      for (const row of domRows) {
+        const swatches = extractHexSwatchesFromPaletteJson(row.paletteJson);
+        if (swatches.length > 0) {
+          for (const swatch of swatches) {
+            weights.set(swatch.hex, (weights.get(swatch.hex) ?? 0) + swatch.weight);
+          }
+        } else if (row.dominantHex) {
+          const hex = row.dominantHex.trim().toUpperCase();
+          if (/^#[0-9A-F]{6}$/.test(hex)) {
+            weights.set(hex, (weights.get(hex) ?? 0) + 1);
+          }
+        }
+      }
+    } catch {
+      // Ignore gracefully
+    }
+
+    return [...weights.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([hex]) => hex);
   },
 
   async deleteById(db: SQLiteDatabase, id: number): Promise<number> {

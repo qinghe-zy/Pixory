@@ -30,8 +30,30 @@ import Animated, {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Defs, Line, Pattern, Rect } from 'react-native-svg';
 
-import type { ImageListItem, PixorySpace } from '../../database';
-import { colors, spacing, typography } from '../../design/tokens';
+import {
+  groupRepository,
+  imageRepository,
+  runWithDatabaseSpace,
+  type GroupRecord,
+  type ImageListItem,
+  type PixorySpace,
+} from '../../database';
+import { colors, radius, spacing, typography } from '../../design/tokens';
+import { emitAssetPatched } from '../../services/assetMutationEvents';
+import {
+  loadZineExportPreferences,
+  saveZineExportPreferences,
+} from '../../services/mediaExperiencePreferences';
+import { emitTaxonomyChanged } from '../../taxonomy';
+import {
+  evaluateTrayDwellState,
+  hitTestScatterTray,
+  INITIAL_SCATTER_TRAY_DWELL_STATE,
+  SCATTER_TRAY_DWELL_MS,
+  type ScatterTrayAction,
+  type ScatterTrayDwellState,
+  type TabletopCardPose,
+} from '../../utils/tabletopMoodboardLayout';
 import {
   SHAKE_COOLDOWN_MS,
   SHAKE_DELTA_THRESHOLD_MS2,
@@ -46,15 +68,18 @@ import { InWindowModal } from '../InWindowModal';
 import { PersonalStealthCurtain } from '../PersonalStealthCurtain';
 import { useRouteFocus } from '../RootOverlayPortal';
 import { SecureImage } from '../SecureImage';
+import { TabletopMoodboardExportModal } from './TabletopMoodboardExportModal';
 
 export interface TabletopScatterModalProps {
   visible: boolean;
   images: readonly ImageListItem[];
+  ipId?: number | null;
   ipName?: string;
   space: PixorySpace;
   onClose: () => void;
   onOpenViewer?: (image: ImageListItem) => void;
-  onOpenTactile?: (image: ImageListItem) => void;
+  onMutated?: () => void;
+  onToast?: (message: string) => void;
 }
 
 const DECK_SPRING = {
@@ -148,10 +173,16 @@ const TabletopCard = memo(function TabletopCard({
   bottomInset,
   zIndex,
   isFocused,
+  badgeLabel,
+  lockedTraySV,
   space,
   layoutGeneration,
   onBringToFront,
   onToggleFocus,
+  onDragStart,
+  onDragPointerMove,
+  onDragEndWithTray,
+  onPoseSettled,
 }: {
   item: ImageListItem;
   layout: TabletopCardLayout;
@@ -162,10 +193,16 @@ const TabletopCard = memo(function TabletopCard({
   bottomInset: number;
   zIndex: number;
   isFocused: boolean;
+  badgeLabel?: string | null;
+  lockedTraySV: SharedValue<number>;
   space: PixorySpace;
   layoutGeneration: number;
   onBringToFront: (imageId: number) => void;
   onToggleFocus: (imageId: number) => void;
+  onDragStart: (imageId: number) => void;
+  onDragPointerMove: (absX: number, absY: number) => void;
+  onDragEndWithTray: (imageId: number) => void;
+  onPoseSettled: (imageId: number, x: number, y: number, rotationDeg: number) => void;
 }) {
   const reducedMotion = useReducedMotion();
   const xSV = useSharedValue(layout.x);
@@ -181,6 +218,7 @@ const TabletopCard = memo(function TabletopCard({
   const preFocusXSV = useSharedValue(layout.x);
   const preFocusYSV = useSharedValue(layout.y);
   const preFocusRotSV = useSharedValue(layout.rotationDeg);
+  const lastReportTsSV = useSharedValue(0);
   const wasFocusedRef = useRef(false);
 
   useEffect(() => {
@@ -277,7 +315,9 @@ const TabletopCard = memo(function TabletopCard({
         grabOffsetYSV.value = Math.max(-1, Math.min(1, (e.y - layout.height * 0.5) / Math.max(20, layout.height * 0.5)));
         scaleSV.value = withSpring(1.075, LIFT_SPRING);
         liftSV.value = withSpring(1, LIFT_SPRING);
+        lastReportTsSV.value = 0;
         runOnJS(onBringToFront)(item.id);
+        runOnJS(onDragStart)(item.id);
       })
       .onUpdate((e) => {
         xSV.value = startXSV.value + e.translationX;
@@ -287,10 +327,27 @@ const TabletopCard = memo(function TabletopCard({
         const dragTilt = e.velocityX * 0.0042;
         const twist = Math.max(-22, Math.min(22, torqueTilt + dragTilt));
         rotSV.value = startRotSV.value + twist;
+        const now = Date.now();
+        if (now - lastReportTsSV.value >= 36) {
+          lastReportTsSV.value = now;
+          runOnJS(onDragPointerMove)(e.absoluteX, e.absoluteY);
+        }
       })
       .onEnd((e) => {
         scaleSV.value = withSpring(1, LIFT_SPRING);
         liftSV.value = withSpring(0, { damping: 18, stiffness: 200, mass: 0.8 });
+
+        // If hovering in a magnetically locked darkroom tray (>=200ms dwell), gently bounce
+        // back to original tabletop spot so the print never vanishes from the curated spread!
+        if (lockedTraySV.value !== 0) {
+          xSV.value = withSpring(startXSV.value, DECK_SPRING);
+          ySV.value = withSpring(startYSV.value, DECK_SPRING);
+          rotSV.value = withSpring(startRotSV.value, DECK_SPRING);
+          runOnJS(onDragEndWithTray)(item.id);
+          return;
+        }
+
+        runOnJS(onDragEndWithTray)(item.id);
 
         const speed = Math.sqrt(e.velocityX * e.velocityX + e.velocityY * e.velocityY);
         if (speed > 850) {
@@ -298,13 +355,20 @@ const TabletopCard = memo(function TabletopCard({
         }
 
         // Real sliding friction inertia + soft rubber-band recoil at tabletop boundaries
-        xSV.value = withDecay({
-          velocity: e.velocityX * 0.96,
-          deceleration: 0.9965,
-          clamp: [minX, maxX],
-          rubberBandEffect: true,
-          rubberBandFactor: 0.55,
-        });
+        xSV.value = withDecay(
+          {
+            velocity: e.velocityX * 0.96,
+            deceleration: 0.9965,
+            clamp: [minX, maxX],
+            rubberBandEffect: true,
+            rubberBandFactor: 0.55,
+          },
+          (finished) => {
+            if (finished) {
+              runOnJS(onPoseSettled)(item.id, xSV.value, ySV.value, rotSV.value);
+            }
+          },
+        );
         ySV.value = withDecay({
           velocity: e.velocityY * 0.96,
           deceleration: 0.9965,
@@ -326,6 +390,7 @@ const TabletopCard = memo(function TabletopCard({
           velocity: angularVel,
           deceleration: 0.992,
         });
+        runOnJS(onPoseSettled)(item.id, xSV.value, ySV.value, rotSV.value);
       });
 
     const tap = Gesture.Tap().onEnd(() => {
@@ -338,14 +403,20 @@ const TabletopCard = memo(function TabletopCard({
     grabOffsetYSV,
     isFocused,
     item.id,
+    lastReportTsSV,
     layout.height,
     layout.width,
     liftSV,
+    lockedTraySV,
     maxX,
     maxY,
     minX,
     minY,
     onBringToFront,
+    onDragEndWithTray,
+    onDragPointerMove,
+    onDragStart,
+    onPoseSettled,
     onToggleFocus,
     rotSV,
     scaleSV,
@@ -437,6 +508,11 @@ const TabletopCard = memo(function TabletopCard({
               {`NO.${String(index + 1).padStart(2, '0')}`}
             </Text>
           ) : null}
+          {badgeLabel ? (
+            <View pointerEvents="none" style={styles.cardFeedbackBadge}>
+              <Text style={styles.cardFeedbackBadgeText}>{badgeLabel}</Text>
+            </View>
+          ) : null}
         </View>
       </Animated.View>
     </GestureDetector>
@@ -453,11 +529,13 @@ const TabletopCard = memo(function TabletopCard({
 export const TabletopScatterModal = memo(function TabletopScatterModal({
   visible,
   images,
+  ipId,
   ipName,
   space,
   onClose,
   onOpenViewer,
-  onOpenTactile,
+  onMutated,
+  onToast,
 }: TabletopScatterModalProps) {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
@@ -478,6 +556,62 @@ export const TabletopScatterModal = memo(function TabletopScatterModal({
   const topZRef = useRef(100);
   const topImageIdRef = useRef<number | null>(null);
   const [zMap, setZMap] = useState<Record<number, number>>({});
+
+  // WP6: Settled pose cache for zero-overhead Moodboard Snapshot export
+  const cardPosesRef = useRef<Record<number, { x: number; y: number; rotationDeg: number }>>({});
+  const [snapshotPoses, setSnapshotPoses] = useState<TabletopCardPose[] | null>(null);
+
+  // WP6: Anti-mis-trigger hidden darkroom corner trays (200ms hover dwell)
+  const [isDraggingCard, setIsDraggingCard] = useState(false);
+  const [trayUiState, setTrayUiState] = useState<{
+    candidate: ScatterTrayAction | null;
+    locked: ScatterTrayAction | null;
+  }>({ candidate: null, locked: null });
+  const trayDwellRef = useRef<ScatterTrayDwellState>(INITIAL_SCATTER_TRAY_DWELL_STATE);
+  const lockedTraySV = useSharedValue(0); // 0=none, 1=favorite, 2=group
+  const [showTrayHintOnce, setShowTrayHintOnce] = useState(false);
+  const hasCompletedTrayHintRef = useRef(false);
+  const [cardBadges, setCardBadges] = useState<Record<number, string>>({});
+  const badgeTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+  const [groupPickerImageId, setGroupPickerImageId] = useState<number | null>(null);
+  const [ipGroups, setIpGroups] = useState<GroupRecord[]>([]);
+  const enableGroupTray = ipId != null;
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadZineExportPreferences(space)
+      .then((prefs) => {
+        if (!cancelled) {
+          hasCompletedTrayHintRef.current = Boolean(prefs.hasCompletedScatterTrayHint);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [space]);
+
+  useEffect(() => {
+    const timers = badgeTimersRef.current;
+    return () => {
+      for (const t of timers.values()) clearTimeout(t);
+      timers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!visible) {
+      for (const t of badgeTimersRef.current.values()) clearTimeout(t);
+      badgeTimersRef.current.clear();
+      setSnapshotPoses(null);
+      setGroupPickerImageId(null);
+      setIsDraggingCard(false);
+      setTrayUiState({ candidate: null, locked: null });
+      trayDwellRef.current = INITIAL_SCATTER_TRAY_DWELL_STATE;
+      lockedTraySV.value = 0;
+      setCardBadges({});
+    }
+  }, [lockedTraySV, visible]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {
@@ -534,6 +668,155 @@ export const TabletopScatterModal = memo(function TabletopScatterModal({
         : scatteredLayouts,
     [gathered, insets.bottom, insets.top, layoutSeed, scatteredLayouts, tableHeight, tableWidth],
   );
+
+  // Sync settled pose baseline whenever batch or layout resets
+  useEffect(() => {
+    const next: Record<number, { x: number; y: number; rotationDeg: number }> = {};
+    batch.forEach((item, idx) => {
+      const l = activeLayouts[idx];
+      if (l) {
+        next[item.id] = { x: l.x, y: l.y, rotationDeg: l.rotationDeg };
+      }
+    });
+    cardPosesRef.current = next;
+  }, [activeLayouts, batch, layoutGeneration]);
+
+  const handlePoseSettled = useCallback((imageId: number, x: number, y: number, rotationDeg: number) => {
+    cardPosesRef.current[imageId] = { x, y, rotationDeg };
+  }, []);
+
+  const flashCardBadge = useCallback((imageId: number, label: string) => {
+    const existing = badgeTimersRef.current.get(imageId);
+    if (existing) clearTimeout(existing);
+    setCardBadges((prev) => ({ ...prev, [imageId]: label }));
+    const timer = setTimeout(() => {
+      badgeTimersRef.current.delete(imageId);
+      setCardBadges((prev) => {
+        if (prev[imageId] !== label) return prev;
+        const copy = { ...prev };
+        delete copy[imageId];
+        return copy;
+      });
+    }, 1800);
+    badgeTimersRef.current.set(imageId, timer);
+  }, []);
+
+  const markTrayHintCompleted = useCallback(() => {
+    if (hasCompletedTrayHintRef.current) return;
+    hasCompletedTrayHintRef.current = true;
+    setShowTrayHintOnce(false);
+    void saveZineExportPreferences(space, { hasCompletedScatterTrayHint: true }).catch(() => undefined);
+  }, [space]);
+
+  const handleCardDragStart = useCallback((_imageId: number) => {
+    trayDwellRef.current = INITIAL_SCATTER_TRAY_DWELL_STATE;
+    lockedTraySV.value = 0;
+    setTrayUiState({ candidate: null, locked: null });
+    setIsDraggingCard(true);
+    if (!hasCompletedTrayHintRef.current) {
+      setShowTrayHintOnce(true);
+    }
+  }, [lockedTraySV]);
+
+  const handleCardDragPointerMove = useCallback(
+    (absX: number, absY: number) => {
+      const hit = hitTestScatterTray(absX, absY, tableWidth, tableHeight, insets.bottom, enableGroupTray);
+      const { state, didJustLock } = evaluateTrayDwellState(
+        trayDwellRef.current,
+        hit,
+        Date.now(),
+        SCATTER_TRAY_DWELL_MS,
+      );
+      trayDwellRef.current = state;
+      lockedTraySV.value = state.lockedTray === 'favorite' ? 1 : state.lockedTray === 'group' ? 2 : 0;
+      if (didJustLock) {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+      }
+      setTrayUiState((prev) =>
+        prev.candidate === state.candidateTray && prev.locked === state.lockedTray
+          ? prev
+          : { candidate: state.candidateTray, locked: state.lockedTray },
+      );
+    },
+    [enableGroupTray, insets.bottom, lockedTraySV, tableHeight, tableWidth],
+  );
+
+  const handleCardDragEndWithTray = useCallback(
+    (imageId: number) => {
+      const committed = trayDwellRef.current.lockedTray;
+      trayDwellRef.current = INITIAL_SCATTER_TRAY_DWELL_STATE;
+      lockedTraySV.value = 0;
+      setIsDraggingCard(false);
+      setTrayUiState({ candidate: null, locked: null });
+
+      if (!committed) return;
+      markTrayHintCompleted();
+
+      if (committed === 'favorite') {
+        void runWithDatabaseSpace(space, (db) => imageRepository.updateFavorite(db, imageId, true))
+          .then(() => {
+            emitAssetPatched(space, imageId, { isFavorite: true });
+            flashCardBadge(imageId, '★ 已收藏');
+            onMutated?.();
+            onToast?.('已加入收藏，相纸已弹回桌面原位');
+          })
+          .catch(() => {
+            onToast?.('收藏失败');
+          });
+      } else if (committed === 'group' && ipId != null) {
+        void runWithDatabaseSpace(space, (db) => groupRepository.findByIpId(db, ipId))
+          .then((groups) => {
+            setIpGroups(groups);
+            setGroupPickerImageId(imageId);
+          })
+          .catch(() => {
+            onToast?.('读取分组列表失败');
+          });
+      }
+    },
+    [flashCardBadge, ipId, lockedTraySV, markTrayHintCompleted, onMutated, onToast, space],
+  );
+
+  const handleAssignToGroup = useCallback(
+    async (group: GroupRecord) => {
+      const targetId = groupPickerImageId;
+      setGroupPickerImageId(null);
+      if (targetId == null) return;
+      try {
+        await runWithDatabaseSpace(space, (db) => imageRepository.addManyToGroup(db, [targetId], group.id));
+        emitTaxonomyChanged(space, 'groups');
+        flashCardBadge(targetId, `已入组`);
+        onMutated?.();
+        onToast?.(`已加入分组「${group.name}」`);
+      } catch {
+        onToast?.('加入分组失败');
+      }
+    },
+    [flashCardBadge, groupPickerImageId, onMutated, onToast, space],
+  );
+
+  const handleOpenMoodboardSnapshot = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => undefined);
+    setFocusedImageId(null);
+    const poses: TabletopCardPose[] = [];
+    batch.forEach((item, idx) => {
+      const layout = activeLayouts[idx];
+      if (!layout) return;
+      const settled = cardPosesRef.current[item.id];
+      poses.push({
+        imageId: item.id,
+        x: settled?.x ?? layout.x,
+        y: settled?.y ?? layout.y,
+        width: layout.width,
+        height: layout.height,
+        rotationDeg: settled?.rotationDeg ?? layout.rotationDeg,
+        zIndex: zMap[item.id] ?? layout.initialZIndex,
+        variant: layout.variant,
+        index: idx,
+      });
+    });
+    setSnapshotPoses(poses);
+  }, [activeLayouts, batch, zMap]);
 
   const handleBringToFront = useCallback((imageId: number) => {
     void Haptics.selectionAsync().catch(() => undefined);
@@ -665,6 +948,7 @@ export const TabletopScatterModal = memo(function TabletopScatterModal({
               const zIndex = zMap[item.id] ?? cardLayout.initialZIndex;
               return (
                 <TabletopCard
+                  badgeLabel={cardBadges[item.id] ?? null}
                   bottomInset={insets.bottom}
                   index={idx}
                   isFocused={focusedImageId === item.id}
@@ -672,7 +956,12 @@ export const TabletopScatterModal = memo(function TabletopScatterModal({
                   key={`table-card-${item.id}`}
                   layout={cardLayout}
                   layoutGeneration={layoutGeneration}
+                  lockedTraySV={lockedTraySV}
                   onBringToFront={handleBringToFront}
+                  onDragEndWithTray={handleCardDragEndWithTray}
+                  onDragPointerMove={handleCardDragPointerMove}
+                  onDragStart={handleCardDragStart}
+                  onPoseSettled={handlePoseSettled}
                   onToggleFocus={handleToggleFocus}
                   space={space}
                   tableHeight={tableHeight}
@@ -706,24 +995,67 @@ export const TabletopScatterModal = memo(function TabletopScatterModal({
                 <Text style={styles.focusActionText}>看原图</Text>
               </Pressable>
             ) : null}
-            {onOpenTactile ? (
-              <Pressable
-                accessibilityLabel="实体把玩"
-                accessibilityRole="button"
-                onPress={() => {
-                  void Haptics.selectionAsync().catch(() => undefined);
-                  onOpenTactile(focusedImage);
-                }}
-                style={({ pressed }) => [styles.focusActionBtnDark, pressed && styles.pressed]}
-              >
-                <Ionicons color={colors.gallery.darkroomInk} name="cube-outline" size={14} />
-                <Text style={styles.focusActionTextDark}>实体把玩</Text>
-              </Pressable>
-            ) : null}
           </Animated.View>
         ) : null}
 
-        {/* Minimal 3-button dock leaving 95% tabletop pure */}
+        {/* WP6: Hidden bottom-corner darkroom trays (visible ONLY during drag; 200ms hover lock) */}
+        {isDraggingCard ? (
+          <View pointerEvents="none" style={[styles.trayLayer, { bottom: Math.max(insets.bottom + 14, 22) }]}>
+            {showTrayHintOnce ? (
+              <Text style={styles.trayWhisperHint}>悬停角落 0.2 秒磁吸落库 · 松手自动弹回原位</Text>
+            ) : null}
+            <View style={styles.trayCornersRow}>
+              <View
+                style={[
+                  styles.trayCornerPill,
+                  trayUiState.candidate === 'favorite' && styles.trayCornerCandidate,
+                  trayUiState.locked === 'favorite' && styles.trayCornerLocked,
+                ]}
+              >
+                <Ionicons
+                  color={trayUiState.locked === 'favorite' ? '#121316' : colors.gallery.darkroomInk}
+                  name={trayUiState.locked === 'favorite' ? 'star' : 'star-outline'}
+                  size={15}
+                />
+                <Text
+                  style={[
+                    styles.trayCornerText,
+                    trayUiState.locked === 'favorite' && styles.trayCornerTextLocked,
+                  ]}
+                >
+                  收藏
+                </Text>
+              </View>
+
+              {enableGroupTray ? (
+                <View
+                  style={[
+                    styles.trayCornerPill,
+                    trayUiState.candidate === 'group' && styles.trayCornerCandidate,
+                    trayUiState.locked === 'group' && styles.trayCornerLocked,
+                  ]}
+                >
+                  <Ionicons
+                    color={trayUiState.locked === 'group' ? '#121316' : colors.gallery.darkroomInk}
+                    name={trayUiState.locked === 'group' ? 'folder' : 'folder-outline'}
+                    size={15}
+                  />
+                  <Text
+                    style={[
+                      styles.trayCornerText,
+                      trayUiState.locked === 'group' && styles.trayCornerTextLocked,
+                    ]}
+                  >
+                    入组
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
+
+        {/* Minimal bottom dock leaving tabletop pure */}
+        {!isDraggingCard ? (
         <View
           pointerEvents="box-none"
           style={[styles.bottomWrap, { paddingBottom: Math.max(insets.bottom + 14, 22) }]}
@@ -758,6 +1090,19 @@ export const TabletopScatterModal = memo(function TabletopScatterModal({
             <View style={styles.dockDivider} />
 
             <Pressable
+              accessibilityLabel="定格情绪板"
+              accessibilityRole="button"
+              disabled={batch.length === 0}
+              onPress={handleOpenMoodboardSnapshot}
+              style={({ pressed }) => [styles.dockBtn, pressed && styles.pressed]}
+            >
+              <Ionicons color={colors.gallery.darkroomInk} name="camera-outline" size={15} />
+              <Text style={styles.dockBtnText}>定格</Text>
+            </Pressable>
+
+            <View style={styles.dockDivider} />
+
+            <Pressable
               accessibilityLabel="退出桌面相纸堆"
               accessibilityRole="button"
               hitSlop={8}
@@ -768,6 +1113,44 @@ export const TabletopScatterModal = memo(function TabletopScatterModal({
             </Pressable>
           </View>
         </View>
+        ) : null}
+
+        {/* Inline quiet group picker when committed to right-corner tray */}
+        {groupPickerImageId != null ? (
+          <View style={styles.groupPickerBackdrop}>
+            <Pressable onPress={() => setGroupPickerImageId(null)} style={StyleSheet.absoluteFill} />
+            <View style={[styles.groupPickerSheet, { paddingBottom: Math.max(insets.bottom + 14, 22) }]}>
+              <Text style={styles.groupPickerTitle}>加入分组</Text>
+              {ipGroups.length === 0 ? (
+                <Text style={styles.groupPickerEmpty}>当前 IP 暂无手工分组</Text>
+              ) : (
+                <View style={styles.groupPickerList}>
+                  {ipGroups.slice(0, 8).map((g) => (
+                    <Pressable
+                      key={g.id}
+                      onPress={() => void handleAssignToGroup(g)}
+                      style={({ pressed }) => [styles.groupPickerChip, pressed && styles.pressed]}
+                    >
+                      <Text numberOfLines={1} style={styles.groupPickerChipText}>{g.name}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+            </View>
+          </View>
+        ) : null}
+
+        <TabletopMoodboardExportModal
+          images={batch}
+          ipId={ipId}
+          ipName={ipName}
+          onClose={() => setSnapshotPoses(null)}
+          onMutated={onMutated}
+          onToast={onToast}
+          poses={snapshotPoses ?? []}
+          space={space}
+          visible={snapshotPoses != null}
+        />
 
         <PersonalStealthCurtain space={space} />
       </View>
@@ -857,22 +1240,6 @@ const styles = StyleSheet.create({
     color: '#141518',
     fontFamily: typography.family.sansMedium,
   },
-  focusActionBtnDark: {
-    alignItems: 'center',
-    backgroundColor: 'rgba(24, 25, 30, 0.92)',
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-    borderRadius: 18,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: 6,
-    height: 36,
-    paddingHorizontal: 15,
-  },
-  focusActionTextDark: {
-    ...typography.createControlLabelStyle(12.5),
-    color: colors.gallery.darkroomInk,
-    fontFamily: typography.family.sansMedium,
-  },
   bottomWrap: {
     alignItems: 'center',
     bottom: 0,
@@ -917,5 +1284,109 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.65,
+  },
+  cardFeedbackBadge: {
+    backgroundColor: 'rgba(18, 19, 22, 0.84)',
+    borderRadius: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    position: 'absolute',
+    right: 6,
+    top: 6,
+  },
+  cardFeedbackBadgeText: {
+    ...typography.createControlLabelStyle(9.5),
+    color: '#F4F2EC',
+    fontFamily: typography.family.sansMedium,
+  },
+  trayLayer: {
+    left: 16,
+    position: 'absolute',
+    right: 16,
+    zIndex: 10015,
+  },
+  trayWhisperHint: {
+    ...typography.createControlLabelStyle(10.5),
+    color: 'rgba(244, 240, 232, 0.48)',
+    marginBottom: 8,
+    textAlign: 'center',
+  },
+  trayCornersRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  trayCornerPill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(22, 23, 27, 0.86)',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderRadius: radius.pill,
+    borderStyle: 'dashed',
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 5,
+    height: 40,
+    paddingHorizontal: 14,
+  },
+  trayCornerCandidate: {
+    borderColor: 'rgba(244, 240, 232, 0.56)',
+    backgroundColor: 'rgba(34, 36, 42, 0.94)',
+  },
+  trayCornerLocked: {
+    backgroundColor: 'rgba(244, 240, 232, 0.96)',
+    borderColor: 'rgba(244, 240, 232, 0.96)',
+    borderStyle: 'solid',
+    transform: [{ scale: 1.06 }],
+  },
+  trayCornerText: {
+    ...typography.createControlLabelStyle(12),
+    color: colors.gallery.darkroomInk,
+    fontFamily: typography.family.sansMedium,
+  },
+  trayCornerTextLocked: {
+    color: '#121316',
+  },
+  groupPickerBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(6, 7, 10, 0.58)',
+    justifyContent: 'flex-end',
+    zIndex: 10025,
+  },
+  groupPickerSheet: {
+    backgroundColor: 'rgba(20, 21, 25, 0.98)',
+    borderColor: 'rgba(255, 255, 255, 0.10)',
+    borderTopLeftRadius: 16,
+    borderTopRightRadius: 16,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 10,
+    paddingHorizontal: spacing[4],
+    paddingTop: 14,
+  },
+  groupPickerTitle: {
+    ...typography.createControlLabelStyle(13.5),
+    color: colors.gallery.darkroomInk,
+    fontFamily: typography.family.sansMedium,
+  },
+  groupPickerEmpty: {
+    ...typography.createControlLabelStyle(12),
+    color: 'rgba(244, 244, 242, 0.48)',
+    paddingVertical: 8,
+  },
+  groupPickerList: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  groupPickerChip: {
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: 160,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+  },
+  groupPickerChipText: {
+    ...typography.createControlLabelStyle(12),
+    color: colors.gallery.darkroomInk,
   },
 });

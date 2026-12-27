@@ -1,8 +1,8 @@
 /**
  * 按需下载表情扩展中心抽屉/弹窗 (Sticker Market Modal)
  *
- * 遵循 .impeccable.md 与极简规范：
- * 1. 严格禁止在按钮与标题中加入任何装饰性 Emoji 符号；
+ * 要点：
+ * 1. 按钮与标题不使用装饰性 Emoji 符号；
  * 2. 状态明确：下载 / 下载中进度 / 已安装 / 删除；
  * 3. 布局精致、间距规整、支持一键全部下载与单独卸载。
  */
@@ -42,6 +42,7 @@ export function StickerMarketModal({
   onPacksUpdated,
 }: StickerMarketModalProps) {
   const [installedPackIds, setInstalledPackIds] = useState<string[]>([]);
+  const [installedPackCounts, setInstalledPackCounts] = useState<Record<string, number>>({});
   const [downloadingPackId, setDownloadingPackId] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<number>(0);
   const [isBulkDownloading, setIsBulkDownloading] = useState<boolean>(false);
@@ -56,9 +57,13 @@ export function StickerMarketModal({
 
   const loadInstalledStatus = useCallback(async () => {
     try {
-      const ids = await StickerPackDownloadService.getInstalledPackIds(space);
+      const [ids, counts] = await Promise.all([
+        StickerPackDownloadService.getInstalledPackIds(space),
+        StickerPackDownloadService.getInstalledPackCounts(space),
+      ]);
       if (isMountedRef.current) {
         setInstalledPackIds(ids);
+        setInstalledPackCounts(counts);
       }
     } catch {}
   }, [space]);
@@ -81,14 +86,22 @@ export function StickerMarketModal({
     setDownloadProgress(0);
 
     try {
-      await StickerPackDownloadService.downloadPack(pack.id, space, (progress: PackDownloadProgress) => {
+      const result = await StickerPackDownloadService.downloadPack(pack.id, space, (progress: PackDownloadProgress) => {
         if (isMountedRef.current) {
           setDownloadProgress(progress.percent);
         }
       });
       await loadInstalledStatus();
       onPacksUpdated?.();
-      Alert.alert('下载完成', `「${pack.name}」已安装成功，已同步建立认知！`);
+      if (!result.success) return;
+      if (result.failedCount > 0) {
+        Alert.alert(
+          '部分下载完成',
+          `「${pack.name}」已安装 ${result.downloadedCount} 款，另有 ${result.failedCount} 款暂未成功下载。`
+        );
+      } else {
+        Alert.alert('下载完成', `「${pack.name}」已安装成功，已同步建立认知！`);
+      }
     } catch (err: any) {
       Alert.alert('下载失败', err?.message || '网络连接超时，请重试');
     } finally {
@@ -108,10 +121,13 @@ export function StickerMarketModal({
         onPress: async () => {
           try {
             await StickerPackDownloadService.removePack(pack.id, space);
+            if (!isMountedRef.current) return;
             await loadInstalledStatus();
             onPacksUpdated?.();
           } catch (err: any) {
-            Alert.alert('删除失败', err?.message || '操作异常');
+            if (isMountedRef.current) {
+              Alert.alert('删除失败', err?.message || '操作异常');
+            }
           }
         },
       },
@@ -121,30 +137,44 @@ export function StickerMarketModal({
 
   const handleDownloadAll = async () => {
     triggerHaptic();
-    const uninstalledPacks = PRESET_STICKER_PACKS.filter((p) => !installedPackIds.includes(p.id));
-    if (uninstalledPacks.length === 0) {
-      Alert.alert('提示', '所有预置扩展包均已安装');
+    const pendingPacks = PRESET_STICKER_PACKS.filter(
+      (p) => !installedPackIds.includes(p.id) || (installedPackCounts[p.id] ?? 0) < p.itemCount
+    );
+    if (pendingPacks.length === 0) {
+      Alert.alert('提示', '所有预置扩展包均已完整安装');
       return;
     }
 
     setIsBulkDownloading(true);
+    let totalFailed = 0;
+    let completedAny = false;
     try {
-      for (const pack of uninstalledPacks) {
+      for (const pack of pendingPacks) {
         if (!isMountedRef.current) break;
         setDownloadingPackId(pack.id);
         setDownloadProgress(0);
-        await StickerPackDownloadService.downloadPack(pack.id, space, (p: PackDownloadProgress) => {
+        const result = await StickerPackDownloadService.downloadPack(pack.id, space, (p: PackDownloadProgress) => {
           if (isMountedRef.current) {
             setDownloadProgress(p.percent);
           }
         });
+        if (result.success) {
+          completedAny = true;
+          totalFailed += result.failedCount;
+        }
       }
-      await loadInstalledStatus();
-      onPacksUpdated?.();
-      Alert.alert('全部安装完成', '所有扩展微动表情包已全部安装完毕！');
+      if (totalFailed > 0) {
+        Alert.alert('全部下载结束', `扩展表情包已处理完成，有 ${totalFailed} 款暂未成功下载。`);
+      } else if (completedAny) {
+        Alert.alert('全部安装完成', '所有扩展微动表情包已全部安装完毕！');
+      }
     } catch (err: any) {
       Alert.alert('下载中断', err?.message || '部分表情包下载异常，请重试');
     } finally {
+      await loadInstalledStatus();
+      if (completedAny) {
+        onPacksUpdated?.();
+      }
       if (isMountedRef.current) {
         setIsBulkDownloading(false);
         setDownloadingPackId(null);
@@ -185,7 +215,9 @@ export function StickerMarketModal({
             <Text style={styles.bulkText}>
               已安装 {installedPackIds.length} / {PRESET_STICKER_PACKS.length} 个扩展包
             </Text>
-            {installedPackIds.length < PRESET_STICKER_PACKS.length && (
+            {PRESET_STICKER_PACKS.some(
+              (p) => !installedPackIds.includes(p.id) || (installedPackCounts[p.id] ?? 0) < p.itemCount
+            ) && (
               <Pressable
                 accessibilityLabel="全部下载"
                 accessibilityRole="button"
@@ -206,6 +238,8 @@ export function StickerMarketModal({
           <ScrollView contentContainerStyle={styles.listContent} showsVerticalScrollIndicator={false}>
             {PRESET_STICKER_PACKS.map((pack) => {
               const isInstalled = installedPackIds.includes(pack.id);
+              const installedCount = installedPackCounts[pack.id] ?? 0;
+              const isIncomplete = isInstalled && installedCount < pack.itemCount;
               const isDownloading = downloadingPackId === pack.id;
 
               return (
@@ -234,9 +268,23 @@ export function StickerMarketModal({
                       </View>
                     ) : isInstalled ? (
                       <View style={styles.installedRow}>
-                        <View style={styles.installedBadge}>
-                          <Text style={styles.installedText}>已安装</Text>
-                        </View>
+                        {isIncomplete ? (
+                          <Pressable
+                            accessibilityLabel={`补全${pack.name}`}
+                            accessibilityRole="button"
+                            disabled={Boolean(downloadingPackId) || isBulkDownloading}
+                            onPress={() => void handleDownloadPack(pack)}
+                            style={({ pressed }) => [styles.downloadBtn, pressed && styles.btnPressed]}
+                          >
+                            <Text style={styles.downloadBtnText}>
+                              补全 ({installedCount}/{pack.itemCount})
+                            </Text>
+                          </Pressable>
+                        ) : (
+                          <View style={styles.installedBadge}>
+                            <Text style={styles.installedText}>已安装</Text>
+                          </View>
+                        )}
                         <Pressable
                           accessibilityLabel={`删除${pack.name}`}
                           accessibilityRole="button"

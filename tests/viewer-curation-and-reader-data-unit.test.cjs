@@ -125,8 +125,7 @@ test('viewer curation architecture enforces space isolation, 1-level similar ses
   assert.doesNotMatch(curationSheet, /onClose\(\);\s*\n\s*onSendToAi/);
 
   const viewer = readProjectFile('src/screens/ImageViewerScreen.tsx');
-  assert.match(viewer, /PagerScrollView/);
-  assert.match(viewer, /disallowInterruption=\{false\}/);
+  assert.match(viewer, /ViewerHorizontalPager/);
   assert.doesNotMatch(viewer, /<GestureDetector[\s\S]{0,80}<ScrollView/);
   assert.match(viewer, /isFocusedRef/);
   assert.match(viewer, /isRouteFocused=\{isFocused\}/);
@@ -153,8 +152,8 @@ test('image viewer real-device bugfix regressions remain enforced', () => {
   const canvas = readProjectFile('src/components/viewer/ZoomableImageCanvas.tsx');
   const prefs = readProjectFile('src/services/mediaExperiencePreferences.ts');
 
-  // 1. Initial mount waits for hasCompletedInitialLoad and anchors directly to initialIndex (no jump to 0)
-  assert.match(viewer, /!hasCompletedInitialLoad \?/);
+  // 1. Initial mount renders Frame-0 seeded image when orderedIds is populated, waiting only if orderedIds is empty
+  assert.match(viewer, /!hasCompletedInitialLoad && orderedIds\.length === 0 \?/);
   assert.match(viewer, /const effectiveScrollIndex = overrideScrollIndex \?\? initialIndex/);
   assert.match(viewer, /!hasInitializedIndexRef\.current \|\|/);
 
@@ -167,10 +166,10 @@ test('image viewer real-device bugfix regressions remain enforced', () => {
     /latest\.restorePortraitOrientation\(\);[\s\S]{0,60}\}\s*;\s*\}, \[\]\);/,
   );
 
-  // 3. Edge tap-to-page defaults to enabled with migration key
+  // 3. Edge tap-to-page defaults to enabled with migration key (sync-hydrated from cached prefs)
   assert.match(prefs, /tapEdgeToPage:\s*true/);
   assert.match(prefs, /tapEdgeToPageV2:\s*true/);
-  assert.match(viewer, /useState\(true\)/);
+  assert.match(viewer, /useState\(cachedViewerPrefs\.tapEdgeToPage !== false\)/);
 
   // 4. Filmstrip stays mounted across HUD visibility toggles and centers via symmetric sidePadding
   assert.doesNotMatch(hud, /showFilmstrip && controlsVisible/);
@@ -182,7 +181,7 @@ test('image viewer real-device bugfix regressions remain enforced', () => {
   assert.doesNotMatch(hud, /sparkles-outline/);
 
   // 6. Image actions sheet supports soft delete to recycle bin with confirm dialog + undo snackbar
-  assert.match(viewer, /label:\s*'删除到回收站'/);
+  assert.match(viewer, /onRequestDelete=/);
   assert.match(viewer, /imageRepository\.softDeleteMany/);
   assert.match(viewer, /emitAssetDeleted\(context\.space, target\.id\)/);
   assert.match(viewer, /showUndoSnackbar/);

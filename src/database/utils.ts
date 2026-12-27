@@ -98,6 +98,12 @@ export function mapImageAssetRow(row: ImageAssetRow): ImageAssetRecord {
     visualFeaturesVersion: row.visualFeaturesVersion ?? null,
     stackId: row.stackId ?? null,
     stackOrder: typeof row.stackOrder === 'number' && Number.isFinite(row.stackOrder) ? row.stackOrder : 0,
+    sourceVideoAssetId: row.sourceVideoAssetId ?? null,
+    sourceVideoTimestampMs:
+      typeof row.sourceVideoTimestampMs === 'number' && Number.isFinite(row.sourceVideoTimestampMs)
+        ? Math.max(0, Math.round(row.sourceVideoTimestampMs))
+        : null,
+    videoBarcodeJson: row.videoBarcodeJson ?? null,
   };
 }
 
@@ -165,6 +171,9 @@ export function mapIpDetailRow(
     recentUpdatedAt: string | null;
     coverThumbnailFileUri: string | null;
     coverSource: 'custom' | 'default' | null;
+    coverResolvedImageAssetId?: number | null;
+    coverDominantHex?: string | null;
+    coverPaletteJson?: string | null;
   }
 ): IpDetailRecord {
   return {
@@ -177,6 +186,9 @@ export function mapIpDetailRow(
     recentUpdatedAt: row.recentUpdatedAt ?? row.updatedAt,
     coverThumbnailFileUri: row.coverThumbnailFileUri ?? null,
     coverSource: row.coverSource === 'custom' ? 'custom' : 'default',
+    coverResolvedImageAssetId: row.coverResolvedImageAssetId ?? null,
+    coverDominantHex: normalizeOptionalText(row.coverDominantHex) ?? null,
+    coverPaletteJson: normalizeOptionalText(row.coverPaletteJson) ?? null,
   };
 }
 

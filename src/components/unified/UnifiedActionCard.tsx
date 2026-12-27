@@ -1,7 +1,7 @@
 /**
  * 统一结构化操作卡容器（UnifiedActionCard）
  *
- * 遵循 .impeccable.md 第 7 条立体感规范：shadows.sm + hairline 边框 + surface 底色。
+ * 使用 shadows.sm + hairline 边框 + surface 底色。
  */
 import React, { memo } from 'react';
 import { StyleSheet, View, type ViewStyle } from 'react-native';

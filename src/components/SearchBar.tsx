@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
-import { Keyboard, Pressable, StyleSheet, TextInput, View } from 'react-native';
+import { Keyboard, Platform, Pressable, StyleSheet, TextInput, View } from 'react-native';
 
 import { colors, componentTokens, radius, shadows, spacing, typography } from '../design/tokens';
 
@@ -149,7 +149,7 @@ export function SearchBar({
 
 const styles = StyleSheet.create({
   wrapper: {
-    ...shadows.sm,
+    ...(Platform.OS === 'ios' ? shadows.sm : { elevation: 0 }),
     borderRadius: componentTokens.searchBar.radius,
   },
   base: {

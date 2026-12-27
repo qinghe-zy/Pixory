@@ -73,6 +73,7 @@ import {
 } from '../utils/batchSelectionRules';
 import { useToast } from '../components/AppToast';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { openViewerFromGallery, type OpenImageViewerFn } from '../navigation/openViewerFromGallery';
 
 type BatchSource = 'ip-detail' | 'all-images' | 'group-images';
 type InitialBatchMode = 'idle' | 'replace-group' | 'add-tags' | 'apply-template';
@@ -89,7 +90,7 @@ interface BatchManageImagesScreenProps {
   refreshToken: number;
   onBack: () => void;
   onImportImages: () => void;
-  onOpenImage: (imageId: number, context: ImageViewerContext, heroOriginRect?: HeroSourceRect | null) => void;
+  onOpenImage: OpenImageViewerFn;
   onOpenImageDetail: (imageId: number) => void;
   onChanged: () => void;
   onDeleted: () => void;
@@ -345,24 +346,13 @@ export function BatchManageImagesScreen({
     }
 
     const viewerContext = getImageViewerContext();
-    void (collectionRef.current?.measureAssetRect(imageId) ?? Promise.resolve(null))
-      .catch(() => null)
-      .then((heroRect) => {
-        const thumbnailUri = asset?.coverThumbnailFileUri ?? asset?.thumbnailFileUri ?? null;
-        onOpenImage(
-          imageId,
-          viewerContext,
-          heroRect
-            ? {
-                ...heroRect,
-                thumbnailUri,
-                assetWidth: asset?.width,
-                assetHeight: asset?.height,
-                dominantHex: asset?.dominantHex,
-              }
-            : null,
-        );
-      });
+    openViewerFromGallery({
+      imageId,
+      asset,
+      viewerContext,
+      collectionRef,
+      onOpenImage,
+    });
   }
 
   function handlePeekImage(imageId: number) {
@@ -840,6 +830,7 @@ export function BatchManageImagesScreen({
           }
           scrollOffsetRef={scrollOffsetRef}
           scrollY={scrollY}
+          space={space}
           isSelectionMode={true}
           selectedIds={selectedImageIds}
           onChangeSelectedIds={(nextIds) => {

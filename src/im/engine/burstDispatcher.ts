@@ -4,7 +4,7 @@ import {
   getNextPendingVisibleAt,
   getNextPendingVisibleRow,
   insertImMessage,
-  revealPendingMessages,
+  revealPendingMessagesDetailed,
   updateImMessageVoice,
 } from '../repository/imThreadRepository';
 import type { ImMessage } from '../types';
@@ -12,6 +12,7 @@ import { calculateBubbleTypingDelay, DEFAULT_PACING_CONFIG, type ImPacingConfig 
 import { calculateHumanTypingDelay } from '../config/humanTypingTimeline';
 import { sanitizeCompanionBubble } from './humanizeOutputGate';
 import { resolveSticker, resolveCompensationEmoji } from '../../components/emoji/StickerSemanticResolver';
+import { resolveLocalStickerUri } from '../../components/emoji/stickerUriCache';
 import { CasBlobStore } from '../../services/agent/vfs/casBlobStore';
 import { applyBatchSafely } from '../../services/sandbox/diff/fuzzyPatcher';
 import {
@@ -54,7 +55,7 @@ export interface DispatchStickerResult {
 
 export class VisibilityTicker {
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private listeners: Set<() => void> = new Set();
+  private listeners: Set<(revealedMessages?: ImMessage[]) => void> = new Set();
   private idleListeners: Set<() => void> = new Set();
   private threadId: string;
   private space: PixorySpace;
@@ -73,16 +74,18 @@ export class VisibilityTicker {
 
   private handleAppStateChange = (nextState: AppStateStatus) => {
     if (nextState === 'active') {
-      void revealPendingMessages(this.space, this.threadId, Date.now())
-        .then(() => {
-          this.notifyReveal();
+      void revealPendingMessagesDetailed(this.space, this.threadId, Date.now())
+        .then((res) => {
+          if (res.revealedCount > 0 && res.revealedMessages.length > 0) {
+            this.notifyReveal(res.revealedMessages);
+          }
           this.scheduleNextTick();
         })
         .catch(() => {});
     }
   };
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (revealedMessages?: ImMessage[]) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
@@ -92,9 +95,9 @@ export class VisibilityTicker {
     return () => this.idleListeners.delete(listener);
   }
 
-  private notifyReveal() {
+  private notifyReveal(revealedMessages?: ImMessage[]) {
     for (const listener of this.listeners) {
-      listener();
+      listener(revealedMessages);
     }
   }
 
@@ -134,9 +137,14 @@ export class VisibilityTicker {
 
     this.timer = setTimeout(async () => {
       if (this.isDisposed) return;
-      await revealPendingMessages(this.space, this.threadId, Date.now()).catch(() => 0);
+      const revealed = await revealPendingMessagesDetailed(this.space, this.threadId, Date.now()).catch(() => ({
+        revealedCount: 0,
+        revealedMessages: [] as ImMessage[],
+      }));
       if (this.isDisposed) return;
-      this.notifyReveal();
+      if (revealed.revealedCount > 0) {
+        this.notifyReveal(revealed.revealedMessages);
+      }
       this.scheduleNextTick().catch(() => {});
     }, waitMs);
   }
@@ -661,7 +669,10 @@ export class BurstMessageDispatcher {
     }
 
     // 解析具体贴纸（支持内置与外部导入库）
-    const sticker = resolveSticker(emotionWord, { personaStyle: options?.personaStyle || undefined });
+    const sticker = resolveSticker(emotionWord, {
+      personaStyle: options?.personaStyle || undefined,
+      space: this.space,
+    });
     if (!sticker) {
       this.turnsSinceLastSticker += 1;
       const compensation = resolveCompensationEmoji(emotionWord);
@@ -691,6 +702,7 @@ export class BurstMessageDispatcher {
     this.pendingFallbackCompensationEmoji = null;
     const visibleAt = Date.now() + this.accumulatedDelay;
 
+    const resolvedStickerUri = resolveLocalStickerUri(sticker.animatedUri, this.space, sticker.id);
     const message: ImMessage = {
       id: `msg_ai_stk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       threadId: this.threadId,
@@ -698,12 +710,12 @@ export class BurstMessageDispatcher {
       role: 'assistant',
       content: sticker.name,
       type: 'sticker',
-      imageUri: sticker.animatedUri,
+      imageUri: resolvedStickerUri,
       metadata: {
         sticker: {
           id: sticker.id,
           name: sticker.name,
-          animatedUri: sticker.animatedUri,
+          animatedUri: resolvedStickerUri,
           previewUri: sticker.previewUri,
           width: sticker.width,
           height: sticker.height,

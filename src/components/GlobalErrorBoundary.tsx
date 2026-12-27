@@ -397,7 +397,7 @@ const styles = StyleSheet.create({
   card: {
     backgroundColor: colors.background.surface,
     borderRadius: radius.lg,
-    borderWidth: StyleSheet.hairlineWidth, // 遵循 .impeccable.md 卡片微边框规范
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border.default,
     padding: spacing[5],
     gap: rhythm.entryCardGap,

@@ -7,6 +7,10 @@ export interface UseImageMultiSelectOptions {
    * (for example while a paged cursor query is loading or waiting for interactions).
    */
   preserveSelection?: boolean;
+  /** Opens directly in multi-select mode (e.g. from IpDetail peek "多选"). */
+  initialSelectionMode?: boolean;
+  /** Pre-selected asset IDs when entering directly in selection mode. */
+  initialSelectedImageIds?: number[];
 }
 
 export function useImageMultiSelect(
@@ -14,8 +18,13 @@ export function useImageMultiSelect(
   options?: UseImageMultiSelectOptions,
 ) {
   const preserveSelection = options?.preserveSelection ?? false;
-  const [selectedImageIds, setSelectedImageIds] = useState<number[]>([]);
-  const [selectionModeActive, setSelectionModeActive] = useState(false);
+  const initialIds = options?.initialSelectedImageIds;
+  const [selectedImageIds, setSelectedImageIds] = useState<number[]>(() =>
+    initialIds && initialIds.length > 0 ? [...new Set(initialIds)] : [],
+  );
+  const [selectionModeActive, setSelectionModeActive] = useState(() =>
+    Boolean(options?.initialSelectionMode || (initialIds && initialIds.length > 0)),
+  );
   const selectedCount = selectedImageIds.length;
   const isSelectionMode = selectionModeActive || selectedCount > 0;
   const visibleIdSet = useMemo(() => new Set(visibleImageIds), [visibleImageIds]);

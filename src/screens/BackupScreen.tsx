@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Pressable, StyleSheet, Text, View, TextInput } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { PasswordInput } from '../components/PasswordInput';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
 
@@ -53,6 +54,7 @@ export function BackupScreen({ space = 'normal', taskToken = null, refreshToken,
   const [lastBackup, setLastBackup] = useState<BackupResultView | null>(null);
   const [lastEncryptedPack, setLastEncryptedPack] = useState<EncryptedPackResult | null>(null);
   const [personalSecret, setPersonalSecret] = useState('');
+  const [showPersonalSecret, setShowPersonalSecret] = useState(false);
   
   const { data, isLoading, errorMessage, reload } = useScreenLoad<BackupScreenData>(
     async () => {
@@ -318,12 +320,16 @@ export function BackupScreen({ space = 'normal', taskToken = null, refreshToken,
 
         {space === 'personal' ? (
           <View style={{ gap: 16 }}>
-            <TextInput
+            <PasswordInput
+              clearable
+              editable={!isBackingUp}
               onChangeText={setPersonalSecret}
+              onToggleShowPassword={() => setShowPersonalSecret((prev) => !prev)}
               placeholder="再次输入 Personal System 密码"
-              placeholderTextColor="#767676"
-              secureTextEntry
-              style={styles.secretInput}
+              returnKeyType="done"
+              secureTextEntry={!showPersonalSecret}
+              showPassword={showPersonalSecret}
+              size="lg"
               value={personalSecret}
             />
             <Pressable
@@ -619,15 +625,5 @@ const styles = StyleSheet.create({
   resultActionContainer: {
     alignItems: 'flex-end',
     marginTop: 12,
-  },
-  secretInput: {
-    backgroundColor: '#ffffff',
-    borderColor: '#e5e5e5',
-    borderRadius: 8,
-    borderWidth: 1,
-    color: '#1a1c1c',
-    fontSize: 15,
-    minHeight: 44,
-    paddingHorizontal: 12,
   },
 });

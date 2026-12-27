@@ -35,7 +35,7 @@ import {
   ImmersiveIpStickyHeader,
   ImmersivePageBackdrop,
 } from '../components/ImmersiveIpGalleryChrome';
-import { emitAssetPatched } from '../services/assetMutationEvents';
+import { emitAssetPatched, getAssetMutationVersion } from '../services/assetMutationEvents';
 import { PageStateBlock } from '../components/PageStateBlock';
 import { PersonalStealthCurtain } from '../components/PersonalStealthCurtain';
 import { ScreenScaffold } from '../components/ScreenScaffold';
@@ -68,6 +68,7 @@ import { useAssetListPreferences } from '../services/assetListPreferences';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
 import { useStableBottomInset } from '../hooks/useStableTopInset';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { openViewerFromGallery, type OpenImageViewerFn } from '../navigation/openViewerFromGallery';
 import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 
 interface TagResultScreenProps {
@@ -76,9 +77,8 @@ interface TagResultScreenProps {
   refreshToken: number;
   onBack: () => void;
   onChanged?: () => void;
-  onOpenImage: (imageId: number, context: ImageViewerContext, heroOriginRect?: HeroSourceRect | null, heroScopeKey?: string) => void;
+  onOpenImage: OpenImageViewerFn;
   onOpenImageDetail: (imageId: number) => void;
-  onStartBatchManagement: (ipId: number, imageId: number) => void;
   onSendToAi?: (images: ImageListItem[]) => void;
 }
 
@@ -232,6 +232,9 @@ export function TagResultScreen({
     },
     ['TagResultScreen:meta', tagId, refreshToken, space],
     {
+      keepPreviousData: true,
+      scopeKey: `${space}:${tagId}`,
+      cacheVersion: getAssetMutationVersion(space),
       formatError: (error) => {
         const message = error instanceof Error ? error.message : '未知错误';
         return message === '没有找到这个标签。' ? message : `读取标签结果失败：${message}`;
@@ -577,25 +580,14 @@ export function TagResultScreen({
         }
       : { type: 'tag', tagId, space, orderBy: sortOrder };
 
-    void (collectionRef.current?.measureAssetRect(imageId) ?? Promise.resolve(null))
-      .catch(() => null)
-      .then((heroRect) => {
-        const thumbnailUri = asset?.coverThumbnailFileUri ?? asset?.thumbnailFileUri ?? null;
-        onOpenImage(
-          imageId,
-          viewerContext,
-          heroRect
-            ? {
-                ...heroRect,
-                thumbnailUri,
-                assetWidth: asset?.width,
-                assetHeight: asset?.height,
-                dominantHex: asset?.dominantHex,
-              }
-            : null,
-          heroScopeKey,
-        );
-      });
+    openViewerFromGallery({
+      imageId,
+      asset,
+      viewerContext,
+      collectionRef,
+      heroScopeKey,
+      onOpenImage,
+    });
   }
 
   function handleImageLongPress(imageId: number) {
@@ -699,7 +691,6 @@ export function TagResultScreen({
       );
       setPeekImage((prev) => (prev && prev.id === target.id ? { ...prev, isFavorite: nextFavorite } : prev));
       emitAssetPatched(space, target.id, { isFavorite: nextFavorite });
-      onChanged?.();
     } catch (error) {
       const message = error instanceof Error ? error.message : '未知错误';
       showToast(`收藏状态更新失败：${message}`);

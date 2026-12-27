@@ -189,6 +189,15 @@ interface PixoryMediaNativeModule {
   stopAudioRecording(): Promise<NativeAudioRecordingResult>;
   cancelAudioRecording(): Promise<boolean>;
   getAudioRecordingAmplitude?(): Promise<number>;
+  setSystemWallpaper?(sourceUri: string, target: 'lock' | 'home' | 'both'): Promise<boolean>;
+  openPdfUri?(uri: string): Promise<boolean>;
+  renderLocalHtmlFileToPdf?(
+    htmlFileUri: string,
+    outputPdfUri: string,
+    widthPt: number,
+    heightPt: number,
+    dpi: number,
+  ): Promise<{ uri: string; pageCount: number; size: number }>;
 }
 
 const nativeModule = NativeModules.PixoryMediaModule as PixoryMediaNativeModule | undefined;
@@ -251,7 +260,11 @@ export function copyFileToSafWithProgress(
   mimeType?: string | null,
   taskId?: string | null
 ): Promise<NativeCopyResult> {
-  return requireNativeModule().copyFileToSafWithProgress(sourceUri, destinationDirUri, displayName, mimeType ?? null, { taskId: taskId ?? null });
+  const mod = requireNativeModule();
+  if (typeof mod.copyFileToSafWithProgress !== 'function') {
+    return Promise.reject(new Error('当前安装包不支持原生 SAF 流式拷贝。'));
+  }
+  return mod.copyFileToSafWithProgress(sourceUri, destinationDirUri, displayName, mimeType ?? null, { taskId: taskId ?? null });
 }
 
 export function getNativeVideoMetadata(sourceUri: string): Promise<NativeVideoMetadata> {
@@ -700,4 +713,61 @@ export function getNativeAudioRecordingAmplitude(): Promise<number> {
     return Promise.resolve(simAmp);
   }
   return mod.getAudioRecordingAmplitude();
+}
+
+export type NativeWallpaperTarget = 'lock' | 'home' | 'both';
+
+export function hasNativeWallpaperSupport(): boolean {
+  return Boolean(nativeModule && typeof nativeModule.setSystemWallpaper === 'function');
+}
+
+export function setNativeSystemWallpaper(
+  sourceUri: string,
+  target: NativeWallpaperTarget,
+): Promise<boolean> {
+  if (!nativeModule || typeof nativeModule.setSystemWallpaper !== 'function') {
+    return Promise.reject(new Error('当前安装包不支持原生直设壁纸，请升级最新 APK。'));
+  }
+  return nativeModule.setSystemWallpaper(sourceUri, target);
+}
+
+export function hasNativeSafStreamCopySupport(): boolean {
+  return (
+    Platform.OS === 'android' &&
+    Boolean(nativeModule && typeof nativeModule.copyFileToSafWithProgress === 'function')
+  );
+}
+
+export function hasNativeOpenPdfSupport(): boolean {
+  return (
+    Platform.OS === 'android' &&
+    Boolean(nativeModule && typeof nativeModule.openPdfUri === 'function')
+  );
+}
+
+export function openNativePdfUri(uri: string): Promise<boolean> {
+  if (Platform.OS !== 'android' || !nativeModule || typeof nativeModule.openPdfUri !== 'function') {
+    return Promise.resolve(false);
+  }
+  return nativeModule.openPdfUri(uri);
+}
+
+export function hasNativeLocalPdfRenderSupport(): boolean {
+  return (
+    Platform.OS === 'android' &&
+    Boolean(nativeModule && typeof nativeModule.renderLocalHtmlFileToPdf === 'function')
+  );
+}
+
+export function renderNativeLocalHtmlFileToPdf(
+  htmlFileUri: string,
+  outputPdfUri: string,
+  widthPt: number,
+  heightPt: number,
+  dpi = 300,
+): Promise<{ uri: string; pageCount: number; size: number }> {
+  if (!nativeModule || typeof nativeModule.renderLocalHtmlFileToPdf !== 'function') {
+    return Promise.reject(new Error('当前安装包不支持原生本地 HTML 高清 PDF 渲染。'));
+  }
+  return nativeModule.renderLocalHtmlFileToPdf(htmlFileUri, outputPdfUri, widthPt, heightPt, dpi);
 }

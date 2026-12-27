@@ -75,6 +75,7 @@ import {
 import { InWindowModal } from '../InWindowModal';
 import { PersonalStealthCurtain } from '../PersonalStealthCurtain';
 import { useOnRouteResume, useRouteFocus } from '../RootOverlayPortal';
+import { getAssetMutationVersion } from '../../services/assetMutationEvents';
 import { SecureImage } from '../SecureImage';
 import {
   ConstellationListSheet,
@@ -367,6 +368,9 @@ const ConstellationZoomSlot = memo(function ConstellationZoomSlot({
 export interface ChromaticConstellationModalProps {
   visible: boolean;
   space: PixorySpace;
+  /** Optional IP scope to render a single-IP Color Observatory. */
+  ipId?: number;
+  title?: string;
   onClose: () => void;
   /** Opens ImageViewerScreen WITHOUT closing this modal so RouteFocusContext preserves zoom/pan/drawer. */
   onOpenImage: (point: ConstellationSourcePoint) => void;
@@ -379,6 +383,8 @@ export interface ChromaticConstellationModalProps {
 export const ChromaticConstellationModal = memo(function ChromaticConstellationModal({
   visible,
   space,
+  ipId,
+  title,
   onClose,
   onOpenImage,
   onToast,
@@ -658,7 +664,7 @@ export const ChromaticConstellationModal = memo(function ChromaticConstellationM
     let cancelled = false;
     setIsLoading(true);
     void runWithDatabaseSpace(space, (db) =>
-      imageRepository.listChromaticConstellationPoints(db, CONSTELLATION_MAX_POINTS),
+      imageRepository.listChromaticConstellationPoints(db, CONSTELLATION_MAX_POINTS, ipId != null ? { ipId } : undefined),
     )
       .then((res) => {
         if (cancelled) return;
@@ -679,7 +685,7 @@ export const ChromaticConstellationModal = memo(function ChromaticConstellationM
     return () => {
       cancelled = true;
     };
-  }, [onToast, resetCamera, space, visible]);
+  }, [ipId, onToast, resetCamera, space, visible]);
 
   // Reconcile surviving nodes when returning from ImageViewerScreen via RouteFocusContext (keeps drawer & scroll!)
   const reconcileOnResume = useCallback(async () => {
@@ -711,9 +717,13 @@ export const ChromaticConstellationModal = memo(function ChromaticConstellationM
     }
   }, [space]);
 
-  useOnRouteResume(visible, () => {
-    void reconcileOnResume();
-  });
+  useOnRouteResume(
+    visible,
+    () => {
+      void reconcileOnResume();
+    },
+    () => getAssetMutationVersion(space),
+  );
 
   const syncViewportSnapshot = useCallback((scale: number, tx: number, ty: number) => {
     setViewportSnapshot({ scale, tx, ty });
@@ -1958,7 +1968,7 @@ export const ChromaticConstellationModal = memo(function ChromaticConstellationM
             </Pressable>
 
             <View style={styles.topTitleCol}>
-              <Text style={styles.topTitle}>色彩星盘</Text>
+              <Text style={styles.topTitle}>{title ? `${title} · 色彩星盘` : '色彩星盘'}</Text>
               <Text style={styles.topSubtitleMono}>
                 {layout.nodes.length} 作品 · OKLAB
                 {unindexedCount > 0 ? ` · ${unindexedCount} 待索引` : ''}

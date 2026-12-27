@@ -367,8 +367,8 @@ test('getUniqueOrderedPostcardStylesForPage eliminates duplicate architectures a
   assert.doesNotMatch(rendererSrc, /onDisplay=\{handleLoad\}/);
   assert.doesNotMatch(rendererSrc, /decodeTargetSize=\{ZINE_DECODE_TARGET\}/);
   assert.doesNotMatch(rendererSrc, /recyclingKey=/);
-  assert.match(primitivesSrc, /galleryFloatOuter[\s\S]*?backgroundColor:\s*theme\.cardBg/);
-  assert.doesNotMatch(primitivesSrc, /galleryFloatOuter[\s\S]*?elevation:\s*4/);
+  assert.match(primitivesSrc, /GalleryFloatShadowUnderlay/);
+  assert.doesNotMatch(primitivesSrc, /elevation:\s*\d/);
 });
 
 test('WP2: buildFilteredPostcardPage deletes images cleanly, keeps >=1, downgrades contact-sheet <=3, and textOverrides hide empty strings', () => {
@@ -492,4 +492,151 @@ test('WP2/WP4: 9:16 lockscreen clock safe zone (>=23%), dual-track view-shot mod
   assert.match(modalSrc, /effectiveExportSide/);
   assert.match(modalSrc, /ZinePostcardEditorSheet/);
   assert.match(modalSrc, /finally\s*\{[\s\S]*?deleteAsync/);
+});
+
+test('Phase 1 Layer-3 Collision Guard guarantees zero text-swatch, text-text, and text-slot overlap across all styles, craft borders & aspects', () => {
+  const { getEligibleCraftPlugins } = loadTsModule('src/utils/postcardBorderRegistry.ts');
+  const testPages = [
+    {
+      label: 'solo-latin-long',
+      ipName: 'Nier: Automata — Café Lumière Vol. 02',
+      page: {
+        template: 'optical-mat-solo',
+        images: [{ ...samplePortrait, originalFilename: 'Nier Automata Midnight Terrace Study.png' }],
+        plateLabel: 'PLATE 01',
+        pageNumber: 3,
+        accentHexes: ['#355070', '#6D597A', '#B56576', '#E56B6F', '#EAAC8B'],
+      },
+    },
+    {
+      label: 'twin-cjk',
+      ipName: '初夏微风典藏画集',
+      page: {
+        template: 'paired-dialogue',
+        images: [samplePortrait, sampleLandscape],
+        plateLabel: 'PLATE 02–03',
+        pageNumber: 4,
+        accentHexes: ['#355070', '#2A9D8F', '#E9C46A', '#F4A261', '#E56B6F'],
+      },
+    },
+    {
+      label: 'triptych',
+      ipName: 'CHUXIA',
+      page: {
+        template: 'triptych-contact',
+        images: [samplePortrait, sampleLandscape, { ...samplePortrait, id: 901 }],
+        plateLabel: 'PLATE 04–06',
+        pageNumber: 5,
+        accentHexes: ['#355070', '#2A9D8F', '#E9C46A', '#F4A261'],
+      },
+    },
+  ];
+
+  const aspectSizes = [
+    ['3:4', 280, 373, 0],
+    ['3:2', 373, 248, 0],
+    ['1:1', 300, 300, 0],
+    ['9:16', 270, 480, 0.23],
+  ];
+
+  for (const { label, ipName, page } of testPages) {
+    for (const [aspect, w, h, topSafe] of aspectSizes) {
+      for (const styleSpec of ZINE_POSTCARD_STYLES) {
+        const geo = computePostcardLayout({
+          page,
+          styleSpec,
+          ipName,
+          showPlateCode: true,
+          cardWidth: w,
+          cardHeight: h,
+          topSafeInsetRatio: topSafe,
+        });
+        for (let i = 0; i < geo.textBlocks.length; i += 1) {
+          for (let j = i + 1; j < geo.textBlocks.length; j += 1) {
+            assert.equal(
+              rectsOverlap(geo.textBlocks[i], geo.textBlocks[j]),
+              false,
+              `text-text overlap in ${styleSpec.id} (${label}, ${aspect}): ${geo.textBlocks[i].id} vs ${geo.textBlocks[j].id}`,
+            );
+          }
+          for (const slot of geo.slots) {
+            assert.equal(
+              rectsOverlap(geo.textBlocks[i], slot),
+              false,
+              `text-slot overlap in ${styleSpec.id} (${label}, ${aspect}): ${geo.textBlocks[i].id}`,
+            );
+          }
+        }
+        if (geo.swatchStrip.visible && geo.swatchStrip.items.length > 0) {
+          const swRect = {
+            x: geo.swatchStrip.x,
+            y: geo.swatchStrip.y,
+            w: geo.swatchStrip.w,
+            h: Math.max(geo.swatchStrip.h, geo.swatchStrip.dotSize),
+          };
+          for (const tb of geo.textBlocks) {
+            assert.equal(
+              rectsOverlap(swRect, tb),
+              false,
+              `swatch-text overlap in ${styleSpec.id} (${label}, ${aspect}): ${tb.id}`,
+            );
+          }
+          for (const slot of geo.slots) {
+            assert.equal(
+              rectsOverlap(swRect, slot),
+              false,
+              `swatch-slot overlap in ${styleSpec.id} (${label}, ${aspect})`,
+            );
+          }
+        }
+      }
+
+      // Also test all craft borders (including ticket-stub & deckle-edge)
+      for (const plugin of getEligibleCraftPlugins(page.images, aspect, { skiaAvailable: true })) {
+        const borderGeo = plugin.resolveBorderGeometry({
+          width: w,
+          height: h,
+          aspect,
+          isDarkPaper: false,
+          borderInkColor: '#171614',
+          mutedInkColor: '#77726A',
+          seed: 42,
+        });
+        const geo = computePostcardLayout({
+          page,
+          styleSpec: ZINE_POSTCARD_STYLES[0],
+          ipName,
+          showPlateCode: true,
+          cardWidth: w,
+          cardHeight: h,
+          topSafeInsetRatio: topSafe,
+          craftBorder: borderGeo,
+        });
+        for (let i = 0; i < geo.textBlocks.length; i += 1) {
+          for (let j = i + 1; j < geo.textBlocks.length; j += 1) {
+            assert.equal(
+              rectsOverlap(geo.textBlocks[i], geo.textBlocks[j]),
+              false,
+              `craft text-text overlap in ${plugin.id} (${label}, ${aspect}): ${geo.textBlocks[i].id} vs ${geo.textBlocks[j].id}`,
+            );
+          }
+        }
+        if (geo.swatchStrip.visible && geo.swatchStrip.items.length > 0) {
+          const swRect = {
+            x: geo.swatchStrip.x,
+            y: geo.swatchStrip.y,
+            w: geo.swatchStrip.w,
+            h: Math.max(geo.swatchStrip.h, geo.swatchStrip.dotSize),
+          };
+          for (const tb of geo.textBlocks) {
+            assert.equal(
+              rectsOverlap(swRect, tb),
+              false,
+              `craft swatch-text overlap in ${plugin.id} (${label}, ${aspect}): ${tb.id}`,
+            );
+          }
+        }
+      }
+    }
+  }
 });

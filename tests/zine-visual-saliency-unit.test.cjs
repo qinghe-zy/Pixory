@@ -135,9 +135,9 @@ test('WP4/WP5 privacy & tactile guards: personal space skips saliency temp I/O, 
   assert.match(rendererSrc, /space === 'personal'/);
   assert.match(rendererSrc, /extractSaliencyAnchorJs/);
 
-  // WP5 tactile guards
+  // WP5 tactile guards (Phase 1 removed idle slotBreathingClip/1.014 scale wrapper to prevent Fabric blanking)
   assert.match(readerSrc, /specularFoldHighlight/);
-  assert.match(readerSrc, /slotBreathingClip[\s\S]*?overflow:\s*'hidden'/);
-  assert.match(readerSrc, /1\.014/);
+  assert.match(readerSrc, /isSlotTurning/);
+  assert.doesNotMatch(readerSrc, /slotBreathingClip/);
   assert.match(primitivesSrc, /buildBacklitSlideGlowSpec/);
 });

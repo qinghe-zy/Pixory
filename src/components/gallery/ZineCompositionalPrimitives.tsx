@@ -18,6 +18,20 @@ import {
   ZINE_ARTWORK_PRINT_RADIUS,
   type ZinePixelPlacedBlock,
 } from '../../utils/zineSpreadPixelLayout';
+import {
+  PAPER_SURFACE_SPEC,
+  PASSE_PARTOUT_SPEC,
+  PLATE_MARK_SPEC,
+  type ZineMountLayoutMode,
+} from '../../utils/zinePhysicalCraft';
+import {
+  ArchivalCornersOverlay,
+  CopperplateImpressionOverlay,
+  GalleryFloatShadowUnderlay,
+  PassePartoutBevelOverlay,
+  TiledRgbaPaperOverlay,
+  UnryuWashiSparseSvgLayer,
+} from './ZinePaperMaterialLayers';
 
 export interface ZinePrimitiveTheme {
   bg: string;
@@ -33,27 +47,76 @@ export interface ZinePrimitiveTheme {
 }
 
 /**
- * Seamless vector micro-texture overlay (`grain-subtle`, `cotton-fiber`, `fine-tooth`)
- * kept at restrained 4%–8% opacity so digital paper gains tactile museum warmth.
+ * Restrained archival paper surface (`none`, `grain-subtle`, `cotton-fiber`, `fine-tooth`,
+ * `unryu-washi`, `baryta-silver`):
+ * - `'none'` renders null (0 nodes, pure crisp paper).
+ * - PNG tile & SVG pattern are strictly mutually exclusive (NEVER double-stacked!).
+ * - PNG tiles are whispered gently at 0.042–0.072 opacity directly on `<Image>` (zero dirty washout).
  */
 export const ZinePaperTextureLayer = memo(function ZinePaperTextureLayer({
   color,
   opacity,
-  texture = 'grain-subtle',
+  texture = 'none',
+  width,
+  height,
 }: {
   color: string;
   opacity: number;
   texture?: ZinePaperTextureKind;
+  width?: number;
+  height?: number;
 }) {
   const rawId = useId();
   const patternId = `zineTex_${rawId.replace(/[^a-zA-Z0-9]/g, '')}`;
-  const effOpacity = Math.max(0.032, Math.min(0.085, opacity * (texture === 'grain-subtle' ? 1.1 : 1.75)));
+  if (texture === 'none') {
+    return null;
+  }
+  const isLightInk = color.toUpperCase() === '#FFFFFF';
+  const hasExplicitDims = typeof width === 'number' && width > 0 && typeof height === 'number' && height > 0;
+
+  // Airy sparse 180×180 handmade kozo fiber vector layer (replaces blotchy gray PNG washout)
+  if (texture === 'unryu-washi') {
+    const spec = PAPER_SURFACE_SPEC['unryu-washi'];
+    return (
+      <UnryuWashiSparseSvgLayer
+        isDarkPaper={isLightInk}
+        opacity={isLightInk ? spec.darkOpacity : spec.lightOpacity}
+      />
+    );
+  }
+
+  if (hasExplicitDims && (texture === 'cotton-fiber' || texture === 'baryta-silver')) {
+    const spec = PAPER_SURFACE_SPEC[texture];
+    const pngOpacity = isLightInk ? spec.darkOpacity : spec.lightOpacity;
+    return (
+      <TiledRgbaPaperOverlay
+        height={height}
+        opacity={pngOpacity}
+        texture={texture}
+        width={width}
+      />
+    );
+  }
+
+  const effOpacity = Math.max(0.022, Math.min(0.052, opacity * 1.15));
 
   return (
     <View pointerEvents="none" style={StyleSheet.absoluteFill}>
       <Svg height="100%" width="100%">
         <Defs>
-          {texture === 'cotton-fiber' ? (
+          {texture === 'baryta-silver' ? (
+            <Pattern height="28" id={patternId} patternUnits="userSpaceOnUse" width="28">
+              {/* Restrained darkroom baryta silver-halide satin micro-grain */}
+              <Rect fill={color} fillOpacity={effOpacity * 0.72} height="1" width="1" x="3" y="4" />
+              <Rect fill={color} fillOpacity={effOpacity * 0.44} height="1" width="1" x="11" y="2" />
+              <Rect fill={color} fillOpacity={effOpacity * 0.8} height="1" width="1" x="19" y="7" />
+              <Rect fill={color} fillOpacity={effOpacity * 0.52} height="1" width="1" x="6" y="13" />
+              <Rect fill={color} fillOpacity={effOpacity * 0.68} height="1" width="1" x="15" y="16" />
+              <Rect fill={color} fillOpacity={effOpacity * 0.46} height="1" width="1" x="24" y="14" />
+              <Rect fill={color} fillOpacity={effOpacity * 0.76} height="1" width="1" x="9" y="23" />
+              <Rect fill={color} fillOpacity={effOpacity * 0.56} height="1" width="1" x="21" y="25" />
+            </Pattern>
+          ) : texture === 'cotton-fiber' ? (
             <Pattern height="48" id={patternId} patternUnits="userSpaceOnUse" width="48">
               {/* Organic archival cotton paper fiber threads & subtle pulp tooth (Fabric-safe SVG tile) */}
               <Line stroke={color} strokeOpacity={effOpacity * 0.62} strokeWidth={0.55} x1="2" x2="13" y1="7" y2="8.5" />
@@ -106,14 +169,17 @@ export const ZinePaperTextureLayer = memo(function ZinePaperTextureLayer({
 });
 
 /**
- * Physical gallery mounting wrapper around an artwork (`raw-bevel`, `passe-partout`,
- * `darkroom-proof`, `gallery-float`, `hairline-offset`). Pressable so single-image and
- * multi-image artworks open the unified preview card identically.
+ * Curated 5-mount physical gallery framing wrapper (`none`, `gallery-float`, `passe-partout`,
+ * `plate-mark`, `archival-corners`) with layout-aware `mountMode` (`full` | `compact` | `group-plate`):
+ * - Zero ugly black boxes, zero Win95 hard borders, zero nested `overflow: 'hidden'` around `SecureImage`.
+ * - Preserves identical 2-View tree depth around `children` so mount changes NEVER unmount `SecureImage`.
  */
 export const ZineMountedFrame = memo(function ZineMountedFrame({
   width,
   height,
-  mount = 'raw-bevel',
+  mount = 'none',
+  mountMode = 'full',
+  isDarkPaper = false,
   theme,
   backlitGlowHex,
   onPress,
@@ -123,6 +189,9 @@ export const ZineMountedFrame = memo(function ZineMountedFrame({
   width: number;
   height: number;
   mount?: ZineFrameMountStyle;
+  mountMode?: ZineMountLayoutMode;
+  paperTexture?: ZinePaperTextureKind;
+  isDarkPaper?: boolean;
   theme: ZinePrimitiveTheme;
   /** Optional artwork dominant hex to cast a restrained 1px cold-light rim glow on dark archival papers. */
   backlitGlowHex?: string | null;
@@ -130,102 +199,110 @@ export const ZineMountedFrame = memo(function ZineMountedFrame({
   onPressIn?: () => void;
   children: ReactNode;
 }) {
+  const isCompact = mountMode === 'compact';
+  const effectiveMount: ZineFrameMountStyle =
+    mountMode === 'unsupported' || mountMode === 'group-plate' ? 'none' : mount;
+
   const backlitSpec = backlitGlowHex ? buildBacklitSlideGlowSpec(backlitGlowHex) : null;
-  const backlitOuterOverride = backlitSpec
-    ? {
-        borderWidth: 1,
-        borderColor: backlitSpec.hairlineRgba,
-        shadowColor: backlitSpec.glowHex,
-        shadowOpacity: 0.22,
-        shadowRadius: 10,
-        shadowOffset: { width: 0, height: 2 },
-      }
-    : null;
-  const { outerStyle, innerStyle } = (() => {
+  const backlitOuterOverride =
+    backlitSpec && effectiveMount === 'none'
+      ? {
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: backlitSpec.hairlineRgba,
+        }
+      : null;
+
+  const { outerStyle, innerStyle, innerW, innerH } = (() => {
     const aspectRatio = width / Math.max(1, height);
-    if (mount === 'passe-partout') {
-      const pad = Math.max(8, Math.min(16, Math.round(Math.min(width, height) * 0.055)));
+
+    if (effectiveMount === 'passe-partout') {
+      const padRatio = isCompact
+        ? PASSE_PARTOUT_SPEC.compactPadRatio
+        : PASSE_PARTOUT_SPEC.fullPadRatio;
+      const minPad = isCompact ? PASSE_PARTOUT_SPEC.compactPadMinDp : PASSE_PARTOUT_SPEC.fullPadMinDp;
+      const maxPad = isCompact ? PASSE_PARTOUT_SPEC.compactPadMaxDp : PASSE_PARTOUT_SPEC.fullPadMaxDp;
+      const pad = Math.max(minPad, Math.min(maxPad, Math.round(Math.min(width, height) * padRatio)));
       const availW = Math.max(36, width - pad * 2);
       const availH = Math.max(36, height - pad * 2);
-      // Preserve exact artwork aspect ratio so inner bevel hugs the artwork edge-to-edge with zero mat gap
-      let innerW = availW;
-      let innerH = Math.round(innerW / aspectRatio);
-      if (innerH > availH) {
-        innerH = availH;
-        innerW = Math.round(innerH * aspectRatio);
+      let computedW = availW;
+      let computedH = Math.round(computedW / aspectRatio);
+      if (computedH > availH) {
+        computedH = availH;
+        computedW = Math.round(computedH * aspectRatio);
       }
+      const safeW = Math.max(36, computedW);
+      const safeH = Math.max(36, computedH);
+      const matPalette = isDarkPaper ? PASSE_PARTOUT_SPEC.dark : PASSE_PARTOUT_SPEC.light;
       return {
+        innerW: safeW,
+        innerH: safeH,
         outerStyle: [
           styles.passePartoutOuter,
           {
             width,
             height,
-            backgroundColor: theme.cardBg,
-            borderColor: theme.hairline,
+            backgroundColor: matPalette.matBg,
+            borderColor: matPalette.outerBorder,
             borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
           },
         ],
         innerStyle: [
-          styles.bevelInner,
+          styles.passePartoutWindowInner,
           {
-            width: Math.max(36, innerW),
-            height: Math.max(36, innerH),
-            borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
-            borderTopColor: theme.bevelTopLeft,
-            borderLeftColor: theme.bevelTopLeft,
-            borderRightColor: theme.bevelBottomRight,
-            borderBottomColor: theme.bevelBottomRight,
+            width: safeW,
+            height: safeH,
+            borderRadius: 0,
           },
         ],
       };
     }
 
-    if (mount === 'darkroom-proof') {
-      const sidePad = Math.max(6, Math.min(12, Math.round(width * 0.035)));
-      const bottomPad = Math.round(sidePad * 2.1);
-      const availW = Math.max(36, width - sidePad * 2);
-      const availH = Math.max(36, height - sidePad - bottomPad);
-      let innerW = availW;
-      let innerH = Math.round(innerW / aspectRatio);
-      if (innerH > availH) {
-        innerH = availH;
-        innerW = Math.round(innerH * aspectRatio);
+    if (effectiveMount === 'plate-mark') {
+      // Inset copperplate intaglio deboss impression (stays strictly inside slot bounds -> zero neighbor overlap)
+      const pad = Math.max(
+        PLATE_MARK_SPEC.padMinDp,
+        Math.min(PLATE_MARK_SPEC.padMaxDp, Math.round(Math.min(width, height) * PLATE_MARK_SPEC.padRatio)),
+      );
+      const availW = Math.max(36, width - pad * 2);
+      const availH = Math.max(36, height - pad * 2);
+      let computedW = availW;
+      let computedH = Math.round(computedW / aspectRatio);
+      if (computedH > availH) {
+        computedH = availH;
+        computedW = Math.round(computedH * aspectRatio);
       }
+      const safeW = Math.max(36, computedW);
+      const safeH = Math.max(36, computedH);
       return {
+        innerW: safeW,
+        innerH: safeH,
         outerStyle: [
-          styles.darkroomProofOuter,
+          styles.plateMarkHost,
           {
             width,
             height,
-            paddingTop: sidePad,
-            paddingHorizontal: sidePad,
-            paddingBottom: bottomPad,
-            backgroundColor: theme.cardBg,
-            borderColor: theme.hairline,
-            borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
           },
         ],
         innerStyle: [
-          styles.darkroomInnerRule,
+          styles.galleryFloatClip,
           {
-            width: Math.max(36, innerW),
-            height: Math.max(36, innerH),
-            borderColor: theme.inkPrimary,
+            width: safeW,
+            height: safeH,
             borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
           },
         ],
       };
     }
 
-    if (mount === 'gallery-float') {
+    if (effectiveMount === 'archival-corners') {
       return {
+        innerW: width,
+        innerH: height,
         outerStyle: [
-          styles.galleryFloatOuter,
+          styles.rawBevelOuter,
           {
             width,
             height,
-            backgroundColor: theme.cardBg,
-            borderColor: theme.hairline,
             borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
           },
         ],
@@ -240,57 +317,47 @@ export const ZineMountedFrame = memo(function ZineMountedFrame({
       };
     }
 
-    if (mount === 'hairline-offset') {
-      const gap = 5;
-      const availW = Math.max(36, width - gap * 2);
-      const availH = Math.max(36, height - gap * 2);
-      let innerW = availW;
-      let innerH = Math.round(innerW / aspectRatio);
-      if (innerH > availH) {
-        innerH = availH;
-        innerW = Math.round(innerH * aspectRatio);
-      }
+    if (effectiveMount === 'gallery-float') {
       return {
+        innerW: width,
+        innerH: height,
         outerStyle: [
-          styles.hairlineOffsetOuter,
+          styles.rawBevelOuter,
           {
             width,
             height,
-            borderColor: theme.hairline,
             borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
           },
         ],
         innerStyle: [
           styles.galleryFloatClip,
           {
-            width: Math.max(36, innerW),
-            height: Math.max(36, innerH),
+            width,
+            height,
             borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
           },
         ],
       };
     }
 
-    // Legacy `raw-bevel` (keeps IDENTICAL 2-View tree depth so mount changes NEVER unmount SecureImage!)
+    // Pure frameless presentation (`none` and gracefully migrated legacy IDs: 0 borders, 0 shadows, identical 2-View depth)
     return {
+      innerW: width,
+      innerH: height,
       outerStyle: [
         styles.rawBevelOuter,
         {
           width,
           height,
-          borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
+          borderRadius: 0,
         },
       ],
       innerStyle: [
-        styles.bevelInner,
+        styles.galleryFloatClip,
         {
           width,
           height,
-          borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
-          borderTopColor: theme.bevelTopLeft,
-          borderLeftColor: theme.bevelTopLeft,
-          borderRightColor: theme.bevelBottomRight,
-          borderBottomColor: theme.bevelBottomRight,
+          borderRadius: 0,
         },
       ],
     };
@@ -298,7 +365,35 @@ export const ZineMountedFrame = memo(function ZineMountedFrame({
 
   const inner = (
     <View style={[outerStyle, backlitOuterOverride]}>
-      <View style={innerStyle}>{children}</View>
+      {effectiveMount === 'gallery-float' || effectiveMount === 'passe-partout' ? (
+        <GalleryFloatShadowUnderlay
+          borderRadius={ZINE_ARTWORK_PRINT_RADIUS}
+          height={height}
+          isDarkPaper={isDarkPaper}
+          width={width}
+        />
+      ) : null}
+      {effectiveMount === 'plate-mark' ? (
+        <CopperplateImpressionOverlay height={height} isDarkPaper={isDarkPaper} width={width} />
+      ) : null}
+      <View style={innerStyle}>
+        {children}
+        {effectiveMount === 'passe-partout' ? (
+          <PassePartoutBevelOverlay
+            innerHeight={innerH}
+            innerWidth={innerW}
+            isDarkPaper={isDarkPaper}
+          />
+        ) : null}
+        {effectiveMount === 'archival-corners' ? (
+          <ArchivalCornersOverlay
+            compact={isCompact}
+            height={innerH}
+            isDarkPaper={isDarkPaper}
+            width={innerW}
+          />
+        ) : null}
+      </View>
     </View>
   );
 
@@ -307,7 +402,11 @@ export const ZineMountedFrame = memo(function ZineMountedFrame({
   }
 
   return (
-    <Pressable onPress={onPress} onPressIn={onPressIn} style={({ pressed }) => [pressed && styles.pressed]}>
+    <Pressable
+      onPress={onPress}
+      onPressIn={onPressIn}
+      style={({ pressed }) => [{ width, height }, pressed && styles.pressed]}
+    >
       {inner}
     </Pressable>
   );
@@ -351,7 +450,7 @@ export const ZinePaletteWidget = memo(function ZinePaletteWidget({
             style={[styles.pantoneChip, { borderColor: theme.hairline }]}
           >
             <View style={[styles.pantoneSwatch, { backgroundColor: hex }]} />
-            <Text numberOfLines={1} style={[styles.pantoneCode, { color: theme.inkMuted }]}>
+            <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.pantoneCode, { color: theme.inkMuted }]}>
               {hex.replace('#', '').slice(0, 6)}
             </Text>
           </View>
@@ -492,10 +591,10 @@ export const ZineEditorialBlocksLayer = memo(function ZineEditorialBlocksLayer({
             { left, top, width, height, borderBottomColor: theme.hairline },
           ]}
         >
-          <Text numberOfLines={1} style={[styles.folioHeaderMono, { color: theme.inkMuted }]}>
+          <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.folioHeaderMono, { color: theme.inkMuted }]}>
             {(ipName?.trim() || 'PIXORY ARCHIVE').toUpperCase()}  ·  VOL.{String(volumeIndex + 1).padStart(2, '0')}
           </Text>
-          <Text style={[styles.folioHeaderOrdinal, { color: theme.inkSecondary }]}>
+          <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.folioHeaderOrdinal, { color: theme.inkSecondary }]}>
             {String(pageNumber).padStart(2, '0')}
           </Text>
         </View>
@@ -534,14 +633,14 @@ export const ZineEditorialBlocksLayer = memo(function ZineEditorialBlocksLayer({
                 },
           ]}
         >
-          <Text numberOfLines={1} style={[styles.sideIndexPlate, { color: theme.inkMuted }]}>
+          <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.sideIndexPlate, { color: theme.inkMuted }]}>
             {plateLabel}
           </Text>
           <View style={styles.sideIndexMid}>
-            <Text numberOfLines={1} style={[styles.sideIndexMono, { color: theme.inkSecondary }]}>
+            <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.sideIndexMono, { color: theme.inkSecondary }]}>
               {aspectCode} / {String(pageNumber).padStart(2, '0')}
             </Text>
-            <Text numberOfLines={1} style={[styles.sideIndexMono, { color: theme.inkMuted }]}>
+            <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.sideIndexMono, { color: theme.inkMuted }]}>
               {shortDate}
             </Text>
           </View>
@@ -572,6 +671,8 @@ export const ZineEditorialBlocksLayer = memo(function ZineEditorialBlocksLayer({
           ]}
         >
           <Text
+            allowFontScaling={false}
+            maxFontSizeMultiplier={1}
             style={[
               styles.watermarkFolioText,
               { color: theme.inkPrimary, opacity: 0.085 },
@@ -595,7 +696,7 @@ export const ZineEditorialBlocksLayer = memo(function ZineEditorialBlocksLayer({
           ]}
         >
           <View style={styles.verticalRotatedBox}>
-            <Text numberOfLines={1} style={[styles.verticalMarginText, { color: theme.inkMuted }]}>
+            <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.verticalMarginText, { color: theme.inkMuted }]}>
               {plateLabel}  ·  {aspectCode}  ·  {primaryHex}
             </Text>
           </View>
@@ -615,16 +716,16 @@ export const ZineEditorialBlocksLayer = memo(function ZineEditorialBlocksLayer({
         >
           <View style={[styles.specTable, { borderColor: theme.hairline }]}>
             <View style={[styles.specRow, { borderBottomColor: theme.hairline }]}>
-              <Text style={[styles.specKey, { color: theme.inkMuted }]}>INDEX</Text>
-              <Text numberOfLines={1} style={[styles.specVal, { color: theme.inkPrimary }]}>{plateLabel}</Text>
-              <Text style={[styles.specKey, { color: theme.inkMuted }]}>RATIO</Text>
-              <Text numberOfLines={1} style={[styles.specVal, { color: theme.inkSecondary }]}>{aspectCode}</Text>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.specKey, { color: theme.inkMuted }]}>INDEX</Text>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.specVal, { color: theme.inkPrimary }]}>{plateLabel}</Text>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.specKey, { color: theme.inkMuted }]}>RATIO</Text>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.specVal, { color: theme.inkSecondary }]}>{aspectCode}</Text>
             </View>
             <View style={styles.specRow}>
-              <Text style={[styles.specKey, { color: theme.inkMuted }]}>TONE</Text>
-              <Text numberOfLines={1} style={[styles.specVal, { color: theme.inkSecondary }]}>{primaryHex}</Text>
-              <Text style={[styles.specKey, { color: theme.inkMuted }]}>DATE</Text>
-              <Text numberOfLines={1} style={[styles.specVal, { color: theme.inkMuted }]}>{dateCode}</Text>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.specKey, { color: theme.inkMuted }]}>TONE</Text>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.specVal, { color: theme.inkSecondary }]}>{primaryHex}</Text>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.specKey, { color: theme.inkMuted }]}>DATE</Text>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.specVal, { color: theme.inkMuted }]}>{dateCode}</Text>
             </View>
           </View>
           {paletteWidget !== 'none' ? (
@@ -649,15 +750,32 @@ export const ZineEditorialBlocksLayer = memo(function ZineEditorialBlocksLayer({
           <View style={[styles.cinemaRule, { backgroundColor: theme.hairline }]} />
           {curatedTitle ? (
             <>
-              <Text numberOfLines={1} style={[styles.cinemaTitleText, { color: theme.inkPrimary }]}>
+              <Text
+                allowFontScaling={false}
+                maxFontSizeMultiplier={1}
+                numberOfLines={1}
+                style={[
+                  styles.cinemaTitleText,
+                  typography.resolveGalleryTitleFontStyle(curatedTitle, 11.5, { allowLatinSerif: true }),
+                  { color: theme.inkPrimary, letterSpacing: 2.2 },
+                ]}
+              >
                 {curatedTitle.toUpperCase()}
               </Text>
-              <Text numberOfLines={1} style={[styles.cinemaSubText, { color: theme.inkMuted }]}>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} numberOfLines={1} style={[styles.cinemaSubText, { color: theme.inkMuted }]}>
                 {plateLabel}  ·  {aspectCode}  ·  {dateCode}
               </Text>
             </>
           ) : (
-            <Text numberOfLines={1} style={[styles.cinemaTitleText, { color: theme.inkSecondary }]}>
+            <Text
+              allowFontScaling={false}
+              maxFontSizeMultiplier={1}
+              numberOfLines={1}
+              style={[
+                styles.cinemaTitleText,
+                { color: theme.inkSecondary, fontFamily: typography.family.numeric },
+              ]}
+            >
               {plateLabel}  ·  {aspectCode}  ·  {dateCode}
             </Text>
           )}
@@ -691,11 +809,22 @@ export const ZineEditorialBlocksLayer = memo(function ZineEditorialBlocksLayer({
         >
           <View style={styles.wallPlinthLeft}>
             {displayTitle ? (
-              <Text numberOfLines={1} style={[styles.wallLabelTitle, { color: theme.inkPrimary }]}>
+              <Text
+                allowFontScaling={false}
+                maxFontSizeMultiplier={1}
+                numberOfLines={1}
+                style={[
+                  styles.wallLabelTitle,
+                  typography.resolveGalleryTitleFontStyle(displayTitle, 11.5, { allowLatinSerif: true }),
+                  { color: theme.inkPrimary },
+                ]}
+              >
                 {displayTitle}
               </Text>
             ) : null}
             <Text
+              allowFontScaling={false}
+              maxFontSizeMultiplier={1}
               numberOfLines={1}
               style={[
                 displayTitle ? styles.wallLabelMeta : styles.wallLabelMetaPrimary,
@@ -733,49 +862,23 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     justifyContent: 'center',
   },
-  bevelInner: {
-    borderWidth: 1,
-    overflow: 'hidden',
+  passePartoutWindowInner: {
+    overflow: 'visible',
+    position: 'relative',
+  },
+  plateMarkHost: {
+    alignItems: 'center',
+    backgroundColor: 'transparent',
+    justifyContent: 'center',
     position: 'relative',
   },
   rawBevelOuter: {
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  darkroomProofOuter: {
-    alignItems: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
-    justifyContent: 'flex-start',
-  },
-  darkroomInnerRule: {
-    borderWidth: 1.5,
-    overflow: 'hidden',
     position: 'relative',
-  },
-  galleryFloatOuter: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    ...Platform.select({
-      ios: {
-        shadowColor: '#000000',
-        shadowOffset: { width: 0, height: 10 },
-        shadowOpacity: 0.18,
-        shadowRadius: 18,
-      },
-      android: {
-        // Avoid hardware elevation on image clipping ancestors inside animated slots (prevents RN Fabric texture blanking)
-        borderWidth: StyleSheet.hairlineWidth,
-      },
-    }),
   },
   galleryFloatClip: {
-    overflow: 'hidden',
     position: 'relative',
-  },
-  hairlineOffsetOuter: {
-    alignItems: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
-    justifyContent: 'center',
   },
   propBarWrap: {
     borderWidth: StyleSheet.hairlineWidth,

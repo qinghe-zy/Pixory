@@ -1,7 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { memo, useCallback, useEffect, useRef } from 'react';
+import { LinearGradient } from 'expo-linear-gradient';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   cancelAnimation,
   Easing,
@@ -14,7 +16,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import Svg, { Circle } from 'react-native-svg';
+import Svg, { Circle, Polyline } from 'react-native-svg';
 
 import { colors, radius, spacing, typography } from '../../design/tokens';
 import {
@@ -24,6 +26,13 @@ import {
   type DarkroomOpticalState,
   type ValueCheckMode,
 } from '../../utils/opticalInspector';
+import type {
+  OpticalXRayConfig,
+  OpticalXRayMode,
+  RgbLuminanceHistogram,
+} from '../../utils/opticalXRayShaders';
+import { isSkiaRuntimeEffectAvailable } from '../../utils/postcardSkiaRuntime';
+import type { LiveEyedropperSample } from '../../hooks/useLivePixelEyedropper';
 
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 const UNLOCK_HOLD_DURATION_MS = 650;
@@ -46,11 +55,43 @@ const VALUE_CHECK_LABEL: Record<ValueCheckMode, string> = {
   'high-contrast': '高反差',
 };
 
+const XRAY_OPTIONS: ReadonlyArray<{ mode: OpticalXRayMode; label: string }> = [
+  { mode: 'notan-2', label: 'Notan2' },
+  { mode: 'notan-3', label: 'Notan3' },
+  { mode: 'hue-isolation', label: '色相灯' },
+  { mode: 'sobel-edge', label: '线稿' },
+  { mode: 'false-color', label: '伪色' },
+];
+
+const HUE_RAINBOW_COLORS = [
+  '#FF3B30',
+  '#FF9500',
+  '#FFCC00',
+  '#34C759',
+  '#00C7BE',
+  '#007AFF',
+  '#AF52DE',
+  '#FF2D55',
+  '#FF3B30',
+] as const;
+
 export interface DarkroomOpticalToolbarProps {
   visible: boolean;
   state: DarkroomOpticalState;
   isVerticalContinuous: boolean;
   bottomOffset: number;
+  xRayConfig?: OpticalXRayConfig;
+  eyedropperEnabled?: boolean;
+  eyedropperSample?: LiveEyedropperSample | null;
+  histogram?: RgbLuminanceHistogram | null;
+  histogramVisible?: boolean;
+  pinnedSwatches?: readonly LiveEyedropperSample[];
+  onChangeXRayConfig?: (patch: Partial<OpticalXRayConfig>) => void;
+  onToggleEyedropper?: () => void;
+  onToggleHistogram?: () => void;
+  onPinEyedropperSwatch?: () => void;
+  onCopyPinnedSwatches?: () => void;
+  onRemovePinnedSwatch?: (hex: string) => void;
   onChangeGrid: (mode: CompositionGridMode) => void;
   onCycleSpiralOrientation: () => void;
   onToggleMirrorX: () => void;
@@ -69,6 +110,18 @@ export const DarkroomOpticalToolbar = memo(function DarkroomOpticalToolbar({
   state,
   isVerticalContinuous,
   bottomOffset,
+  xRayConfig,
+  eyedropperEnabled = false,
+  eyedropperSample,
+  histogram,
+  histogramVisible = false,
+  pinnedSwatches = [],
+  onChangeXRayConfig,
+  onToggleEyedropper,
+  onToggleHistogram,
+  onPinEyedropperSwatch,
+  onCopyPinnedSwatches,
+  onRemovePinnedSwatch,
   onChangeGrid,
   onCycleSpiralOrientation,
   onToggleMirrorX,
@@ -79,11 +132,71 @@ export const DarkroomOpticalToolbar = memo(function DarkroomOpticalToolbar({
   const insets = useSafeAreaInsets();
   const reducedMotion = useReducedMotion();
   const canUseValueCheck = supportsValueCheckFilter(Platform.OS);
-  const hasActive = hasActiveOpticalTools(state);
+  const canUseXRay = isSkiaRuntimeEffectAvailable() && Boolean(xRayConfig && onChangeXRayConfig);
+  const hasActive =
+    hasActiveOpticalTools(state) ||
+    Boolean(xRayConfig && xRayConfig.mode !== 'off') ||
+    eyedropperEnabled ||
+    histogramVisible;
+  const [trackWidth, setTrackWidth] = useState(220);
+
+  const notanDragGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .runOnJS(true)
+        .minDistance(0)
+        .onBegin((e) => {
+          if (!onChangeXRayConfig) return;
+          const ratio = Math.max(0.08, Math.min(0.92, e.x / Math.max(80, trackWidth)));
+          onChangeXRayConfig({ notanThreshold: ratio });
+        })
+        .onUpdate((e) => {
+          if (!onChangeXRayConfig) return;
+          const ratio = Math.max(0.08, Math.min(0.92, e.x / Math.max(80, trackWidth)));
+          onChangeXRayConfig({ notanThreshold: ratio });
+        }),
+    [onChangeXRayConfig, trackWidth],
+  );
+
+  const hueDragGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .runOnJS(true)
+        .minDistance(0)
+        .onBegin((e) => {
+          if (!onChangeXRayConfig) return;
+          const deg = Math.max(0, Math.min(360, (e.x / Math.max(80, trackWidth)) * 360));
+          onChangeXRayConfig({ targetHueDeg: deg });
+        })
+        .onUpdate((e) => {
+          if (!onChangeXRayConfig) return;
+          const deg = Math.max(0, Math.min(360, (e.x / Math.max(80, trackWidth)) * 360));
+          onChangeXRayConfig({ targetHueDeg: deg });
+        }),
+    [onChangeXRayConfig, trackWidth],
+  );
+
+  const toPolylinePoints = useCallback((series: readonly number[], w = 260, h = 34) => {
+    const n = series.length;
+    if (n <= 1) return '';
+    return series
+      .map((val, i) => {
+        const x = ((i / (n - 1)) * w).toFixed(1);
+        const y = (h - Math.max(0, Math.min(1, val)) * (h - 2) - 1).toFixed(1);
+        return `${x},${y}`;
+      })
+      .join(' ');
+  }, []);
 
   if (!visible || state.referenceLocked) {
     return null;
   }
+
+  const showNotanSlider = Boolean(
+    canUseXRay && xRayConfig && (xRayConfig.mode === 'notan-2' || xRayConfig.mode === 'notan-3'),
+  );
+  const showHueSlider = Boolean(canUseXRay && xRayConfig && xRayConfig.mode === 'hue-isolation');
+  const showSobelToggle = Boolean(canUseXRay && xRayConfig && xRayConfig.mode === 'sobel-edge');
 
   return (
     <Animated.View
@@ -99,6 +212,146 @@ export const DarkroomOpticalToolbar = memo(function DarkroomOpticalToolbar({
         },
       ]}
     >
+      <View style={styles.dockColumn}>
+        {showNotanSlider && xRayConfig && onChangeXRayConfig ? (
+          <View style={styles.subRailCard}>
+            <Text style={styles.subRailLabel}>
+              {`阈值 ${Math.round(xRayConfig.notanThreshold * 100)}%`}
+            </Text>
+            <GestureDetector gesture={notanDragGesture}>
+              <View
+                onLayout={(e) => setTrackWidth(Math.max(80, e.nativeEvent.layout.width))}
+                style={styles.subTrackHit}
+              >
+                <View style={styles.subTrackBg}>
+                  <View
+                    style={[styles.subTrackFill, { width: `${xRayConfig.notanThreshold * 100}%` }]}
+                  />
+                </View>
+                <View
+                  style={[styles.subTrackKnob, { left: `${xRayConfig.notanThreshold * 100}%` }]}
+                />
+              </View>
+            </GestureDetector>
+          </View>
+        ) : null}
+
+        {showHueSlider && xRayConfig && onChangeXRayConfig ? (
+          <View style={styles.subRailCard}>
+            <Text style={styles.subRailLabel}>{`${Math.round(xRayConfig.targetHueDeg)}°`}</Text>
+            <GestureDetector gesture={hueDragGesture}>
+              <View
+                onLayout={(e) => setTrackWidth(Math.max(80, e.nativeEvent.layout.width))}
+                style={styles.subTrackHit}
+              >
+                <LinearGradient
+                  colors={[...HUE_RAINBOW_COLORS]}
+                  end={{ x: 1, y: 0.5 }}
+                  start={{ x: 0, y: 0.5 }}
+                  style={styles.hueTrackGradient}
+                />
+                <View
+                  style={[
+                    styles.subTrackKnob,
+                    {
+                      left: `${(Math.max(0, Math.min(360, xRayConfig.targetHueDeg)) / 360) * 100}%`,
+                    },
+                  ]}
+                />
+              </View>
+            </GestureDetector>
+          </View>
+        ) : null}
+
+        {histogramVisible && histogram ? (
+          <View style={styles.histogramCard}>
+            <Text style={styles.subRailLabel}>RGB / Y</Text>
+            <View style={styles.histogramSvgWrap}>
+              <Svg height={34} viewBox="0 0 260 34" width="100%">
+                <Polyline
+                  fill="none"
+                  points={toPolylinePoints(histogram.r)}
+                  stroke="rgba(255,95,86,0.75)"
+                  strokeWidth={1.1}
+                />
+                <Polyline
+                  fill="none"
+                  points={toPolylinePoints(histogram.g)}
+                  stroke="rgba(82,216,120,0.72)"
+                  strokeWidth={1.1}
+                />
+                <Polyline
+                  fill="none"
+                  points={toPolylinePoints(histogram.b)}
+                  stroke="rgba(90,165,255,0.75)"
+                  strokeWidth={1.1}
+                />
+                <Polyline
+                  fill="none"
+                  points={toPolylinePoints(histogram.luma)}
+                  stroke="rgba(244,244,242,0.9)"
+                  strokeWidth={1.25}
+                />
+              </Svg>
+            </View>
+          </View>
+        ) : null}
+
+        {showSobelToggle && xRayConfig && onChangeXRayConfig ? (
+          <View style={styles.subRailCard}>
+            <Text style={styles.subRailLabel}>线稿纸底</Text>
+            <Pressable
+              onPress={() => onChangeXRayConfig({ sobelLightPaper: !xRayConfig.sobelLightPaper })}
+              style={[styles.toolBtn, styles.toolBtnActive]}
+            >
+              <Text style={[styles.toolBtnText, styles.toolBtnTextActive]}>
+                {xRayConfig.sobelLightPaper ? '白纸黑线' : '暗底银线'}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {eyedropperEnabled ? (
+          <View style={styles.subRailCard}>
+            <View style={styles.sampleLiveRow}>
+              <View
+                style={[
+                  styles.sampleSwatchDot,
+                  { backgroundColor: eyedropperSample?.hex ?? '#4B4E57' },
+                ]}
+              />
+              <Text style={styles.subRailLabel}>
+                {eyedropperSample
+                  ? `${eyedropperSample.hex}${eyedropperSample.pigmentName ? ` ${eyedropperSample.pigmentName}` : ''}`
+                  : '长按拖图取色'}
+              </Text>
+            </View>
+            <Pressable
+              disabled={!eyedropperSample}
+              onPress={onPinEyedropperSwatch}
+              style={[styles.toolBtn, eyedropperSample && styles.toolBtnActive]}
+            >
+              <Text style={[styles.toolBtnText, eyedropperSample && styles.toolBtnTextActive]}>
+                + 采色
+              </Text>
+            </Pressable>
+            {pinnedSwatches.length > 0 ? (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.pinnedRow}>
+                {pinnedSwatches.map((sw) => (
+                  <Pressable
+                    key={sw.hex}
+                    onLongPress={() => onRemovePinnedSwatch?.(sw.hex)}
+                    style={[styles.pinnedChip, { backgroundColor: sw.hex }]}
+                  />
+                ))}
+                <Pressable onPress={onCopyPinnedSwatches} style={styles.toolBtn}>
+                  <Text style={styles.toolBtnText}>复制</Text>
+                </Pressable>
+              </ScrollView>
+            ) : null}
+          </View>
+        ) : null}
+
       <View style={styles.dockBar}>
         <ScrollView
           contentContainerStyle={styles.dockScrollContent}
@@ -230,6 +483,88 @@ export const DarkroomOpticalToolbar = memo(function DarkroomOpticalToolbar({
             </Pressable>
           ) : null}
 
+          {canUseXRay && xRayConfig && onChangeXRayConfig ? (
+            <>
+              <View style={styles.groupDivider} />
+              {XRAY_OPTIONS.map((opt) => {
+                const active = xRayConfig.mode === opt.mode;
+                return (
+                  <Pressable
+                    accessibilityLabel={`光学解剖：${opt.label}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    key={opt.mode}
+                    onPress={() => {
+                      void Haptics.selectionAsync().catch(() => {});
+                      onChangeXRayConfig({ mode: active ? 'off' : opt.mode });
+                    }}
+                    style={({ pressed }) => [
+                      styles.toolBtn,
+                      active && styles.toolBtnActive,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={[styles.toolBtnText, active && styles.toolBtnTextActive]}>
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </>
+          ) : null}
+
+          {onToggleEyedropper && !isVerticalContinuous ? (
+            <Pressable
+              accessibilityLabel="实况像素吸管"
+              accessibilityRole="button"
+              accessibilityState={{ selected: eyedropperEnabled }}
+              onPress={() => {
+                void Haptics.selectionAsync().catch(() => {});
+                onToggleEyedropper();
+              }}
+              style={({ pressed }) => [
+                styles.toolBtn,
+                eyedropperEnabled && styles.toolBtnActive,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Ionicons
+                color={eyedropperEnabled ? colors.gallery.darkroomBg : colors.gallery.darkroomInk}
+                name="eyedrop-outline"
+                size={13}
+              />
+              <Text style={[styles.toolBtnText, eyedropperEnabled && styles.toolBtnTextActive]}>
+                吸管
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {onToggleHistogram ? (
+            <Pressable
+              accessibilityLabel="RGB 亮度直方图"
+              accessibilityRole="button"
+              accessibilityState={{ selected: histogramVisible }}
+              onPress={() => {
+                void Haptics.selectionAsync().catch(() => {});
+                onToggleHistogram();
+              }}
+              style={({ pressed }) => [
+                styles.toolBtn,
+                histogramVisible && styles.toolBtnActive,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Ionicons
+                color={histogramVisible ? colors.gallery.darkroomBg : colors.gallery.darkroomInk}
+                name="analytics-outline"
+                size={13}
+              />
+              <Text style={[styles.toolBtnText, histogramVisible && styles.toolBtnTextActive]}>
+                直方图
+              </Text>
+            </Pressable>
+          ) : null}
+
           {hasActive ? (
             <>
               <View style={styles.groupDivider} />
@@ -247,6 +582,7 @@ export const DarkroomOpticalToolbar = memo(function DarkroomOpticalToolbar({
             </>
           ) : null}
         </ScrollView>
+      </View>
       </View>
     </Animated.View>
   );
@@ -386,6 +722,103 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     maxWidth: '100%',
     paddingVertical: spacing[1.5],
+  },
+  dockColumn: {
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: '100%',
+    width: '100%',
+  },
+  subRailCard: {
+    alignItems: 'center',
+    backgroundColor: colors.gallery.sheetDarkBg,
+    borderColor: colors.gallery.sheetDarkHairline,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 8,
+    maxWidth: '100%',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    width: '100%',
+  },
+  subRailLabel: {
+    color: colors.gallery.darkroomInk,
+    fontFamily: typography.family.mono,
+    fontSize: 10.5,
+    fontVariant: ['tabular-nums'],
+  },
+  subTrackHit: {
+    flex: 1,
+    height: 22,
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  subTrackBg: {
+    backgroundColor: 'rgba(255,255,255,0.2)',
+    borderRadius: 2,
+    height: 4,
+    overflow: 'hidden',
+    width: '100%',
+  },
+  subTrackFill: {
+    backgroundColor: '#F4F4F2',
+    height: '100%',
+  },
+  hueTrackGradient: {
+    borderRadius: 3,
+    height: 8,
+    width: '100%',
+  },
+  subTrackKnob: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#101012',
+    borderRadius: 7,
+    borderWidth: 1.5,
+    height: 14,
+    marginLeft: -7,
+    position: 'absolute',
+    width: 14,
+  },
+  sampleLiveRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 5,
+  },
+  sampleSwatchDot: {
+    borderColor: 'rgba(255,255,255,0.45)',
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 12,
+    width: 12,
+  },
+  pinnedRow: {
+    flexGrow: 0,
+    marginLeft: 4,
+  },
+  pinnedChip: {
+    borderColor: 'rgba(255,255,255,0.45)',
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 22,
+    marginRight: 5,
+    width: 22,
+  },
+  histogramCard: {
+    alignItems: 'center',
+    backgroundColor: colors.gallery.sheetDarkBg,
+    borderColor: colors.gallery.sheetDarkHairline,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    width: '100%',
+  },
+  histogramSvgWrap: {
+    flex: 1,
+    height: 34,
   },
   dockScrollContent: {
     alignItems: 'center',

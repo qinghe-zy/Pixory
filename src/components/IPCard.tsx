@@ -6,9 +6,11 @@ import { Animated, Dimensions, PixelRatio, Pressable, StyleSheet, Text, View } f
 
 import type { IpListItem, PixorySpace } from '../database';
 import { resolvePersonalCoverBlurRadius } from '../constants/privacy';
-import { getIpInitials, formatFileSize, formatUpdatedLabel } from '../utils/formatters';
+import { formatFileSize, formatUpdatedLabel } from '../utils/formatters';
+import { ArchivalMetaText } from './ArchivalMetaText';
 import { MediaCountMeta } from './MediaCountMeta';
 import { SecureImage } from './SecureImage';
+import { UnprintedPlatePlaceholder } from './gallery/UnprintedPlatePlaceholder';
 import { colors, typography } from '../design/tokens';
 
 interface IPCardProps {
@@ -117,14 +119,12 @@ export const IPCard = memo(function IPCard({
                   uri={ip.coverThumbnailFileUri}
                 />
               ) : (
-                <View style={styles.fallbackCover}>
-                  <Text style={styles.initialsText}>{getIpInitials(ip.name)}</Text>
-                </View>
+                <UnprintedPlatePlaceholder variantSeed={ip.id} />
               )}
               <LinearGradient colors={['transparent', 'rgba(0,0,0,0.6)', 'rgba(0,0,0,0.85)']} style={styles.heroGradient}>
                 <View style={styles.heroTitleRow}>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end', flex: 1, columnGap: 8, paddingRight: 16, overflow: 'hidden' }}>
-                    <Text style={[styles.heroTitleMain, { flexShrink: 0, maxWidth: '100%' }]} numberOfLines={1}>{ip.name}</Text>
+                    <Text style={[styles.heroTitleMain, typography.resolveGalleryTitleFontStyle(ip.name, 26, { allowLatinSerif: true }), { flexShrink: 0, maxWidth: '100%' }]} numberOfLines={1}>{ip.name}</Text>
                     {ip.description ? (
                       <Text style={[styles.heroDescriptionMain, { flexShrink: 1, minWidth: '45%', flexGrow: 1, paddingBottom: 4 }]} numberOfLines={2}>{ip.description}</Text>
                     ) : null}
@@ -140,19 +140,19 @@ export const IPCard = memo(function IPCard({
                 <View style={styles.heroMetaRow}>
                   <View style={styles.heroMetaItem}>
                     <MaterialIcons name="photo-library" size={13} color="#fff" />
-                    <Text style={styles.heroMetaText}>{ip.imageCount} 张图片</Text>
+                    <ArchivalMetaText style={styles.heroMetaText} text={`${ip.imageCount} 张图片`} />
                   </View>
                   {ip.videoCount > 0 && (
                     <View style={styles.heroMetaItem}>
                       <MaterialIcons name="movie" size={13} color="#fff" />
-                      <Text style={styles.heroMetaText}>{ip.videoCount} 个视频</Text>
+                      <ArchivalMetaText style={styles.heroMetaText} text={`${ip.videoCount} 个视频`} />
                     </View>
                   )}
                   <View style={styles.heroMetaItem}>
                     <MaterialIcons name="storage" size={13} color="#e2e2e2" />
-                    <Text style={[styles.heroMetaText, { color: '#e2e2e2' }]}>{formatFileSize(ip.totalBytes)}</Text>
+                    <Text style={[styles.heroMetaSizeMono, { color: '#e2e2e2' }]}>{formatFileSize(ip.totalBytes)}</Text>
                   </View>
-                  <Text style={styles.heroMetaTime}>{formatUpdatedLabel(ip.updatedAt)}</Text>
+                  <ArchivalMetaText style={styles.heroMetaTime} text={formatUpdatedLabel(ip.updatedAt)} />
                 </View>
               </LinearGradient>
             </Pressable>
@@ -197,16 +197,14 @@ export const IPCard = memo(function IPCard({
                 uri={ip.coverThumbnailFileUri}
               />
             ) : (
-              <View style={styles.fallbackCover}>
-                <Text style={[styles.initialsText, { fontSize: 24 }]}>{getIpInitials(ip.name)}</Text>
-              </View>
+              <UnprintedPlatePlaceholder compact variantSeed={ip.id} />
             )}
             
           </Pressable>
           <View style={styles.gridBody}>
             <View>
               <View style={styles.gridHeaderRow}>
-                <Text style={styles.gridTitle} numberOfLines={1}>{ip.name}</Text>
+                <Text style={[styles.gridTitle, typography.resolveGalleryTitleFontStyle(ip.name, 15, { allowLatinSerif: true })]} numberOfLines={1}>{ip.name}</Text>
                 <Pressable
                   accessibilityLabel={`更多操作：${ip.name}`}
                   accessibilityRole="button"
@@ -233,7 +231,7 @@ export const IPCard = memo(function IPCard({
             <View style={styles.gridFooterRow}>
               <View style={styles.gridTimeBadge}>
                 <MaterialIcons name="schedule" size={12} color="#747878" />
-                <Text style={styles.gridTimeText}>{formatUpdatedLabel(ip.updatedAt)}</Text>
+                <ArchivalMetaText style={styles.gridTimeText} text={formatUpdatedLabel(ip.updatedAt)} />
               </View>
               <Pressable hitSlop={8} style={styles.gridForwardBtn} onPress={() => onPress(ip.id)}>
                 <MaterialIcons name="arrow-forward" size={14} color="#ffffff" />
@@ -266,18 +264,16 @@ export const IPCard = memo(function IPCard({
                 uri={ip.coverThumbnailFileUri}
               />
             ) : (
-              <View style={styles.fallbackCover}>
-                <Text style={styles.initialsText}>{getIpInitials(ip.name)}</Text>
-              </View>
+              <UnprintedPlatePlaceholder variantSeed={ip.id} />
             )}
             <LinearGradient colors={['transparent', 'rgba(0,0,0,0.8)']} style={styles.stdImageGradient}>
-              <Text style={styles.stdImageTime}>{formatUpdatedLabel(ip.updatedAt)}</Text>
+              <ArchivalMetaText style={styles.stdImageTime} text={formatUpdatedLabel(ip.updatedAt)} />
             </LinearGradient>
           </Pressable>
           <View style={styles.stdBody}>
             <View style={styles.stdHeaderRow}>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end', flex: 1, columnGap: 8, paddingRight: 8, overflow: 'hidden' }}>
-                <Text style={[styles.stdTitleMain, { flexShrink: 0, maxWidth: '100%' }]} numberOfLines={1}>{ip.name}</Text>
+                <Text style={[styles.stdTitleMain, typography.resolveGalleryTitleFontStyle(ip.name, 19, { allowLatinSerif: true }), { flexShrink: 0, maxWidth: '100%' }]} numberOfLines={1}>{ip.name}</Text>
                 {ip.description ? (
                   <Text style={[styles.stdDescriptionMain, { flexShrink: 1, minWidth: '45%', flexGrow: 1, paddingBottom: 2 }]} numberOfLines={2}>{ip.description}</Text>
                 ) : null}
@@ -301,7 +297,7 @@ export const IPCard = memo(function IPCard({
                   textStyle={styles.stdMetaText}
                   videoCount={ip.videoCount}
                 />
-                <Text style={styles.stdMetaText}>{formatFileSize(ip.totalBytes)}</Text>
+                <Text style={styles.stdMetaSizeMono}>{formatFileSize(ip.totalBytes)}</Text>
               </View>
               <View style={styles.stdActions}>
                 <Pressable style={styles.btnSmall} onPress={() => onImportPress?.(ip.id)}>
@@ -382,12 +378,11 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   heroTitleMain: {
-    fontSize: 32,
+    fontSize: 26,
     color: '#ffffff',
-    lineHeight: 36,
-    fontFamily: typography.family.serifItalic,
-    letterSpacing: -0.5,
-    fontWeight: '400',
+    lineHeight: 33,
+    letterSpacing: -0.2,
+    includeFontPadding: false,
   },
   heroDescriptionMain: {
     fontSize: 12,
@@ -409,12 +404,24 @@ const styles = StyleSheet.create({
   heroMetaText: {
     fontSize: 10,
     color: '#ffffff',
+    fontFamily: typography.family.sans,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+  },
+  heroMetaSizeMono: {
+    fontSize: 10,
+    color: '#e2e2e2',
     fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '400',
+    includeFontPadding: false,
   },
   heroMetaTime: {
     fontSize: 10,
     color: '#e2e2e2',
-    fontFamily: typography.family.mono,
+    fontFamily: typography.family.sans,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
     marginLeft: 'auto',
   },
   heroFooter: {
@@ -488,7 +495,9 @@ const styles = StyleSheet.create({
   stdImageTime: {
     fontSize: 10,
     color: '#ffffff',
-    fontFamily: typography.family.mono,
+    fontFamily: typography.family.sans,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
   },
   stdBody: {
     padding: 12,
@@ -502,16 +511,18 @@ const styles = StyleSheet.create({
   },
   stdTitleMain: {
     fontSize: 20,
-    color: '#1a1c1c',
+    color: colors.list.inkPrimary,
     lineHeight: 26,
     fontFamily: typography.family.display,
     letterSpacing: -0.2,
-    fontWeight: '500',
+    fontWeight: '600',
+    includeFontPadding: false,
   },
   stdDescriptionMain: {
     fontSize: 12,
-    color: '#747878',
+    color: colors.list.inkSecondary,
     fontFamily: typography.family.base,
+    includeFontPadding: false,
   },
   moreBtn: {
     padding: 4,
@@ -529,8 +540,18 @@ const styles = StyleSheet.create({
   },
   stdMetaText: {
     fontSize: 10,
-    color: '#5e5e5e',
+    color: colors.list.inkSecondary,
+    fontFamily: typography.family.sans,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+  },
+  stdMetaSizeMono: {
+    fontSize: 10,
+    color: colors.list.inkSecondary,
     fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '400',
+    includeFontPadding: false,
   },
   stdActions: {
     flexDirection: 'row',
@@ -613,7 +634,8 @@ const styles = StyleSheet.create({
     paddingRight: 4,
     fontSize: 15,
     fontWeight: '600',
-    color: '#1a1c1c',
+    includeFontPadding: false,
+    color: colors.list.inkPrimary,
   },
   gridMoreBtn: {
     padding: 2,
@@ -628,15 +650,21 @@ const styles = StyleSheet.create({
   },
   gridSubMeta: {
     fontSize: 10,
-    lineHeight: 13,
-    color: '#5e5e5e',
+    lineHeight: 14,
+    color: colors.list.inkSecondary,
     fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '400',
+    includeFontPadding: false,
   },
   gridSizeMeta: {
     fontSize: 10,
-    lineHeight: 13,
-    color: colors.text.secondary,
+    lineHeight: 14,
+    color: colors.list.inkSecondary,
     fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '400',
+    includeFontPadding: false,
     flexShrink: 0,
   },
   gridFooterRow: {
@@ -649,20 +677,22 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    backgroundColor: '#f3f4f6',
+    backgroundColor: colors.list.paperPlate,
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 4,
   },
   gridTimeText: {
     fontSize: 10,
-    fontFamily: typography.family.mono,
-    color: '#747878',
+    fontFamily: typography.family.sans,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+    color: colors.list.inkMuted,
   },
   gridForwardBtn: {
     width: 24,
     height: 24,
-    backgroundColor: '#1a1c1c',
+    backgroundColor: colors.list.inkPrimary,
     borderRadius: 4,
     alignItems: 'center',
     justifyContent: 'center',

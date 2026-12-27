@@ -149,12 +149,43 @@ export const customStickerRepository = {
     await db.runAsync('DELETE FROM custom_stickers WHERE id = ?', id);
   },
 
+  async updateCustomStickerPreviewUri(
+    db: SQLiteDatabase,
+    id: string,
+    previewUri: string,
+    updatedAt: number = Date.now()
+  ): Promise<void> {
+    await db.runAsync(
+      'UPDATE custom_stickers SET previewUri = ?, updatedAt = ? WHERE id = ?',
+      previewUri,
+      updatedAt,
+      id
+    );
+  },
+
   async listStickerPacks(db: SQLiteDatabase, space: PixorySpace = 'normal'): Promise<StickerPackRecord[]> {
     const rows = await db.getAllAsync<StickerPackRow>(
       'SELECT * FROM custom_sticker_packs WHERE space = ? ORDER BY createdAt DESC',
       space
     );
     return rows.map(mapPackRow);
+  },
+
+  async getPackStickerCounts(
+    db: SQLiteDatabase,
+    space: PixorySpace = 'normal'
+  ): Promise<Record<string, number>> {
+    const rows = await db.getAllAsync<{ packId: string; count: number }>(
+      'SELECT packId, COUNT(*) as count FROM custom_stickers WHERE space = ? AND packId IS NOT NULL GROUP BY packId',
+      space
+    );
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      if (row.packId) {
+        counts[row.packId] = Number(row.count) || 0;
+      }
+    }
+    return counts;
   },
 
   async insertStickerPack(db: SQLiteDatabase, pack: StickerPackRecord): Promise<void> {

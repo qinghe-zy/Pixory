@@ -263,8 +263,9 @@ export function TagsOverviewScreen({ space = 'normal', isActive = true, refreshT
     }),
     {
       deferUntilInteractions: true,
-      deferDelayMs: space === 'personal' ? 200 : 0,
-      minSkeletonDurationMs: space === 'personal' ? 240 : 0,
+      deferDelayMs: space === 'personal' ? 60 : 0,
+      minSkeletonDurationMs: 0,
+      skeletonShowDelayMs: space === 'personal' ? 120 : 0,
       enabled: hasActivated,
       requestKey: JSON.stringify(['TagsOverviewScreen:tags', space, debouncedSearchText.trim(), sortBy, onlyUnused, refreshToken]),
       getItemKey: (tag) => tag.id,

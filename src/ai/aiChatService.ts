@@ -225,6 +225,7 @@ import { validateSystemAssistantIp } from './systemAssistant/systemAssistantExec
 import { migrateSystemAssistantHistory } from './systemAssistant/systemAssistantHistory';
 import { enqueueAiPostReplyTask } from './aiPostReplyTaskQueue';
 import { emitAiThreadPresentationUpdated } from './aiThreadPresentationEvents';
+import { buildSafeSqliteInClause } from '../database/sqlChunkUtils';
 
 function extractRoleAliasesFromSnapshot(snapshotJson: string | null | undefined): string[] {
   if (!snapshotJson) return [];
@@ -1316,11 +1317,12 @@ function buildProviderCacheObservation(input: {
 }
 
 function openAiUsageObservationEnabled(provider: AiProviderRecord): boolean {
-  if (provider.providerType !== 'openai' || provider.protocol !== 'openai_compatible') {
+  if (provider.protocol !== 'openai_compatible') {
     return false;
   }
   try {
-    return new URL(provider.baseUrl ?? '').hostname.toLowerCase() === 'api.openai.com';
+    const parsed = new URL(provider.baseUrl ?? '');
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
   } catch {
     return false;
   }
@@ -2355,18 +2357,20 @@ async function buildPromptForThread(
   const generationMetrics = options?.generationMetrics ?? null;
   const fastPathContext = await runWithDatabaseSpace(thread.space, async (db) => {
     const isSystemAssistant = thread.id === 'pixory-system-assistant';
-    const threadMaterialCount = await aiKnowledgeRepository.countDocumentsByOwner(db, {
-      ownerId: thread.id,
-      ownerType: 'thread',
-      space: thread.space,
-    });
-    const messageCount = await aiThreadRepository.countCompletedNonSystemMessages(db, thread.id, branchScopes);
-    const roleCard = thread.roleCardId ? await aiRoleCardRepository.findById(db, thread.roleCardId) : null;
-    const systemIps = isSystemAssistant ? await ipRepository.findAll(db) : [];
     const memorySettings = await aiThreadRepository.getThreadMemorySettings(db, thread.id);
     if (isSystemAssistant) {
       memorySettings.deepMemoryEnabled = false;
     }
+    const [threadMaterialCount, messageCount, roleCard, systemIps] = await Promise.all([
+      aiKnowledgeRepository.countDocumentsByOwner(db, {
+        ownerId: thread.id,
+        ownerType: 'thread',
+        space: thread.space,
+      }),
+      aiThreadRepository.countCompletedNonSystemMessages(db, thread.id, branchScopes),
+      thread.roleCardId ? aiRoleCardRepository.findById(db, thread.roleCardId) : Promise.resolve(null),
+      isSystemAssistant ? ipRepository.findAll(db) : Promise.resolve([]),
+    ]);
     return {
       hasThreadMaterials: threadMaterialCount > 0,
       memorySettings,
@@ -2437,34 +2441,36 @@ async function buildPromptForThread(
                 thread,
               })
             : [];
-        const stableMemoryPrefix = useMemoryPipeline
-          ? await buildStableMemoryPrefix(db, thread, { branchScopes, excludedClaimIds, settings: memorySettings })
-          : '';
-        const compiledMemory = useMemoryPipeline
-          ? await compileMemoryContextPlan(db, {
-              branchScopes,
-              excludedClaimIds: Array.from(new Set([...excludedClaimIds, ...getSelectedStableClaimIds(memorySettings)])),
-              historyMessageIds: coverage.plan.recentMessageIds,
-              query: memorySettings.deepMemoryEnabled ? userMessage : '',
-              thread,
-            })
-          : {
-              context: '',
-              plan: createEmptyMemoryContextPlan(thread.id, coverage.plan.lineageVersion),
-            };
-        const artifactSelection = shouldSelectCompanionArtifact
-          ? await selectCompanionArtifactForTurn(db, {
-              allowArtifact: options.allowCompanionArtifact !== false,
-              assistantMessageId: options.assistantMessageId,
-              branchRouteHash: coverage.plan.branchRouteHash,
-              branchScopes: branchScopes ?? [],
-              now: new Date().toISOString(),
-              thread,
-            })
-          : null;
-        const companionMemoryPrefix = useMemoryPipeline
-          ? await buildCompanionMemoryPrefix(db, thread, { branchScopes, settings: memorySettings })
-          : '';
+        const [stableMemoryPrefix, compiledMemory, artifactSelection, companionMemoryPrefix] = await Promise.all([
+          useMemoryPipeline
+            ? buildStableMemoryPrefix(db, thread, { branchScopes, excludedClaimIds, settings: memorySettings })
+            : Promise.resolve(''),
+          useMemoryPipeline
+            ? compileMemoryContextPlan(db, {
+                branchScopes,
+                excludedClaimIds: Array.from(new Set([...excludedClaimIds, ...getSelectedStableClaimIds(memorySettings)])),
+                historyMessageIds: coverage.plan.recentMessageIds,
+                query: memorySettings.deepMemoryEnabled ? userMessage : '',
+                thread,
+              })
+            : Promise.resolve({
+                context: '',
+                plan: createEmptyMemoryContextPlan(thread.id, coverage.plan.lineageVersion),
+              }),
+          shouldSelectCompanionArtifact
+            ? selectCompanionArtifactForTurn(db, {
+                allowArtifact: options.allowCompanionArtifact !== false,
+                assistantMessageId: options.assistantMessageId,
+                branchRouteHash: coverage.plan.branchRouteHash,
+                branchScopes: branchScopes ?? [],
+                now: new Date().toISOString(),
+                thread,
+              })
+            : Promise.resolve(null),
+          useMemoryPipeline
+            ? buildCompanionMemoryPrefix(db, thread, { branchScopes, settings: memorySettings })
+            : Promise.resolve(''),
+        ]);
         return {
           companionMemoryPrefix,
           artifactSelection,
@@ -3624,12 +3630,23 @@ export async function loadAiUsageOverview(
   window: '7d' | '30d' | 'all' = '30d'
 ): Promise<AiUsageAggregate> {
   return runWithDatabaseSpace(space, async (db) => {
-    const rows = await aiThreadRepository.listAssistantUsageObservationMessages(db, {
-      limit: 600,
-      since: usageSinceForWindow(window),
-      space,
-    });
-    return aggregateAiUsageObservations({ observations: rows, recentLimit: 10 });
+    const since = usageSinceForWindow(window);
+    const [chatRows, imRows] = await Promise.all([
+      aiThreadRepository.listAssistantUsageObservationMessages(db, {
+        limit: 600,
+        since,
+        space,
+      }),
+      aiThreadRepository.listImTurnTelemetryUsageObservations(db, {
+        limit: 600,
+        since,
+        space,
+      }),
+    ]);
+    const combined = [...chatRows, ...imRows].sort((left, right) =>
+      (right.completedAt ?? right.createdAt).localeCompare(left.completedAt ?? left.createdAt)
+    );
+    return aggregateAiUsageObservations({ observations: combined, recentLimit: 10 });
   });
 }
 
@@ -3929,10 +3946,11 @@ export async function permanentlyDeleteAiThreads(space: PixorySpace, threadIds: 
   const deletedFileUris: string[] = [];
   return runWithDatabaseSpace(space, async (db) => {
     let deletedCount = 0;
+    const threadIdIn = buildSafeSqliteInClause('id', uniqueThreadIds);
     const roleRows = await db.getAllAsync<{ roleCardId: string }>(
       `SELECT DISTINCT roleCardId FROM ai_threads
-       WHERE id IN (${uniqueThreadIds.map(() => '?').join(', ')}) AND roleCardId IS NOT NULL`,
-      ...uniqueThreadIds,
+       WHERE ${threadIdIn.clause} AND roleCardId IS NOT NULL`,
+      ...threadIdIn.values,
     );
     await db.withTransactionAsync(async () => {
       await removeMaterialsByOwner({
@@ -4829,6 +4847,7 @@ async function stageExplicitMemoryIntentObservation(input: {
       observation: intent,
       thread: input.thread,
     });
+    const targetClaimIn = buildSafeSqliteInClause('id', targetClaimIds);
     const targets = targetClaimIds.length > 0
       ? await db.getAllAsync<{
         canonicalClaimId: string;
@@ -4838,9 +4857,9 @@ async function stageExplicitMemoryIntentObservation(input: {
       }>(
         `SELECT canonicalClaimId, predicate, scopeType, scopeId
          FROM memory_claims
-         WHERE space = ? AND id IN (${targetClaimIds.map(() => '?').join(', ')})`,
+         WHERE space = ? AND ${targetClaimIn.clause}`,
         input.space,
-        ...targetClaimIds
+        ...targetClaimIn.values
       )
       : [];
     await writeCurrentTurnObservation(db, {
@@ -4861,7 +4880,7 @@ async function stageExplicitMemoryIntentObservation(input: {
   });
 }
 
-async function streamAssistantReply(input: {
+interface StreamAssistantReplyInput {
   space: PixorySpace;
   thread: AiThreadRecord;
   userMessage: Pick<AiMessageRecord, 'id' | 'content'>;
@@ -4890,40 +4909,40 @@ async function streamAssistantReply(input: {
   onUpdated?: () => void;
   versionIndex?: number;
   isFreshAssistantPlaceholder?: boolean;
-}): Promise<void> {
-  if (input.thread.id !== 'pixory-system-assistant') {
-    await stageExplicitMemoryIntentObservation({
-      messageContent: input.userMessage.content,
-      messageId: input.userMessage.id,
-      space: input.space,
-      thread: input.thread,
-    });
-    await drainCurrentTurnMemory({
-      maxDurationMs: 20,
-      space: input.space,
-      threadId: input.thread.id,
-    }).catch(() => 0);
-  }
-  if (typeof isFileTransferThread === 'function' && !isFileTransferThread(input.thread.id)) {
-    if (typeof ensureAgentSpaceBooted === 'function') {
-      await ensureAgentSpaceBooted(input.space).catch(() => undefined);
-    }
-  }
-  let effectiveVersionIndex = input.versionIndex ?? 1;
-  if (!input.versionIndex) {
-    try {
-      effectiveVersionIndex = await runWithDatabaseSpace(input.space, async (db) => {
-        const totals = await aiThreadRepository.listMessageVersionTotalsForMessages(db, [input.assistantMessageId]);
-        return totals[input.assistantMessageId] ?? 1;
-      });
-    } catch {
-      // 保持 1
-    }
-  }
+}
+
+async function streamAssistantReply(input: StreamAssistantReplyInput): Promise<void> {
+  const memoryPrepPromise = input.thread.id !== 'pixory-system-assistant'
+    ? (async () => {
+        await stageExplicitMemoryIntentObservation({
+          messageContent: input.userMessage.content,
+          messageId: input.userMessage.id,
+          space: input.space,
+          thread: input.thread,
+        });
+        await drainCurrentTurnMemory({
+          maxDurationMs: 20,
+          space: input.space,
+          threadId: input.thread.id,
+        }).catch(() => 0);
+      })()
+    : Promise.resolve();
   const useAgentRuntime = typeof shouldUseAgentRuntime === 'function' ? shouldUseAgentRuntime(input.space, input.thread) : false;
   if (isSystemAssistantThread(input.thread.id) && useAgentRuntime) {
     throw new Error('[aiChatService] 架构冲突：系统管家会话严禁挂载 Agent 运行时');
   }
+  const [effectiveVersionIndex] = await Promise.all([
+    input.versionIndex
+      ? Promise.resolve(input.versionIndex)
+      : runWithDatabaseSpace(input.space, async (db) => {
+          const totals = await aiThreadRepository.listMessageVersionTotalsForMessages(db, [input.assistantMessageId]);
+          return totals[input.assistantMessageId] ?? 1;
+        }).catch(() => 1),
+    memoryPrepPromise,
+    useAgentRuntime && typeof isFileTransferThread === 'function' && !isFileTransferThread(input.thread.id) && typeof ensureAgentSpaceBooted === 'function'
+      ? ensureAgentSpaceBooted(input.space).catch(() => undefined)
+      : Promise.resolve(),
+  ]);
   const mode = input.mode ?? 'replace';
   const messageDisplayKind: AiMessageDisplayKind | null =
     mode === 'followup' ? 'standalone_assistant' : null;

@@ -536,6 +536,7 @@ export function TrashScreen({ space, refreshToken, onBack, onChanged, storageMod
             ) : undefined
           }
           isSelectionMode={multiSelect.isSelectionMode}
+          space={space}
           datasetResetKey={trashResetKey}
           onChangeSelectedIds={multiSelect.setSelectedImageIds}
           onScroll={handleScroll}

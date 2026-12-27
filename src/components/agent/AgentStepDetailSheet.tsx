@@ -632,7 +632,7 @@ const styles = StyleSheet.create({
   payloadText: {
     ...typography.textStyles.caption,
     color: colors.text.primary,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: typography.family.mono,
   },
   proseText: {
     ...typography.textStyles.body,

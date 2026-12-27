@@ -66,6 +66,7 @@ import { useAssetListPreferences } from '../services/assetListPreferences';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
 import { useStableBottomInset, useStableTopInset } from '../hooks/useStableTopInset';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { openViewerFromGallery, type OpenImageViewerFn } from '../navigation/openViewerFromGallery';
 import { resolveHueBandById, type ImageColorHueBucket } from '../utils/colorSpectrum';
 
 interface FavoritesScreenProps {
@@ -73,10 +74,9 @@ interface FavoritesScreenProps {
   refreshToken: number;
   onBack: () => void;
   onChanged?: () => void;
-  onOpenImage: (imageId: number, context: ImageViewerContext, heroOriginRect?: HeroSourceRect | null, heroScopeKey?: string) => void;
+  onOpenImage: OpenImageViewerFn;
   onOpenImageDetail: (imageId: number) => void;
   onOpenAiMessageFavorite: (favorite: AiMessageFavoriteListItem) => void;
-  onStartBatchManagement: (ipId: number, imageId: number) => void;
   onSendToAi?: (images: ImageListItem[]) => void;
 }
 
@@ -545,25 +545,14 @@ export function FavoritesScreen({
         }
       : { type: 'favorites', space, orderBy: sortOrder };
 
-    void (collectionRef.current?.measureAssetRect(imageId) ?? Promise.resolve(null))
-      .catch(() => null)
-      .then((heroRect) => {
-        const thumbnailUri = asset?.coverThumbnailFileUri ?? asset?.thumbnailFileUri ?? null;
-        onOpenImage(
-          imageId,
-          viewerContext,
-          heroRect
-            ? {
-                ...heroRect,
-                thumbnailUri,
-                assetWidth: asset?.width,
-                assetHeight: asset?.height,
-                dominantHex: asset?.dominantHex,
-              }
-            : null,
-          heroScopeKey,
-        );
-      });
+    openViewerFromGallery({
+      imageId,
+      asset,
+      viewerContext,
+      collectionRef,
+      heroScopeKey,
+      onOpenImage,
+    });
   }
 
   function handleImageLongPress(imageId: number) {
@@ -657,7 +646,6 @@ export function FavoritesScreen({
       );
       setPeekImage((prev) => (prev && prev.id === target.id ? { ...prev, isFavorite: nextFavorite } : prev));
       emitAssetPatched(space, target.id, { isFavorite: nextFavorite });
-      onChanged?.();
     } catch (error) {
       const message = error instanceof Error ? error.message : '未知错误';
       showToast(`收藏状态更新失败：${message}`);
@@ -1392,9 +1380,9 @@ const styles = StyleSheet.create({
   },
   aiFavoriteRole: {
     fontSize: 10,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: typography.family.monoBold,
     color: '#4B5563',
-    fontWeight: '600',
+    fontWeight: '400',
   },
   aiFavoriteSnippet: {
     fontSize: 15,

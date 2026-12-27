@@ -54,6 +54,7 @@ import type {
 } from '../../utils/visualSimilarity';
 import { formatFileSize } from '../../utils/formatters';
 import { formatImageAssetCode } from '../../utils/imageAssetCode';
+import { formatFrameTimecode } from '../../utils/videoJogWheelMath';
 import { SecureImage } from '../SecureImage';
 
 interface SimilarDisplayItem {
@@ -113,6 +114,7 @@ export interface ViewerCurationSheetProps {
   onSendToAi?: (image: ImageListItem) => void;
   onSaveToAlbum: (image: ImageListItem) => void;
   onOpenDetail: (imageId: number) => void;
+  onOpenSourceVideo?: (videoId: number, timestampMs: number) => void;
   onOpenIp?: (ipId: number) => void;
   onOpenGroup?: (ipId: number, groupId: number) => void;
   onOpenTag?: (tagId: number) => void;
@@ -202,6 +204,7 @@ export const ViewerCurationSheet = memo(function ViewerCurationSheet({
   onSendToAi,
   onSaveToAlbum,
   onOpenDetail,
+  onOpenSourceVideo,
   onOpenIp,
   onOpenGroup,
   onOpenTag,
@@ -227,7 +230,8 @@ export const ViewerCurationSheet = memo(function ViewerCurationSheet({
     ipName: string | null;
     groups: GroupRecord[];
     tags: TagRecord[];
-  }>({ ipName: null, groups: [], tags: [] });
+    sourceVideoActive: boolean;
+  }>({ ipName: null, groups: [], tags: [], sourceVideoActive: false });
 
   const imageRef = useRef(image);
   imageRef.current = image;
@@ -299,7 +303,7 @@ export const ViewerCurationSheet = memo(function ViewerCurationSheet({
     setSimilarLoading(false);
     setSimilarError(false);
     setResolvedSimilarKey(null);
-    setEntityMeta({ ipName: null, groups: [], tags: [] });
+    setEntityMeta({ ipName: null, groups: [], tags: [], sourceVideoActive: false });
     enrichedImageRef.current = null;
     sharedEnrichPromiseRef.current = null;
   }, [imageId, space, visible]);
@@ -316,25 +320,32 @@ export const ViewerCurationSheet = memo(function ViewerCurationSheet({
     });
   }, [space, visible]);
 
-  // Load full IP / multi-group / tag entities for clickable navigation badges
+  // Load full IP / multi-group / tag entities + source video liveness for clickable navigation badges
+  const sourceVideoAssetId = image?.sourceVideoAssetId ?? null;
   useEffect(() => {
     if (!visible || !imageId || imageIpId == null || isPersonalLocked) {
-      setEntityMeta({ ipName: null, groups: [], tags: [] });
+      setEntityMeta({ ipName: null, groups: [], tags: [], sourceVideoActive: false });
       return undefined;
     }
     let active = true;
     const loadEntityMeta = () => {
       const reqId = (entityReqSeqRef.current += 1);
       void runWithDatabaseSpace(space, async (db) => {
-        const [ipRecord, imageGroups, imageTags] = await Promise.all([
+        const [ipRecord, imageGroups, imageTags, activeSourceVideo] = await Promise.all([
           ipRepository.findById(db, imageIpId),
           imageRepository.findGroupsByImageId(db, imageId),
           tagRepository.findByImageId(db, imageId),
+          sourceVideoAssetId != null
+            ? imageRepository
+                .findDetailById(db, sourceVideoAssetId, { mediaType: 'video' })
+                .catch(() => null)
+            : Promise.resolve(null),
         ]);
         return {
           ipName: ipRecord?.name ?? null,
           groups: imageGroups,
           tags: imageTags,
+          sourceVideoActive: Boolean(activeSourceVideo && !activeSourceVideo.deletedAt),
         };
       })
         .then((next) => {
@@ -352,7 +363,7 @@ export const ViewerCurationSheet = memo(function ViewerCurationSheet({
       active = false;
       unsubscribe();
     };
-  }, [imageId, imageIpId, isPersonalLocked, space, visible]);
+  }, [imageId, imageIpId, isPersonalLocked, sourceVideoAssetId, space, visible]);
 
   // Extract 5-color pigment palette (shares uncached native extraction with similar query to avoid double decode)
   useEffect(() => {
@@ -1220,6 +1231,27 @@ export const ViewerCurationSheet = memo(function ViewerCurationSheet({
               ) : null}
             </View>
 
+            {image.sourceVideoAssetId && entityMeta.sourceVideoActive && onOpenSourceVideo ? (
+              <Pressable
+                accessibilityLabel="跳回源视频对应时间点"
+                accessibilityRole="button"
+                onPress={() => {
+                  onClose();
+                  onOpenSourceVideo(
+                    image.sourceVideoAssetId!,
+                    image.sourceVideoTimestampMs ?? 0,
+                  );
+                }}
+                style={({ pressed }) => [styles.sourceVideoJumpPill, pressed && styles.pressed]}
+              >
+                <Ionicons color="#F5B841" name="film-outline" size={14} />
+                <Text numberOfLines={1} style={styles.sourceVideoJumpText}>
+                  {`源自视频 · ${formatFrameTimecode(image.sourceVideoTimestampMs ?? 0)} 跳回原片`}
+                </Text>
+                <Ionicons color="rgba(255,255,255,0.58)" name="arrow-forward" size={13} />
+              </Pressable>
+            ) : null}
+
             {/* 4. Compact Action Row */}
             <View style={styles.quickActions}>
               {onSendToAi ? (
@@ -1683,6 +1715,26 @@ const styles = StyleSheet.create({
   quickActions: {
     flexDirection: 'row',
     gap: spacing[2],
+  },
+  sourceVideoJumpPill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(245, 184, 65, 0.12)',
+    borderColor: 'rgba(245, 184, 65, 0.34)',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: spacing[2],
+    marginBottom: spacing[2],
+    minHeight: 38,
+    paddingHorizontal: spacing[3],
+    paddingVertical: spacing[1.5],
+  },
+  sourceVideoJumpText: {
+    ...typography.textStyles.caption,
+    color: colors.text.inverse,
+    flex: 1,
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
   },
   quickBtn: {
     alignItems: 'center',

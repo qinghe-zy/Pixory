@@ -12,6 +12,7 @@ import {
 } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   FlatList,
   Platform,
   Pressable,
@@ -31,8 +32,11 @@ import {
   ScrollView as GestureScrollView,
 } from 'react-native-gesture-handler';
 import Animated, {
+  FadeIn,
+  FadeOut,
   runOnJS,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withSpring,
   withTiming,
@@ -41,12 +45,27 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   assetStackRepository,
+  imageRepository,
   runWithDatabaseSpace,
   type AssetStackMergeRollbackSnapshot,
   type ImageListItem,
   type PixorySpace,
 } from '../../database';
 import { colors, metrics, radius, spacing, typography } from '../../design/tokens';
+import {
+  emitAssetDeleted,
+  emitAssetPatched,
+  emitAssetRestored,
+} from '../../services/assetMutationEvents';
+import {
+  captureBatchUndoSnapshot,
+  restoreBatchUndoSnapshot,
+} from '../../services/batchUndoService';
+import {
+  loadZineExportPreferences,
+  saveZineExportPreferences,
+} from '../../services/mediaExperiencePreferences';
+import { emitTaxonomyChanged } from '../../taxonomy';
 import {
   buildContactSheetMetrics,
   formatFilmFrameCode,
@@ -55,17 +74,36 @@ import {
   type ContactSheetColumns,
   type ContactSheetLoupeZoom,
 } from '../../utils/contactSheetGeometry';
+import {
+  CONTACT_SHEET_EDGE_GUARD_DP,
+  CONTACT_SHEET_LOUPE_MOVE_DEADZONE_DP,
+  CONTACT_SHEET_LOUPE_PICK_HOLD_MS,
+  beginSweepStroke,
+  classifySweepGestureDelta,
+  computeSweepResult,
+  isInsideContactSheetEdgeGuard,
+  pruneSelectedIdsAgainstPool,
+  resolveContactSheetAutoScrollSpeed,
+  resolveContactSheetDockCapabilities,
+  type ContactSheetSweepStroke,
+} from '../../utils/contactSheetSweepSelect';
+import { AppDialog } from '../AppDialog';
 import { useToast } from '../AppToast';
 import { InWindowModal } from '../InWindowModal';
 import { PersonalStealthCurtain } from '../PersonalStealthCurtain';
 import { SecureImage } from '../SecureImage';
 import { LightboxCompareModal } from '../viewer/LightboxCompareModal';
 import type { ExternalBlockingGestureTarget } from '../viewer/ZoomableImageCanvas';
+import {
+  ContactSheetDarkroomSheet,
+  type ContactSheetEditSheetMode,
+} from './ContactSheetDarkroomSheet';
 
 const LOUPE_HD_DEBOUNCE_MS = 90;
 const LOUPE_SIZE = 196;
 const LOUPE_READOUT_HEIGHT = 26;
 const LOUPE_TOTAL_HEIGHT = LOUPE_SIZE + LOUPE_READOUT_HEIGHT;
+const DARKROOM_WAX_RED = '#C84B31';
 
 interface ContactSheetScrollViewProps extends ScrollViewProps {
   listScrollRef: MutableRefObject<GestureScrollView | null>;
@@ -100,6 +138,15 @@ export interface ContactSheetLoupeModalProps {
   onSelectImage: (imageId: number) => void;
   onChanged?: () => void;
   onToast?: (message: string) => void;
+  /** Enables full darkroom batch editing dock (WP1). */
+  enableBatchManagement?: boolean;
+  /** Opens directly in pick/sweep mode (used when launched from QuickOrganize). */
+  initialPickMode?: boolean;
+  ipId?: number;
+  currentGroupId?: number | null;
+  hideMoveIpAction?: boolean;
+  onSendToAi?: (images: ImageListItem[]) => void;
+  onDeleted?: () => void;
 }
 
 interface ContactSheetRow {
@@ -109,16 +156,37 @@ interface ContactSheetRow {
 }
 
 /**
- * 35mm Optical Loupe Contact Sheet (#1):
- * - High-density 4/5-column darkroom proof sheet with tabular monospace frame indices (`01A..`).
- * - Pure-native RNGH `Gesture.Pan().activateAfterLongPress(220).blocksExternalGesture(nativeList)`
- *   mutex eliminates Android scroll-vs-loupe race conditions completely.
- * - Anti-decode-storm loupe: renders `thumbnailFileUri` (`transition={0}`) immediately during fast
- *   scrubbing, upgrading seamlessly to 720px `originalFileUri` only after 90ms stationary dwell.
- * - `1.0x` loupe renders `contentFit="contain"` (revealing complete uncropped composition);
- *   `2.0x` preset zooms cleanly around center.
- * - Full `onLoadMore` pagination pass-through + Pick Mode (`选片`) feeding `LightboxCompareModal`
- *   and V83 Asset Stacks directly.
+ * Subtle 35mm film sprocket holes along the 22dp left/right edge-guard rails.
+ */
+const SprocketRailColumn = memo(function SprocketRailColumn({
+  side,
+  height,
+}: {
+  side: 'left' | 'right';
+  height: number;
+}) {
+  const count = Math.max(8, Math.ceil(height / 28));
+  return (
+    <View
+      pointerEvents="none"
+      style={[styles.sprocketRail, side === 'left' ? styles.sprocketLeft : styles.sprocketRight]}
+    >
+      {Array.from({ length: count }).map((_, i) => (
+        <View key={`${side}-sp-${i}`} style={styles.sprocketHole} />
+      ))}
+    </View>
+  );
+});
+
+/**
+ * 35mm Optical Contact Sheet & Darkroom Editing Workbench (WP1):
+ * - 22dp left/right 35mm sprocket rails double as Android edge-back gesture safe zones.
+ * - Strict cone-angle horizontal sweep selection (`|dx|>=12dp && |dx|>|dy|*1.5`) with
+ *   anchor-range reverse-deselect, dashed faded undo preview, 64dp edge auto-scroll,
+ *   and insertion-order badges (`01, 02...`).
+ * - Stationary 400ms long-press optical loupe (`1.0x / 2.0x`) coexists cleanly in pick mode.
+ * - Silent-chrome 4-core-key darkroom dock (`入组 · 标签 · 收藏 · 删除`) + contextual
+ *   `对比` (2–4 photos) / `叠栈` (>=2 same-IP) + `更多` (`跨 IP 移动` / normal-space `发给 AI`).
  */
 export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
   visible,
@@ -132,8 +200,16 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
   onSelectImage,
   onChanged,
   onToast,
+  enableBatchManagement = false,
+  initialPickMode = false,
+  ipId,
+  currentGroupId = null,
+  hideMoveIpAction = false,
+  onSendToAi,
+  onDeleted,
 }: ContactSheetLoupeModalProps) {
   const insets = useSafeAreaInsets();
+  const reducedMotion = useReducedMotion();
   const { showUndoSnackbar } = useToast();
   const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
   const statusBarTop =
@@ -141,16 +217,26 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
 
   const [columns, setColumns] = useState<ContactSheetColumns>(4);
   const [loupeZoom, setLoupeZoom] = useState<ContactSheetLoupeZoom>(1);
-  const [pickMode, setPickMode] = useState(false);
+  const [pickMode, setPickMode] = useState(initialPickMode);
   const [pickedIds, setPickedIds] = useState<number[]>([]);
+  const [previewDeselectIds, setPreviewDeselectIds] = useState<ReadonlySet<number>>(() => new Set());
+  const [expandedStackMembers, setExpandedStackMembers] = useState<ImageListItem[]>([]);
+  const [isExpandingStacks, setIsExpandingStacks] = useState(false);
   const [isCreatingStack, setIsCreatingStack] = useState(false);
+  const [isMutatingQuick, setIsMutatingQuick] = useState(false);
+  const [editSheetMode, setEditSheetMode] = useState<ContactSheetEditSheetMode | null>(null);
+  const [isDeleteConfirmVisible, setIsDeleteConfirmVisible] = useState(false);
+  const [showSweepHint, setShowSweepHint] = useState(false);
+  const [hasCompletedSweep, setHasCompletedSweep] = useState(true);
   const [comparePair, setComparePair] = useState<{
     a: ImageListItem;
     b: ImageListItem;
     candidates: ImageListItem[];
   } | null>(null);
+
   const stackUndoSnapshotRef = useRef<AssetStackMergeRollbackSnapshot | null>(null);
   const stackUndoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sweepHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [stageHeight, setStageHeight] = useState(Math.max(300, viewportHeight - 120));
 
   // Loupe active state (JS renders image source; UI thread animates position & scale at 60fps)
@@ -165,6 +251,42 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
   const loupeZoomShared = useSharedValue<ContactSheetLoupeZoom>(1);
   const scrollOffsetShared = useSharedValue(0);
   const lastHitIndexShared = useSharedValue(-1);
+  const itemCountShared = useSharedValue(images.length);
+
+  // Sweep gesture shared state (UI thread cone gating + anchor tracking)
+  const sweepTouchStartX = useSharedValue(0);
+  const sweepTouchStartY = useSharedValue(0);
+  const sweepBlockedByEdge = useSharedValue(false);
+  const sweepActivated = useSharedValue(false);
+
+  const activeStrokeRef = useRef<ContactSheetSweepStroke | null>(null);
+  const lastAppliedSweepIndexRef = useRef<number | null>(null);
+  const pickedIdsRef = useRef<number[]>(pickedIds);
+  pickedIdsRef.current = pickedIds;
+  const orderedIds = useMemo(() => images.map((img) => img.id), [images]);
+  const orderedIdsRef = useRef<number[]>(orderedIds);
+  orderedIdsRef.current = orderedIds;
+
+  useEffect(() => {
+    itemCountShared.value = images.length;
+  }, [images.length, itemCountShared]);
+
+  // Edge auto-scroll state while sweep-dragging near top/bottom 64dp zones
+  const flatListRef = useRef<FlatList<ContactSheetRow> | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const autoScrollPointerRef = useRef<{ active: boolean; x: number; y: number }>({
+    active: false,
+    x: 0,
+    y: 0,
+  });
+  const scrollOffsetJsRef = useRef(0);
+  const contentHeightJsRef = useRef(0);
+  const hasMoreRef = useRef(hasMore);
+  hasMoreRef.current = hasMore;
+  const isLoadingMoreRef = useRef(isLoadingMore);
+  isLoadingMoreRef.current = isLoadingMore;
+  const onLoadMoreRef = useRef(onLoadMore);
+  onLoadMoreRef.current = onLoadMore;
 
   useEffect(() => {
     loupeZoomShared.value = loupeZoom;
@@ -178,6 +300,10 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
     () => buildContactSheetMetrics(viewportWidth, columns),
     [columns, viewportWidth],
   );
+  const sheetMetricsRef = useRef(sheetMetrics);
+  sheetMetricsRef.current = sheetMetrics;
+  const stageHeightRef = useRef(stageHeight);
+  stageHeightRef.current = stageHeight;
 
   const rows = useMemo<ContactSheetRow[]>(() => {
     const out: ContactSheetRow[] = [];
@@ -190,22 +316,131 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
     }
     return out;
   }, [columns, images]);
+  const rowCountRef = useRef(rows.length);
+  rowCountRef.current = rows.length;
+  const listBottomPad = Math.max(insets.bottom + (pickMode ? 128 : 28), 32);
+  const listBottomPadRef = useRef(listBottomPad);
+  listBottomPadRef.current = listBottomPad;
 
-  const pickedSet = useMemo(() => new Set(pickedIds), [pickedIds]);
+  // Insertion-order lookup map (`01`, `02`, ...)
+  const pickedOrderMap = useMemo(() => {
+    const map = new Map<number, number>();
+    pickedIds.forEach((id, idx) => {
+      map.set(id, idx + 1);
+    });
+    return map;
+  }, [pickedIds]);
+
+  const assetById = useMemo(() => {
+    const map = new Map<number, ImageListItem>();
+    for (const img of images) {
+      map.set(img.id, img);
+    }
+    return map;
+  }, [images]);
+
+  // Prune stale selected IDs whenever the underlying list mutates (deletions, moves, reloads)
+  useEffect(() => {
+    const validIds = new Set(images.map((img) => img.id));
+    setPickedIds((prev) => {
+      if (prev.length === 0) return prev;
+      const pruned = pruneSelectedIdsAgainstPool(prev, validIds);
+      return pruned.length === prev.length ? prev : pruned;
+    });
+  }, [images]);
+
   const pickedAssets = useMemo(
     () =>
       pickedIds
-        .map((id) => images.find((img) => img.id === id))
+        .map((id) => assetById.get(id))
         .filter((img): img is ImageListItem => Boolean(img)),
-    [images, pickedIds],
+    [assetById, pickedIds],
   );
-  const pickedPhotos = useMemo(
-    () => pickedAssets.filter((img) => img.mediaType !== 'video'),
+
+  // Whole-stack multi-select semantics (mirrors BatchImageOrganizePanel):
+  // selecting a collapsed stack cover (stackCount >= 2) automatically expands all live members.
+  const selectedStackIds = useMemo(
+    () => [
+      ...new Set(
+        pickedAssets
+          .filter((img) => img.stackId != null && (img.stackCount ?? 0) >= 2)
+          .map((img) => img.stackId!),
+      ),
+    ],
     [pickedAssets],
   );
-  const canComparePicked = pickedPhotos.length >= 2;
-  const pickedIpIds = useMemo(() => [...new Set(pickedAssets.map((a) => a.ipId))], [pickedAssets]);
-  const canStackPicked = pickedAssets.length >= 2 && pickedIpIds.length === 1;
+  const selectedStackIdsKey = selectedStackIds.join(',');
+
+  useEffect(() => {
+    if (!visible || selectedStackIds.length === 0) {
+      setExpandedStackMembers([]);
+      setIsExpandingStacks(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setIsExpandingStacks(true);
+    void runWithDatabaseSpace(space, (db) =>
+      assetStackRepository.findLiveMembersByStackIds(db, selectedStackIds),
+    )
+      .then((members) => {
+        if (!cancelled) {
+          setExpandedStackMembers(members);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setExpandedStackMembers([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsExpandingStacks(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedStackIdsKey, space, visible]);
+
+  const effectivePickedAssets = useMemo(() => {
+    if (expandedStackMembers.length === 0) {
+      return pickedAssets;
+    }
+    const byId = new Map<number, ImageListItem>();
+    for (const img of pickedAssets) {
+      byId.set(img.id, img);
+    }
+    for (const member of expandedStackMembers) {
+      if (!byId.has(member.id)) {
+        byId.set(member.id, member);
+      }
+    }
+    return [...byId.values()];
+  }, [expandedStackMembers, pickedAssets]);
+
+  const effectivePickedPhotos = useMemo(
+    () => effectivePickedAssets.filter((img) => img.mediaType !== 'video'),
+    [effectivePickedAssets],
+  );
+
+  const dockCaps = useMemo(
+    () =>
+      resolveContactSheetDockCapabilities(effectivePickedAssets, {
+        space,
+        hideMoveIp: hideMoveIpAction,
+        hasSendToAiHandler: Boolean(onSendToAi),
+        selectedCardCount: pickedAssets.length,
+      }),
+    [effectivePickedAssets, hideMoveIpAction, onSendToAi, pickedAssets.length, space],
+  );
+
+  const stopAutoScrollLoop = useCallback(() => {
+    autoScrollPointerRef.current.active = false;
+    if (autoScrollRafRef.current != null) {
+      cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+  }, []);
 
   const clearStackUndoSnapshot = useCallback(() => {
     stackUndoSnapshotRef.current = null;
@@ -222,31 +457,104 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
     }
   }, []);
 
+  // Load one-time sweep whisper preference
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    void loadZineExportPreferences(space)
+      .then((prefs) => {
+        if (!cancelled) {
+          setHasCompletedSweep(prefs.hasCompletedContactSheetSweep);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [space, visible]);
+
+  // Show one-time 3-second quiet whisper ONLY if user has never completed a sweep
+  useEffect(() => {
+    if (sweepHintTimerRef.current) {
+      clearTimeout(sweepHintTimerRef.current);
+      sweepHintTimerRef.current = null;
+    }
+    if (!visible || !pickMode || hasCompletedSweep) {
+      setShowSweepHint(false);
+      return;
+    }
+    setShowSweepHint(true);
+    sweepHintTimerRef.current = setTimeout(() => {
+      setShowSweepHint(false);
+      sweepHintTimerRef.current = null;
+    }, 3000);
+    return () => {
+      if (sweepHintTimerRef.current) {
+        clearTimeout(sweepHintTimerRef.current);
+        sweepHintTimerRef.current = null;
+      }
+    };
+  }, [hasCompletedSweep, pickMode, visible]);
+
   useEffect(() => {
     if (!visible) {
       clearHdDebounce();
+      stopAutoScrollLoop();
+      activeStrokeRef.current = null;
+      lastAppliedSweepIndexRef.current = null;
       setLoupeActiveIndex(null);
       setLoupeHdIndex(null);
-      setPickMode(false);
+      setPickMode(initialPickMode);
       setPickedIds([]);
+      setPreviewDeselectIds(new Set());
+      setExpandedStackMembers([]);
       setComparePair(null);
+      setEditSheetMode(null);
+      setIsDeleteConfirmVisible(false);
       loupeVisibleShared.value = 0;
       lastHitIndexShared.value = -1;
       scrollOffsetShared.value = 0;
+      scrollOffsetJsRef.current = 0;
+      contentHeightJsRef.current = 0;
+    } else if (initialPickMode) {
+      setPickMode(true);
     }
-  }, [clearHdDebounce, lastHitIndexShared, loupeVisibleShared, scrollOffsetShared, visible]);
+  }, [
+    clearHdDebounce,
+    initialPickMode,
+    lastHitIndexShared,
+    loupeVisibleShared,
+    scrollOffsetShared,
+    stopAutoScrollLoop,
+    visible,
+  ]);
+
+  // Reset all ephemeral workbench state on privacy space switch to prevent cross-space leakage
+  useEffect(() => {
+    stopAutoScrollLoop();
+    clearStackUndoSnapshot();
+    activeStrokeRef.current = null;
+    lastAppliedSweepIndexRef.current = null;
+    setPickedIds([]);
+    setPreviewDeselectIds(new Set());
+    setExpandedStackMembers([]);
+    setEditSheetMode(null);
+    setComparePair(null);
+    setIsDeleteConfirmVisible(false);
+  }, [clearStackUndoSnapshot, space, stopAutoScrollLoop]);
 
   useEffect(() => {
     return () => {
       clearHdDebounce();
       clearStackUndoSnapshot();
+      stopAutoScrollLoop();
     };
-  }, [clearHdDebounce, clearStackUndoSnapshot, space]);
+  }, [clearHdDebounce, clearStackUndoSnapshot, space, stopAutoScrollLoop]);
 
   const activateLoupeAtIndexJS = useCallback(
     (index: number | null, isInitialActivation: boolean) => {
       clearHdDebounce();
-      if (index == null || index < 0 || index >= images.length) {
+      if (index == null || index < 0 || index >= orderedIdsRef.current.length) {
         setLoupeActiveIndex(null);
         setLoupeHdIndex(null);
         return;
@@ -262,7 +570,7 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
         setLoupeHdIndex(index);
       }, LOUPE_HD_DEBOUNCE_MS);
     },
-    [clearHdDebounce, images.length],
+    [clearHdDebounce],
   );
 
   const dismissLoupeJS = useCallback(() => {
@@ -271,11 +579,136 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
     setLoupeHdIndex(null);
   }, [clearHdDebounce]);
 
-  const loupePanGesture = useMemo(() => {
-    const itemCount = images.length;
+  const applySweepHitJS = useCallback((hitIndex: number, isStart: boolean) => {
+    const ids = orderedIdsRef.current;
+    if (hitIndex < 0 || hitIndex >= ids.length) return;
+
+    if (isStart || !activeStrokeRef.current) {
+      const stroke = beginSweepStroke(ids, pickedIdsRef.current, hitIndex);
+      if (!stroke) return;
+      activeStrokeRef.current = stroke;
+      lastAppliedSweepIndexRef.current = hitIndex;
+      if (stroke.strokeAction === 'deselect') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      } else {
+        void Haptics.selectionAsync().catch(() => {});
+      }
+      const res = computeSweepResult(ids, stroke, hitIndex);
+      setPickedIds(res.nextSelectedOrder);
+      setPreviewDeselectIds(res.previewDeselectIds);
+      return;
+    }
+
+    if (hitIndex === lastAppliedSweepIndexRef.current) {
+      return;
+    }
+    lastAppliedSweepIndexRef.current = hitIndex;
+    const res = computeSweepResult(ids, activeStrokeRef.current, hitIndex);
+    setPickedIds(res.nextSelectedOrder);
+    setPreviewDeselectIds(res.previewDeselectIds);
+    void Haptics.selectionAsync().catch(() => {});
+  }, []);
+
+  const startAutoScrollLoopJS = useCallback(() => {
+    if (autoScrollRafRef.current != null) return;
+    let lastTs = Date.now();
+    const tick = () => {
+      if (!autoScrollPointerRef.current.active || !activeStrokeRef.current) {
+        autoScrollRafRef.current = null;
+        return;
+      }
+      const now = Date.now();
+      const dtSec = Math.min(0.05, Math.max(0.008, (now - lastTs) / 1000));
+      lastTs = now;
+
+      const { x, y } = autoScrollPointerRef.current;
+      const speed = resolveContactSheetAutoScrollSpeed(y, stageHeightRef.current);
+      if (speed !== 0) {
+        const estimatedContentH =
+          sheetMetricsRef.current.topPadding +
+          rowCountRef.current * sheetMetricsRef.current.rowHeight +
+          listBottomPadRef.current;
+        const effectiveContentH = Math.max(contentHeightJsRef.current, estimatedContentH);
+        const maxOffset = Math.max(0, effectiveContentH - stageHeightRef.current);
+        const nextOffset = Math.max(0, Math.min(maxOffset, scrollOffsetJsRef.current + speed * dtSec));
+        if (Math.abs(nextOffset - scrollOffsetJsRef.current) >= 0.5) {
+          scrollOffsetJsRef.current = nextOffset;
+          scrollOffsetShared.value = nextOffset;
+          flatListRef.current?.scrollToOffset({ offset: nextOffset, animated: false });
+          const clampedX = Math.max(
+            sheetMetricsRef.current.horizontalPadding + 1,
+            Math.min(
+              sheetMetricsRef.current.viewportWidth - sheetMetricsRef.current.horizontalPadding - 1,
+              x,
+            ),
+          );
+          const hit = resolveContactSheetIndexAtPoint(
+            clampedX,
+            y,
+            nextOffset,
+            orderedIdsRef.current.length,
+            sheetMetricsRef.current,
+          );
+          if (hit !== null) {
+            applySweepHitJS(hit, false);
+          }
+          if (
+            speed > 0 &&
+            maxOffset - nextOffset < 260 &&
+            hasMoreRef.current &&
+            !isLoadingMoreRef.current
+          ) {
+            onLoadMoreRef.current?.();
+          }
+        }
+      }
+      autoScrollRafRef.current = requestAnimationFrame(tick);
+    };
+    autoScrollRafRef.current = requestAnimationFrame(tick);
+  }, [applySweepHitJS, scrollOffsetShared]);
+
+  const updateSweepPointerJS = useCallback(
+    (x: number, y: number, active: boolean) => {
+      autoScrollPointerRef.current = { active, x, y };
+      if (active) {
+        startAutoScrollLoopJS();
+      } else {
+        stopAutoScrollLoop();
+      }
+    },
+    [startAutoScrollLoopJS, stopAutoScrollLoop],
+  );
+
+  const finalizeSweepJS = useCallback(() => {
+    const hadStroke = Boolean(activeStrokeRef.current);
+    activeStrokeRef.current = null;
+    lastAppliedSweepIndexRef.current = null;
+    stopAutoScrollLoop();
+    setPreviewDeselectIds(new Set());
+    if (hadStroke && !hasCompletedSweep) {
+      setHasCompletedSweep(true);
+      setShowSweepHint(false);
+      void saveZineExportPreferences(space, { hasCompletedContactSheetSweep: true }).catch(() => {});
+    }
+  }, [hasCompletedSweep, space, stopAutoScrollLoop]);
+
+  // Immediately terminate auto-scroll rAF if app enters background mid-sweep
+  useEffect(() => {
+    if (!visible) return undefined;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') {
+        finalizeSweepJS();
+      }
+    });
+    return () => sub.remove();
+  }, [finalizeSweepJS, visible]);
+
+  const stageGesture = useMemo(() => {
     const m = sheetMetrics;
     const stageH = stageHeight;
     const vpW = viewportWidth;
+    const isReduced = Boolean(reducedMotion);
+    const edgeHitSlop = { left: -CONTACT_SHEET_EDGE_GUARD_DP, right: -CONTACT_SHEET_EDGE_GUARD_DP };
 
     const updateLoupeWorklet = (x: number, y: number, isStart: boolean) => {
       'worklet';
@@ -293,9 +726,14 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
       loupeLeftShared.value = pos.left;
       loupeTopShared.value = pos.top;
 
-      const hit = resolveContactSheetIndexAtPoint(x, y, scrollOffsetShared.value, itemCount, m);
+      const hit = resolveContactSheetIndexAtPoint(
+        x,
+        y,
+        scrollOffsetShared.value,
+        itemCountShared.value,
+        m,
+      );
       if (hit !== null) {
-        // Gentle ±12% damped parallax within current cell for 2.0x preset (prevents 68dp cell jitter)
         const col = hit % m.columns;
         const row = Math.floor(hit / m.columns);
         const cellOriginX = m.horizontalPadding + col * (m.cellWidth + m.gap);
@@ -318,13 +756,22 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
       }
     };
 
-    return Gesture.Pan()
-      .activateAfterLongPress(220)
-      .blocksExternalGesture(nativeListGesture)
+    const loupeHoldMs = pickMode ? CONTACT_SHEET_LOUPE_PICK_HOLD_MS : 220;
+    const baseLoupePan = Gesture.Pan()
+      .activateAfterLongPress(loupeHoldMs)
+      .hitSlop(edgeHitSlop)
+      .blocksExternalGesture(nativeListGesture);
+    const loupePan = (
+      pickMode
+        ? baseLoupePan
+            .failOffsetX([-CONTACT_SHEET_LOUPE_MOVE_DEADZONE_DP, CONTACT_SHEET_LOUPE_MOVE_DEADZONE_DP])
+            .failOffsetY([-CONTACT_SHEET_LOUPE_MOVE_DEADZONE_DP, CONTACT_SHEET_LOUPE_MOVE_DEADZONE_DP])
+        : baseLoupePan
+    )
       .onStart((e) => {
         'worklet';
         updateLoupeWorklet(e.x, e.y, true);
-        loupeVisibleShared.value = withSpring(1, { damping: 20, stiffness: 320 });
+        loupeVisibleShared.value = isReduced ? 1 : withSpring(1, { damping: 20, stiffness: 320 });
       })
       .onUpdate((e) => {
         'worklet';
@@ -332,17 +779,141 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
       })
       .onFinalize(() => {
         'worklet';
-        loupeVisibleShared.value = withTiming(0, { duration: 120 });
+        loupeVisibleShared.value = isReduced ? 0 : withTiming(0, { duration: 120 });
         loupeParallaxX.value = 0;
         loupeParallaxY.value = 0;
         lastHitIndexShared.value = -1;
         runOnJS(dismissLoupeJS)();
       });
+
+    if (!pickMode) {
+      return loupePan;
+    }
+
+    // Strict cone-angle horizontal sweep selection with dual-layer 22dp edge-back guard
+    // and early vertical yield so native 60fps FlatList scroll never stalls.
+    const sweepPan = Gesture.Pan()
+      .manualActivation(true)
+      .maxPointers(1)
+      .hitSlop(edgeHitSlop)
+      .blocksExternalGesture(nativeListGesture)
+      .onTouchesDown((e, manager) => {
+        'worklet';
+        if (sweepActivated.value) {
+          // Ignore accidental secondary touches while a sweep stroke is already active
+          return;
+        }
+        const touch = e.allTouches[0];
+        if (!touch || e.numberOfTouches > 1) {
+          sweepBlockedByEdge.value = true;
+          manager.fail();
+          return;
+        }
+        if (isInsideContactSheetEdgeGuard(touch.x, vpW, CONTACT_SHEET_EDGE_GUARD_DP)) {
+          sweepBlockedByEdge.value = true;
+          manager.fail();
+          return;
+        }
+        sweepBlockedByEdge.value = false;
+        sweepTouchStartX.value = touch.x;
+        sweepTouchStartY.value = touch.y;
+      })
+      .onTouchesMove((e, manager) => {
+        'worklet';
+        if (sweepActivated.value) {
+          return;
+        }
+        if (sweepBlockedByEdge.value || e.numberOfTouches > 1) {
+          manager.fail();
+          return;
+        }
+        const touch = e.allTouches[0];
+        if (!touch) return;
+        const dx = touch.x - sweepTouchStartX.value;
+        const dy = touch.y - sweepTouchStartY.value;
+        const decision = classifySweepGestureDelta(dx, dy);
+        if (decision === 'activate') {
+          sweepActivated.value = true;
+          manager.activate();
+        } else if (decision === 'fail') {
+          manager.fail();
+        }
+      })
+      .onTouchesUp((_e, manager) => {
+        'worklet';
+        if (!sweepActivated.value) {
+          manager.fail();
+        }
+      })
+      .onTouchesCancelled((_e, manager) => {
+        'worklet';
+        sweepActivated.value = false;
+        manager.fail();
+        runOnJS(finalizeSweepJS)();
+      })
+      .onStart((e) => {
+        'worklet';
+        const count = itemCountShared.value;
+        const clampedX = Math.max(
+          m.horizontalPadding + 1,
+          Math.min(m.viewportWidth - m.horizontalPadding - 1, e.x),
+        );
+        const anchorHit =
+          resolveContactSheetIndexAtPoint(
+            sweepTouchStartX.value,
+            sweepTouchStartY.value,
+            scrollOffsetShared.value,
+            count,
+            m,
+          ) ??
+          resolveContactSheetIndexAtPoint(clampedX, e.y, scrollOffsetShared.value, count, m);
+        const curHit = resolveContactSheetIndexAtPoint(
+          clampedX,
+          e.y,
+          scrollOffsetShared.value,
+          count,
+          m,
+        );
+        if (anchorHit !== null) {
+          runOnJS(applySweepHitJS)(anchorHit, true);
+          if (curHit !== null && curHit !== anchorHit) {
+            runOnJS(applySweepHitJS)(curHit, false);
+          }
+        }
+        runOnJS(updateSweepPointerJS)(e.x, e.y, true);
+      })
+      .onUpdate((e) => {
+        'worklet';
+        const clampedX = Math.max(
+          m.horizontalPadding + 1,
+          Math.min(m.viewportWidth - m.horizontalPadding - 1, e.x),
+        );
+        const hit = resolveContactSheetIndexAtPoint(
+          clampedX,
+          e.y,
+          scrollOffsetShared.value,
+          itemCountShared.value,
+          m,
+        );
+        if (hit !== null) {
+          runOnJS(applySweepHitJS)(hit, false);
+        }
+        runOnJS(updateSweepPointerJS)(e.x, e.y, true);
+      })
+      .onFinalize(() => {
+        'worklet';
+        sweepActivated.value = false;
+        runOnJS(finalizeSweepJS)();
+      });
+
+    return Gesture.Race(sweepPan, loupePan);
   }, [
     activateLoupeAtIndexJS,
+    applySweepHitJS,
     dismissLoupeJS,
-    images.length,
+    finalizeSweepJS,
     insets.bottom,
+    itemCountShared,
     lastHitIndexShared,
     loupeLeftShared,
     loupeParallaxX,
@@ -350,9 +921,16 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
     loupeTopShared,
     loupeVisibleShared,
     nativeListGesture,
+    pickMode,
+    reducedMotion,
     scrollOffsetShared,
     sheetMetrics,
     stageHeight,
+    sweepActivated,
+    sweepBlockedByEdge,
+    sweepTouchStartX,
+    sweepTouchStartY,
+    updateSweepPointerJS,
     viewportWidth,
   ]);
 
@@ -378,7 +956,10 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
 
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-      scrollOffsetShared.value = event.nativeEvent.contentOffset.y;
+      const y = event.nativeEvent.contentOffset.y;
+      scrollOffsetShared.value = y;
+      scrollOffsetJsRef.current = y;
+      contentHeightJsRef.current = event.nativeEvent.contentSize.height;
     },
     [scrollOffsetShared],
   );
@@ -404,18 +985,150 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
     [onSelectImage, pickMode],
   );
 
+  const handleSelectAllLoaded = useCallback(() => {
+    if (images.length === 0) return;
+    void Haptics.selectionAsync().catch(() => {});
+    setPickedIds(images.map((img) => img.id));
+    setPreviewDeselectIds(new Set());
+    if (hasMore) {
+      onToast?.(`已选中当前已载入的 ${images.length} 项`);
+    }
+  }, [hasMore, images, onToast]);
+
+  const handleClearSelection = useCallback(() => {
+    if (pickedIds.length === 0) return;
+    void Haptics.selectionAsync().catch(() => {});
+    setPickedIds([]);
+    setPreviewDeselectIds(new Set());
+  }, [pickedIds.length]);
+
+  const handleInvertSelection = useCallback(() => {
+    if (images.length === 0) return;
+    void Haptics.selectionAsync().catch(() => {});
+    const currentSet = new Set(pickedIds);
+    setPickedIds(images.filter((img) => !currentSet.has(img.id)).map((img) => img.id));
+    setPreviewDeselectIds(new Set());
+  }, [images, pickedIds]);
+
+  const handleBatchToggleFavorite = useCallback(async () => {
+    if (effectivePickedAssets.length === 0 || isMutatingQuick || isExpandingStacks) return;
+    const targetFav = !dockCaps.allSelectedFavorite;
+    const ids = effectivePickedAssets.map((a) => a.id);
+    setIsMutatingQuick(true);
+    try {
+      const snapshot = await runWithDatabaseSpace(space, (db) =>
+        captureBatchUndoSnapshot(db, ids),
+      );
+      await runWithDatabaseSpace(space, (db) => imageRepository.updateManyFavorite(db, ids, targetFav));
+      for (const id of ids) {
+        emitAssetPatched(space, id, { isFavorite: targetFav });
+      }
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      onChanged?.();
+      showUndoSnackbar({
+        message: targetFav ? `已收藏 ${ids.length} 项` : `已取消收藏 ${ids.length} 项`,
+        undoLabel: '撤销',
+        durationMs: 4800,
+        onUndo: () => {
+          void runWithDatabaseSpace(space, (db) => restoreBatchUndoSnapshot(db, snapshot))
+            .then(() => {
+              for (const item of snapshot.images) {
+                emitAssetPatched(space, item.id, { isFavorite: item.isFavorite });
+              }
+              onChanged?.();
+            })
+            .catch(() => {});
+        },
+      });
+    } catch (error) {
+      onToast?.(error instanceof Error ? error.message : '更新收藏失败');
+    } finally {
+      setIsMutatingQuick(false);
+    }
+  }, [
+    dockCaps.allSelectedFavorite,
+    effectivePickedAssets,
+    isExpandingStacks,
+    isMutatingQuick,
+    onChanged,
+    onToast,
+    showUndoSnackbar,
+    space,
+  ]);
+
+  const handleConfirmBatchDelete = useCallback(async () => {
+    const ids = effectivePickedAssets.map((a) => a.id);
+    setIsDeleteConfirmVisible(false);
+    if (ids.length === 0 || isMutatingQuick || isExpandingStacks) return;
+    setIsMutatingQuick(true);
+    try {
+      const snapshot = await runWithDatabaseSpace(space, (db) =>
+        captureBatchUndoSnapshot(db, ids),
+      );
+      await runWithDatabaseSpace(space, (db) => imageRepository.softDeleteMany(db, ids));
+      emitTaxonomyChanged(space, 'all');
+      for (const id of ids) {
+        emitAssetDeleted(space, id);
+      }
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      setPickedIds([]);
+      setPreviewDeselectIds(new Set());
+      if (onDeleted) {
+        onDeleted();
+      } else {
+        onChanged?.();
+      }
+      showUndoSnackbar({
+        message: `已将 ${ids.length} 项移入回收站`,
+        undoLabel: '撤销',
+        durationMs: 5200,
+        onUndo: () => {
+          void runWithDatabaseSpace(space, (db) => restoreBatchUndoSnapshot(db, snapshot))
+            .then(() => {
+              emitTaxonomyChanged(space, 'all');
+              for (const item of snapshot.images) {
+                emitAssetRestored(space, item.id);
+              }
+              onChanged?.();
+              onToast?.('已恢复所选素材');
+            })
+            .catch(() => {
+              onToast?.('恢复失败');
+            });
+        },
+      });
+    } catch (error) {
+      onToast?.(error instanceof Error ? error.message : '移入回收站失败');
+    } finally {
+      setIsMutatingQuick(false);
+    }
+  }, [
+    effectivePickedAssets,
+    isExpandingStacks,
+    isMutatingQuick,
+    onChanged,
+    onDeleted,
+    onToast,
+    showUndoSnackbar,
+    space,
+  ]);
+
   const handleCreateStackFromPicked = useCallback(async () => {
-    if (!canStackPicked || isCreatingStack) return;
+    if (!dockCaps.showStack || isCreatingStack || isExpandingStacks) return;
     setIsCreatingStack(true);
     try {
       const created = await runWithDatabaseSpace(space, (db) =>
         assetStackRepository.createOrMergeStack(
           db,
-          pickedAssets.map((a) => a.id),
+          effectivePickedAssets.map((a) => a.id),
         ),
       );
+      for (const member of created.members) {
+        emitAssetPatched(space, member.id, {});
+      }
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       setPickedIds([]);
+      setPreviewDeselectIds(new Set());
       setPickMode(false);
       onChanged?.();
 
@@ -438,6 +1151,9 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
             assetStackRepository.restoreMergeRollbackSnapshot(db, snapshot),
           )
             .then(() => {
+              for (const member of created.members) {
+                emitAssetPatched(space, member.id, {});
+              }
               onChanged?.();
               onToast?.('已还原叠栈合并');
             })
@@ -451,7 +1167,17 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
     } finally {
       setIsCreatingStack(false);
     }
-  }, [canStackPicked, clearStackUndoSnapshot, isCreatingStack, onChanged, onToast, pickedAssets, showUndoSnackbar, space]);
+  }, [
+    clearStackUndoSnapshot,
+    dockCaps.showStack,
+    effectivePickedAssets,
+    isCreatingStack,
+    isExpandingStacks,
+    onChanged,
+    onToast,
+    showUndoSnackbar,
+    space,
+  ]);
 
   const renderRow = useCallback(
     ({ item: row }: ListRenderItemInfo<ContactSheetRow>) => (
@@ -469,7 +1195,9 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
         {row.items.map((asset, colIdx) => {
           const globalIndex = row.startIndex + colIdx;
           const isLoupeTarget = loupeActiveIndex === globalIndex;
-          const isPicked = pickedSet.has(asset.id);
+          const orderNum = pickedOrderMap.get(asset.id) ?? null;
+          const isPicked = orderNum !== null;
+          const isPreviewDeselect = previewDeselectIds.has(asset.id);
           const thumbUri =
             asset.coverThumbnailFileUri?.trim() ||
             asset.thumbnailFileUri?.trim() ||
@@ -491,6 +1219,7 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
                   { width: sheetMetrics.cellWidth, height: sheetMetrics.cellWidth },
                   isLoupeTarget && styles.frameWindowLoupeActive,
                   isPicked && styles.frameWindowPicked,
+                  isPreviewDeselect && styles.frameWindowDeselectPreview,
                 ]}
               >
                 <SecureImage
@@ -498,10 +1227,13 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
                   decodeTargetSize={{ width: 220, height: 220 }}
                   recyclingKey={`cs-${asset.id}`}
                   space={space}
-                  style={styles.frameImg}
+                  style={[styles.frameImg, isPreviewDeselect && styles.frameImgDeselectFade]}
                   transition={0}
                   uri={thumbUri}
                 />
+                {isPreviewDeselect ? (
+                  <View pointerEvents="none" style={styles.deselectFadeVeil} />
+                ) : null}
                 {asset.mediaType === 'video' ? (
                   <View pointerEvents="none" style={styles.videoGlyph}>
                     <Ionicons color={colors.gallery.darkroomInk} name="play" size={9} />
@@ -515,8 +1247,14 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
                   </View>
                 ) : null}
                 {isPicked ? (
-                  <View pointerEvents="none" style={styles.pickCheckBadge}>
-                    <Ionicons color={colors.gallery.darkroomBg} name="checkmark" size={10} />
+                  <View pointerEvents="none" style={styles.pickOrderBadge}>
+                    <Text style={styles.pickOrderText}>
+                      {String(orderNum).padStart(2, '0')}
+                    </Text>
+                  </View>
+                ) : isPreviewDeselect ? (
+                  <View pointerEvents="none" style={styles.deselectPreviewBadge}>
+                    <Ionicons color="rgba(244,244,242,0.72)" name="remove" size={10} />
                   </View>
                 ) : null}
               </View>
@@ -531,7 +1269,7 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
         })}
       </View>
     ),
-    [handleFramePress, loupeActiveIndex, pickedSet, sheetMetrics, space],
+    [handleFramePress, loupeActiveIndex, pickedOrderMap, previewDeselectIds, sheetMetrics, space],
   );
 
   const getRowLayout = useCallback(
@@ -562,6 +1300,12 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
     ? activeLoupeAsset!.originalFileUri
     : activeLoupeThumbUri;
 
+  const hasSelection = effectivePickedAssets.length > 0;
+  const hasExpandedStacks = effectivePickedAssets.length > pickedAssets.length;
+  const resolvedSingleIpId = dockCaps.singleIpId ?? (pickedAssets.length === 0 ? ipId ?? null : null);
+  const totalFramesLabel = `${String(images.length).padStart(2, '0')}${hasMore ? '+' : ''}`;
+  const isBusyMutation = isMutatingQuick || isExpandingStacks;
+
   return (
     <InWindowModal
       animationType="fade"
@@ -570,7 +1314,7 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
       visible={visible}
     >
       <View style={styles.root}>
-        {/* Top Darkroom Control Rail */}
+        {/* Top Silent Monochrome Darkroom Rail */}
         <View style={[styles.topBar, { paddingTop: Math.max(statusBarTop + spacing[1], spacing[4]) }]}>
           <Pressable
             accessibilityLabel="关闭 35mm 光学接触表"
@@ -586,41 +1330,88 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
             <Text numberOfLines={1} style={styles.titleText}>
               {title || '35MM 接触表'}
             </Text>
-            <Text style={styles.subtitleText}>
-              {String(images.length).padStart(2, '0')} FRAMES · 长按唤出光学放大镜
+            <Text numberOfLines={1} style={styles.subtitleText}>
+              {pickMode
+                ? hasExpandedStacks
+                  ? `已选 ${String(pickedAssets.length).padStart(2, '0')} 格（共 ${effectivePickedAssets.length} 项） / ${totalFramesLabel} FRAMES`
+                  : `已选 ${String(pickedAssets.length).padStart(2, '0')} / ${totalFramesLabel} FRAMES`
+                : `${totalFramesLabel} FRAMES · 长按唤出光学放大镜`}
             </Text>
           </View>
 
           <View style={styles.topControls}>
-            <Pressable
-              accessibilityLabel={`切换放大镜倍率，当前 ${loupeZoom}.0x`}
-              accessibilityRole="button"
-              onPress={() => {
-                void Haptics.selectionAsync().catch(() => {});
-                setLoupeZoom((z) => (z === 1 ? 2 : 1));
-              }}
-              style={({ pressed }) => [
-                styles.controlChip,
-                loupeZoom === 2 && styles.controlChipActive,
-                pressed && styles.pressed,
-              ]}
-            >
-              <Text style={[styles.controlChipText, loupeZoom === 2 && styles.controlChipTextActive]}>
-                {loupeZoom}.0×
-              </Text>
-            </Pressable>
+            {pickMode ? (
+              <>
+                <Pressable
+                  accessibilityLabel={hasMore ? '全选当前已载入画幅' : '全选当前列表'}
+                  accessibilityRole="button"
+                  disabled={images.length === 0}
+                  onPress={handleSelectAllLoaded}
+                  style={({ pressed }) => [
+                    styles.controlChip,
+                    images.length === 0 && styles.pickBtnDisabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.controlChipText}>全选</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityLabel="反选"
+                  accessibilityRole="button"
+                  disabled={images.length === 0}
+                  onPress={handleInvertSelection}
+                  style={({ pressed }) => [
+                    styles.controlChip,
+                    images.length === 0 && styles.pickBtnDisabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.controlChipText}>反选</Text>
+                </Pressable>
+                {pickedIds.length > 0 ? (
+                  <Pressable
+                    accessibilityLabel="清空已选并保留选片态"
+                    accessibilityRole="button"
+                    onPress={handleClearSelection}
+                    style={({ pressed }) => [styles.controlChip, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.controlChipText}>清空</Text>
+                  </Pressable>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <Pressable
+                  accessibilityLabel={`切换放大镜倍率，当前 ${loupeZoom}.0x`}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    void Haptics.selectionAsync().catch(() => {});
+                    setLoupeZoom((z) => (z === 1 ? 2 : 1));
+                  }}
+                  style={({ pressed }) => [
+                    styles.controlChip,
+                    loupeZoom === 2 && styles.controlChipActive,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={[styles.controlChipText, loupeZoom === 2 && styles.controlChipTextActive]}>
+                    {loupeZoom}.0×
+                  </Text>
+                </Pressable>
 
-            <Pressable
-              accessibilityLabel={`切换列数，当前 ${columns} 列`}
-              accessibilityRole="button"
-              onPress={() => {
-                void Haptics.selectionAsync().catch(() => {});
-                setColumns((c) => (c === 4 ? 5 : 4));
-              }}
-              style={({ pressed }) => [styles.controlChip, pressed && styles.pressed]}
-            >
-              <Text style={styles.controlChipText}>{columns}列</Text>
-            </Pressable>
+                <Pressable
+                  accessibilityLabel={`切换列数，当前 ${columns} 列`}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    void Haptics.selectionAsync().catch(() => {});
+                    setColumns((c) => (c === 4 ? 5 : 4));
+                  }}
+                  style={({ pressed }) => [styles.controlChip, pressed && styles.pressed]}
+                >
+                  <Text style={styles.controlChipText}>{columns}列</Text>
+                </Pressable>
+              </>
+            )}
 
             <Pressable
               accessibilityLabel={pickMode ? '退出选片模式' : '开启选片模式'}
@@ -629,7 +1420,10 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
               onPress={() => {
                 void Haptics.selectionAsync().catch(() => {});
                 setPickMode((prev) => {
-                  if (prev) setPickedIds([]);
+                  if (prev) {
+                    setPickedIds([]);
+                    setPreviewDeselectIds(new Set());
+                  }
                   return !prev;
                 });
               }}
@@ -640,14 +1434,14 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
               ]}
             >
               <Text style={[styles.controlChipText, pickMode && styles.controlChipTextActive]}>
-                选片
+                {pickMode ? '完成' : '选片'}
               </Text>
             </Pressable>
           </View>
         </View>
 
-        {/* Contact Sheet Grid + Pure Native Loupe Gesture Stage */}
-        <GestureDetector gesture={loupePanGesture}>
+        {/* Contact Sheet Grid + 22dp 35mm Sprocket Rails + Cone-Angle Sweep & Loupe Stage */}
+        <GestureDetector gesture={stageGesture}>
           <View
             collapsable={false}
             onLayout={(e) => {
@@ -656,35 +1450,120 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
             }}
             style={styles.stage}
           >
-            <FlatList
-              contentContainerStyle={{
-                paddingTop: sheetMetrics.topPadding,
-                paddingBottom: Math.max(insets.bottom + (pickMode ? 76 : 28), 32),
-              }}
-              data={rows}
-              extraData={{ loupeActiveIndex, pickedIds }}
-              getItemLayout={getRowLayout}
-              initialNumToRender={10}
-              key={`cs-cols-${columns}`}
-              keyExtractor={(row) => `row-${row.rowIndex}`}
-              ListFooterComponent={
-                isLoadingMore ? (
-                  <View style={styles.loadMoreWrap}>
-                    <ActivityIndicator color={colors.gallery.darkroomMuted} size="small" />
-                  </View>
-                ) : null
-              }
-              maxToRenderPerBatch={10}
-              onEndReached={hasMore && !isLoadingMore ? onLoadMore : undefined}
-              onEndReachedThreshold={0.45}
-              onScroll={handleScroll}
-              removeClippedSubviews={false}
-              renderItem={renderRow}
-              renderScrollComponent={renderScrollComponent}
-              scrollEventThrottle={16}
-              showsVerticalScrollIndicator={false}
-              windowSize={7}
-            />
+            <SprocketRailColumn height={stageHeight} side="left" />
+            <SprocketRailColumn height={stageHeight} side="right" />
+
+            {images.length === 0 ? (
+              <View style={styles.emptyStage}>
+                <Ionicons color="rgba(240, 237, 232, 0.36)" name="film-outline" size={32} />
+                <Text style={styles.emptyTitle}>当前暂无底片素材</Text>
+                <Text style={styles.emptySub}>返回画廊或调整筛选条件后可继续检视</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={onClose}
+                  style={({ pressed }) => [styles.emptyActionBtn, pressed && styles.pressed]}
+                >
+                  <Text style={styles.emptyActionText}>返回</Text>
+                </Pressable>
+              </View>
+            ) : (
+              <FlatList
+                contentContainerStyle={{
+                  paddingTop: sheetMetrics.topPadding,
+                  paddingBottom: listBottomPad,
+                }}
+                data={rows}
+                extraData={{ loupeActiveIndex, pickedIds, previewDeselectIds }}
+                getItemLayout={getRowLayout}
+                initialNumToRender={10}
+                key={`cs-cols-${columns}`}
+                keyExtractor={(row) => `row-${row.rowIndex}`}
+                ListFooterComponent={
+                  isLoadingMore ? (
+                    <View style={styles.loadMoreWrap}>
+                      <ActivityIndicator color={colors.gallery.darkroomMuted} size="small" />
+                    </View>
+                  ) : null
+                }
+                maxToRenderPerBatch={10}
+                onContentSizeChange={(_w, h) => {
+                  if (h > 0) {
+                    contentHeightJsRef.current = h;
+                  }
+                }}
+                onEndReached={hasMore && !isLoadingMore ? onLoadMore : undefined}
+                onEndReachedThreshold={0.45}
+                onScroll={handleScroll}
+                ref={flatListRef}
+                removeClippedSubviews={false}
+                renderItem={renderRow}
+                renderScrollComponent={renderScrollComponent}
+                scrollEventThrottle={16}
+                showsVerticalScrollIndicator={false}
+                windowSize={7}
+              />
+            )}
+
+            {/* Slim Floating Contextual Capsule above bottom dock (Compare / Stack) — zero dock jump */}
+            {pickMode && (dockCaps.showCompare || dockCaps.showStack) ? (
+              <View pointerEvents="box-none" style={styles.floatingContextWrap}>
+                <View style={styles.floatingContextCapsule}>
+                  {dockCaps.showCompare ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setComparePair({
+                          a: effectivePickedPhotos[0],
+                          b: effectivePickedPhotos[1],
+                          candidates: effectivePickedPhotos,
+                        });
+                      }}
+                      style={({ pressed }) => [styles.floatingContextBtn, pressed && styles.pressed]}
+                    >
+                      <Ionicons color={colors.gallery.darkroomInk} name="contrast-outline" size={13} />
+                      <Text style={styles.floatingContextText}>灯箱对比</Text>
+                    </Pressable>
+                  ) : null}
+
+                  {dockCaps.showCompare && dockCaps.showStack ? (
+                    <View style={styles.floatingContextDivider} />
+                  ) : null}
+
+                  {dockCaps.showStack ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={isCreatingStack || isExpandingStacks}
+                      onPress={() => void handleCreateStackFromPicked()}
+                      style={({ pressed }) => [
+                        styles.floatingContextBtn,
+                        (isCreatingStack || isExpandingStacks) && styles.pickBtnDisabled,
+                        pressed && styles.pressed,
+                      ]}
+                    >
+                      <Ionicons color={colors.gallery.darkroomInk} name="layers-outline" size={13} />
+                      <Text style={styles.floatingContextText}>
+                        {isCreatingStack ? '建栈中' : '叠为版本栈'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
+
+            {/* One-time quiet sweep whisper hint (permanently silenced after first successful sweep) */}
+            {showSweepHint && images.length > 0 ? (
+              <Animated.View
+                entering={reducedMotion ? undefined : FadeIn.duration(180)}
+                exiting={reducedMotion ? undefined : FadeOut.duration(260)}
+                pointerEvents="none"
+                style={[
+                  styles.sweepWhisperPill,
+                  (dockCaps.showCompare || dockCaps.showStack) && styles.sweepWhisperRaised,
+                ]}
+              >
+                <Text style={styles.sweepWhisperText}>横向滑动连选 · 回滑撤销 · 静置长按放大镜</Text>
+              </Animated.View>
+            ) : null}
 
             {/* Floating Optical Loupe Lens */}
             {activeLoupeAsset ? (
@@ -704,7 +1583,6 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
                       uri={activeLoupeUri}
                     />
                   </Animated.View>
-                  {/* Subtle optical center reticle tick */}
                   <View style={styles.loupeCrossH} />
                   <View style={styles.loupeCrossV} />
                 </View>
@@ -721,7 +1599,7 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
           </View>
         </GestureDetector>
 
-        {/* Bottom Pick Action Dock */}
+        {/* Silent-chrome Bottom Darkroom Editing Dock (Fixed 5-slot layout: 入组·标签·收藏·删除·更多) */}
         {pickMode ? (
           <View
             style={[
@@ -729,56 +1607,143 @@ export const ContactSheetLoupeModal = memo(function ContactSheetLoupeModal({
               { paddingBottom: Math.max(insets.bottom + spacing[2], spacing[3]) },
             ]}
           >
-            <Text style={styles.pickCountText}>
-              已选 {String(pickedAssets.length).padStart(2, '0')} 张
-            </Text>
-            <View style={styles.pickActions}>
-              <Pressable
-                disabled={!canComparePicked}
-                onPress={() => {
-                  if (!canComparePicked) return;
-                  setComparePair({
-                    a: pickedPhotos[0],
-                    b: pickedPhotos[1],
-                    candidates: pickedPhotos,
-                  });
-                }}
-                style={({ pressed }) => [
-                  styles.pickBtn,
-                  !canComparePicked && styles.pickBtnDisabled,
-                  pressed && styles.pressed,
-                ]}
-              >
-                <Ionicons color={colors.gallery.darkroomInk} name="contrast-outline" size={14} />
-                <Text style={styles.pickBtnText}>灯箱对比</Text>
-              </Pressable>
-
-              <Pressable
-                disabled={!canStackPicked || isCreatingStack}
-                onPress={() => void handleCreateStackFromPicked()}
-                style={({ pressed }) => [
-                  styles.pickBtn,
-                  (!canStackPicked || isCreatingStack) && styles.pickBtnDisabled,
-                  pressed && styles.pressed,
-                ]}
-              >
-                <Ionicons color={colors.gallery.darkroomInk} name="layers-outline" size={14} />
-                <Text style={styles.pickBtnText}>
-                  {isCreatingStack ? '建栈中' : '叠为版本栈'}
-                </Text>
-              </Pressable>
-
-              {pickedAssets.length > 0 ? (
+            {enableBatchManagement ? (
+              <View style={styles.coreActionRow}>
                 <Pressable
-                  onPress={() => setPickedIds([])}
-                  style={({ pressed }) => [styles.pickClearBtn, pressed && styles.pressed]}
+                  accessibilityLabel="批量入组"
+                  accessibilityRole="button"
+                  disabled={!hasSelection || isBusyMutation}
+                  onPress={() => {
+                    if (!dockCaps.canGroup) {
+                      onToast?.('跨 IP 选片暂不支持统一入组，请先筛选单 IP 或使用标签');
+                      return;
+                    }
+                    setEditSheetMode('group');
+                  }}
+                  style={({ pressed }) => [
+                    styles.coreActionBtn,
+                    (!hasSelection || !dockCaps.canGroup || isBusyMutation) && styles.pickBtnDisabled,
+                    pressed && styles.pressed,
+                  ]}
                 >
-                  <Text style={styles.pickClearText}>清空</Text>
+                  <Ionicons color={colors.gallery.darkroomInk} name="folder-outline" size={16} />
+                  <Text style={styles.coreActionText}>入组</Text>
                 </Pressable>
-              ) : null}
-            </View>
+
+                <Pressable
+                  accessibilityLabel="批量标签"
+                  accessibilityRole="button"
+                  disabled={!hasSelection || isBusyMutation}
+                  onPress={() => setEditSheetMode('tags')}
+                  style={({ pressed }) => [
+                    styles.coreActionBtn,
+                    (!hasSelection || isBusyMutation) && styles.pickBtnDisabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Ionicons color={colors.gallery.darkroomInk} name="pricetag-outline" size={15} />
+                  <Text style={styles.coreActionText}>标签</Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityLabel={dockCaps.allSelectedFavorite ? '取消收藏' : '批量收藏'}
+                  accessibilityRole="button"
+                  disabled={!hasSelection || isBusyMutation}
+                  onPress={() => void handleBatchToggleFavorite()}
+                  style={({ pressed }) => [
+                    styles.coreActionBtn,
+                    (!hasSelection || isBusyMutation) && styles.pickBtnDisabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Ionicons
+                    color={dockCaps.allSelectedFavorite ? colors.semantic.favorite : colors.gallery.darkroomInk}
+                    name={dockCaps.allSelectedFavorite ? 'star' : 'star-outline'}
+                    size={16}
+                  />
+                  <Text numberOfLines={1} style={styles.coreActionText}>
+                    {dockCaps.allSelectedFavorite ? '取消收藏' : '收藏'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityLabel="批量移入回收站"
+                  accessibilityRole="button"
+                  disabled={!hasSelection || isBusyMutation}
+                  onPress={() => setIsDeleteConfirmVisible(true)}
+                  style={({ pressed }) => [
+                    styles.coreActionBtn,
+                    (!hasSelection || isBusyMutation) && styles.pickBtnDisabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Ionicons color="#E06C62" name="trash-outline" size={16} />
+                  <Text style={[styles.coreActionText, styles.coreActionDangerText]}>删除</Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityLabel="更多批量操作"
+                  accessibilityRole="button"
+                  disabled={!hasSelection || !dockCaps.showMoreMenu || isBusyMutation}
+                  onPress={() => setEditSheetMode('more')}
+                  style={({ pressed }) => [
+                    styles.coreActionBtn,
+                    (!hasSelection || !dockCaps.showMoreMenu || isBusyMutation) && styles.pickBtnDisabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Ionicons color={colors.gallery.darkroomInk} name="ellipsis-horizontal" size={16} />
+                  <Text style={styles.coreActionText}>更多</Text>
+                </Pressable>
+              </View>
+            ) : (
+              <View style={styles.legacyPickRow}>
+                <Text style={styles.pickCountText}>
+                  已选 {String(pickedAssets.length).padStart(2, '0')} 张
+                </Text>
+                {pickedAssets.length > 0 ? (
+                  <Pressable
+                    onPress={handleClearSelection}
+                    style={({ pressed }) => [styles.pickClearBtn, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.pickClearText}>清空</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            )}
           </View>
         ) : null}
+
+        <ContactSheetDarkroomSheet
+          currentGroupId={currentGroupId}
+          mode={editSheetMode}
+          onClearSelection={handleClearSelection}
+          onClose={() => setEditSheetMode(null)}
+          onMutated={() => onChanged?.()}
+          onOpenMode={setEditSheetMode}
+          onSendToAi={onSendToAi}
+          onToast={onToast}
+          selectedAssets={effectivePickedAssets}
+          showMoveIp={dockCaps.showMoveIp}
+          showSendToAi={dockCaps.showSendToAi}
+          singleIpId={resolvedSingleIpId}
+          space={space}
+        />
+
+        <AppDialog
+          danger
+          message={
+            hasExpandedStacks
+              ? `将所选 ${effectivePickedAssets.length} 项素材（含版本栈全部成员）移入回收站，原图与缩略图仍保留在本地私有存储。`
+              : `将所选 ${effectivePickedAssets.length} 项素材移入回收站，原图与缩略图仍保留在本地私有存储。`
+          }
+          onClose={() => setIsDeleteConfirmVisible(false)}
+          onPrimary={() => void handleConfirmBatchDelete()}
+          primaryLabel="移入回收站"
+          space={space}
+          title="移入回收站"
+          visible={isDeleteConfirmVisible}
+        />
 
         <LightboxCompareModal
           candidates={comparePair?.candidates}
@@ -839,7 +1804,7 @@ const styles = StyleSheet.create({
   topControls: {
     alignItems: 'center',
     flexDirection: 'row',
-    gap: 5,
+    gap: 4,
   },
   controlChip: {
     alignItems: 'center',
@@ -848,7 +1813,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     justifyContent: 'center',
     minHeight: 28,
-    paddingHorizontal: 7,
+    paddingHorizontal: 6.5,
   },
   controlChipActive: {
     backgroundColor: colors.gallery.darkroomInk,
@@ -868,6 +1833,30 @@ const styles = StyleSheet.create({
     flex: 1,
     position: 'relative',
   },
+  sprocketRail: {
+    alignItems: 'center',
+    bottom: 0,
+    gap: 16,
+    overflow: 'hidden',
+    paddingTop: 14,
+    position: 'absolute',
+    top: 0,
+    width: CONTACT_SHEET_EDGE_GUARD_DP,
+    zIndex: 2,
+  },
+  sprocketLeft: {
+    left: 0,
+  },
+  sprocketRight: {
+    right: 0,
+  },
+  sprocketHole: {
+    borderColor: 'rgba(255, 255, 255, 0.085)',
+    borderRadius: 1.5,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: 11,
+    width: 6,
+  },
   sheetRow: {
     flexDirection: 'row',
   },
@@ -877,6 +1866,7 @@ const styles = StyleSheet.create({
   frameWindow: {
     backgroundColor: colors.gallery.darkroomSurface,
     borderColor: 'rgba(255, 255, 255, 0.08)',
+    borderRadius: 2,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
     position: 'relative',
@@ -886,12 +1876,25 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
   },
   frameWindowPicked: {
-    borderColor: colors.gallery.darkroomInk,
+    borderColor: DARKROOM_WAX_RED,
+    borderWidth: 1.75,
+  },
+  frameWindowDeselectPreview: {
+    borderColor: 'rgba(244, 244, 242, 0.56)',
+    borderRadius: 2,
+    borderStyle: 'dashed',
     borderWidth: 1.5,
   },
   frameImg: {
     height: '100%',
     width: '100%',
+  },
+  frameImgDeselectFade: {
+    opacity: 0.44,
+  },
+  deselectFadeVeil: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(10, 11, 14, 0.36)',
   },
   videoGlyph: {
     alignItems: 'center',
@@ -919,16 +1922,37 @@ const styles = StyleSheet.create({
     fontSize: 8,
     fontVariant: ['tabular-nums'],
   },
-  pickCheckBadge: {
+  pickOrderBadge: {
     alignItems: 'center',
-    backgroundColor: colors.gallery.darkroomInk,
-    borderRadius: radius.pill,
+    backgroundColor: DARKROOM_WAX_RED,
+    borderRadius: 3,
+    height: 16,
+    justifyContent: 'center',
+    left: 3,
+    minWidth: 18,
+    paddingHorizontal: 3,
+    position: 'absolute',
+    top: 3,
+  },
+  pickOrderText: {
+    color: '#F8F6F2',
+    fontFamily: typography.family.mono,
+    fontSize: 8.5,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '700',
+  },
+  deselectPreviewBadge: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(18, 19, 22, 0.76)',
+    borderColor: 'rgba(244, 244, 242, 0.45)',
+    borderRadius: 3,
+    borderWidth: StyleSheet.hairlineWidth,
     height: 16,
     justifyContent: 'center',
     left: 3,
     position: 'absolute',
     top: 3,
-    width: 16,
+    width: 18,
   },
   frameLabelRow: {
     alignItems: 'center',
@@ -949,6 +1973,93 @@ const styles = StyleSheet.create({
     borderRadius: 2,
     height: 4,
     width: 4,
+  },
+  sweepWhisperPill: {
+    alignSelf: 'center',
+    backgroundColor: 'rgba(16, 17, 20, 0.90)',
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    bottom: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    position: 'absolute',
+    zIndex: 20,
+  },
+  sweepWhisperRaised: {
+    bottom: 58,
+  },
+  sweepWhisperText: {
+    color: 'rgba(240, 237, 232, 0.80)',
+    fontFamily: typography.family.mono,
+    fontSize: 10.5,
+    letterSpacing: 0.3,
+  },
+  emptyStage: {
+    alignItems: 'center',
+    flex: 1,
+    gap: 8,
+    justifyContent: 'center',
+    paddingHorizontal: spacing[6],
+  },
+  emptyTitle: {
+    ...typography.createControlLabelStyle(14.5),
+    color: colors.gallery.darkroomInk,
+    fontFamily: typography.family.sansMedium,
+    marginTop: 4,
+  },
+  emptySub: {
+    ...typography.createControlLabelStyle(12),
+    color: colors.gallery.darkroomMuted,
+    textAlign: 'center',
+  },
+  emptyActionBtn: {
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginTop: 8,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+  },
+  emptyActionText: {
+    ...typography.createControlLabelStyle(12.5),
+    color: colors.gallery.darkroomInk,
+  },
+  floatingContextWrap: {
+    alignItems: 'center',
+    bottom: 12,
+    left: 0,
+    position: 'absolute',
+    right: 0,
+    zIndex: 25,
+  },
+  floatingContextCapsule: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(18, 19, 23, 0.94)',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    overflow: 'hidden',
+    paddingHorizontal: 4,
+    paddingVertical: 3,
+  },
+  floatingContextBtn: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 5,
+    height: 30,
+    paddingHorizontal: 12,
+  },
+  floatingContextDivider: {
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    height: 14,
+    width: StyleSheet.hairlineWidth,
+  },
+  floatingContextText: {
+    color: colors.gallery.darkroomInk,
+    fontFamily: typography.family.mono,
+    fontSize: 10.5,
   },
   loadMoreWrap: {
     alignItems: 'center',
@@ -984,9 +2095,6 @@ const styles = StyleSheet.create({
     height: '100%',
     width: '100%',
   },
-  loupeImgZoom2x: {
-    transform: [{ scale: 1.75 }],
-  },
   loupeCrossH: {
     backgroundColor: 'rgba(255, 255, 255, 0.24)',
     height: StyleSheet.hairlineWidth,
@@ -1016,14 +2124,37 @@ const styles = StyleSheet.create({
     letterSpacing: 0.4,
   },
   pickDock: {
-    alignItems: 'center',
-    backgroundColor: colors.gallery.darkroomSurface,
+    backgroundColor: '#111215',
     borderTopColor: colors.gallery.spineLineDark,
     borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing[2],
+    paddingTop: spacing[1.5],
+  },
+  coreActionRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+  },
+  coreActionBtn: {
+    alignItems: 'center',
+    flex: 1,
+    gap: 4,
+    minHeight: 44,
+    justifyContent: 'center',
+  },
+  coreActionText: {
+    ...typography.createControlLabelStyle(11),
+    color: 'rgba(240, 237, 232, 0.84)',
+  },
+  coreActionDangerText: {
+    color: '#E06C62',
+  },
+  legacyPickRow: {
+    alignItems: 'center',
     flexDirection: 'row',
     justifyContent: 'space-between',
-    paddingHorizontal: spacing[4],
-    paddingTop: spacing[3],
+    paddingHorizontal: spacing[1],
+    paddingVertical: 4,
   },
   pickCountText: {
     color: colors.gallery.darkroomInk,
@@ -1031,28 +2162,8 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontVariant: ['tabular-nums'],
   },
-  pickActions: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: spacing[2],
-  },
-  pickBtn: {
-    alignItems: 'center',
-    borderColor: 'rgba(255, 255, 255, 0.22)',
-    borderRadius: 4,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: 5,
-    minHeight: 32,
-    paddingHorizontal: spacing[2],
-  },
   pickBtnDisabled: {
-    opacity: 0.36,
-  },
-  pickBtnText: {
-    color: colors.gallery.darkroomInk,
-    fontFamily: typography.family.mono,
-    fontSize: 10.5,
+    opacity: 0.34,
   },
   pickClearBtn: {
     paddingHorizontal: spacing[1.5],

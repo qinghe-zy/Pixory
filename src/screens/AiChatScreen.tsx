@@ -1,6 +1,17 @@
 import { clearAiThreadMessages } from '../ai/aiChatService';
 import { FILE_TRANSFER_THREAD_ID, SYSTEM_ASSISTANT_THREAD_ID } from '../ai/systemAssistant/capabilityProfile';
+import {
+  getAiAppearanceMutationVersion,
+  getAiThreadsMutationVersion,
+  getRoleCardsMutationVersion,
+} from '../services/aiHomeMutationEvents';
+import { registerPersonalSessionCleanup } from '../services/personalSessionCleanup';
 import { Ionicons } from "@expo/vector-icons";
+
+const aiChatGuideSeenCache: Partial<Record<'normal' | 'personal', boolean>> = {};
+registerPersonalSessionCleanup('aiChatGuideSeenCache', () => {
+  delete aiChatGuideSeenCache.personal;
+});
 import { Image as ExpoImage } from "expo-image";
 import * as Clipboard from "expo-clipboard";
 
@@ -98,6 +109,12 @@ import {
 import { AiMemoryCaptureNotice } from "../components/ai/AiMemoryCaptureNotice";
 import { AiCitationList } from "../components/ai/AiCitationList";
 import { AiReplyAssistModal } from "../components/ai/AiReplyAssistModal";
+import {
+  AiQuickModelSheet,
+  type SessionFavoriteJumpItem,
+} from "../components/ai/AiQuickModelSheet";
+import { AiChatShareCardModal } from "../components/ai/AiChatShareCardModal";
+import { AiImageCropModal } from "../components/ai/AiImageCropModal";
 import { AiMessageBubble } from "../components/ai/AiMessageBubble";
 import { prewarmMarkdownContent } from "../components/ai/AiMessageContent";
 import {
@@ -111,6 +128,7 @@ import {
   EditIcon,
   FavoriteStarIcon,
   RegenerateIcon,
+  ReplyAssistIcon,
   SelectTextIcon,
   VoiceSpeakIcon,
 } from "../components/ai/AiMessageActionIcons";
@@ -217,11 +235,18 @@ import {
   renameAiThread,
   rollbackThreadContinuityImport,
   listFavoriteAssistantMessageKeys,
+  toggleAiThreadPin,
   toggleAssistantMessageFavorite,
   type AiReplyAssistMode,
   type AiMessageWithCitations,
   type AiStreamingMessagePatch,
 } from "../ai/aiChatService";
+import {
+  buildQuoteReplyExcerpt,
+  composeMessageWithQuote,
+  exportMessagesAsMarkdownFile,
+  formatMessagesAsPlainText,
+} from "../services/aiChatShareService";
 import type { AiModelIconBrand } from "../ai/aiModelIconService";
 import { persistActiveStreamingGeneration } from '../ai/aiStreamingRuntime';
 import {
@@ -310,8 +335,11 @@ import {
   type AiTailSegmentEdge,
 } from "../ai/aiStreamingTailRenderContract";
 import {
+  clearComposerAttachmentDraft,
   clearComposerDraft,
+  getComposerAttachmentDraft,
   getComposerDraft,
+  setComposerAttachmentDraft,
   setComposerDraft,
 } from "../ai/aiComposerDraftService";
 import type { AiCitationRecord, AiContextType } from "../ai/types";
@@ -1280,10 +1308,11 @@ export function AiChatScreen({
   const [systemTaskContinuedTime, setSystemTaskContinuedTime] = useState<number>(0);
   
   useEffect(() => {
-    if (!isSystemAssistant) return;
+    if (!isSystemAssistant || !isFocused) return;
+    setNowForSystemTask(Date.now());
     const interval = setInterval(() => setNowForSystemTask(Date.now()), 15000);
     return () => clearInterval(interval);
-  }, [isSystemAssistant]);
+  }, [isFocused, isSystemAssistant]);
 
   useEffect(() => {
     void prewarmDefaultAiConnection(space, null, threadId ?? activeThreadIdRef.current);
@@ -2491,17 +2520,29 @@ export function AiChatScreen({
 
   const draftThreadKey = threadId ?? "new_chat";
   const isComposerDraftLoadedRef = useRef(false);
+  const isAttachmentDraftLoadedRef = useRef(false);
 
   useEffect(() => {
     isComposerDraftLoadedRef.current = false;
+    isAttachmentDraftLoadedRef.current = false;
     setComposerText("");
     setAssistantReplyTarget(null);
+    setQuotedReply(null);
     let isMounted = true;
-    void getComposerDraft(draftThreadKey).then((draft) => {
+    void Promise.all([
+      getComposerDraft(draftThreadKey),
+      getComposerAttachmentDraft(draftThreadKey),
+    ]).then(([draft, attachmentDraft]) => {
       if (!isMounted) return;
       isComposerDraftLoadedRef.current = true;
+      isAttachmentDraftLoadedRef.current = true;
       if (draft) {
         setComposerText(draft);
+      }
+      if (attachmentDraft.length > 0 && !appliedInitialAttachmentsKeyRef.current) {
+        setPendingAttachments(attachmentDraft);
+      } else if (!initialAttachments || initialAttachments.length === 0) {
+        setPendingAttachments([]);
       }
     });
     return () => {
@@ -2529,6 +2570,34 @@ export function AiChatScreen({
   const [pendingAttachments, setPendingAttachments] = useState<
     AiComposerAttachment[]
   >([]);
+  const [quotedReply, setQuotedReply] = useState<{
+    messageId: string;
+    speakerLabel: string;
+    excerpt: string;
+  } | null>(null);
+  const [quickModelSheetState, setQuickModelSheetState] = useState<{
+    visible: boolean;
+    mode: 'switch' | 'regenerate';
+    targetMessageId?: string | null;
+  }>({ visible: false, mode: 'switch', targetMessageId: null });
+  const [regenerateOptionsMessageId, setRegenerateOptionsMessageId] = useState<string | null>(null);
+  const [shareCardMessages, setShareCardMessages] = useState<AiMessageWithCitations[] | null>(null);
+  const [croppingAttachment, setCroppingAttachment] = useState<{
+    id: string;
+    uri: string;
+  } | null>(null);
+  const previewIsPendingAttachmentsRef = useRef(false);
+  const [composerDismissPopoverSignal, setComposerDismissPopoverSignal] = useState(0);
+
+  useEffect(() => {
+    if (!isAttachmentDraftLoadedRef.current) return;
+    const timeout = setTimeout(() => {
+      if (isAttachmentDraftLoadedRef.current) {
+        void setComposerAttachmentDraft(draftThreadKey, pendingAttachments);
+      }
+    }, 350);
+    return () => clearTimeout(timeout);
+  }, [draftThreadKey, pendingAttachments]);
   const appliedInitialAttachmentsKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!initialAttachments || initialAttachments.length === 0) {
@@ -2564,28 +2633,77 @@ export function AiChatScreen({
   const [isMultiSelectMode, setIsMultiSelectMode] = useState(false);
   isMultiSelectModeRef.current = isMultiSelectMode;
   const [selectedMessageIds, setSelectedMessageIds] = useState<Set<string>>(new Set());
+  const lastSelectedMessageIdRef = useRef<string | null>(null);
+
+  const resetMultiSelectState = useCallback(() => {
+    lastSelectedMessageIdRef.current = null;
+    setIsMultiSelectMode(false);
+    setSelectedMessageIds(new Set());
+  }, []);
 
   useEffect(() => {
     if (!isMultiSelectMode) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      setIsMultiSelectMode(false);
-      setSelectedMessageIds(new Set());
+      resetMultiSelectState();
       return true;
     });
     return () => sub.remove();
-  }, [isMultiSelectMode]);
+  }, [isMultiSelectMode, resetMultiSelectState]);
 
   const toggleMultiSelectMessage = useCallback((messageId: string) => {
     setSelectedMessageIds((current) => {
       const next = new Set(current);
       if (next.has(messageId)) {
         next.delete(messageId);
+        if (lastSelectedMessageIdRef.current === messageId) {
+          lastSelectedMessageIdRef.current = null;
+        }
       } else {
         next.add(messageId);
+        lastSelectedMessageIdRef.current = messageId;
       }
       return next;
     });
   }, []);
+
+  const selectMultiSelectRangeTo = useCallback(
+    (targetMessageId: string) => {
+      const anchorId = lastSelectedMessageIdRef.current;
+      const list = visibleMessagesRef.current;
+      if (!anchorId || anchorId === targetMessageId) {
+        toggleMultiSelectMessage(targetMessageId);
+        return;
+      }
+      const anchorIndex = list.findIndex((m) => m.id === anchorId);
+      const targetIndex = list.findIndex((m) => m.id === targetMessageId);
+      if (anchorIndex < 0 || targetIndex < 0) {
+        toggleMultiSelectMessage(targetMessageId);
+        return;
+      }
+      const start = Math.min(anchorIndex, targetIndex);
+      const end = Math.max(anchorIndex, targetIndex);
+      const rangeIds = list
+        .slice(start, end + 1)
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .map((m) => m.id);
+      if (rangeIds.length === 0) {
+        return;
+      }
+      lastSelectedMessageIdRef.current = targetMessageId;
+      setSelectedMessageIds((current) => {
+        const next = new Set(current);
+        for (const id of rangeIds) {
+          next.add(id);
+        }
+        return next;
+      });
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      if (Platform.OS === 'android') {
+        ToastAndroid.show(`已连选 ${rangeIds.length} 条消息`, ToastAndroid.SHORT);
+      }
+    },
+    [toggleMultiSelectMessage],
+  );
   const [artifactContextMenuState, setArtifactContextMenuState] =
     useState<ArtifactContextMenuState | null>(null);
   const [artifactActionPending, setArtifactActionPending] = useState(false);
@@ -4719,6 +4837,7 @@ export function AiChatScreen({
   const handleMessageTouchStart = useCallback(
     (event: NativeSyntheticEvent<NativeTouchEvent>) => {
       isTouchActiveRef.current = true;
+      setComposerDismissPopoverSignal((n) => n + 1);
       clearLatestJumpTimeouts();
       clearComposerFocusVisibilityTimeouts();
       reconcileAllowFollowLatestRef.current = false;
@@ -5887,7 +6006,7 @@ export function AiChatScreen({
 
   const reloadRecentThreads = useCallback(async () => {
     try {
-      setRecentThreads(await listAiHistoryThreads({ limit: 15, space }));
+      setRecentThreads(await listAiHistoryThreads({ limit: 50, space }));
     } catch {
       // Keep existing list on error; don't blank the sidebar.
     }
@@ -6351,6 +6470,11 @@ export function AiChatScreen({
     }
   }
 
+  async function togglePinRecentThread(thread: AiThreadHistoryItem, isPinned: boolean) {
+    await toggleAiThreadPin(space, thread.id, isPinned);
+    await reloadRecentThreads();
+  }
+
   useEffect(() => {
     const nextThreadId = threadId ?? null;
     chatPageLoadStartedAtRef.current = Date.now();
@@ -6383,8 +6507,7 @@ export function AiChatScreen({
     pendingSearchScrollMessageIdRef.current = null;
     editingUserMessageIdRef.current = null;
     setEditingUserMessageId(null);
-    setIsMultiSelectMode(false);
-    setSelectedMessageIds(new Set());
+    resetMultiSelectState();
     setSelectedVersionByMessageId({});
     setMessageLoadError(null);
     setPendingAttachments([]);
@@ -6627,20 +6750,40 @@ export function AiChatScreen({
     void reloadModelLabel(threadId ?? null);
   }, [modelRefreshKey, reloadModelLabel, threadId]);
 
-  useEffect(() => {
-    void reloadParticipantAppearance(threadId ?? null);
-  }, [reloadParticipantAppearance, threadId]);
+  const lastFocusedAppearanceSigRef = useRef<string | null>(null);
+  const lastFocusedTitleSigRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (isFocused && activeThreadId) {
+    const targetId = threadId ?? null;
+    if (targetId) {
+      lastFocusedAppearanceSigRef.current = `${space}:${targetId}:${getAiAppearanceMutationVersion(space)}:${getRoleCardsMutationVersion(space)}`;
+    }
+    void reloadParticipantAppearance(targetId);
+  }, [reloadParticipantAppearance, space, threadId]);
+
+  useEffect(() => {
+    if (!isFocused || !activeThreadId) {
+      return;
+    }
+    const nextAppearanceSig = `${space}:${activeThreadId}:${getAiAppearanceMutationVersion(space)}:${getRoleCardsMutationVersion(space)}`;
+    if (lastFocusedAppearanceSigRef.current !== nextAppearanceSig) {
+      lastFocusedAppearanceSigRef.current = nextAppearanceSig;
       void reloadParticipantAppearance(activeThreadId);
+    }
+    const nextTitleSig = `${space}:${activeThreadId}:${getAiThreadsMutationVersion(space)}`;
+    if (lastFocusedTitleSigRef.current !== nextTitleSig) {
+      lastFocusedTitleSigRef.current = nextTitleSig;
       void reloadThreadTitle(activeThreadId);
     }
-  }, [isFocused, activeThreadId, reloadParticipantAppearance, reloadThreadTitle]);
+  }, [isFocused, activeThreadId, reloadParticipantAppearance, reloadThreadTitle, space]);
 
   useEffect(() => {
-    void reloadThreadTitle(threadId ?? null);
-  }, [reloadThreadTitle, threadId]);
+    const targetId = threadId ?? null;
+    if (targetId) {
+      lastFocusedTitleSigRef.current = `${space}:${targetId}:${getAiThreadsMutationVersion(space)}`;
+    }
+    void reloadThreadTitle(targetId);
+  }, [reloadThreadTitle, space, threadId]);
 
   useEffect(() => {
     if (!threadId) {
@@ -6675,12 +6818,16 @@ export function AiChatScreen({
   // ── 新手引导：首次进入聊天页面且未完成引导时触发 ──
   const guideTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (!isFocused) return;
+    if (!isFocused || aiChatGuideSeenCache[space]) return;
     let cancelled = false;
     let openTimer: ReturnType<typeof setTimeout> | null = null;
     void runWithDatabaseSpace(space, async (db) => {
       const seen = await settingsRepository.getAiChatGuideSeen(db);
-      if (!seen && !cancelled) {
+      if (seen) {
+        aiChatGuideSeenCache[space] = true;
+        return;
+      }
+      if (!cancelled) {
         // 延迟 700ms 等页面完全渲染和转场动画结束后展开左侧栏并进入步骤 1
         openTimer = setTimeout(() => {
           if (cancelled) return;
@@ -6711,7 +6858,10 @@ export function AiChatScreen({
     const assistantMessages = messages.filter((m) => m.role === 'assistant');
     if (assistantMessages.length === 0) return;
     void runWithDatabaseSpace(space, async (db) => {
-      const seen = await settingsRepository.getAiChatGuideSeen(db);
+      const seen = aiChatGuideSeenCache[space] ?? (await settingsRepository.getAiChatGuideSeen(db));
+      if (seen) {
+        aiChatGuideSeenCache[space] = true;
+      }
       if (!seen) return; // 还在引导流程中，不重叠显示
       // 检查是否有任何 provider 已配置 Key
       const { listProviderCards } = await import('../ai/aiProviderService');
@@ -7087,6 +7237,13 @@ export function AiChatScreen({
       void clearComposerDraft(thread.id);
       void clearComposerDraft(draftThreadKey);
     }
+    if (preserveComposerDraft && pendingAttachments.length > 0) {
+      void setComposerAttachmentDraft(thread.id, pendingAttachments);
+      void clearComposerAttachmentDraft(draftThreadKey);
+    } else if (!preserveComposerDraft) {
+      void clearComposerAttachmentDraft(thread.id);
+      void clearComposerAttachmentDraft(draftThreadKey);
+    }
 
     locallyCreatedThreadIdRef.current = thread.id;
     activeThreadIdRef.current = thread.id;
@@ -7137,6 +7294,78 @@ export function AiChatScreen({
       setErrorMessage(
         error instanceof Error ? error.message : "无法打开会话设置",
       );
+    }
+  }
+
+  async function handleOpenQuickModelSheet(
+    mode: 'switch' | 'regenerate' = 'switch',
+    targetMessageId: string | null = null,
+  ) {
+    if (activeThreadIdRef.current === SYSTEM_ASSISTANT_THREAD_ID) return;
+    Keyboard.dismiss();
+    try {
+      const nextThreadId = await ensureThread();
+      if (!nextThreadId || !screenMountedRef.current) return;
+      setQuickModelSheetState({
+        visible: true,
+        mode,
+        targetMessageId,
+      });
+    } catch (error) {
+      if (!screenMountedRef.current) return;
+      setErrorMessage(
+        error instanceof Error ? error.message : '无法打开模型切换面板',
+      );
+    }
+  }
+
+  async function handleQuickModelApplied() {
+    const targetThreadId = activeThreadIdRef.current ?? activeThreadId;
+    if (!targetThreadId) return;
+    void reloadModelLabel(targetThreadId);
+    void prewarmDefaultAiConnection(space, null, targetThreadId);
+    if (
+      quickModelSheetState.mode === 'regenerate' &&
+      quickModelSheetState.targetMessageId
+    ) {
+      const regenerateTargetId = quickModelSheetState.targetMessageId;
+      void handleRegenerate(regenerateTargetId);
+    }
+  }
+
+  async function handleRegenerateWithStyle(
+    messageId: string,
+    replyPreference: 'concise' | 'detailed',
+  ) {
+    const targetThreadId = activeThreadIdRef.current ?? activeThreadId;
+    if (!targetThreadId || generating) return;
+    let previousPreference: 'auto' | 'concise' | 'detailed' | null = null;
+    try {
+      const existing = await runWithDatabaseSpace(space, (db) =>
+        aiThreadRepository.findThreadById(db, targetThreadId),
+      );
+      previousPreference = existing?.replyPreference ?? null;
+      if (previousPreference !== replyPreference) {
+        await runWithDatabaseSpace(space, (db) =>
+          aiThreadRepository.updateThread(db, targetThreadId, {
+            replyPreference,
+          }),
+        );
+      }
+    } catch {
+      previousPreference = null;
+    }
+    try {
+      await handleRegenerate(messageId);
+    } finally {
+      if (previousPreference && previousPreference !== replyPreference) {
+        const restorePref = previousPreference;
+        void runWithDatabaseSpace(space, (db) =>
+          aiThreadRepository.updateThread(db, targetThreadId, {
+            replyPreference: restorePref,
+          }),
+        ).catch(() => undefined);
+      }
     }
   }
 
@@ -7223,6 +7452,84 @@ export function AiChatScreen({
       setErrorMessage(error instanceof Error ? error.message : "标记记忆失败");
     }
   }
+
+  async function takeChatPhoto() {
+    suppressNextAppStateReloadRef.current = true;
+    try {
+      const permission = await ImagePicker.requestCameraPermissionsAsync();
+      if (!permission.granted) {
+        throw new Error("需要相机权限才能拍照上传。");
+      }
+      const result = await ImagePicker.launchCameraAsync({
+        allowsEditing: false,
+        mediaTypes: ["images"],
+        quality: 1,
+      });
+      if (result.canceled || !result.assets?.[0]) {
+        return;
+      }
+      const asset = result.assets[0];
+      rememberImageDimensions(asset.uri, asset.width, asset.height);
+      const resolvedName =
+        asset.fileName?.trim() ||
+        extractSafeFileNameFromUri(asset.uri, `photo-${Date.now()}.jpg`);
+      const photoAttachment: AiComposerAttachment = {
+        id: `camera-${Date.now()}-${asset.uri}`,
+        kind: "image",
+        mimeType: normalizeImageMimeType(
+          asset.mimeType,
+          resolvedName,
+          asset.uri,
+        ),
+        name: resolvedName,
+        size: asset.fileSize ?? null,
+        uri: asset.uri,
+      };
+      const nextAttachments = [...pendingAttachments, photoAttachment];
+      const validation = validateAiChatAttachments(nextAttachments);
+      if (!validation.ok) {
+        throw new Error(validation.message);
+      }
+      setPendingAttachments(nextAttachments);
+      setErrorMessage(null);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "拍照失败");
+    } finally {
+      setTimeout(() => {
+        suppressNextAppStateReloadRef.current = false;
+      }, 1200);
+    }
+  }
+
+  const handlePreviewPendingAttachment = useCallback(
+    (attachment: AiComposerAttachment) => {
+      if (attachment.kind === "image") {
+        const imageAttachments = pendingAttachments.filter((a) => a.kind === "image");
+        const initialIndex = Math.max(
+          0,
+          imageAttachments.findIndex((a) => a.id === attachment.id),
+        );
+        previewIsPendingAttachmentsRef.current = true;
+        setPreviewImageState({
+          images: imageAttachments.map((a) => ({
+            id: a.id,
+            title: a.name,
+            uri: a.uri,
+          })),
+          initialIndex,
+        });
+        return;
+      }
+      setDocViewerState({
+        visible: true,
+        title: attachment.name,
+        uri: attachment.uri,
+        content: "",
+        mode: "clean",
+      });
+    },
+    [pendingAttachments],
+  );
 
   async function pickChatImages() {
     suppressNextAppStateReloadRef.current = true;
@@ -7916,7 +8223,9 @@ export function AiChatScreen({
         setComposerText("");
         setComposerClearSignal((current) => current + 1);
         void clearComposerDraft(draftThreadKey);
+        void clearComposerAttachmentDraft(draftThreadKey);
         setPendingAttachments([]);
+        setQuotedReply(null);
         setIsIpPickerOpen(false);
       }
       setGenerating(true);
@@ -8137,8 +8446,13 @@ export function AiChatScreen({
       }
     }
 
+    const outgoingText =
+      quotedReply && typedText
+        ? composeMessageWithQuote(quotedReply.excerpt, typedText)
+        : typedText;
+
     await dispatchSendMessage({
-      typedText,
+      typedText: outgoingText,
       attachments,
       clearComposer: true,
       resumeFromRun,
@@ -8810,24 +9124,80 @@ export function AiChatScreen({
             await runWithDatabaseSpace(space, async (db) => {
               await aiThreadRepository.deleteMessagesByIds(db, idsToDelete);
             });
-            setIsMultiSelectMode(false);
-            setSelectedMessageIds(new Set());
+            resetMultiSelectState();
             await reloadMessages(activeThreadIdRef.current ?? threadId ?? null, false);
             void reloadRecentThreads();
           })();
         },
       },
     ]);
-  }, [reloadMessages, reloadRecentThreads, selectedMessageIds, space, threadId]);
+  }, [reloadMessages, reloadRecentThreads, resetMultiSelectState, selectedMessageIds, space, threadId]);
+
+  const selectedAssistantMessageCount = useMemo(() => {
+    if (!isMultiSelectMode || selectedMessageIds.size === 0) return 0;
+    let count = 0;
+    for (const msg of visibleMessages) {
+      if (msg.role === 'assistant' && selectedMessageIds.has(msg.id)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [isMultiSelectMode, selectedMessageIds, visibleMessages]);
+
+  const handleBatchCopySelectedMessages = useCallback(() => {
+    if (selectedMessageIds.size === 0) return;
+    const copyableMessages = visibleMessages.filter((m) => {
+      if (!selectedMessageIds.has(m.id)) return false;
+      if (m.role !== 'user' && m.role !== 'assistant') return false;
+      return formatMessagesAsPlainText({
+        assistantName: participantAppearance.assistantName,
+        messages: [m],
+        userName: participantAppearance.userNickname,
+      }).trim().length > 0;
+    });
+    if (copyableMessages.length === 0) {
+      if (Platform.OS === 'android') {
+        ToastAndroid.show('所选消息暂无可复制内容', ToastAndroid.SHORT);
+      }
+      return;
+    }
+    const text = formatMessagesAsPlainText({
+      assistantName: participantAppearance.assistantName,
+      messages: copyableMessages,
+      userName: participantAppearance.userNickname,
+    });
+    void Clipboard.setStringAsync(text)
+      .then(() => {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+        resetMultiSelectState();
+        if (Platform.OS === 'android') {
+          ToastAndroid.show(`已合并复制 ${copyableMessages.length} 条消息`, ToastAndroid.SHORT);
+        }
+      })
+      .catch(() => {
+        if (Platform.OS === 'android') {
+          ToastAndroid.show('复制失败，请重试', ToastAndroid.SHORT);
+        }
+      });
+  }, [
+    participantAppearance.assistantName,
+    participantAppearance.userNickname,
+    resetMultiSelectState,
+    selectedMessageIds,
+    visibleMessages,
+  ]);
 
   const handleBatchFavoriteSelectedMessages = useCallback(() => {
     if (selectedMessageIds.size === 0) return;
     const targetThreadId = activeThreadIdRef.current ?? threadId;
     if (!targetThreadId) return;
-    const idsToFavorite = Array.from(selectedMessageIds);
+    const assistantMessages = visibleMessages.filter(
+      (m) => m.role === 'assistant' && selectedMessageIds.has(m.id),
+    );
+    if (assistantMessages.length === 0) return;
     void (async () => {
-      const messagesToFav = visibleMessages.filter((m) => idsToFavorite.includes(m.id));
-      for (const msg of messagesToFav) {
+      let succeeded = 0;
+      for (const msg of assistantMessages) {
         const identity = buildMessageFavoriteIdentity(msg);
         try {
           await toggleAssistantMessageFavorite({
@@ -8842,17 +9212,86 @@ export function AiChatScreen({
             ...prev,
             [identity.key]: true,
           }));
+          succeeded += 1;
         } catch (e) {
           console.error(e);
         }
       }
-      setIsMultiSelectMode(false);
-      setSelectedMessageIds(new Set());
+      resetMultiSelectState();
       if (Platform.OS === 'android') {
-        ToastAndroid.show(`已收藏 ${idsToFavorite.length} 条消息`, ToastAndroid.SHORT);
+        const msgText =
+          succeeded === assistantMessages.length
+            ? `已收藏 ${succeeded} 条 AI 回复`
+            : succeeded > 0
+              ? `已收藏 ${succeeded}/${assistantMessages.length} 条 AI 回复，其余失败`
+              : '收藏失败，请重试';
+        ToastAndroid.show(msgText, ToastAndroid.SHORT);
       }
     })();
-  }, [buildMessageFavoriteIdentity, space, threadId, visibleMessages, selectedMessageIds]);
+  }, [
+    buildMessageFavoriteIdentity,
+    resetMultiSelectState,
+    selectedMessageIds,
+    space,
+    threadId,
+    visibleMessages,
+  ]);
+
+  const guardPersonalShare = useCallback(
+    (proceed: () => void) => {
+      if (space !== 'personal') {
+        proceed();
+        return;
+      }
+      Alert.alert(
+        '私密空间内容提醒',
+        '当前对话位于私密空间，分享或导出会将所选内容带出本地隔离区，确定继续吗？',
+        [
+          { text: '取消', style: 'cancel' },
+          { text: '继续导出', style: 'destructive', onPress: proceed },
+        ],
+      );
+    },
+    [space],
+  );
+
+  const handleBatchShareCardSelectedMessages = useCallback(() => {
+    if (selectedMessageIds.size === 0) return;
+    const selected = visibleMessages.filter((m) => selectedMessageIds.has(m.id));
+    if (selected.length === 0) return;
+    guardPersonalShare(() => {
+      resetMultiSelectState();
+      setShareCardMessages(selected);
+    });
+  }, [guardPersonalShare, resetMultiSelectState, selectedMessageIds, visibleMessages]);
+
+  const handleBatchExportMarkdownSelectedMessages = useCallback(() => {
+    if (selectedMessageIds.size === 0) return;
+    const selected = visibleMessages.filter((m) => selectedMessageIds.has(m.id));
+    if (selected.length === 0) return;
+    guardPersonalShare(() => {
+      void exportMessagesAsMarkdownFile({
+        assistantName: participantAppearance.assistantName,
+        messages: selected,
+        title: displayTitle,
+        userName: participantAppearance.userNickname,
+      })
+        .then(() => {
+          resetMultiSelectState();
+        })
+        .catch((error) => {
+          setErrorMessage(error instanceof Error ? error.message : '导出 Markdown 失败');
+        });
+    });
+  }, [
+    displayTitle,
+    guardPersonalShare,
+    participantAppearance.assistantName,
+    participantAppearance.userNickname,
+    resetMultiSelectState,
+    selectedMessageIds,
+    visibleMessages,
+  ]);
 
   const handleArtifactLongPress = useCallback((
     artifactKind: 'diary' | 'dream' | 'dreamJob',
@@ -9123,6 +9562,44 @@ export function AiChatScreen({
         }),
         renderIcon: ({ color, size }) => <SelectTextIcon color={color} size={size} />,
       },
+      {
+        disabled: generating || !selectableContent.trim(),
+        icon: "return-down-forward-outline",
+        key: "quote-reply",
+        label: "引用追问",
+        onPress: () => {
+          const excerpt = buildQuoteReplyExcerpt(selectableContent);
+          if (!excerpt) return;
+          void Haptics.selectionAsync().catch(() => {});
+          const speakerLabel =
+            message.role === "user"
+              ? (participantAppearance.userNickname?.trim() || "我")
+              : (participantAppearance.assistantName?.trim() || "AI");
+          setActiveTweakArtifact(null);
+          setQuotedReply({
+            excerpt,
+            messageId: message.id,
+            speakerLabel,
+          });
+        },
+        renderIcon: ({ color, size }) => (
+          <Ionicons color={color} name="return-down-forward-outline" size={size} />
+        ),
+      },
+      {
+        disabled: !hasContent,
+        icon: "share-outline",
+        key: "share-message",
+        label: "分享卡片",
+        onPress: () => {
+          guardPersonalShare(() => {
+            setShareCardMessages([message]);
+          });
+        },
+        renderIcon: ({ color, size }) => (
+          <Ionicons color={color} name="share-outline" size={size} />
+        ),
+      },
     );
 
     const executableSandboxTarget = extractSandboxExecutableCode(message.content);
@@ -9177,6 +9654,7 @@ export function AiChatScreen({
         label: "多选",
         onPress: () => {
           Keyboard.dismiss();
+          lastSelectedMessageIdRef.current = message.id;
           setIsMultiSelectMode(true);
           setSelectedMessageIds(new Set([message.id]));
           setMessageContextMenuState(null);
@@ -9199,6 +9677,7 @@ export function AiChatScreen({
     }
 
     messageContextMenuActions.push({
+      danger: true,
       disabled: generating || actionPending,
       icon: "trash-outline",
       key: "delete",
@@ -9221,7 +9700,7 @@ export function AiChatScreen({
           },
         ]);
       },
-      renderIcon: ({ color, size }) => <Ionicons color="#E53E3E" name="trash-outline" size={size} />,
+      renderIcon: ({ color, size }) => <Ionicons color={color} name="trash-outline" size={size} />,
     });
 
     if (message.role !== "user") {
@@ -9246,16 +9725,18 @@ export function AiChatScreen({
           message.status === "failed" ||
           message.status === "stopped");
 
-      messageContextMenuActions.push(
-        {
+      if (canContinueGeneration) {
+        messageContextMenuActions.push({
           disabled: !canContinueGeneration,
           icon: "play-forward-outline",
           key: "continue-generation",
           label: "断点接续",
           onPress: () => handleContinueAssistantMessage(message.id),
           renderIcon: ({ color, size }) => <ContinueGenerationIcon color={color} size={size} />,
-        },
-        {
+        });
+      }
+      if (canContinueOrReply || !canContinueGeneration) {
+        messageContextMenuActions.push({
           disabled: !canContinueOrReply,
           icon: "chatbubble-ellipses-outline",
           key: "continue-or-reply",
@@ -9268,7 +9749,9 @@ export function AiChatScreen({
             handleContinueAssistantReply(message.id);
           },
           renderIcon: ({ color, size }) => <ContinueReplyIcon color={color} size={size} />,
-        },
+        });
+      }
+      messageContextMenuActions.push(
         {
           disabled: !canRegenerate,
           icon: "refresh-outline",
@@ -9278,6 +9761,18 @@ export function AiChatScreen({
             void handleRegenerate(message.id);
           },
           renderIcon: ({ color, size }) => <RegenerateIcon color={color} size={size} />,
+        },
+        {
+          disabled: !canRegenerate || isSystemAssistant,
+          icon: "sparkles-outline",
+          key: "regenerate-options",
+          label: "换模型",
+          onPress: () => {
+            setRegenerateOptionsMessageId(message.id);
+          },
+          renderIcon: ({ color, size }) => (
+            <Ionicons color={color} name="sparkles-outline" size={size} />
+          ),
         },
       );
 
@@ -9295,10 +9790,31 @@ export function AiChatScreen({
           isLoadingThis ? (
             <ActivityIndicator color={color} size={size * 0.75} />
           ) : (
-            <VoiceSpeakIcon color={color} isPlaying={isSpeakingThis} size={size} />
+            <VoiceSpeakIcon activeColor={color} color={color} isPlaying={isSpeakingThis} size={size} />
           )
         ),
       });
+
+      if (!isSystemAssistant && message.id === latestVisibleMessageId) {
+        const canReplyAssistInMenu =
+          !generating &&
+          !actionPending &&
+          hasContent &&
+          message.status === "completed" &&
+          canOpenReplyAssist(visibleMessages);
+        messageContextMenuActions.push({
+          disabled: !canReplyAssistInMenu,
+          icon: "bulb-outline",
+          key: "reply-assist",
+          label: "帮答",
+          onPress: () => {
+            void handleOpenReplyAssist();
+          },
+          renderIcon: ({ color, size }) => (
+            <ReplyAssistIcon color={color} size={size} />
+          ),
+        });
+      }
     }
   }
 
@@ -9320,6 +9836,7 @@ export function AiChatScreen({
         }) === "image"
       ) {
         const collected = collectAiChatGalleryImages(visibleMessagesRef.current);
+        previewIsPendingAttachmentsRef.current = false;
         setPreviewImageState(
           resolveChatGalleryState(collected, {
             uri: target.uri,
@@ -9352,6 +9869,7 @@ export function AiChatScreen({
           ) === "image")
       ) {
         const collected = collectAiChatGalleryImages(visibleMessagesRef.current);
+        previewIsPendingAttachmentsRef.current = false;
         setPreviewImageState(
           resolveChatGalleryState(collected, {
             idSuffix: attachment.id ? `:${attachment.id}` : undefined,
@@ -9403,6 +9921,11 @@ export function AiChatScreen({
 
   const handleBubbleRegenerate = useCallback((messageId: string) => {
     void handleRegenerateRef.current(messageId);
+  }, []);
+
+  const handleOpenRegenerateOptions = useCallback((messageId: string) => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setRegenerateOptionsMessageId(messageId);
   }, []);
 
   const handleBubbleSubmitEdit = useCallback((messageId: string, content: string) => {
@@ -9662,14 +10185,20 @@ export function AiChatScreen({
               searchHighlightMessageId === message.id && styles.searchHighlightWrap,
               item.isRoleTransition && styles.roleTransitionSpacing,
               isMultiSelectMode && styles.multiSelectRow,
+              isMultiSelectMode &&
+                selectedMessageIds.has(message.id) &&
+                styles.multiSelectRowSelected,
             ]}
           >
             {isMultiSelectMode ? (
               <Pressable
+                accessibilityHint="长按可连选区间"
                 accessibilityLabel={selectedMessageIds.has(message.id) ? "取消选择" : "选择此条消息"}
                 accessibilityRole="checkbox"
                 accessibilityState={{ checked: selectedMessageIds.has(message.id) }}
+                delayLongPress={260}
                 hitSlop={spacing[2]}
+                onLongPress={() => selectMultiSelectRangeTo(message.id)}
                 onPress={() => toggleMultiSelectMessage(message.id)}
                 style={styles.multiSelectCheckCircle}
               >
@@ -9681,10 +10210,16 @@ export function AiChatScreen({
               </Pressable>
             ) : null}
             <Pressable
+              delayLongPress={260}
               disabled={!isMultiSelectMode}
+              onLongPress={isMultiSelectMode ? () => selectMultiSelectRangeTo(message.id) : undefined}
               onPress={() => toggleMultiSelectMessage(message.id)}
-              style={isMultiSelectMode ? { flex: 1 } : undefined}
+              style={isMultiSelectMode ? styles.multiSelectBubblePressable : undefined}
             >
+              <View
+                pointerEvents={isMultiSelectMode ? 'none' : 'auto'}
+                style={isMultiSelectMode ? styles.multiSelectBubbleInner : undefined}
+              >
               <AiMessageBubble
               isSystemAssistant={isSystemAssistant}
               systemTask={isSystemAssistant && (message.versionIndex === message.versionTotal || message.versionIndex === 0 || message.status === 'generating') ? systemAssistant.tasks[message.id] : null}
@@ -9772,7 +10307,10 @@ export function AiChatScreen({
               isPlayingVoice={activeVoicePlaybackId === message.id}
               isLoadingVoice={synthesizingVoiceMessageId === message.id}
               onToggleVoiceSpeak={handleToggleVoiceSpeak}
+              onReplyAssist={!isSystemAssistant ? () => { void handleOpenReplyAssist(); } : undefined}
+              replyAssistDisabled={generating || !canOpenReplyAssist(visibleMessages)}
               onRegenerate={handleBubbleRegenerate}
+              onRegenerateOptions={!isSystemAssistant ? handleOpenRegenerateOptions : undefined}
               onSelectVersion={handleSelectMessageVersion}
               onSubmitEdit={handleBubbleSubmitEdit}
               onThinkingExpandedChange={(messageId, expanded) => {
@@ -9807,6 +10345,7 @@ export function AiChatScreen({
                 nickname: participantAppearance.userNickname,
               }}
             />
+              </View>
             </Pressable>
           </View>
           {inlineMemoryCaptures.length > 0 ? (
@@ -9885,6 +10424,7 @@ export function AiChatScreen({
       handleToggleVoiceSpeak,
       isMultiSelectMode,
       selectedMessageIds,
+      selectMultiSelectRangeTo,
       toggleMultiSelectMessage,
       hasBufferedScrollUpdates,
       handleHorizontalGestureActiveChange,
@@ -10001,6 +10541,61 @@ export function AiChatScreen({
     ],
   );
 
+  const sessionFavoriteJumpItems = useMemo<SessionFavoriteJumpItem[]>(() => {
+    const items: SessionFavoriteJumpItem[] = [];
+    for (const msg of visibleMessages) {
+      const favId = favoriteIdentityByMessageId.get(msg.id);
+      if (!favId || !favoriteStateByKey[favId.key]) continue;
+      const preview = buildQuoteReplyExcerpt(msg.content || '', 38) || '收藏消息';
+      items.push({
+        id: msg.id,
+        preview,
+        role: msg.role === 'user' ? 'user' : 'assistant',
+        timeLabel: formatMinute(msg.completedAt ?? msg.createdAt).slice(5),
+      });
+    }
+    return items.reverse();
+  }, [favoriteIdentityByMessageId, favoriteStateByKey, visibleMessages]);
+
+  const regenerateOptionItems = useMemo<AppActionSheetItem[]>(() => {
+    if (!regenerateOptionsMessageId) return [];
+    const targetId = regenerateOptionsMessageId;
+    return [
+      {
+        key: 'regenerate-direct',
+        label: '直接重新生成',
+        onPress: () => {
+          setRegenerateOptionsMessageId(null);
+          void handleRegenerate(targetId);
+        },
+      },
+      {
+        key: 'regenerate-switch-model',
+        label: '换模型',
+        onPress: () => {
+          setRegenerateOptionsMessageId(null);
+          void handleOpenQuickModelSheet('regenerate', targetId);
+        },
+      },
+      {
+        key: 'regenerate-concise',
+        label: '更简洁地重答',
+        onPress: () => {
+          setRegenerateOptionsMessageId(null);
+          void handleRegenerateWithStyle(targetId, 'concise');
+        },
+      },
+      {
+        key: 'regenerate-detailed',
+        label: '更详细地重答',
+        onPress: () => {
+          setRegenerateOptionsMessageId(null);
+          void handleRegenerateWithStyle(targetId, 'detailed');
+        },
+      },
+    ];
+  }, [regenerateOptionsMessageId]);
+
   const mainBottomPadding =
     initialBottomInsetRef.current + layout.pageBottomOffset - spacing[2];
 
@@ -10025,15 +10620,14 @@ export function AiChatScreen({
         {...swipeDrawerPanResponder.panHandlers}
       >
           <View style={styles.header}>
-            {/* Left: drawer + search OR cancel multi-select */}
-            <View style={styles.headerSide}>
+            {/* Left: drawer OR cancel multi-select (matched minWidth with right side for true title centering) */}
+            <View style={[styles.headerSide, styles.headerSideLeft]}>
               {isMultiSelectMode ? (
                 <Pressable
                   accessibilityLabel="取消多选"
                   accessibilityRole="button"
                   onPress={() => {
-                    setIsMultiSelectMode(false);
-                    setSelectedMessageIds(new Set());
+                    resetMultiSelectState();
                   }}
                   style={({ pressed }) => [styles.iconBtn, pressed && styles.pressed]}
                 >
@@ -10053,8 +10647,17 @@ export function AiChatScreen({
                 </Pressable>
               )}
             </View>
-            {/* Center: title */}
-            <View style={styles.titleBlock}>
+            {/* Center: title (pressable to open quick model switcher) */}
+            <Pressable
+              accessibilityLabel={!isMultiSelectMode && !isSystemAssistant ? '快捷切换模型与思考设置' : undefined}
+              accessibilityRole={!isMultiSelectMode && !isSystemAssistant ? 'button' : undefined}
+              disabled={isMultiSelectMode || isSystemAssistant}
+              onPress={() => void handleOpenQuickModelSheet('switch')}
+              style={({ pressed }) => [
+                styles.titleBlock,
+                pressed && !isMultiSelectMode && !isSystemAssistant && styles.pressed,
+              ]}
+            >
               <View style={styles.titleLine}>
                 <Text numberOfLines={1} style={styles.title}>
                   {isMultiSelectMode
@@ -10071,21 +10674,27 @@ export function AiChatScreen({
                 {!isMultiSelectMode && thinking ? <View style={styles.liveDot} /> : null}
               </View>
               {!isMultiSelectMode && !isSystemAssistant && modelLabel ? (
-                <Text numberOfLines={1} style={styles.modelSubtitle}>
-                  {modelLabel}
-                </Text>
+                <View style={styles.modelSubtitleRow}>
+                  <Text numberOfLines={1} style={styles.modelSubtitle}>
+                    {modelLabel}
+                  </Text>
+                  <Ionicons color={aiLightColors.muted} name="chevron-down" size={12} />
+                </View>
               ) : null}
-            </View>
-            {/* Right: session settings + new chat OR select all */}
-            <View style={styles.headerSide}>
+            </Pressable>
+            {/* Right: agent plugins + session settings OR select all */}
+            <View style={[styles.headerSide, styles.headerSideRight]}>
               {isMultiSelectMode ? (
                 <Pressable
                   accessibilityLabel={selectedMessageIds.size === visibleMessages.length && visibleMessages.length > 0 ? "取消全选" : "全选"}
                   accessibilityRole="button"
                   onPress={() => {
                     if (selectedMessageIds.size === visibleMessages.length) {
+                      lastSelectedMessageIdRef.current = null;
                       setSelectedMessageIds(new Set());
                     } else {
+                      lastSelectedMessageIdRef.current =
+                        visibleMessages[visibleMessages.length - 1]?.id ?? null;
                       setSelectedMessageIds(new Set(visibleMessages.map((m) => m.id)));
                     }
                   }}
@@ -10254,54 +10863,147 @@ export function AiChatScreen({
           {isMultiSelectMode ? (
             <View style={styles.multiSelectActionBar}>
               <Pressable
-                accessibilityLabel="删除所选消息"
+                accessibilityLabel="合并复制所选消息"
                 accessibilityRole="button"
+                accessibilityState={{ disabled: selectedMessageIds.size === 0 }}
                 disabled={selectedMessageIds.size === 0}
-                onPress={() => void handleBatchDeleteSelectedMessages()}
+                onPress={handleBatchCopySelectedMessages}
                 style={({ pressed }) => [
                   styles.multiSelectActionBtn,
-                  selectedMessageIds.size === 0 && styles.multiSelectActionBtnDisabled,
-                  pressed && styles.pressed,
+                  pressed && selectedMessageIds.size > 0 && styles.multiSelectActionBtnPressed,
                 ]}
               >
                 <Ionicons
-                  color={selectedMessageIds.size === 0 ? colors.text.placeholder : colors.semantic.danger}
-                  name="trash-outline"
-                  size={20}
+                  color={selectedMessageIds.size === 0 ? aiLightColors.mutedSoft : aiLightColors.ink}
+                  name="copy-outline"
+                  size={19}
                 />
                 <Text
+                  numberOfLines={1}
                   style={[
                     styles.multiSelectActionBtnText,
-                    { color: selectedMessageIds.size === 0 ? colors.text.placeholder : colors.semantic.danger },
+                    { color: selectedMessageIds.size === 0 ? aiLightColors.mutedSoft : aiLightColors.ink },
                   ]}
                 >
-                  {`删除 (${selectedMessageIds.size})`}
+                  复制
                 </Text>
               </Pressable>
 
               <Pressable
-                accessibilityLabel="收藏所选消息"
+                accessibilityLabel={
+                  selectedAssistantMessageCount > 0
+                    ? "收藏所选 AI 回复"
+                    : "收藏所选 AI 回复（当前未选中 AI 回复）"
+                }
                 accessibilityRole="button"
-                disabled={selectedMessageIds.size === 0}
-                onPress={() => void handleBatchFavoriteSelectedMessages()}
+                accessibilityState={{ disabled: selectedAssistantMessageCount === 0 }}
+                disabled={selectedAssistantMessageCount === 0}
+                onPress={handleBatchFavoriteSelectedMessages}
                 style={({ pressed }) => [
                   styles.multiSelectActionBtn,
-                  selectedMessageIds.size === 0 && styles.multiSelectActionBtnDisabled,
-                  pressed && styles.pressed,
+                  pressed && selectedAssistantMessageCount > 0 && styles.multiSelectActionBtnPressed,
                 ]}
               >
                 <Ionicons
-                  color={selectedMessageIds.size === 0 ? colors.text.placeholder : aiLightColors.primaryActive}
-                  name="bookmark-outline"
-                  size={20}
+                  color={selectedAssistantMessageCount === 0 ? aiLightColors.mutedSoft : aiLightColors.ink}
+                  name="star-outline"
+                  size={19}
                 />
                 <Text
+                  numberOfLines={1}
                   style={[
                     styles.multiSelectActionBtnText,
-                    { color: selectedMessageIds.size === 0 ? colors.text.placeholder : aiLightColors.primaryActive },
+                    { color: selectedAssistantMessageCount === 0 ? aiLightColors.mutedSoft : aiLightColors.ink },
                   ]}
                 >
-                  {`收藏 (${selectedMessageIds.size})`}
+                  收藏
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityLabel="生成所选对话分享长图"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: selectedMessageIds.size === 0 }}
+                disabled={selectedMessageIds.size === 0}
+                onPress={handleBatchShareCardSelectedMessages}
+                style={({ pressed }) => [
+                  styles.multiSelectActionBtn,
+                  pressed && selectedMessageIds.size > 0 && styles.multiSelectActionBtnPressed,
+                ]}
+              >
+                <Ionicons
+                  color={selectedMessageIds.size === 0 ? aiLightColors.mutedSoft : aiLightColors.ink}
+                  name="share-outline"
+                  size={19}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.multiSelectActionBtnText,
+                    { color: selectedMessageIds.size === 0 ? aiLightColors.mutedSoft : aiLightColors.ink },
+                  ]}
+                >
+                  分享长图
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityLabel="导出所选消息为 Markdown"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: selectedMessageIds.size === 0 }}
+                disabled={selectedMessageIds.size === 0}
+                onPress={handleBatchExportMarkdownSelectedMessages}
+                style={({ pressed }) => [
+                  styles.multiSelectActionBtn,
+                  pressed && selectedMessageIds.size > 0 && styles.multiSelectActionBtnPressed,
+                ]}
+              >
+                <Ionicons
+                  color={selectedMessageIds.size === 0 ? aiLightColors.mutedSoft : aiLightColors.ink}
+                  name="document-text-outline"
+                  size={19}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.multiSelectActionBtnText,
+                    { color: selectedMessageIds.size === 0 ? aiLightColors.mutedSoft : aiLightColors.ink },
+                  ]}
+                >
+                  导出 MD
+                </Text>
+              </Pressable>
+
+              <View style={styles.multiSelectActionDivider} />
+
+              <Pressable
+                accessibilityLabel={
+                  selectedMessageIds.size > 0
+                    ? `删除所选的 ${selectedMessageIds.size} 条消息`
+                    : "删除所选消息"
+                }
+                accessibilityRole="button"
+                accessibilityState={{ disabled: selectedMessageIds.size === 0 }}
+                disabled={selectedMessageIds.size === 0}
+                onPress={() => void handleBatchDeleteSelectedMessages()}
+                style={({ pressed }) => [
+                  styles.multiSelectActionBtn,
+                  pressed && selectedMessageIds.size > 0 && styles.multiSelectActionBtnPressed,
+                ]}
+              >
+                <Ionicons
+                  color={selectedMessageIds.size === 0 ? aiLightColors.mutedSoft : colors.semantic.danger}
+                  name="trash-outline"
+                  size={19}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.multiSelectActionBtnText,
+                    { color: selectedMessageIds.size === 0 ? aiLightColors.mutedSoft : colors.semantic.danger },
+                  ]}
+                >
+                  删除
                 </Text>
               </Pressable>
             </View>
@@ -10434,6 +11136,26 @@ export function AiChatScreen({
                   }
                 />
               ) : null}
+              {quotedReply ? (
+                <View style={styles.tweakReferenceBar}>
+                  <View style={styles.tweakReferenceLeft}>
+                    <Ionicons color={aiLightColors.primaryActive} name="return-down-forward-outline" size={14} />
+                    <Text numberOfLines={2} style={styles.tweakReferenceText}>
+                      {`引用 ${quotedReply.speakerLabel}：${quotedReply.excerpt}`}
+                    </Text>
+                  </View>
+                  <Pressable
+                    accessibilityLabel="取消引用"
+                    accessibilityRole="button"
+                    hitSlop={8}
+                    onPress={() => setQuotedReply(null)}
+                    style={({ pressed }) => [styles.tweakCancelButton, pressed && styles.pressed]}
+                  >
+                    <Ionicons color="#6B7280" name="close-outline" size={15} />
+                    <Text style={styles.tweakCancelText}>取消</Text>
+                  </Pressable>
+                </View>
+              ) : null}
               {activeTweakArtifact ? (
                 <View style={styles.tweakReferenceBar}>
                   <View style={styles.tweakReferenceLeft}>
@@ -10501,7 +11223,9 @@ export function AiChatScreen({
               <AiChatComposer
                 attachments={pendingAttachments}
                 clearSignal={composerClearSignal}
+                dismissPopoverSignal={composerDismissPopoverSignal}
                 generating={generating}
+                hideReplyAssist
                 modelIconBrand={isSystemAssistant ? undefined : modelIconBrand}
                 onToggleWebSearch={handleToggleWebSearch}
                 showWebSearchToggle={agentEnabled}
@@ -10510,13 +11234,15 @@ export function AiChatScreen({
                 webSearchEnabled={webSearchEnabled}
                 onAddDocumentAttachment={() => void pickChatDocuments()}
                 onAddImageAttachment={() => void pickChatImages()}
+                onTakePhotoAttachment={() => void takeChatPhoto()}
                 onChangeText={setComposerText}
                 onComposerHeightChange={handleComposerHeightChange}
                 onComposerShellHeightChange={setComposerShellHeight}
                 onFocus={handleComposerFocus}
                 onTypingStart={handleComposerTypingStart}
                 onInputGestureActiveChange={handleComposerGestureActiveChange}
-                onModelIconPress={() => void handleOpenSessionConfig()}
+                onModelIconPress={() => void handleOpenQuickModelSheet('switch')}
+                onPreviewAttachment={handlePreviewPendingAttachment}
                 onReplyAssist={() => {
                   void handleOpenReplyAssist();
                 }}
@@ -10571,10 +11297,10 @@ export function AiChatScreen({
           )}
           <AiScrollToLatestButton
             bottomOffset={
-              composerShellHeight +
-              (errorMessage ? inlineErrorBannerHeight : 0) +
-              spacing[3] +
-              spacing[1.5]
+              Math.max(
+                composerPanelHeight,
+                composerShellHeight + (errorMessage ? inlineErrorBannerHeight : 0) + spacing[3],
+              ) + spacing[1.5]
             }
             generating={generating}
             hasBufferedUpdates={hasBufferedScrollUpdates}
@@ -10709,6 +11435,7 @@ export function AiChatScreen({
         }
         onOpenThread(thread);
       }}
+      onTogglePinThread={(thread, isPinned) => togglePinRecentThread(thread, isPinned)}
       onRenameThread={(thread, title) => renameRecentThread(thread, title)}
       onDeleteThread={(thread) => deleteRecentThread(thread)}
       onSettingsButtonLayout={(rect) => {
@@ -10793,46 +11520,49 @@ export function AiChatScreen({
           setGuideStep(null);
           setConfigDrawerVisible(false);
           // 完成新手引导：标记为已读，单次呈现限制生效
+          aiChatGuideSeenCache[space] = true;
           void runWithDatabaseSpace(space, (db) =>
             settingsRepository.setAiChatGuideSeen(db, true)
           );
         }}
       />
-      <AiReplyAssistModal
-        bottomInset={insets.bottom}
-        errorMessage={replyAssistError}
-        loading={replyAssistLoading}
-        mode={replyAssistMode}
-        onClose={closeReplyAssistModal}
-        onNextPage={() =>
-          setReplyAssistPageIndexByMode((current) => ({
-            ...current,
-            [replyAssistMode]: Math.min(
-              current[replyAssistMode] + 1,
-              Math.max(replyAssistPagesByMode[replyAssistMode].length - 1, 0),
-            ),
-          }))
-        }
-        onPreviousPage={() =>
-          setReplyAssistPageIndexByMode((current) => ({
-            ...current,
-            [replyAssistMode]: Math.max(current[replyAssistMode] - 1, 0),
-          }))
-        }
-        onRefresh={() => {
-          void handleRefreshReplyAssistPage();
-        }}
-        onSelectSuggestion={(suggestion) => {
-          setComposerText(suggestion);
-          closeReplyAssistModal();
-        }}
-        onSetMode={(mode) => {
-          void handleChangeReplyAssistMode(mode);
-        }}
-        pageIndex={replyAssistPageIndexByMode[replyAssistMode]}
-        pages={replyAssistPagesByMode[replyAssistMode]}
-        visible={replyAssistVisible}
-      />
+      {replyAssistVisible ? (
+        <AiReplyAssistModal
+          bottomInset={insets.bottom}
+          errorMessage={replyAssistError}
+          loading={replyAssistLoading}
+          mode={replyAssistMode}
+          onClose={closeReplyAssistModal}
+          onNextPage={() =>
+            setReplyAssistPageIndexByMode((current) => ({
+              ...current,
+              [replyAssistMode]: Math.min(
+                current[replyAssistMode] + 1,
+                Math.max(replyAssistPagesByMode[replyAssistMode].length - 1, 0),
+              ),
+            }))
+          }
+          onPreviousPage={() =>
+            setReplyAssistPageIndexByMode((current) => ({
+              ...current,
+              [replyAssistMode]: Math.max(current[replyAssistMode] - 1, 0),
+            }))
+          }
+          onRefresh={() => {
+            void handleRefreshReplyAssistPage();
+          }}
+          onSelectSuggestion={(suggestion) => {
+            setComposerText(suggestion);
+            closeReplyAssistModal();
+          }}
+          onSetMode={(mode) => {
+            void handleChangeReplyAssistMode(mode);
+          }}
+          pageIndex={replyAssistPageIndexByMode[replyAssistMode]}
+          pages={replyAssistPagesByMode[replyAssistMode]}
+          visible={replyAssistVisible}
+        />
+      ) : null}
       <AiMessageContextMenu
         actions={messageContextMenuActions}
         anchorX={messageContextMenuPresentation?.anchorX ?? 0}
@@ -10871,45 +11601,116 @@ export function AiChatScreen({
         }}
         visible={messageTextSelectionContent !== null}
       />
-      <ChatImageGalleryModal
-        images={previewImageState?.images}
-        initialIndex={previewImageState?.initialIndex}
-        onClose={() => setPreviewImageState(null)}
-        space={space}
-        visible={Boolean(previewImageState)}
-      />
-      <AiSandboxViewerModal
-        artifactId={sandboxViewerState?.artifactId}
-        code={sandboxViewerState?.code || ''}
-        cspPolicy={sandboxViewerState?.cspPolicy}
-        generating={generating}
-        initialTab={sandboxViewerState?.initialTab}
-        language={sandboxViewerState?.language}
-        messageId={sandboxViewerState?.messageId}
-        onClose={() => setSandboxViewerState(null)}
-        onRequestAiFix={handleRequestAiFix}
-        onRegenerate={(msgId) => {
-          void handleRegenerate(msgId);
-        }}
-        title={sandboxViewerState?.title}
-        visible={Boolean(sandboxViewerState?.visible)}
-      />
-      <ImDocumentMinimalViewer
-        content={docViewerState?.content}
-        documentTitle={docViewerState?.title}
-        documentUri={docViewerState?.uri}
-        initialMode={docViewerState?.mode}
-        onClose={() => setDocViewerState(null)}
-        onExport={() => {
-          if (docViewerState) {
-            void exportDocumentToShare({
-              content: docViewerState.content,
-              title: docViewerState.title,
-              uri: docViewerState.uri,
-            });
+      {previewImageState ? (
+        <ChatImageGalleryModal
+          images={previewImageState.images}
+          initialIndex={previewImageState.initialIndex}
+          onClose={() => {
+            previewIsPendingAttachmentsRef.current = false;
+            setPreviewImageState(null);
+          }}
+          onCropImage={
+            previewIsPendingAttachmentsRef.current
+              ? (item) => {
+                  previewIsPendingAttachmentsRef.current = false;
+                  setPreviewImageState(null);
+                  setCroppingAttachment({ id: item.id, uri: item.uri });
+                }
+              : undefined
           }
-        }}
-        visible={Boolean(docViewerState?.visible)}
+          space={space}
+          visible
+        />
+      ) : null}
+      {croppingAttachment ? (
+        <AiImageCropModal
+          onCancel={() => setCroppingAttachment(null)}
+          onConfirm={(croppedUri) => {
+            const targetId = croppingAttachment.id;
+            setCroppingAttachment(null);
+            setPendingAttachments((current) =>
+              current.map((att) =>
+                att.id === targetId ? { ...att, uri: croppedUri } : att,
+              ),
+            );
+          }}
+          sourceUri={croppingAttachment.uri}
+        />
+      ) : null}
+      {sandboxViewerState?.visible ? (
+        <AiSandboxViewerModal
+          artifactId={sandboxViewerState.artifactId}
+          code={sandboxViewerState.code || ''}
+          cspPolicy={sandboxViewerState.cspPolicy}
+          generating={generating}
+          initialTab={sandboxViewerState.initialTab}
+          language={sandboxViewerState.language}
+          messageId={sandboxViewerState.messageId}
+          onClose={() => setSandboxViewerState(null)}
+          onRequestAiFix={handleRequestAiFix}
+          onRegenerate={(msgId) => {
+            void handleRegenerate(msgId);
+          }}
+          title={sandboxViewerState.title}
+          visible
+        />
+      ) : null}
+      {docViewerState?.visible ? (
+        <ImDocumentMinimalViewer
+          content={docViewerState.content}
+          documentTitle={docViewerState.title}
+          documentUri={docViewerState.uri}
+          initialMode={docViewerState.mode}
+          onClose={() => setDocViewerState(null)}
+          onExport={() => {
+            if (docViewerState) {
+              void exportDocumentToShare({
+                content: docViewerState.content,
+                title: docViewerState.title,
+                uri: docViewerState.uri,
+              });
+            }
+          }}
+          visible
+        />
+      ) : null}
+      {quickModelSheetState.visible ? (
+        <AiQuickModelSheet
+          favoritedMessages={sessionFavoriteJumpItems}
+          mode={quickModelSheetState.mode}
+          onClose={() =>
+            setQuickModelSheetState((prev) => ({
+              ...prev,
+              visible: false,
+            }))
+          }
+          onJumpToMessage={handleScrollToVoiceMessage}
+          onModelApplied={handleQuickModelApplied}
+          onOpenProviderSettings={onOpenProviderSettings}
+          onOpenSessionConfig={() => void handleOpenSessionConfig()}
+          onToggleWebSearch={handleToggleWebSearch}
+          showWebSearch={agentEnabled}
+          space={space}
+          threadId={activeThreadId}
+          visible
+          webSearchEnabled={webSearchEnabled}
+        />
+      ) : null}
+      {shareCardMessages ? (
+        <AiChatShareCardModal
+          assistantName={participantAppearance.assistantName}
+          messages={shareCardMessages}
+          onClose={() => setShareCardMessages(null)}
+          title={displayTitle}
+          userName={participantAppearance.userNickname}
+          visible
+        />
+      ) : null}
+      <AppActionSheet
+        items={regenerateOptionItems}
+        onClose={() => setRegenerateOptionsMessageId(null)}
+        title="重新生成选项"
+        visible={Boolean(regenerateOptionsMessageId)}
       />
       <AgentPluginDrawer
         agentEnabled={agentEnabled}
@@ -11059,15 +11860,17 @@ export function AiChatScreen({
         title="资料库文档设置"
         visible={Boolean(activeDocAction)}
       />
-      <AiLoreOverflowSheet
-        currentInjectedDocs={overflowCurrentInjectedDocs}
-        incomingDoc={overflowIncomingDoc}
-        onClose={() => setOverflowModalVisible(false)}
-        onConfirmReplace={handleConfirmOverflowReplace}
-        visible={overflowModalVisible}
-      />
+      {overflowModalVisible ? (
+        <AiLoreOverflowSheet
+          currentInjectedDocs={overflowCurrentInjectedDocs}
+          incomingDoc={overflowIncomingDoc}
+          onClose={() => setOverflowModalVisible(false)}
+          onConfirmReplace={handleConfirmOverflowReplace}
+          visible={overflowModalVisible}
+        />
+      ) : null}
       <VoiceMiniPlayer
-        bottomOffset={Math.max(104, composerShellHeight + 16)}
+        bottomOffset={Math.max(104, composerPanelHeight + 12, composerShellHeight + 16)}
         onScrollToMessage={handleScrollToVoiceMessage}
       />
       <AppDialog
@@ -11179,6 +11982,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     flexDirection: "row",
   },
+  headerSideLeft: {
+    justifyContent: "flex-start",
+    minWidth: spacing[10] * 2,
+  },
+  headerSideRight: {
+    justifyContent: "flex-end",
+    minWidth: spacing[10] * 2,
+  },
   pressed: {
     opacity: 0.72,
   },
@@ -11187,6 +11998,13 @@ const styles = StyleSheet.create({
     height: spacing[10],
     justifyContent: "center",
     width: spacing[10],
+  },
+  modelSubtitleRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 2,
+    justifyContent: "center",
+    maxWidth: "92%",
   },
   iconBtnDisabled: {
     opacity: 0.3,
@@ -11483,40 +12301,65 @@ const styles = StyleSheet.create({
   },
   multiSelectRow: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
+    borderRadius: radius.md,
+    minWidth: 0,
+    paddingVertical: spacing[1],
     width: '100%',
   },
+  multiSelectRowSelected: {
+    backgroundColor: 'rgba(91, 156, 246, 0.06)',
+  },
   multiSelectCheckCircle: {
-    paddingRight: spacing[2],
-    paddingLeft: spacing[1],
-    justifyContent: 'center',
     alignItems: 'center',
+    flexShrink: 0,
+    justifyContent: 'center',
+    paddingLeft: 2,
+    paddingRight: spacing[2],
+    paddingTop: spacing[3],
+  },
+  multiSelectBubblePressable: {
+    flex: 1,
+    minWidth: 0,
+  },
+  multiSelectBubbleInner: {
+    minWidth: 0,
+    width: '100%',
   },
   multiSelectActionBar: {
+    alignItems: 'center',
     backgroundColor: aiLightColors.surface,
-    borderTopColor: colors.border.default,
+    borderTopColor: aiLightColors.hairline,
     borderTopWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-around',
-    paddingVertical: spacing[3],
-    paddingBottom: Platform.OS === 'android' ? spacing[3] : spacing[5],
+    paddingBottom: Platform.OS === 'android' ? spacing[2] : spacing[3],
+    paddingHorizontal: spacing[2],
+    paddingTop: spacing[1.5],
+  },
+  multiSelectActionDivider: {
+    backgroundColor: aiLightColors.hairline,
+    height: spacing[6],
+    marginHorizontal: spacing[1],
+    width: StyleSheet.hairlineWidth,
   },
   multiSelectActionBtn: {
-    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: spacing[2],
-    paddingHorizontal: spacing[4],
     borderRadius: radius.md,
+    flex: 1,
+    flexDirection: 'column',
+    gap: 3,
+    justifyContent: 'center',
+    minHeight: metrics.minTouchSize + spacing[1],
+    minWidth: 0,
+    paddingHorizontal: spacing[1],
+    paddingVertical: spacing[1],
   },
-  multiSelectActionBtnDisabled: {
-    opacity: 0.4,
+  multiSelectActionBtnPressed: {
+    backgroundColor: aiLightColors.userBubble,
   },
   multiSelectActionBtnText: {
-    ...typography.textStyles.body,
-    fontWeight: '500',
+    ...typography.createControlLabelStyle(typography.size.micro),
+    textAlign: 'center',
   },
   citationPreviewBody: {
     gap: spacing[3],

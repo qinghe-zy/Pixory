@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Image, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Linking, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Image as ExpoImage } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 
+import type { PixorySpace } from '../../database';
 import { radius, rhythm, spacing, typography } from '../../design/tokens';
 import { aiLightColors } from './aiLightTheme';
 
@@ -102,7 +104,7 @@ async function fetchLinkPreviewMeta(url: string, signal: AbortSignal): Promise<L
   return { description, domain, image, title };
 }
 
-export function AiLinkPreviewCard({ url }: { url: string }) {
+export function AiLinkPreviewCard({ space = 'normal', url }: { space?: PixorySpace; url: string }) {
   const [loadState, setLoadState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
   const [meta, setMeta] = useState<LinkPreviewMeta | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -190,7 +192,17 @@ export function AiLinkPreviewCard({ url }: { url: string }) {
         </Text>
         <Text numberOfLines={1} style={styles.domain}>{url}</Text>
       </View>
-      {isReady && meta.image ? <Image resizeMode="cover" source={{ uri: meta.image }} style={styles.image} /> : null}
+      {isReady && meta.image ? (
+        <ExpoImage
+          allowDownscaling
+          cachePolicy={space === 'personal' ? 'memory' : 'memory-disk'}
+          contentFit="cover"
+          recyclingKey={meta.image}
+          source={{ uri: meta.image }}
+          style={styles.image}
+          transition={0}
+        />
+      ) : null}
     </Pressable>
   );
 }

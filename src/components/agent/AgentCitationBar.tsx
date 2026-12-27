@@ -7,7 +7,7 @@
  * - 视觉高度克制收敛为 28dp（配合 hitSlop 保障 >=44dp 舒适触控热区），不喧宾夺主抢夺对话正文视觉焦点。
  */
 import React, { memo, useEffect, useMemo } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
 import type { AgentCitation } from '../../agent-core/kernel/types';
@@ -246,7 +246,7 @@ const styles = StyleSheet.create({
     borderColor: colors.border.default,
     gap: spacing[1.5],
     maxWidth: 268, // 单条长标题防溢出上限
-    ...shadows.xs,
+    ...(Platform.OS === 'ios' ? shadows.xs : null),
   },
   faviconStack: {
     flexDirection: 'row',
@@ -281,6 +281,6 @@ const styles = StyleSheet.create({
     color: colors.text.secondary,
   },
   pressed: {
-    opacity: 0.72,
+    backgroundColor: '#F3F4F6',
   },
 });

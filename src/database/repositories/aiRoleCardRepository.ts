@@ -2,6 +2,8 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 
 import type { AiBoundaryMode, AiRoleCardRecord, AiRoleCardSourceType } from '../../ai/types';
 import type { PixorySpace } from '../db';
+import { getRegisteredDatabaseSpace } from '../databaseSpaceRegistry';
+import { markRoleCardsMutated } from '../../services/aiHomeMutationEvents';
 import { createTimestamp } from '../utils';
 import { deleteRoleV2MemoryData } from './memoryV2SpaceMoveHelper';
 
@@ -144,6 +146,7 @@ export const aiRoleCardRepository = {
       now,
       now
     );
+    markRoleCardsMutated(input.space);
     return {
       id: input.id,
       space: input.space,
@@ -265,6 +268,7 @@ export const aiRoleCardRepository = {
       roleCardId,
       space
     );
+    markRoleCardsMutated(space);
   },
 
   async deleteUnreferencedRoleCardsAfterThreadMove(
@@ -318,6 +322,9 @@ export const aiRoleCardRepository = {
         space
       );
       deletedRoleCards.push(roleCard);
+    }
+    if (deletedRoleCards.length > 0) {
+      markRoleCardsMutated(space);
     }
     return deletedRoleCards;
   },
@@ -395,6 +402,7 @@ export const aiRoleCardRepository = {
     if (!result.changes) {
       return null;
     }
+    markRoleCardsMutated(input.space);
     const row = await db.getFirstAsync<AiRoleCardRow>(
       'SELECT * FROM ai_role_cards WHERE id = ? AND archivedAt IS NULL',
       roleCardId
@@ -416,6 +424,9 @@ export const aiRoleCardRepository = {
       now,
       ...roleCardIds
     );
+    if ((result.changes ?? 0) > 0) {
+      markRoleCardsMutated(getRegisteredDatabaseSpace(db) ?? 'normal');
+    }
     return result.changes ?? 0;
   },
 };

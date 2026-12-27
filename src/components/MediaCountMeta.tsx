@@ -85,9 +85,12 @@ const styles = StyleSheet.create({
   },
   text: {
     fontFamily: typography.family.mono,
-    // 卡片次级计数沿用 10px 等宽字号，确保双 4 位数与日期能在窄屏卡片内稳居单行
+    fontVariant: ['tabular-nums'],
+    fontWeight: '400',
+    // 卡片次级计数沿用 10px 等宽字号 + 14dp 行高与图标垂直居中齐平
     fontSize: 10,
-    lineHeight: 13,
+    lineHeight: 14,
     includeFontPadding: false,
+    textAlignVertical: 'center',
   },
 });

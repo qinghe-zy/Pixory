@@ -3,17 +3,21 @@ export {
   initDatabase,
   isDatabaseSpaceActive,
   checkpointDatabase,
+  clearSchemaVerifiedSentinel,
   rebuildAiMemoryFtsIndex,
   resetDatabaseSpaceCache,
   runMigrations,
   runWithDatabaseSpace,
+  runWithLowPriorityDatabaseSpace,
   runWithTransactionRetry,
+  SCHEMA_VERIFIED_FINGERPRINT,
   type PixorySpace,
 } from './db';
 export {
   getSqliteSerializationDiagnostics,
   isSerializedSqliteDatabase,
   serializeSqliteDatabase,
+  withLowPrioritySqlite,
   withScopedTransaction,
   type BareWriteAuditEntry,
   type SqliteSerializationDiagnostics,
@@ -27,7 +31,7 @@ export {
   type AssetStackMergeResult,
   type AssetStackMergeRollbackSnapshot,
 } from './repositories/assetStackRepository';
-export { imageRepository } from './repositories/imageRepository';
+export { imageRepository, type ChromaticHarpSourceItem } from './repositories/imageRepository';
 export { importBatchRepository } from './repositories/importBatchRepository';
 export { backgroundTaskRepository } from './repositories/backgroundTaskRepository';
 export { aiProviderRepository } from './repositories/aiProviderRepository';
@@ -39,9 +43,22 @@ export { ipRepository, type IpCoverContext, type IpExhibitionMeta } from './repo
 export {
   settingsRepository,
   AI_SIDEBAR_SPATIAL_PRESET_KEY,
+  BOTTOM_TAB_BAR_STYLE_MODE_KEY,
+  BOTTOM_TAB_BAR_AUTO_RANDOM_ENABLED_KEY,
+  BOTTOM_TAB_BAR_LAST_RANDOM_STYLE_KEY,
+  BOTTOM_TAB_BAR_LAST_RANDOM_AT_KEY,
+  BOTTOM_TAB_BAR_DAMPING_LEVEL_KEY,
+  BOTTOM_TAB_BAR_LONG_PRESS_HINT_SEEN_KEY,
+  BOTTOM_TAB_BAR_SWITCHER_TIP_SEEN_KEY,
+  VALID_BOTTOM_TAB_BAR_STYLE_MODES,
+  VALID_BOTTOM_TAB_BAR_DAMPING_LEVELS,
+  isBottomTabBarConcreteStyleMode,
+  isBottomTabBarDampingLevel,
   type AiSidebarSpatialPreset,
   type AiSidebarStyleMode,
   type AiStreamingPacingMode,
+  type BottomTabBarConcreteStyleMode,
+  type BottomTabBarDampingLevel,
   type HomePageStyleMode,
   type OrganizeGroupLayoutMode,
   type OrganizePageStyleMode,
@@ -49,6 +66,13 @@ export {
   type TypographyGear,
 } from './repositories/settingsRepository';
 export { tagRepository } from './repositories/tagRepository';
+export {
+  zineEditionRepository,
+  MAX_SAVED_ZINE_EDITIONS_PER_SCOPE,
+  parseEditionAssetIdsJson,
+  reconcileEditionAssetIds,
+  sanitizeEditionAssetIds,
+} from './repositories/zineEditionRepository';
 export { customStickerRepository } from './repositories/customStickerRepository';
 export { voiceRepository } from './repositories/voiceRepository';
 export {

@@ -55,6 +55,30 @@ test('EmojiRecentService respects real-time behavior: empty at start, exact coun
   // 6. 清空最近使用：重置为 []
   const afterReset = await EmojiRecentService.resetRecent();
   assert.equal(afterReset.length, 0, 'Reset must return empty array');
+
+  // 7. 空间隔离、规范项记录与删除清理
+  await EmojiRecentService.resetRecent('normal');
+  await EmojiRecentService.resetRecent('personal');
+  const personalSticker = {
+    id: 'custom_personal_only',
+    type: 'animated',
+    name: '隐私专属',
+    animatedUri: 'file:///data/pixory_personal/stickers/p1.png',
+  };
+  await EmojiRecentService.recordRecent(personalSticker, 'personal');
+  assert.equal((await EmojiRecentService.getRecentEmojis('personal')).length, 1);
+  assert.equal((await EmojiRecentService.getRecentEmojis('normal')).length, 0, 'personal recent must not leak into normal');
+
+  await EmojiRecentService.removeRecent('custom_personal_only', 'personal');
+  assert.equal((await EmojiRecentService.getRecentEmojis('personal')).length, 0);
+
+  // Built-in stickers recorded with a transient pack file:// URI must canonicalize to catalog URI
+  await EmojiRecentService.recordRecent(
+    { id: 'anim_laugh', type: 'animated', name: '破涕为笑', animatedUri: 'file:///tmp/deleted_pack.png' },
+    'normal'
+  );
+  const [restoredLaugh] = await EmojiRecentService.getRecentEmojis('normal');
+  assert.ok(restoredLaugh.animatedUri.startsWith('https://'), 'must store canonical built-in URI in recent list');
 });
 
 test('EmojiPickerPanel layout fulfills all user requirements', () => {
@@ -66,11 +90,15 @@ test('EmojiPickerPanel layout fulfills all user requirements', () => {
   // 2. 主菜单前 5 行展示，第 35 格为更多按钮
   assert.ok(panelSource.includes('ANIMATED_EMOJIS.slice(0, 34)'), 'Must take first 34 animated emojis for main menu');
   assert.ok(panelSource.includes('ellipsis-horizontal'), 'Must render horizontal ellipsis for 35th item');
-  assert.ok(panelSource.includes("setActiveTabId('companion_stickers')"), 'More button must switch to companion_stickers');
+  assert.ok(panelSource.includes("switchToTab('companion_stickers')"), 'More button must switch to companion_stickers');
 
-  // 3. Tab 2 超级表情：无小分类标题，平铺 fullSuperStickers（内置 + 下载超级表情统一瀑布流展示）
-  assert.ok(panelSource.includes('fullSuperStickers.map'), 'Must render fullSuperStickers in Tab 2');
+  // 3. Tab 2 超级表情：无小分类标题，虚拟化 FlatList 渲染 fullSuperStickers（内置 49 款本地 WebP 缩略图 + 去重后的已下载超级表情），已访问 Tab 保活
+  assert.ok(panelSource.includes('data={fullSuperStickers}'), 'Must bind fullSuperStickers to virtualized FlatList in Tab 2');
+  assert.ok(panelSource.includes('<FlatList'), 'Must virtualize Tab 2 super stickers grid with FlatList');
+  assert.ok(panelSource.includes('getBuiltinStickerPreview'), 'Must use bundled local previews for built-in stickers');
+  assert.ok(panelSource.includes('visitedTabs'), 'Must keep visited tabs mounted to avoid repeated re-decode');
   assert.ok(panelSource.includes('downloadedSuperStickers'), 'Must compute downloadedSuperStickers from packId');
+  assert.ok(panelSource.includes('SUPER_STICKER_REMOTE_URI_SET'), 'Must deduplicate overlapping downloaded pack stickers against built-ins');
   assert.ok(panelSource.includes('userCreatedCustomItems'), 'Must compute userCreatedCustomItems for Tab 4');
   assert.ok(!panelSource.includes('治愈萌宠生灵'), 'Must not render redundant subheadings in Tab 2');
   assert.ok(!panelSource.includes('生活道具与陪伴场景'), 'Must not render redundant subheadings in Tab 2');

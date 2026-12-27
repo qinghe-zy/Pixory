@@ -169,7 +169,7 @@ const styles = StyleSheet.create({
   title: {
     ...typography.textStyles.navTitle,
     color: aiLightColors.ink,
-    fontFamily: typography.family.base,
+    fontFamily: typography.family.sansMedium,
     fontSize: 18,
     fontWeight: '600',
     lineHeight: 24,

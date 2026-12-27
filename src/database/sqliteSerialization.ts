@@ -17,15 +17,20 @@ export interface SqliteSerializationDiagnostics {
   activeScopedTxDepth: number;
   bareWriteWarnings: number;
   recentBareWrites: BareWriteAuditEntry[];
+  preparedStatementCacheSize?: number;
+  preparedStatementCacheHits?: number;
+  preparedStatementCacheMisses?: number;
 }
 
 type AsyncTask<T> = () => Promise<T>;
 type TransactionCallback = (txn: SQLiteDatabase) => Promise<void>;
 type ScopedTransactionCallback<R> = (txDb: SQLiteDatabase) => Promise<R>;
+export type SqliteOpPriority = 'high' | 'low';
 
 interface ScopedTxController {
   isTransactionHandle: boolean;
   runScopedTransaction: <R>(task: ScopedTransactionCallback<R>) => Promise<R>;
+  getLowPriorityHandle: () => SQLiteDatabase;
   getDiagnostics: () => SqliteSerializationDiagnostics;
 }
 
@@ -41,8 +46,33 @@ const MUTATING_SQL_KEYWORDS = new Set([
   'REINDEX',
 ]);
 
+const CACHEABLE_READ_SQL_KEYWORDS = new Set([
+  'SELECT',
+  'WITH',
+]);
+
+const SCHEMA_INVALIDATING_KEYWORDS = new Set([
+  'CREATE',
+  'DROP',
+  'ALTER',
+  'VACUUM',
+  'REINDEX',
+  'ATTACH',
+  'DETACH',
+]);
+
+const MAX_PREPARED_STATEMENT_CACHE_SIZE = 32;
+const MAX_CACHEABLE_SQL_LENGTH = 4096;
 const MAX_RECENT_BARE_WRITES = 20;
 const connectionControllers = new WeakMap<object, ScopedTxController>();
+
+export interface SerializeSqliteOptions {
+  /**
+   * Enables a bounded LRU prepared-statement cache for parameterized read-only SELECT/WITH queries.
+   * Disabled by default for bare test mocks; enabled on production Pixory database connections.
+   */
+  enablePreparedStatementCache?: boolean;
+}
 
 function extractLeadingSqlKeyword(statement: string): string {
   const cleaned = statement
@@ -51,6 +81,42 @@ function extractLeadingSqlKeyword(statement: string): string {
     .trim();
   const match = /^([A-Za-z]+)/.exec(cleaned);
   return match ? match[1].toUpperCase() : '';
+}
+
+function isCacheablePreparedReadSql(source: string): boolean {
+  if (!source || typeof source !== 'string' || source.length > MAX_CACHEABLE_SQL_LENGTH) {
+    return false;
+  }
+  if (!source.includes('?')) {
+    return false;
+  }
+  const trimmed = source.trim();
+  const withoutTrailingSemi = trimmed.endsWith(';') ? trimmed.slice(0, -1) : trimmed;
+  if (withoutTrailingSemi.includes(';')) {
+    return false;
+  }
+  const keyword = extractLeadingSqlKeyword(withoutTrailingSemi);
+  if (!CACHEABLE_READ_SQL_KEYWORDS.has(keyword)) {
+    return false;
+  }
+  // Defense-in-depth: never cache writable CTEs or statements containing mutating keywords.
+  return !/\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|REINDEX|ATTACH|DETACH)\b/i.test(
+    withoutTrailingSemi,
+  );
+}
+
+function isSchemaInvalidatingSql(source: string): boolean {
+  if (!source || typeof source !== 'string') {
+    return false;
+  }
+  const segments = source.split(';');
+  for (const segment of segments) {
+    const keyword = extractLeadingSqlKeyword(segment);
+    if (keyword && SCHEMA_INVALIDATING_KEYWORDS.has(keyword)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isMutatingSql(source: string): boolean {
@@ -88,7 +154,10 @@ function formatSqlPreview(source: string): string {
  * multi-thread sqlite3* crashes (SIGSEGV in sqlite3_prepare_v2) and second-connection
  * SQLITE_BUSY errors from withExclusiveTransactionAsync.
  */
-export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): T {
+export function serializeSqliteDatabase<T extends SQLiteDatabase>(
+  database: T,
+  options?: SerializeSqliteOptions,
+): T {
   if (!database || typeof database !== 'object') {
     return database;
   }
@@ -96,8 +165,12 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
     return database;
   }
   serializedDatabases.add(database);
+  const enableStmtCache = Boolean(options?.enablePreparedStatementCache);
 
-  let opTail: Promise<unknown> = Promise.resolve();
+  type QueuedOp = { run: () => Promise<void> };
+  const highPriorityQueue: QueuedOp[] = [];
+  const lowPriorityQueue: QueuedOp[] = [];
+  let isDrainingOps = false;
   let txTail: Promise<unknown> = Promise.resolve();
   let nextSavepointId = 0;
   let activeTxDepth = 0;
@@ -107,6 +180,9 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
   const recentBareWrites: BareWriteAuditEntry[] = [];
   let scopedGatePromise: Promise<void> | null = null;
   let resolveScopedGate: (() => void) | null = null;
+  const preparedStatementCache = new Map<string, SQLiteStatement>();
+  let preparedStatementCacheHits = 0;
+  let preparedStatementCacheMisses = 0;
 
   function assertDatabaseOpen(): void {
     if (isClosed) {
@@ -114,14 +190,53 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
     }
   }
 
-  function enqueueOpScoped<R>(task: AsyncTask<R>): Promise<R> {
-    const guardedTask = async (): Promise<R> => {
-      assertDatabaseOpen();
-      return task();
-    };
-    const next = opTail.then(guardedTask, guardedTask);
-    opTail = next.catch(() => undefined);
-    return next;
+  function drainOpQueues(): void {
+    if (isDrainingOps) {
+      return;
+    }
+    isDrainingOps = true;
+    void (async () => {
+      let consecutiveHighOps = 0;
+      try {
+        while (highPriorityQueue.length > 0 || lowPriorityQueue.length > 0) {
+          let next: QueuedOp;
+          if (
+            highPriorityQueue.length > 0 &&
+            (lowPriorityQueue.length === 0 || consecutiveHighOps < 8)
+          ) {
+            next = highPriorityQueue.shift()!;
+            consecutiveHighOps += 1;
+          } else {
+            next = lowPriorityQueue.shift()!;
+            consecutiveHighOps = 0;
+          }
+          await next.run();
+        }
+      } finally {
+        isDrainingOps = false;
+        if (highPriorityQueue.length > 0 || lowPriorityQueue.length > 0) {
+          drainOpQueues();
+        }
+      }
+    })();
+  }
+
+  function enqueueOpScoped<R>(task: AsyncTask<R>, priority: SqliteOpPriority = 'high'): Promise<R> {
+    return new Promise<R>((resolve, reject) => {
+      const targetQueue = priority === 'low' ? lowPriorityQueue : highPriorityQueue;
+      targetQueue.push({
+        run: async () => {
+          try {
+            assertDatabaseOpen();
+            const value = await task();
+            resolve(value);
+          } catch (error) {
+            reject(error);
+          }
+        },
+      });
+      drainOpQueues();
+    });
   }
 
   function enterScopedExclusion(): void {
@@ -159,14 +274,21 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
     console.warn('[sqliteSerialization] Unscoped mutating SQL executed while a transaction is active:', entry.sqlPreview);
   }
 
-  async function scheduleOp<R>(useExternal: boolean, task: AsyncTask<R>, sql?: string): Promise<R> {
+  async function scheduleOp<R>(
+    useExternal: boolean,
+    task: AsyncTask<R>,
+    sql?: string,
+    priority: SqliteOpPriority = 'high',
+  ): Promise<R> {
     if (useExternal) {
       while (scopedGatePromise) {
         await scopedGatePromise;
       }
       recordBareWriteIfNeeded(sql);
     }
-    return enqueueOpScoped(task);
+    // Never deprioritize transaction-internal ops so active write locks always release promptly.
+    const effectivePriority: SqliteOpPriority = useExternal ? priority : 'high';
+    return enqueueOpScoped(task, effectivePriority);
   }
 
   function enqueueTx<R>(task: AsyncTask<R>): Promise<R> {
@@ -181,6 +303,9 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
       activeScopedTxDepth,
       bareWriteWarnings,
       recentBareWrites: recentBareWrites.map((entry) => ({ ...entry })),
+      preparedStatementCacheSize: preparedStatementCache.size,
+      preparedStatementCacheHits,
+      preparedStatementCacheMisses,
     };
   }
 
@@ -303,20 +428,66 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
     }
   };
 
+  const clearPreparedStatementCache = async (): Promise<void> => {
+    if (preparedStatementCache.size === 0) {
+      return;
+    }
+    const entries = Array.from(preparedStatementCache.values());
+    preparedStatementCache.clear();
+    for (const stmt of entries) {
+      await finalizeStatementQuietly(stmt);
+    }
+  };
+
   const executePreparedOp = <R,>(
     useExternal: boolean,
     source: string,
-    execFn: (statement: SQLiteStatement) => Promise<R>,
+    execFn: (statement: SQLiteStatement) => Promise<{ value: R; result?: SQLiteExecuteAsyncResult<unknown> }>,
+    priority: SqliteOpPriority = 'high',
+    allowStatementCache = false,
   ): Promise<R> => {
     return scheduleOp(
       useExternal,
       async () => {
-        const statement = await rawPrepareAsync!(source);
+        const schemaChanging = isSchemaInvalidatingSql(source);
+        if (schemaChanging) {
+          await clearPreparedStatementCache();
+        }
+        const canCache = allowStatementCache && enableStmtCache && !schemaChanging && isCacheablePreparedReadSql(source);
+        let statement: SQLiteStatement | undefined;
+        if (canCache) {
+          statement = preparedStatementCache.get(source);
+          if (statement) {
+            preparedStatementCache.delete(source);
+            preparedStatementCacheHits += 1;
+          } else {
+            preparedStatementCacheMisses += 1;
+          }
+        }
+        if (!statement) {
+          statement = await rawPrepareAsync!(source);
+        }
+
         let finalized = false;
         try {
-          const value = await execFn(statement);
-          finalized = true;
-          await statement.finalizeAsync();
+          const { value, result } = await execFn(statement);
+          if (canCache && result && typeof result.resetAsync === 'function') {
+            await result.resetAsync();
+            if (preparedStatementCache.size >= MAX_PREPARED_STATEMENT_CACHE_SIZE) {
+              const oldestKey = preparedStatementCache.keys().next().value;
+              if (oldestKey !== undefined) {
+                const evicted = preparedStatementCache.get(oldestKey);
+                preparedStatementCache.delete(oldestKey);
+                if (evicted) {
+                  await finalizeStatementQuietly(evicted);
+                }
+              }
+            }
+            preparedStatementCache.set(source, statement);
+          } else {
+            finalized = true;
+            await statement.finalizeAsync();
+          }
           return value;
         } catch (error) {
           if (!finalized) {
@@ -327,20 +498,21 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
         }
       },
       source,
+      priority,
     );
   };
 
-  const createMethodSet = (useExternal: boolean) => {
+  const createMethodSet = (useExternal: boolean, priority: SqliteOpPriority = 'high') => {
     async function* getEachRows<Row>(source: string, ...params: unknown[]): AsyncIterableIterator<Row> {
       if (!rawPrepareAsync) {
         throw new Error('SQLiteDatabase.getEachAsync requires prepareAsync.');
       }
-      const statement = await scheduleOp(useExternal, () => rawPrepareAsync(source), source);
+      const statement = await scheduleOp(useExternal, () => rawPrepareAsync(source), source, priority);
       let hasActiveError = false;
       try {
-        const result = await scheduleOp(useExternal, () => statement.executeAsync<Row>(...(params as [never])));
+        const result = await scheduleOp(useExternal, () => statement.executeAsync<Row>(...(params as [never])), undefined, priority);
         while (true) {
-          const step = await scheduleOp(useExternal, () => result.next());
+          const step = await scheduleOp(useExternal, () => result.next(), undefined, priority);
           if (step.done) {
             break;
           }
@@ -351,9 +523,9 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
         throw error;
       } finally {
         if (hasActiveError) {
-          await scheduleOp(useExternal, () => finalizeStatementQuietly(statement));
+          await scheduleOp(useExternal, () => finalizeStatementQuietly(statement), undefined, priority);
         } else {
-          await scheduleOp(useExternal, () => statement.finalizeAsync());
+          await scheduleOp(useExternal, () => statement.finalizeAsync(), undefined, priority);
         }
       }
     }
@@ -363,13 +535,23 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
       if (!rawExecAsync) {
         return Promise.resolve();
       }
-      return scheduleOp(useExternal, () => rawExecAsync(source), source);
+      return scheduleOp(
+        useExternal,
+        async () => {
+          if (isSchemaInvalidatingSql(source)) {
+            await clearPreparedStatementCache();
+          }
+          await rawExecAsync(source);
+        },
+        source,
+        priority,
+      );
     },
     prepareAsync: async (source: string): Promise<SQLiteStatement> => {
       if (!rawPrepareAsync) {
         throw new Error('SQLiteDatabase.prepareAsync is not available.');
       }
-      const statement = await scheduleOp(useExternal, () => rawPrepareAsync(source));
+      const statement = await scheduleOp(useExternal, () => rawPrepareAsync(source), undefined, priority);
       return wrapPreparedStatement(statement, useExternal, source);
     },
     runAsync: (source: string, ...params: unknown[]): Promise<SQLiteRunResult> => {
@@ -377,36 +559,65 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
       // calling original db.runAsync, because expo-sqlite calls this.prepareAsync internally
       // and would otherwise re-enter opQueue.
       if (hasNativeDatabase && rawPrepareAsync) {
-        return executePreparedOp(useExternal, source, (statement) => statement.executeAsync(...(params as [never])));
+        return executePreparedOp(
+          useExternal,
+          source,
+          async (statement) => {
+            const result = await statement.executeAsync(...(params as [never]));
+            return {
+              value: {
+                changes: result.changes,
+                lastInsertRowId: result.lastInsertRowId,
+              },
+              result,
+            };
+          },
+          priority,
+          false,
+        );
       }
       if (!rawRunAsync) {
         throw new Error('SQLiteDatabase.runAsync is not available.');
       }
-      return scheduleOp(useExternal, () => rawRunAsync(source, ...(params as [never])), source);
+      return scheduleOp(useExternal, () => rawRunAsync(source, ...(params as [never])), source, priority);
     },
     getFirstAsync: <Row,>(source: string, ...params: unknown[]): Promise<Row | null> => {
       if (hasNativeDatabase && rawPrepareAsync) {
-        return executePreparedOp(useExternal, source, async (statement) => {
-          const result = await statement.executeAsync<Row>(...(params as [never]));
-          return result.getFirstAsync();
-        });
+        return executePreparedOp(
+          useExternal,
+          source,
+          async (statement) => {
+            const result = await statement.executeAsync<Row>(...(params as [never]));
+            const row = await result.getFirstAsync();
+            return { value: row, result };
+          },
+          priority,
+          true,
+        );
       }
       if (!rawGetFirstAsync) {
         throw new Error('SQLiteDatabase.getFirstAsync is not available.');
       }
-      return scheduleOp(useExternal, () => rawGetFirstAsync<Row>(source, ...(params as [never])), source);
+      return scheduleOp(useExternal, () => rawGetFirstAsync<Row>(source, ...(params as [never])), source, priority);
     },
     getAllAsync: <Row,>(source: string, ...params: unknown[]): Promise<Row[]> => {
       if (hasNativeDatabase && rawPrepareAsync) {
-        return executePreparedOp(useExternal, source, async (statement) => {
-          const result = await statement.executeAsync<Row>(...(params as [never]));
-          return result.getAllAsync();
-        });
+        return executePreparedOp(
+          useExternal,
+          source,
+          async (statement) => {
+            const result = await statement.executeAsync<Row>(...(params as [never]));
+            const rows = await result.getAllAsync();
+            return { value: rows, result };
+          },
+          priority,
+          true,
+        );
       }
       if (!rawGetAllAsync) {
         throw new Error('SQLiteDatabase.getAllAsync is not available.');
       }
-      return scheduleOp(useExternal, () => rawGetAllAsync<Row>(source, ...(params as [never])), source);
+      return scheduleOp(useExternal, () => rawGetAllAsync<Row>(source, ...(params as [never])), source, priority);
     },
     getEachAsync: <Row,>(source: string, ...params: unknown[]): AsyncIterableIterator<Row> =>
       getEachRows<Row>(source, ...params),
@@ -414,13 +625,14 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
       if (!rawIsInTransactionAsync) {
         return Promise.resolve(false);
       }
-      return scheduleOp(useExternal, () => rawIsInTransactionAsync());
+      return scheduleOp(useExternal, () => rawIsInTransactionAsync(), undefined, priority);
     },
   };
   };
 
-  const outerMethods = createMethodSet(true);
-  const scopedMethods = createMethodSet(false);
+  const outerMethods = createMethodSet(true, 'high');
+  const lowPriorityOuterMethods = createMethodSet(true, 'low');
+  const scopedMethods = createMethodSet(false, 'high');
 
   const runWithSavepoint = async <R,>(task: (txn: T) => Promise<R>, txnHandle: T): Promise<R> => {
     const savepointName = `_pixory_sp_${++nextSavepointId}`;
@@ -471,9 +683,38 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
     connectionControllers.set(txnHandle, {
       isTransactionHandle: true,
       runScopedTransaction: runNestedScoped,
+      getLowPriorityHandle: () => txnHandle,
       getDiagnostics,
     });
     return txnHandle;
+  };
+
+  let cachedLowPriorityHandle: T | null = null;
+  const getLowPriorityHandle = (): T => {
+    if (cachedLowPriorityHandle) {
+      return cachedLowPriorityHandle;
+    }
+    const lowHandle = Object.create(rawDatabase) as T;
+    Object.defineProperties(lowHandle, {
+      execAsync: { value: lowPriorityOuterMethods.execAsync, configurable: true },
+      runAsync: { value: lowPriorityOuterMethods.runAsync, configurable: true },
+      getFirstAsync: { value: lowPriorityOuterMethods.getFirstAsync, configurable: true },
+      getAllAsync: { value: lowPriorityOuterMethods.getAllAsync, configurable: true },
+      getEachAsync: { value: lowPriorityOuterMethods.getEachAsync, configurable: true },
+      prepareAsync: { value: lowPriorityOuterMethods.prepareAsync, configurable: true },
+      isInTransactionAsync: { value: lowPriorityOuterMethods.isInTransactionAsync, configurable: true },
+      withTransactionAsync: { value: runTopLevelTransaction, configurable: true },
+      withExclusiveTransactionAsync: { value: runTopLevelTransaction, configurable: true },
+    });
+    serializedDatabases.add(lowHandle);
+    connectionControllers.set(lowHandle, {
+      isTransactionHandle: false,
+      runScopedTransaction: (task) => runTopLevelTransactionWithOptions(task, { scoped: true }),
+      getLowPriorityHandle: () => lowHandle,
+      getDiagnostics,
+    });
+    cachedLowPriorityHandle = lowHandle;
+    return lowHandle;
   };
 
   const runTopLevelTransactionWithOptions = async <R,>(
@@ -539,6 +780,7 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
             value: () =>
               enqueueTx(() =>
                 enqueueOpScoped(async () => {
+                  await clearPreparedStatementCache();
                   isClosed = true;
                   await rawCloseAsync();
                 }),
@@ -569,10 +811,24 @@ export function serializeSqliteDatabase<T extends SQLiteDatabase>(database: T): 
   connectionControllers.set(database, {
     isTransactionHandle: false,
     runScopedTransaction: (task) => runTopLevelTransactionWithOptions(task, { scoped: true }),
+    getLowPriorityHandle,
     getDiagnostics,
   });
 
   return database;
+}
+
+/**
+ * Runs a background database task on the low-priority lane so foreground UI queries
+ * and chat send writes always execute ahead of queued background maintenance work.
+ */
+export async function withLowPrioritySqlite<R>(
+  database: SQLiteDatabase,
+  task: (lowPriorityDb: SQLiteDatabase) => Promise<R>,
+): Promise<R> {
+  const controller = database && typeof database === 'object' ? connectionControllers.get(database) : undefined;
+  const targetDb = controller ? controller.getLowPriorityHandle() : database;
+  return task(targetDb);
 }
 
 /**

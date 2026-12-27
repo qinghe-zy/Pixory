@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 
 import type { PixorySpace } from '../database';
+import { registerPersonalSessionCleanup } from './personalSessionCleanup';
 
 export const globalViewState = {
   lastViewedImageId: -1,
@@ -62,6 +63,8 @@ export function clearLastViewedAssetId(space?: PixorySpace): void {
   }
   emitChange();
 }
+
+registerPersonalSessionCleanup('lastViewedAssetId', () => clearLastViewedAssetId('personal'));
 
 export function useLastViewedAssetId(space: PixorySpace = 'normal'): number | null {
   return useSyncExternalStore(

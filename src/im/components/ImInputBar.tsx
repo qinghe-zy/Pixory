@@ -168,6 +168,7 @@ export const ImInputBar = React.forwardRef<ImInputBarRef, ImInputBarProps>(funct
   const [panelVisible, setPanelVisible] = useState(false);
   const [emoticonBarVisible, setEmoticonBarVisible] = useState(false);
   const [isEmojiMounted, setIsEmojiMounted] = useState(false);
+  const [hasEmojiBeenOpened, setHasEmojiBeenOpened] = useState(false);
   const [selection, setSelection] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
   const inputRef = useRef<TextInput>(null);
   const switchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -315,6 +316,7 @@ export const ImInputBar = React.forwardRef<ImInputBarRef, ImInputBarProps>(funct
     _cachedKbHeight = clampPanelH(currentKb);
 
     setIsEmojiMounted(true);
+    setHasEmojiBeenOpened(true);
     setEmoticonBarVisible(true);
     setPanelVisible(false);
 
@@ -331,6 +333,7 @@ export const ImInputBar = React.forwardRef<ImInputBarRef, ImInputBarProps>(funct
   const animateOpenEmoticons = useCallback(() => {
     const panelH = clampPanelH(_cachedKbHeight);
     setIsEmojiMounted(true);
+    setHasEmojiBeenOpened(true);
     setEmoticonBarVisible(true);
     setPanelVisible(false);
     modeSV.value = 'PANEL_OPEN';
@@ -766,20 +769,25 @@ export const ImInputBar = React.forwardRef<ImInputBarRef, ImInputBarProps>(funct
       </View>
 
       {/* 表情面板容器：Reanimated.View 常驻渲染，高度由差值补偿公式驱动
-          isEmojiMounted 只控制内部 EmojiPickerPanel 是否渲染（避免卸载后高度动画失效）
-          外层容器必须始终挂载，才能在切换第一帧即生效 */}
+          首次打开后 EmojiPickerPanel 保持热挂载（收起时高度归零并禁用触控/无障碍），消除反复卸载导致的重解码卡顿 */}
       <Reanimated.View style={[styles.emojiContainerWrapper, animatedPanelStyle]}>
-        {isEmojiMounted && (
-          <EmojiPickerPanel
-            height={clampPanelH(_cachedKbHeight)}
-            onBackspace={handleBackspace}
-            onSelectAnimatedEmoji={(sticker) => {
-              onSendSticker?.(sticker);
-            }}
-            onSelectKaomoji={handleInsertText}
-            onSelectStaticEmoji={handleInsertText}
-            space={space}
-          />
+        {hasEmojiBeenOpened && (
+          <View
+            importantForAccessibility={isEmojiMounted ? 'auto' : 'no-hide-descendants'}
+            pointerEvents={isEmojiMounted ? 'auto' : 'none'}
+            style={{ height: clampPanelH(_cachedKbHeight) }}
+          >
+            <EmojiPickerPanel
+              height={clampPanelH(_cachedKbHeight)}
+              onBackspace={handleBackspace}
+              onSelectAnimatedEmoji={(sticker) => {
+                onSendSticker?.(sticker);
+              }}
+              onSelectKaomoji={handleInsertText}
+              onSelectStaticEmoji={handleInsertText}
+              space={space}
+            />
+          </View>
         )}
       </Reanimated.View>
 

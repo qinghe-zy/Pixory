@@ -1,10 +1,20 @@
 import { Ionicons } from "@expo/vector-icons";
+import * as Haptics from "expo-haptics";
 import * as ImagePicker from "expo-image-picker";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { LinearGradient } from "expo-linear-gradient";
+import { memo, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { ScrollView } from "react-native-gesture-handler";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { LazyMountedOverlay } from "../components/LazyMountedOverlay";
+import { perfMarkPersonalMePainted, perfRecordRootTabRender } from "../utils/perfMetrics";
+import { getAssetMutationVersion, getRecentViewedMutationVersion } from "../services/assetMutationEvents";
+import { getAiAppearanceMutationVersion } from "../services/aiHomeMutationEvents";
 import {
   Animated,
   Easing,
   Image,
+  InteractionManager,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -22,10 +32,13 @@ import Reanimated, {
 } from "react-native-reanimated";
 
 import { ContentCard } from "../components/ContentCard";
+import { FloatingFooterContext } from "../components/AppScreen";
 import {
   ARCHITECTURAL_HAIRLINE_WIDTH,
+  ArchitecturalDivider,
   EditorialSectionHeader,
 } from "../components/EditorialListChrome";
+import { EditorialPressableRow } from "../components/EditorialPressableRow";
 import { ScreenScaffold } from "../components/ScreenScaffold";
 import { SoftMistPageBackdrop } from "../components/SoftMistPageBackdrop";
 import {
@@ -37,6 +50,7 @@ import {
 } from "../database";
 import {
   colors,
+  layout,
   radius,
   rhythm,
   shadows,
@@ -67,6 +81,11 @@ import {
   subscribeLatestStorageTotalBytes,
 } from "../services/storageUsageSnapshotCache";
 import { checkAllAppUpdates, getAppVersion } from "../services/updateCheckService";
+import { tuneCollectorSpectrumHex } from "../services/imagePaletteService";
+
+// 16dp paddingLeft + 28dp icon width + 4dp marginRight = 48dp exact text left edge
+const ME_ROW_DIVIDER_INSET_LEFT = 48;
+const ME_ROW_DIVIDER_INSET_RIGHT = 16;
 
 interface MeScreenProps {
   refreshToken: number;
@@ -233,7 +252,7 @@ function ProfileMemoryCore({ isActive }: { isActive: boolean }) {
   );
 }
 
-export function MeScreen({
+export const MeScreen = memo(function MeScreen({
   refreshToken,
   isActive = true,
   space = "normal",
@@ -254,7 +273,10 @@ export function MeScreen({
   onOpenChatAppearance,
   onCheckUpdates,
 }: MeScreenProps) {
+  perfRecordRootTabRender('me');
   const { showToast } = useToast();
+  const insets = useSafeAreaInsets();
+  const floatingFooterHeight = useContext(FloatingFooterContext);
   const version = getAppVersion();
   const [profileStyleMode] = useProfilePageStylePreference(space);
   const { avatarRadius: profileAvatarRadius, avatarFrameEnabled: profileAvatarFrameEnabled } =
@@ -267,7 +289,47 @@ export function MeScreen({
   const [storageTotalBytes, setStorageTotalBytes] = useState<number | null>(
     () => getLatestStorageTotalBytes(space) ?? null,
   );
+  // Strictly space-isolated collector spectrum strip (zero module cache; cleared synchronously on space switch)
+  const spectrumRequestIdRef = useRef(0);
+  const [spaceSpectrum, setSpaceSpectrum] = useState<{
+    space: PixorySpace;
+    hexes: string[];
+  }>({ space, hexes: [] });
   const isPersonalMode = space === "personal";
+
+  useEffect(() => {
+    setSpaceSpectrum({ space, hexes: [] });
+    const requestId = ++spectrumRequestIdRef.current;
+    let cancelled = false;
+
+    const interaction = InteractionManager.runAfterInteractions(() => {
+      if (cancelled || spectrumRequestIdRef.current !== requestId) {
+        return;
+      }
+      void runWithDatabaseSpace(space, (db) => ipRepository.findSpaceSpectrumHexes(db, 5))
+        .then((rawHexes) => {
+          if (cancelled || spectrumRequestIdRef.current !== requestId) {
+            return;
+          }
+          const tuned = rawHexes
+            .map((hex) => tuneCollectorSpectrumHex(hex))
+            .filter((hex): hex is string => Boolean(hex));
+          setSpaceSpectrum({ space, hexes: tuned });
+        })
+        .catch(() => {
+          if (!cancelled && spectrumRequestIdRef.current === requestId) {
+            setSpaceSpectrum({ space, hexes: [] });
+          }
+        });
+    });
+
+    return () => {
+      cancelled = true;
+      interaction.cancel();
+    };
+  }, [refreshToken, space]);
+
+  const collectorSpectrumHexes = spaceSpectrum.space === space ? spaceSpectrum.hexes : [];
 
   useEffect(() => {
     const inMemoryTotal = getLatestStorageTotalBytes(space);
@@ -321,45 +383,54 @@ export function MeScreen({
   const { data, isLoading, errorMessage, reload } = useScreenLoad<MeStats>(
     async () => {
       return await runWithDatabaseSpace(space, async (db) => {
-        const ipCount = await ipRepository.count(db);
-        const activeAssetCount = await imageRepository.count(db, { mediaType: "all" });
-        const recentViewedCount = await imageRepository.countRecentViewed(db);
-        const favoriteImageCount = await imageRepository.countFavorites(db);
-        const deletedImageCount = await imageRepository.countDeleted(db);
-        const imageOriginalBytes = await imageRepository.sumFileSize(db, {
-          includeDeleted: true,
-          mediaType: "image",
-        });
-        const videoOriginalBytes = await imageRepository.sumFileSize(db, {
-          includeDeleted: true,
-          mediaType: "video",
-        });
-        const profileAvatarUri = await settingsRepository.getProfileAvatarUri(db);
-        const profileNickname = await settingsRepository.getProfileNickname(db);
-        const uid = await UidService.getUid();
-
-        return {
+        const [
           ipCount,
-          activeAssetCount,
-          recentViewedCount,
-          favoriteImageCount,
-          deletedImageCount,
+          assetSummary,
           profileAvatarUri,
           profileNickname,
           uid,
-          imageOriginalBytes,
-          videoOriginalBytes,
+        ] = await Promise.all([
+          ipRepository.count(db),
+          imageRepository.getMeScreenAssetSummary(db),
+          settingsRepository.getProfileAvatarUri(db),
+          settingsRepository.getProfileNickname(db),
+          UidService.getUid(),
+        ]);
+
+        return {
+          ipCount,
+          activeAssetCount: assetSummary.activeAssetCount,
+          recentViewedCount: assetSummary.recentViewedCount,
+          favoriteImageCount: assetSummary.favoriteImageCount,
+          deletedImageCount: assetSummary.deletedImageCount,
+          profileAvatarUri,
+          profileNickname,
+          uid,
+          imageOriginalBytes: assetSummary.imageOriginalBytes,
+          videoOriginalBytes: assetSummary.videoOriginalBytes,
         };
       });
     },
     ['MeScreen', refreshToken, space],
     {
+      keepPreviousData: true,
+      scopeKey: space,
+      cacheVersion:
+        getAssetMutationVersion(space) +
+        getRecentViewedMutationVersion(space) +
+        getAiAppearanceMutationVersion(space),
       formatError: (error) => {
         const message = error instanceof Error ? error.message : "未知错误";
         return `读取个人页数据失败：${message}`;
       },
     },
   );
+
+  useEffect(() => {
+    if (space === "personal" && data) {
+      perfMarkPersonalMePainted();
+    }
+  }, [data, space]);
 
   const handleCheckAllUpdates = useCallback(async () => {
     if (onCheckUpdates) {
@@ -533,6 +604,13 @@ export function MeScreen({
     ]).start();
   }, [isPersonalMode, lockPulse, lockTransition]);
 
+  const scrollBottomPadding =
+    (floatingFooterHeight > 0 ? floatingFooterHeight : insets.bottom) + layout.pageBottomOffset + spacing[4];
+  const topFadeEndColor =
+    backdropTheme.roleRailFadeColor.startsWith('#') && backdropTheme.roleRailFadeColor.length === 7
+      ? `${backdropTheme.roleRailFadeColor}00`
+      : 'rgba(247, 248, 250, 0)';
+
   return (
     <View style={styles.screenRoot}>
       <SoftMistPageBackdrop
@@ -542,104 +620,187 @@ export function MeScreen({
       />
       <ScreenScaffold
         backgroundColor="transparent"
-        contentContainerStyle={profileStyleMode === 'minimalist' ? styles.minimalistScrollContent : undefined}
+        contentContainerStyle={styles.meScaffoldContent}
         errorMessage={errorMessage}
         footer={footer}
-        scrollable
+        scrollable={false}
         showHeader={false}
       >
       {profileStyleMode === 'minimalist' ? (
-        <View style={styles.minimalistContainer}>
-          {/* 顶部通透个人身份行 */}
-          <Pressable
-            accessibilityLabel="个人信息"
-            accessibilityRole="button"
-            onPress={() => {
-              if (onOpenProfileInfo) {
-                onOpenProfileInfo();
-              } else {
-                setIsRenameDialogVisible(true);
-              }
-            }}
-            style={({ pressed }) => [
-              styles.minimalistProfileRow,
-              pressed && { backgroundColor: backdropTheme.rowPressedBg },
-            ]}
-          >
-            <View style={styles.minimalistAvatarWrap}>
-              <View
-                style={[
-                  styles.minimalistAvatar,
-                  { borderRadius: profileAvatarRadius },
-                ]}
-              >
-                {avatarUri ? (
-                  <Image
-                    resizeMode="cover"
-                    source={{ uri: avatarUri }}
+        <View style={styles.fixedPageColumn}>
+          {/* 顶部固定藏家身份卡（暖棉纸质感 + 0.5dp 细框 + 2dp 空间隔离 OKLab 色谱细条） */}
+          <View style={styles.pinnedProfileHeader}>
+            <EditorialPressableRow
+              accessibilityLabel="个人信息"
+              backgroundColor={colors.list.paperCard}
+              containerStyle={styles.collectorCardOuter}
+              highlightBorderRadius={16}
+              onPress={() => {
+                if (onOpenProfileInfo) {
+                  onOpenProfileInfo();
+                } else {
+                  setIsRenameDialogVisible(true);
+                }
+              }}
+              pressedBackgroundColor={backdropTheme.rowPressedBg}
+              style={styles.collectorCardShell}
+            >
+              <View style={styles.minimalistProfileRow}>
+                <View style={styles.minimalistAvatarWrap}>
+                  <View
                     style={[
-                      styles.minimalistAvatarImage,
+                      styles.minimalistAvatar,
                       { borderRadius: profileAvatarRadius },
                     ]}
-                  />
-                ) : (
-                  <Ionicons
-                    color="#1A1C1C"
-                    name="person-outline"
-                    size={24}
-                  />
-                )}
+                  >
+                    {avatarUri ? (
+                      <Image
+                        resizeMode="cover"
+                        source={{ uri: avatarUri }}
+                        style={[
+                          styles.minimalistAvatarImage,
+                          { borderRadius: profileAvatarRadius },
+                        ]}
+                      />
+                    ) : (
+                      <Ionicons
+                        color={colors.list.inkPrimary}
+                        name="person-outline"
+                        size={24}
+                      />
+                    )}
+                    <View
+                      pointerEvents="none"
+                      style={[
+                        styles.minimalistAvatarInnerBorder,
+                        { borderRadius: profileAvatarRadius },
+                      ]}
+                    />
+                  </View>
+                  {profileAvatarFrameEnabled ? (
+                    <OrbitalSpectralRing
+                      avatarSize={52}
+                      isActive={false}
+                      padding={2}
+                    />
+                  ) : null}
+                </View>
+
+                <View style={styles.minimalistProfileInfo}>
+                  <Text numberOfLines={1} style={styles.minimalistNickname}>
+                    {data?.profileNickname || "本地空间"}
+                  </Text>
+                  {data?.uid ? (
+                    <Text numberOfLines={1} style={styles.minimalistUid}>
+                      UID: {data.uid}
+                    </Text>
+                  ) : null}
+                </View>
+
+                <View style={styles.minimalistProfileRight}>
+                  <Ionicons color="rgba(24, 24, 27, 0.28)" name="chevron-forward" size={17} />
+                </View>
               </View>
-              {profileAvatarFrameEnabled ? (
-                <OrbitalSpectralRing
-                  avatarSize={52}
-                  isActive={false}
-                  padding={2}
-                />
+              {collectorSpectrumHexes.length > 0 ? (
+                <View pointerEvents="none" style={styles.collectorSpectrumStrip}>
+                  {collectorSpectrumHexes.map((hex, idx) => (
+                    <View
+                      key={`${space}-spec-${idx}-${hex}`}
+                      style={[styles.collectorSpectrumSegment, { backgroundColor: hex }]}
+                    />
+                  ))}
+                </View>
               ) : null}
-            </View>
+            </EditorialPressableRow>
+          </View>
 
-            <View style={styles.minimalistProfileInfo}>
-              <Text numberOfLines={1} style={styles.minimalistNickname}>
-                {data?.profileNickname || "本地空间"}
-              </Text>
-              {data?.uid ? (
-                <Text numberOfLines={1} style={styles.minimalistUid}>
-                  UID: {data.uid}
-                </Text>
-              ) : null}
-            </View>
+          <View style={styles.scrollStage}>
+            <ScrollView
+              contentContainerStyle={[
+                styles.minimalistScrollContent,
+                styles.minimalistContainer,
+                { paddingBottom: scrollBottomPadding },
+              ]}
+              directionalLockEnabled
+              keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+              style={styles.flexScroll}
+            >
 
-            <View style={styles.minimalistProfileRight}>
-              <Ionicons color="rgba(24, 26, 31, 0.32)" name="chevron-forward" size={17} />
-            </View>
-          </Pressable>
-
-          {/* 空间与隐私 */}
+          {/* 空间与隐私（整卡一体微按压：专属沉稳暗房锚点，与解锁后烟熏底栏前后呼应） */}
           <EditorialSectionHeader
             eyebrowColor={backdropTheme.eyebrowColor}
             first
             hairlineColor={backdropTheme.hairlineColor}
+            showBottomHairline={false}
             title="空间与隐私"
           />
-          <View style={styles.minimalistGroup}>
-            <MinimalistRow
-              hairlineColor={backdropTheme.hairlineColor}
-              icon={isPersonalMode ? "lock-open-outline" : "lock-closed-outline"}
-              iconColor={isPersonalMode ? colors.primary.active : lockRemainingMs > 0 ? colors.semantic.danger : "#1A1C1C"}
-              onPress={handlePersonalToggle}
-              pressedBg={backdropTheme.rowPressedBg}
-              showBorder={false}
-              title={isPersonalMode ? "隐私空间 (已解锁)" : "隐私空间"}
-              valueText={
-                isPersonalMode
-                  ? "轻触返回普通空间"
-                  : lockRemainingMs > 0
-                    ? `锁定中 · ${formatPersonalLockCountdown(lockRemainingMs)}`
-                    : "轻触解锁进入"
-              }
-            />
-          </View>
+          <EditorialPressableRow
+            accessibilityLabel={isPersonalMode ? "隐私空间，已解锁，轻触返回普通空间" : "隐私空间，轻触解锁进入"}
+            accessibilityState={{ busy: isPersonalSwitchBusy, selected: isPersonalMode }}
+            backgroundColor={isPersonalMode ? colors.list.darkroomCard : 'rgba(24, 24, 27, 0.045)'}
+            containerStyle={styles.privacyAnchorOuter}
+            disabled={isPersonalSwitchBusy}
+            highlightBorderRadius={14}
+            onPress={() => {
+              // Haptic strictly on confirmed press (never onPressIn) to prevent scroll-by vibration
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+              handlePersonalToggle();
+            }}
+            pressedBackgroundColor={
+              isPersonalMode ? 'rgba(244, 241, 234, 0.08)' : colors.list.rowPressed
+            }
+            style={[
+              styles.privacyAnchorShell,
+              isPersonalMode ? styles.privacyAnchorShellDark : styles.privacyAnchorShellLight,
+            ]}
+          >
+            <View style={styles.privacyAnchorRow}>
+              <View
+                style={[
+                  styles.privacyLockBadge,
+                  isPersonalMode ? styles.privacyLockBadgeDark : styles.privacyLockBadgeLight,
+                ]}
+              >
+                <Ionicons
+                  color={colors.list.darkroomInk}
+                  name={isPersonalMode ? "lock-open-outline" : "lock-closed-outline"}
+                  size={16}
+                />
+              </View>
+              <View style={styles.privacyAnchorCopy}>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.privacyAnchorTitle,
+                    isPersonalMode && styles.privacyAnchorTitleDark,
+                  ]}
+                >
+                  {isPersonalMode ? "隐私空间 · 已解锁" : "隐私空间"}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.privacyAnchorSubtitle,
+                    isPersonalMode && styles.privacyAnchorSubtitleDark,
+                    !isPersonalMode && lockRemainingMs > 0 && styles.privacyAnchorCountdown,
+                  ]}
+                >
+                  {isPersonalMode
+                    ? "当前处于独立暗房，轻触返回普通空间"
+                    : lockRemainingMs > 0
+                      ? `锁定中 · ${formatPersonalLockCountdown(lockRemainingMs)}`
+                      : "独立数据与媒体隔离 · 轻触解锁进入"}
+                </Text>
+              </View>
+              <Ionicons
+                color={isPersonalMode ? 'rgba(244, 241, 234, 0.56)' : 'rgba(24, 24, 27, 0.30)'}
+                name="chevron-forward"
+                size={17}
+              />
+            </View>
+          </EditorialPressableRow>
 
           {/* 收藏与体验 */}
           <EditorialSectionHeader
@@ -691,6 +852,7 @@ export function MeScreen({
               hairlineColor={backdropTheme.hairlineColor}
               icon="pie-chart-outline"
               monoValue={storageTotalBytes !== null}
+              mutedValue={storageTotalBytes === null}
               onPress={() => handleEntryPress("storage-usage")}
               pressedBg={backdropTheme.rowPressedBg}
               showBorder
@@ -759,9 +921,25 @@ export function MeScreen({
               valueText={`v${version}`}
             />
           </View>
+            {isLoading ? (
+              <Text style={styles.loadingText}>正在刷新本地统计…</Text>
+            ) : null}
+            {errorMessage ? (
+              <Text onPress={reload} style={styles.retryText}>
+                重新加载
+              </Text>
+            ) : null}
+            </ScrollView>
+            <LinearGradient
+              colors={[backdropTheme.stickyHeaderBg, topFadeEndColor]}
+              pointerEvents="none"
+              style={styles.scrollTopFade}
+            />
+          </View>
         </View>
       ) : (
-        <>
+        <View style={styles.fixedPageColumn}>
+          <View style={styles.pinnedClassicHeader}>
       <MagneticLiquidContainer
         damping={16}
         magneticStrength={0.15}
@@ -896,7 +1074,8 @@ export function MeScreen({
                         style={[
                           typography.textStyles.brandSubtitle,
                           {
-                            fontFamily: typography.family.brand,
+                            fontFamily: typography.family.mono,
+                            fontVariant: ['tabular-nums'],
                             marginTop: 2,
                             fontSize: 11,
                             opacity: 0.6,
@@ -975,7 +1154,20 @@ export function MeScreen({
           </View>
         </ContentCard>
       </MagneticLiquidContainer>
+          </View>
 
+          <View style={styles.scrollStage}>
+            <ScrollView
+              contentContainerStyle={[
+                styles.classicScrollContent,
+                { paddingBottom: scrollBottomPadding },
+              ]}
+              directionalLockEnabled
+              keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+              style={styles.flexScroll}
+            >
       <View style={styles.entryList}>
         {/* BLOCK 1: Core Assets (Side-by-side squares) */}
         <View style={styles.coreAssetsRow}>
@@ -1257,9 +1449,6 @@ export function MeScreen({
           </ContentCard>
         </MagneticLiquidContainer>
       </View>
-      </>
-      )}
-
       {isLoading ? (
         <Text style={styles.loadingText}>正在刷新本地统计…</Text>
       ) : null}
@@ -1268,21 +1457,32 @@ export function MeScreen({
           重新加载
         </Text>
       ) : null}
+            </ScrollView>
+            <LinearGradient
+              colors={[backdropTheme.stickyHeaderBg, topFadeEndColor]}
+              pointerEvents="none"
+              style={styles.scrollTopFade}
+            />
+          </View>
+        </View>
+      )}
 
-      <ProfileRenameDialog
-        currentNickname={data?.profileNickname || null}
-        onClose={() => setIsRenameDialogVisible(false)}
-        onRenamed={() => {
-          setIsRenameDialogVisible(false);
-          reload();
-        }}
-        space={space}
-        visible={isRenameDialogVisible}
-      />
+      <LazyMountedOverlay visible={isRenameDialogVisible}>
+        <ProfileRenameDialog
+          currentNickname={data?.profileNickname || null}
+          onClose={() => setIsRenameDialogVisible(false)}
+          onRenamed={() => {
+            setIsRenameDialogVisible(false);
+            reload();
+          }}
+          space={space}
+          visible={isRenameDialogVisible}
+        />
+      </LazyMountedOverlay>
       </ScreenScaffold>
     </View>
   );
-}
+});
 
 function AnimatedSparklineBar({
   active,
@@ -1396,13 +1596,49 @@ const styles = StyleSheet.create({
   screenRoot: {
     flex: 1,
   },
+  meScaffoldContent: {
+    flex: 1,
+    gap: 0,
+    paddingHorizontal: 0,
+  },
+  fixedPageColumn: {
+    flex: 1,
+  },
+  pinnedProfileHeader: {
+    zIndex: 4,
+  },
+  pinnedClassicHeader: {
+    paddingHorizontal: layout.pagePaddingHorizontal,
+    paddingTop: spacing[2],
+    zIndex: 4,
+  },
+  scrollStage: {
+    flex: 1,
+    position: 'relative',
+  },
+  flexScroll: {
+    flex: 1,
+  },
+  scrollTopFade: {
+    height: 14,
+    left: 0,
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    zIndex: 3,
+  },
+  classicScrollContent: {
+    gap: rhythm.screenSectionGap,
+    paddingHorizontal: layout.pagePaddingHorizontal,
+    paddingTop: spacing[2],
+  },
   heroCard: {
     backgroundColor: "#FFFFFF",
     gap: spacing[6],
     minHeight: 202,
     padding: spacing[4],
     overflow: "hidden",
-    marginBottom: rhythm.heroToListGap,
+    marginBottom: spacing[2],
   },
   profileRow: {
     alignItems: "center",
@@ -1444,8 +1680,8 @@ const styles = StyleSheet.create({
   lockCountdownBadgeText: {
     color: colors.semantic.danger,
     fontSize: typography.size.caption,
-    fontFamily: typography.family.base,
-    fontWeight: "700",
+    fontFamily: typography.family.sansMedium,
+    fontWeight: '700',
   },
   personalLockIconStage: {
     alignItems: "center",
@@ -1520,15 +1756,15 @@ const styles = StyleSheet.create({
     marginBottom: spacing[1],
   },
   storageTotalLabel: {
-    fontFamily: typography.family.base,
+    fontFamily: typography.family.sansMedium,
     fontSize: 14,
-    fontWeight: "600",
+    fontWeight: '600',
     color: colors.text.title,
   },
   storageTotalValue: {
     fontFamily: typography.family.stat,
     fontSize: 14,
-    fontWeight: "700",
+    fontWeight: '400',
     color: colors.primary.active,
   },
   storageProgressBar: {
@@ -1661,8 +1897,10 @@ const styles = StyleSheet.create({
   },
   storageValue: {
     ...typography.textStyles.caption,
+    fontFamily: typography.family.mono,
+    fontVariant: ['tabular-nums'],
     color: colors.text.primary,
-    fontWeight: "600",
+    fontWeight: '400',
   },
   libraryStatsRow: {
     alignItems: "center",
@@ -1682,7 +1920,7 @@ const styles = StyleSheet.create({
   statValue: {
     fontFamily: typography.family.stat,
     fontSize: 18,
-    fontWeight: "700",
+    fontWeight: '400',
     color: colors.text.title,
   },
   statLabel: {
@@ -1938,15 +2176,104 @@ const styles = StyleSheet.create({
     color: colors.primary.default,
     textAlign: "center",
   },
-  // ── 统一柔雾建筑感全通栏排布 ──
+  // ── 统一柔雾建筑感全通栏排布（藏家身份卡 + 暗房隐私锚点 + 缩进发丝线） ──
   minimalistScrollContent: {
     paddingHorizontal: 0,
-    paddingVertical: 0,
+    paddingTop: spacing[2],
+    paddingBottom: 0,
     gap: 0,
   },
   minimalistContainer: {
     backgroundColor: 'transparent',
     paddingBottom: 28,
+  },
+  collectorCardOuter: {
+    marginHorizontal: spacing[4],
+    marginTop: spacing[3],
+    marginBottom: spacing[2],
+    borderRadius: 16,
+    ...(Platform.OS === 'ios' ? shadows.sm : null),
+  },
+  collectorCardShell: {
+    borderRadius: 16,
+    borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
+    borderColor: colors.list.borderSubtle,
+    overflow: 'hidden',
+  },
+  collectorSpectrumStrip: {
+    flexDirection: 'row',
+    height: 2,
+    width: '100%',
+  },
+  collectorSpectrumSegment: {
+    flex: 1,
+    height: '100%',
+  },
+  privacyAnchorOuter: {
+    marginHorizontal: spacing[4],
+    borderRadius: 14,
+  },
+  privacyAnchorShell: {
+    borderRadius: 14,
+    borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
+    overflow: 'hidden',
+  },
+  privacyAnchorShellLight: {
+    borderColor: 'rgba(24, 24, 27, 0.09)',
+  },
+  privacyAnchorShellDark: {
+    borderColor: colors.list.darkroomBorder,
+  },
+  privacyAnchorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+    gap: spacing[3],
+    minHeight: 60,
+  },
+  privacyLockBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  privacyLockBadgeLight: {
+    backgroundColor: colors.list.inkPrimary,
+  },
+  privacyLockBadgeDark: {
+    backgroundColor: 'rgba(244, 241, 234, 0.14)',
+  },
+  privacyAnchorCopy: {
+    flex: 1,
+    gap: 2,
+    minWidth: 0,
+  },
+  privacyAnchorTitle: {
+    fontFamily: typography.family.sansMedium,
+    fontSize: 15,
+    fontWeight: '600',
+    includeFontPadding: false,
+    lineHeight: 20,
+    color: colors.list.inkPrimary,
+  },
+  privacyAnchorTitleDark: {
+    color: colors.list.darkroomInk,
+  },
+  privacyAnchorSubtitle: {
+    fontFamily: typography.family.sans,
+    fontVariant: ['tabular-nums'],
+    fontSize: 12,
+    includeFontPadding: false,
+    lineHeight: 16,
+    color: colors.list.inkSecondary,
+  },
+  privacyAnchorSubtitleDark: {
+    color: colors.list.darkroomMuted,
+  },
+  privacyAnchorCountdown: {
+    color: colors.list.terracotta,
   },
   minimalistGroup: {
     backgroundColor: 'transparent',
@@ -1954,9 +2281,9 @@ const styles = StyleSheet.create({
   minimalistProfileRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 18,
-    minHeight: 88,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+    minHeight: 78,
     backgroundColor: 'transparent',
   },
   minimalistAvatarWrap: {
@@ -1970,12 +2297,16 @@ const styles = StyleSheet.create({
   minimalistAvatar: {
     width: 52,
     height: 52,
-    backgroundColor: 'rgba(255, 255, 255, 0.52)',
-    borderWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
-    borderColor: 'rgba(24, 26, 31, 0.14)',
+    backgroundColor: colors.list.paperStamp,
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
+    position: 'relative',
+  },
+  minimalistAvatarInnerBorder: {
+    ...StyleSheet.absoluteFillObject,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
   },
   minimalistAvatarImage: {
     width: 52,
@@ -1984,16 +2315,23 @@ const styles = StyleSheet.create({
   minimalistProfileInfo: {
     flex: 1,
     gap: 3,
+    minWidth: 0,
   },
   minimalistNickname: {
+    fontFamily: typography.family.sansMedium,
     fontSize: 17,
-    fontWeight: '700',
-    color: '#1A1C1C',
+    fontWeight: '600',
+    includeFontPadding: false,
+    lineHeight: 23,
+    color: colors.list.inkPrimary,
   },
   minimalistUid: {
-    fontSize: 12,
-    color: 'rgba(24, 26, 31, 0.52)',
+    fontSize: 11.5,
+    lineHeight: 16,
+    includeFontPadding: false,
+    color: colors.list.inkMuted,
     fontFamily: typography.family.mono,
+    fontWeight: '400',
     fontVariant: ['tabular-nums'],
   },
   minimalistProfileRight: {
@@ -2004,9 +2342,17 @@ const styles = StyleSheet.create({
   minimalistRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingLeft: 16,
-    minHeight: 60,
+    paddingLeft: spacing[4],
+    paddingRight: spacing[4],
+    minHeight: 56,
     backgroundColor: 'transparent',
+    position: 'relative',
+  },
+  minimalistRowDivider: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
   },
   minimalistRowIcon: {
     width: 28,
@@ -2018,13 +2364,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingRight: 16,
-    paddingVertical: 16,
-    minHeight: 60,
+    paddingVertical: 15,
+    minHeight: 56,
   },
   minimalistRowTitle: {
+    fontFamily: typography.family.sansMedium,
     fontSize: 15,
-    color: '#1A1C1C',
+    lineHeight: 20,
+    includeFontPadding: false,
+    color: colors.list.inkPrimary,
     fontWeight: '500',
   },
   minimalistRowRight: {
@@ -2033,13 +2381,22 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   minimalistRowValue: {
+    fontFamily: typography.family.sans,
     fontSize: 13,
-    color: 'rgba(24, 26, 31, 0.52)',
+    lineHeight: 18,
+    includeFontPadding: false,
+    color: colors.list.inkSecondary,
+  },
+  minimalistRowValueMuted: {
+    color: colors.list.inkMuted,
   },
   minimalistRowValueMono: {
     fontFamily: typography.family.mono,
     fontVariant: ['tabular-nums'],
+    fontWeight: '400',
     fontSize: 12.5,
+    lineHeight: 18,
+    includeFontPadding: false,
   },
 });
 
@@ -2049,8 +2406,9 @@ function MinimalistRow({
   title,
   valueText,
   monoValue = false,
-  hairlineColor = 'rgba(24, 26, 31, 0.10)',
-  pressedBg = 'rgba(24, 26, 31, 0.048)',
+  mutedValue = false,
+  hairlineColor = colors.list.hairline,
+  pressedBg = colors.list.rowPressed,
   onPress,
   showBorder = true,
 }: {
@@ -2059,37 +2417,23 @@ function MinimalistRow({
   title: string;
   valueText?: string;
   monoValue?: boolean;
+  mutedValue?: boolean;
   hairlineColor?: string;
   pressedBg?: string;
   onPress: () => void;
   showBorder?: boolean;
 }) {
   return (
-    <Pressable
+    <EditorialPressableRow
       accessibilityLabel={valueText ? `${title}，${valueText}` : title}
-      accessibilityRole="button"
-      style={({ pressed }) => [
-        styles.minimalistRow,
-        pressed && { backgroundColor: pressedBg },
-      ]}
       onPress={onPress}
+      pressedBackgroundColor={pressedBg}
+      style={styles.minimalistRow}
     >
       <View style={styles.minimalistRowIcon}>
-        {iconColor ? (
-          <Ionicons color={iconColor} name={icon} size={20} />
-        ) : (
-          <Ionicons color="#1A1C1C" name={icon} size={20} />
-        )}
+        <Ionicons color={iconColor ?? colors.list.inkPrimary} name={icon} size={19} />
       </View>
-      <View
-        style={[
-          styles.minimalistRowContent,
-          showBorder && {
-            borderBottomWidth: ARCHITECTURAL_HAIRLINE_WIDTH,
-            borderBottomColor: hairlineColor,
-          },
-        ]}
-      >
+      <View style={styles.minimalistRowContent}>
         <Text style={styles.minimalistRowTitle}>{title}</Text>
         <View style={styles.minimalistRowRight}>
           {valueText ? (
@@ -2097,15 +2441,24 @@ function MinimalistRow({
               numberOfLines={1}
               style={[
                 styles.minimalistRowValue,
+                mutedValue && styles.minimalistRowValueMuted,
                 monoValue && styles.minimalistRowValueMono,
               ]}
             >
               {valueText}
             </Text>
           ) : null}
-          <Ionicons color="rgba(24, 26, 31, 0.32)" name="chevron-forward" size={17} />
+          <Ionicons color="rgba(24, 24, 27, 0.28)" name="chevron-forward" size={17} />
         </View>
       </View>
-    </Pressable>
+      {showBorder ? (
+        <ArchitecturalDivider
+          color={hairlineColor}
+          insetLeft={ME_ROW_DIVIDER_INSET_LEFT}
+          insetRight={ME_ROW_DIVIDER_INSET_RIGHT}
+          style={styles.minimalistRowDivider}
+        />
+      ) : null}
+    </EditorialPressableRow>
   );
 }

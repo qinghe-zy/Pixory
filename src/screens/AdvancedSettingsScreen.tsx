@@ -1,11 +1,15 @@
-import { StyleSheet, View, Text, Pressable, Alert } from 'react-native';
-import { ScreenScaffold } from '../components/ScreenScaffold';
+import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
 import { StorageAccessFramework } from 'expo-file-system/legacy';
-import { UidService } from '../services/uidService';
+import { useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+
+import { AppDialog } from '../components/AppDialog';
+import { EditorialSectionHeader } from '../components/EditorialListChrome';
+import { SettingsScaffold } from '../components/settings/SettingsScaffold';
 import type { PixorySpace } from '../database';
-import { colors, spacing, typography } from '../design/tokens';
-import { Ionicons } from '@expo/vector-icons';
+import { colors, radius, shadows, spacing, typography } from '../design/tokens';
+import { UidService } from '../services/uidService';
 
 interface AdvancedSettingsScreenProps {
   space: PixorySpace;
@@ -13,18 +17,30 @@ interface AdvancedSettingsScreenProps {
 }
 
 export function AdvancedSettingsScreen({ space, onBack }: AdvancedSettingsScreenProps) {
-  
+  const [dialogState, setDialogState] = useState<{
+    title: string;
+    message: string;
+    danger?: boolean;
+  } | null>(null);
+
   async function handleExportIdentity() {
     try {
       await UidService.getUid();
-      
+
       const permissions = await StorageAccessFramework.requestDirectoryPermissionsAsync();
       if (!permissions.granted) return;
-      
-      const destUri = await UidService.exportIdentity(permissions.directoryUri);
-      Alert.alert('凭证导出成功', '已保存至系统文件夹\n请妥善保管这把属于你的顶级防伪私钥证明。');
-    } catch (e: any) {
-      Alert.alert('导出失败', e.message);
+
+      await UidService.exportIdentity(permissions.directoryUri);
+      setDialogState({
+        title: '凭证导出成功',
+        message: '数字身份防伪凭证已保存至所选系统目录，请妥善保管该私钥文件。',
+      });
+    } catch (e: unknown) {
+      setDialogState({
+        title: '导出失败',
+        message: e instanceof Error ? e.message : '无法导出身份凭证，请检查目录写入权限。',
+        danger: true,
+      });
     }
   }
 
@@ -35,105 +51,157 @@ export function AdvancedSettingsScreen({ space, onBack }: AdvancedSettingsScreen
         copyToCacheDirectory: false,
       });
       if (result.canceled || !result.assets || result.assets.length === 0) return;
-      
+
       const fileUri = result.assets[0].uri;
       const success = await UidService.importIdentity(fileUri);
       if (success) {
-        Alert.alert('凭证载入成功！', '防伪校验通过，欢迎归来。请重启 App 刷新身份。');
+        setDialogState({
+          title: '凭证载入成功',
+          message: '防伪校验通过。建议重启应用以完整刷新本地身份标识。',
+        });
       } else {
-        Alert.alert('凭证无效', '防伪验签失败，该文件可能已被篡改。');
+        setDialogState({
+          title: '凭证校验未通过',
+          message: '防伪验签失败，所选文件格式不匹配或已被篡改。',
+          danger: true,
+        });
       }
-    } catch (e: any) {
-      Alert.alert('载入失败', e.message);
+    } catch (e: unknown) {
+      setDialogState({
+        title: '载入失败',
+        message: e instanceof Error ? e.message : '读取身份凭证失败。',
+        danger: true,
+      });
     }
   }
 
   return (
-    <ScreenScaffold
-      contentContainerStyle={styles.scrollContent}
-      onBack={onBack}
-      scrollable
-      title="更多设置"
-    >
-      <View style={styles.container}>
-        <View style={styles.insetGroup}>
-          <Pressable
-            style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
-            onPress={handleExportIdentity}
-          >
-            <View style={styles.iconContainer}>
-              <Ionicons name="id-card-outline" size={20} color="#1A1C1C" />
-            </View>
-            <View style={[styles.rowContent, styles.rowContentBorder]}>
-              <Text style={styles.rowTitle}>导出数字身份凭证</Text>
-              <Ionicons name="chevron-forward" size={17} color="#C4C7C7" />
-            </View>
-          </Pressable>
+    <View style={styles.screenRoot}>
+      <SettingsScaffold
+        contentContainerStyle={styles.scrollContent}
+        onBack={onBack}
+        space={space}
+        title="数字身份凭证"
+      >
+        {({ theme: backdropTheme }) => (
+          <View style={styles.container}>
+            <EditorialSectionHeader
+              eyebrowColor={backdropTheme.eyebrowColor}
+              first
+              hairlineColor={backdropTheme.hairlineColor}
+              showBottomHairline={false}
+              title="数字身份凭证"
+            />
 
-          <Pressable
-            style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
-            onPress={handleImportIdentity}
-          >
-            <View style={styles.iconContainer}>
-              <Ionicons name="download-outline" size={20} color="#1A1C1C" />
+            <View style={styles.paperCard}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void handleExportIdentity()}
+                style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
+              >
+                <View style={styles.iconBox}>
+                  <Ionicons color={colors.list.inkPrimary} name="id-card-outline" size={17} />
+                </View>
+                <View style={styles.rowCopy}>
+                  <Text style={styles.rowTitle}>导出数字身份凭证</Text>
+                  <Text style={styles.rowSubtitle}>备份本机防伪私钥证明至外部安全目录</Text>
+                </View>
+                <Ionicons color={colors.list.inkMuted} name="chevron-forward" size={17} />
+              </Pressable>
+
+              <View style={styles.hairline} />
+
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void handleImportIdentity()}
+                style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
+              >
+                <View style={styles.iconBox}>
+                  <Ionicons color={colors.list.inkPrimary} name="download-outline" size={17} />
+                </View>
+                <View style={styles.rowCopy}>
+                  <Text style={styles.rowTitle}>载入数字身份凭证</Text>
+                  <Text style={styles.rowSubtitle}>从已有私钥文件校验并恢复身份标识</Text>
+                </View>
+                <Ionicons color={colors.list.inkMuted} name="chevron-forward" size={17} />
+              </Pressable>
             </View>
-            <View style={styles.rowContent}>
-              <Text style={styles.rowTitle}>载入数字身份凭证</Text>
-              <Ionicons name="chevron-forward" size={17} color="#C4C7C7" />
-            </View>
-          </Pressable>
-        </View>
-      </View>
-    </ScreenScaffold>
+          </View>
+        )}
+      </SettingsScaffold>
+
+      <AppDialog
+        appearance="opaqueMonochrome"
+        danger={dialogState?.danger}
+        message={dialogState?.message}
+        onClose={() => setDialogState(null)}
+        onPrimary={() => setDialogState(null)}
+        primaryLabel="确定"
+        secondaryLabel={null}
+        title={dialogState?.title ?? ''}
+        visible={Boolean(dialogState)}
+      />
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  screenRoot: {
+    flex: 1,
+  },
   scrollContent: {
     paddingHorizontal: 0,
+    paddingBottom: spacing[8],
   },
   container: {
-    paddingVertical: 10,
-    backgroundColor: '#F9F9F9',
+    gap: spacing[2],
+    paddingTop: spacing[1],
   },
-  insetGroup: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 10,
-    marginHorizontal: 8,
+  paperCard: {
+    backgroundColor: '#FCFBF8',
+    borderColor: colors.list.borderSubtle,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginHorizontal: spacing[4],
     overflow: 'hidden',
+    ...shadows.xs,
   },
   row: {
-    flexDirection: 'row',
     alignItems: 'center',
-    paddingLeft: spacing[4],
-    minHeight: 50,
-    backgroundColor: '#FFFFFF',
+    flexDirection: 'row',
+    gap: spacing[3],
+    minHeight: 58,
+    paddingHorizontal: spacing[4],
+    paddingVertical: spacing[3],
   },
   rowPressed: {
-    backgroundColor: '#F3F3F4',
+    backgroundColor: colors.list.rowPressed,
   },
-  iconContainer: {
-    width: 28,
-    alignItems: 'flex-start',
-    marginRight: spacing[1],
-  },
-  rowContent: {
-    flex: 1,
-    flexDirection: 'row',
+  iconBox: {
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingRight: spacing[4],
-    paddingVertical: 14,
-    minHeight: 50,
+    backgroundColor: colors.list.paperWarmIcon,
+    borderRadius: radius.sm,
+    height: 32,
+    justifyContent: 'center',
+    width: 32,
   },
-  rowContentBorder: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.border.subtle,
+  rowCopy: {
+    flex: 1,
+    gap: 2,
   },
   rowTitle: {
-    ...typography.textStyles.body,
+    ...typography.textStyles.bodyStrong,
+    color: colors.list.inkPrimary,
     fontSize: 15,
-    color: '#1A1C1C',
-    fontWeight: '500',
+  },
+  rowSubtitle: {
+    ...typography.textStyles.caption,
+    color: colors.list.inkMuted,
+    fontSize: 12,
+  },
+  hairline: {
+    backgroundColor: colors.list.hairline,
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 60,
   },
 });

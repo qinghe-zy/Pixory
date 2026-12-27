@@ -3,6 +3,7 @@ import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  PixelRatio,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -21,6 +22,7 @@ import Animated, {
   withRepeat,
   withSequence,
   withTiming,
+  type SharedValue,
 } from 'react-native-reanimated';
 
 import { imageRepository, runWithDatabaseSpace, type PixorySpace } from '../../database';
@@ -55,6 +57,14 @@ import {
   type ZinePage,
   type ZinePaperFinish,
 } from '../../utils/zineLayoutEngine';
+import {
+  PLATE_MARK_SPEC,
+  resolveEffectivePaperTexture,
+  resolveFinishCraftVisualSpec,
+  resolveLayoutCraftCapabilities,
+  type ZinePhysicalCraftConfig,
+} from '../../utils/zinePhysicalCraft';
+import type { ZinePaperTextureKind } from '../../utils/zineCompositionSystem';
 import { SecureImage } from '../SecureImage';
 import {
   ZineEditorialBlocksLayer,
@@ -63,6 +73,16 @@ import {
   ZinePaperTextureLayer,
   ZinePrintMarksLayer,
 } from './ZineCompositionalPrimitives';
+import {
+  ZineAmbientLightOverlay,
+  ZineInPlaceFoilText,
+  ZineVellumInterleaf,
+} from './ZineOpticalCraftLayers';
+import { CopperplateImpressionOverlay } from './ZinePaperMaterialLayers';
+import {
+  resolveCraftBorderContentScale,
+  ZinePageCraftBorderOverlay,
+} from './ZinePageCraftBorderOverlay';
 import { ZinePostmarkStamp } from './ZinePostmarkStamp';
 
 export interface ZinePaperTheme {
@@ -291,62 +311,82 @@ function resolveFallbackThumbUri(image: ZineImageAsset): string {
  * - Falls back automatically to thumbnailFileUri if originalFileUri ever fails to decode.
  * - Hides the paper skeleton ONLY after a real `onLoad` bitmap delivery (never premature `onDisplay`).
  */
-const ZineArtworkImage = memo(function ZineArtworkImage({
-  image,
-  space,
+function computeBucketedDecodeSize(
+  widthDp: number | undefined,
+  heightDp: number | undefined,
+  zoomFactor = 1,
+  contentFit: 'contain' | 'cover' = 'contain',
+  imageWidth?: number | null,
+  imageHeight?: number | null,
+): { width: number; height: number } | undefined {
+  if (!widthDp || !heightDp || widthDp <= 0 || heightDp <= 0) {
+    return undefined;
+  }
+  const dpr = Math.min(2.5, Math.max(1, PixelRatio.get() || 2));
+  const safeZoom = Math.max(1, zoomFactor);
+  // Match true native image aspect ratio so expo-image Android never mismatches source.{width,height}
+  let effW = widthDp;
+  let effH = heightDp;
+  if (
+    typeof imageWidth === 'number' &&
+    typeof imageHeight === 'number' &&
+    imageWidth > 0 &&
+    imageHeight > 0
+  ) {
+    const imgAspect = imageWidth / imageHeight;
+    const boxAspect = widthDp / heightDp;
+    if (contentFit === 'cover') {
+      if (imgAspect > boxAspect) {
+        effW = heightDp * imgAspect;
+        effH = heightDp;
+      } else {
+        effW = widthDp;
+        effH = widthDp / imgAspect;
+      }
+    } else if (imgAspect > boxAspect) {
+      effW = widthDp;
+      effH = widthDp / imgAspect;
+    } else {
+      effW = heightDp * imgAspect;
+      effH = heightDp;
+    }
+  }
+  // Account for detail zoom (and cover overscan) before clamping up to 2048px, then bucket to 64px
+  const maxPx = safeZoom > 1 ? 2048 : 1600;
+  const rawW = effW * dpr * safeZoom;
+  const rawH = effH * dpr * safeZoom;
+  const scale = Math.min(1, maxPx / Math.max(rawW, rawH));
+  const bucket = (v: number) => Math.max(64, Math.min(maxPx, Math.ceil((v * scale) / 64) * 64));
+  return { width: bucket(rawW), height: bucket(rawH) };
+}
+
+/**
+ * Isolated loading skeleton with a 140ms deferred visibility threshold:
+ * - Cache-hit images during fast swipes settle in 1–2 frames and NEVER flash a skeleton.
+ * - Unmounts completely once `isLoaded` turns true, releasing all Reanimated SharedValue/worklet resources.
+ */
+const ArtworkLoadingSkeleton = memo(function ArtworkLoadingSkeleton({
   theme,
-  priority = 'normal',
-  contentFit = 'contain',
   skeletonCode,
-  onSettled,
+  isFailed,
 }: {
-  image: ZineImageAsset;
-  space: PixorySpace;
   theme: ZinePaperTheme;
-  priority?: 'low' | 'normal' | 'high';
-  contentFit?: 'contain' | 'cover';
   skeletonCode?: string;
-  onSettled?: (imageId: number) => void;
+  isFailed: boolean;
 }) {
   const reducedMotion = useReducedMotion();
-  const primaryUri = resolvePrimaryImageUri(image);
-  const thumbUri = resolveFallbackThumbUri(image);
-  const [useFallbackUri, setUseFallbackUri] = useState(false);
-  const [loadedPrimaryUri, setLoadedPrimaryUri] = useState<string | null>(null);
-  const [loadedThumbUri, setLoadedThumbUri] = useState<string | null>(null);
-  const [failedUri, setFailedUri] = useState<string | null>(null);
+  const [showVisible, setShowVisible] = useState(false);
   const shimmer = useSharedValue(reducedMotion ? 0.85 : 0.6);
 
   useEffect(() => {
-    setUseFallbackUri(false);
-    setLoadedPrimaryUri((prev) => (prev === primaryUri ? prev : null));
-    setLoadedThumbUri((prev) => (prev === thumbUri ? prev : null));
-    setFailedUri(null);
-  }, [primaryUri, thumbUri]);
-
-  const activeUri =
-    useFallbackUri && thumbUri && thumbUri !== primaryUri ? thumbUri : primaryUri;
-  const showThumbUnderlay = Boolean(
-    space !== 'personal' &&
-      thumbUri &&
-      activeUri &&
-      thumbUri !== activeUri &&
-      loadedPrimaryUri !== activeUri,
-  );
-
-  const isPrimaryLoaded = Boolean(activeUri && loadedPrimaryUri === activeUri);
-  const isThumbLoaded = Boolean(showThumbUnderlay && loadedThumbUri === thumbUri);
-  const isLoaded = isPrimaryLoaded || isThumbLoaded;
-  const isFailed = Boolean(!activeUri || failedUri === activeUri);
+    const timer = setTimeout(() => {
+      setShowVisible(true);
+    }, 140);
+    return () => clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
-    if (!activeUri) {
-      onSettled?.(image.id);
-    }
-  }, [activeUri, image.id, onSettled]);
-
-  useEffect(() => {
-    if (isLoaded || isFailed || reducedMotion) {
+    if (!showVisible || isFailed || reducedMotion) {
       cancelAnimation(shimmer);
       shimmer.value = 0.85;
       return;
@@ -362,11 +402,126 @@ const ZineArtworkImage = memo(function ZineArtworkImage({
     return () => {
       cancelAnimation(shimmer);
     };
-  }, [isFailed, isLoaded, reducedMotion, shimmer]);
+  }, [isFailed, reducedMotion, shimmer, showVisible]);
 
   const skeletonStyle = useAnimatedStyle(() => ({
     opacity: shimmer.value,
   }));
+
+  if (!showVisible) {
+    return null;
+  }
+
+  return (
+    <Animated.View
+      pointerEvents="none"
+      style={[
+        styles.skeletonOverlay,
+        { backgroundColor: theme.cardBg },
+        skeletonStyle,
+      ]}
+    >
+      <View style={[styles.skeletonInnerRule, { borderColor: theme.hairline }]} />
+      <View style={[styles.skeletonCrossH, { backgroundColor: theme.hairline }]} />
+      <View style={[styles.skeletonCrossV, { backgroundColor: theme.hairline }]} />
+      {skeletonCode ? (
+        <Text
+          allowFontScaling={false}
+          maxFontSizeMultiplier={1}
+          style={[styles.skeletonCodeText, { color: theme.inkMuted }]}
+        >
+          {skeletonCode}
+        </Text>
+      ) : null}
+    </Animated.View>
+  );
+});
+
+const ZineArtworkImage = memo(function ZineArtworkImage({
+  image,
+  space,
+  theme,
+  priority = 'normal',
+  contentFit = 'contain',
+  skeletonCode,
+  borderRadius = ZINE_ARTWORK_PRINT_RADIUS,
+  slotWidth,
+  slotHeight,
+  zoomFactor = 1,
+  slotDistance = 0,
+  onSettled,
+}: {
+  image: ZineImageAsset;
+  space: PixorySpace;
+  theme: ZinePaperTheme;
+  priority?: 'low' | 'normal' | 'high';
+  contentFit?: 'contain' | 'cover';
+  skeletonCode?: string;
+  borderRadius?: number;
+  slotWidth?: number;
+  slotHeight?: number;
+  zoomFactor?: number;
+  /** Distance in pages from active spread (`0` = current, `1` = adjacent full, `>=2` = thumbnail-only). */
+  slotDistance?: number;
+  onSettled?: (imageId: number) => void;
+}) {
+  const primaryUri = resolvePrimaryImageUri(image);
+  const thumbUri = resolveFallbackThumbUri(image);
+  const [useFallbackUri, setUseFallbackUri] = useState(false);
+  const [loadedPrimaryUri, setLoadedPrimaryUri] = useState<string | null>(null);
+  const [loadedThumbUri, setLoadedThumbUri] = useState<string | null>(null);
+  const [failedUri, setFailedUri] = useState<string | null>(null);
+
+  useEffect(() => {
+    setUseFallbackUri(false);
+    setLoadedPrimaryUri((prev) => (prev === primaryUri ? prev : null));
+    setLoadedThumbUri((prev) => (prev === thumbUri ? prev : null));
+    setFailedUri(null);
+  }, [primaryUri, thumbUri]);
+
+  // Guardrail #3: slotDistance >= 2 preloads thumbnail only; <= 1 promotes directly to bucketed target size.
+  // In personal space, keep thumb loaded on 2->1 only when already decoded in memory (zero extra disk/memory waste).
+  const isSameUri = Boolean(thumbUri && primaryUri && thumbUri === primaryUri);
+  const shouldUsePrimary = slotDistance <= 1 && !useFallbackUri;
+  const activeUri = shouldUsePrimary ? primaryUri : (thumbUri || primaryUri);
+  const isPrimaryLoaded = Boolean(
+    activeUri &&
+      (loadedPrimaryUri === activeUri || (isSameUri && loadedThumbUri === activeUri)),
+  );
+  const showThumbUnderlay = Boolean(
+    thumbUri &&
+      activeUri &&
+      thumbUri !== activeUri &&
+      !isPrimaryLoaded &&
+      (space !== 'personal' || loadedThumbUri === thumbUri),
+  );
+  const decodeTargetSize = useMemo(
+    () =>
+      shouldUsePrimary
+        ? computeBucketedDecodeSize(
+            slotWidth,
+            slotHeight,
+            zoomFactor,
+            contentFit,
+            image.width,
+            image.height,
+          )
+        : undefined,
+    [contentFit, image.height, image.width, shouldUsePrimary, slotHeight, slotWidth, zoomFactor],
+  );
+
+  const isThumbLoaded = Boolean(thumbUri && loadedThumbUri === thumbUri);
+  const isLoaded =
+    isPrimaryLoaded ||
+    (showThumbUnderlay && isThumbLoaded) ||
+    (!shouldUsePrimary && isThumbLoaded);
+  const isFailed = Boolean(!activeUri || failedUri === activeUri);
+
+  useEffect(() => {
+    if (!activeUri) {
+      onSettled?.(image.id);
+    }
+  }, [activeUri, image.id, onSettled]);
 
   const handleThumbLoad = useCallback(() => {
     if (thumbUri) {
@@ -378,13 +533,18 @@ const ZineArtworkImage = memo(function ZineArtworkImage({
   const handleLoad = useCallback(() => {
     if (activeUri) {
       setFailedUri(null);
-      setLoadedPrimaryUri(activeUri);
+      if (shouldUsePrimary || activeUri === primaryUri) {
+        setLoadedPrimaryUri(activeUri);
+      }
+      if (!shouldUsePrimary || activeUri === thumbUri) {
+        setLoadedThumbUri(activeUri);
+      }
       onSettled?.(image.id);
     }
-  }, [activeUri, image.id, onSettled]);
+  }, [activeUri, image.id, onSettled, primaryUri, shouldUsePrimary, thumbUri]);
 
   const handleError = useCallback(() => {
-    if (!useFallbackUri && thumbUri && thumbUri !== primaryUri) {
+    if (shouldUsePrimary && thumbUri && thumbUri !== primaryUri) {
       setUseFallbackUri(true);
       return;
     }
@@ -392,7 +552,9 @@ const ZineArtworkImage = memo(function ZineArtworkImage({
       setFailedUri(activeUri);
       onSettled?.(image.id);
     }
-  }, [activeUri, image.id, onSettled, primaryUri, thumbUri, useFallbackUri]);
+  }, [activeUri, image.id, onSettled, primaryUri, shouldUsePrimary, thumbUri]);
+
+  const imgRadius = borderRadius > 0 ? Math.round(borderRadius) : 0;
 
   return (
     <View
@@ -400,8 +562,8 @@ const ZineArtworkImage = memo(function ZineArtworkImage({
       style={[
         styles.artworkSlotRoot,
         {
-          backgroundColor: isLoaded ? 'transparent' : theme.cardBg,
-          borderRadius: ZINE_ARTWORK_PRINT_RADIUS,
+          // Keep subtle paper cardBg backing behind decoded image until primary finishes to guard Fabric blanking
+          backgroundColor: isPrimaryLoaded ? 'transparent' : theme.cardBg,
         },
       ]}
     >
@@ -412,7 +574,7 @@ const ZineArtworkImage = memo(function ZineArtworkImage({
           onLoad={handleThumbLoad}
           priority={priority}
           space={space}
-          style={StyleSheet.absoluteFill}
+          style={[StyleSheet.absoluteFill, imgRadius > 0 ? { borderRadius: imgRadius } : null]}
           transition={0}
           uri={thumbUri}
         />
@@ -422,32 +584,24 @@ const ZineArtworkImage = memo(function ZineArtworkImage({
         <SecureImage
           allowDownscaling
           contentFit={contentFit}
+          decodeTargetSize={decodeTargetSize}
+          key={`primary-${activeUri}`}
           onError={handleError}
           onLoad={handleLoad}
           priority={priority}
           space={space}
-          style={StyleSheet.absoluteFill}
+          style={[StyleSheet.absoluteFill, imgRadius > 0 ? { borderRadius: imgRadius } : null]}
           transition={0}
           uri={activeUri}
         />
       ) : null}
 
       {!isLoaded ? (
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            styles.skeletonOverlay,
-            { backgroundColor: theme.cardBg },
-            skeletonStyle,
-          ]}
-        >
-          <View style={[styles.skeletonInnerRule, { borderColor: theme.hairline }]} />
-          <View style={[styles.skeletonCrossH, { backgroundColor: theme.hairline }]} />
-          <View style={[styles.skeletonCrossV, { backgroundColor: theme.hairline }]} />
-          {skeletonCode ? (
-            <Text style={[styles.skeletonCodeText, { color: theme.inkMuted }]}>{skeletonCode}</Text>
-          ) : null}
-        </Animated.View>
+        <ArtworkLoadingSkeleton
+          isFailed={isFailed}
+          skeletonCode={skeletonCode}
+          theme={theme}
+        />
       ) : null}
     </View>
   );
@@ -503,6 +657,9 @@ export interface ZinePostcardBackFaceProps {
   plateLabel: string;
   space: PixorySpace;
   theme: ZinePaperTheme;
+  paperTexture?: ZinePaperTextureKind;
+  stageWidth?: number;
+  stageHeight?: number;
   active: boolean;
   onFlipBack: () => void;
   onOpenViewer: (image: ZineImageAsset) => void;
@@ -521,6 +678,9 @@ export const ZinePostcardBackFace = memo(function ZinePostcardBackFace({
   plateLabel,
   space,
   theme,
+  paperTexture = 'grain-subtle',
+  stageWidth,
+  stageHeight,
   active,
   onFlipBack,
   onOpenViewer,
@@ -656,7 +816,13 @@ export const ZinePostcardBackFace = memo(function ZinePostcardBackFace({
       behavior="padding"
       style={[styles.postcardBackShell, { backgroundColor: theme.bg, borderColor: theme.hairline }]}
     >
-      <ZinePaperTextureLayer color={theme.grainColor} opacity={theme.grainOpacity} />
+      <ZinePaperTextureLayer
+        color={theme.grainColor}
+        height={stageHeight}
+        opacity={theme.grainOpacity}
+        texture={paperTexture}
+        width={stageWidth}
+      />
 
       <ScrollView
         contentContainerStyle={styles.postcardBackContent}
@@ -670,7 +836,14 @@ export const ZinePostcardBackFace = memo(function ZinePostcardBackFace({
               {plateLabel}
             </Text>
             {displayTitle ? (
-              <Text numberOfLines={2} style={[styles.postcardTitle, { color: theme.inkPrimary }]}>
+              <Text
+                numberOfLines={2}
+                style={[
+                  styles.postcardTitle,
+                  typography.resolveGalleryTitleFontStyle(displayTitle, 16, { allowLatinSerif: true }),
+                  { color: theme.inkPrimary },
+                ]}
+              >
                 {displayTitle}
               </Text>
             ) : null}
@@ -883,11 +1056,20 @@ export interface ZinePageRendererProps {
   book: ZineBook;
   space: PixorySpace;
   theme: ZinePaperTheme;
+  craftConfig?: ZinePhysicalCraftConfig;
+  tiltXSV?: SharedValue<number>;
+  tiltYSV?: SharedValue<number>;
+  isReaderActive?: boolean;
+  coverVellumRevealed?: boolean;
+  onPeelCoverVellum?: () => void;
+  onDrapeCoverVellum?: () => void;
   stageWidth: number;
   stageHeight: number;
   topInset: number;
   bottomInset: number;
   isCurrentPage: boolean;
+  /** Page distance from current active spread (`0` = active, `1` = adjacent full, `>=2` = lightweight thumb). */
+  slotDistance?: number;
   isFlipped: boolean;
   onToggleFlip: () => void;
   onArtworkTouchStart?: () => void;
@@ -895,7 +1077,9 @@ export interface ZinePageRendererProps {
   onOpenViewer: (image: ZineImageAsset) => void;
   onPageReady?: (pageId: string) => void;
   onNextVolume?: () => void;
+  nextVolumeLabel?: string;
   onSwitchToMix?: () => void;
+  onOpenDirectory?: () => void;
   onNoteEditingChange?: (editing: boolean) => void;
   onNoteUpdated?: (imageId: number, nextNote: string | null) => void;
   onToast: (message: string) => void;
@@ -910,11 +1094,19 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
   book,
   space,
   theme,
+  craftConfig,
+  tiltXSV,
+  tiltYSV,
+  isReaderActive = true,
+  coverVellumRevealed = false,
+  onPeelCoverVellum,
+  onDrapeCoverVellum,
   stageWidth,
   stageHeight,
   topInset,
   bottomInset,
   isCurrentPage,
+  slotDistance = 0,
   isFlipped,
   onToggleFlip,
   onArtworkTouchStart,
@@ -922,7 +1114,9 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
   onOpenViewer,
   onPageReady,
   onNextVolume,
+  nextVolumeLabel,
   onSwitchToMix,
+  onOpenDirectory,
   onNoteEditingChange,
   onNoteUpdated,
   onToast,
@@ -979,8 +1173,42 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
     page.template !== 'colophon-end' &&
     page.template !== 'chapter-opener';
   const effectiveFlipped = isCurrentPage && canFlipInPlace && isFlipped;
+  // Guardrail #1 (PERF-2): Lazy-mount back face ONLY when flipped; on flip-back keep mounted
+  // until after the 3D turn clears 90°/finishes (450ms), and unmount immediately if `!isCurrentPage`.
+  const [backMounted, setBackMounted] = useState(effectiveFlipped);
+  useEffect(() => {
+    if (!isCurrentPage) {
+      setBackMounted(false);
+      return undefined;
+    }
+    if (effectiveFlipped) {
+      setBackMounted(true);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setBackMounted(false);
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [effectiveFlipped, isCurrentPage]);
+
   const composition = page.composition;
-  const activeMount = composition?.frameMount ?? 'raw-bevel';
+  const craftCaps = resolveLayoutCraftCapabilities(craftConfig?.frameMount, {
+    template: page.template,
+    imageCount: page.images.length,
+  });
+  const activeMount = craftCaps.activeMount;
+  const activeMountMode = craftCaps.activeMountMode;
+  const activeFinishCraft = craftConfig?.finishCraft ?? 'none';
+  const finishSpec = useMemo(
+    () => resolveFinishCraftVisualSpec(activeFinishCraft, theme.isDark),
+    [activeFinishCraft, theme.isDark],
+  );
+  const effectivePaperTexture = resolveEffectivePaperTexture({
+    override: craftConfig?.paperTexture,
+    editionTexture: composition?.paperTexture ?? 'none',
+    isDarkPaper: theme.isDark,
+    paperFinish: theme.id,
+  });
 
   const flipProgress = useSharedValue(effectiveFlipped ? 1 : 0);
   const [liveSaliencyAnchor, setLiveSaliencyAnchor] = useState<SaliencyAnchor | null>(null);
@@ -1104,6 +1332,7 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
       cardWidth: spreadWidth,
       cardHeight: editorialCardHeight,
       mode: 'spread',
+      textOverrides: page.textOverrides,
     });
   }, [
     book.ipName,
@@ -1146,18 +1375,41 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
       const meta = composition?.chapterMeta;
       const previews = page.images.slice(0, 4);
       const swatches = meta?.swatchHexes ?? page.accentHexes;
+      const chapterTitle = meta?.title ?? book.ipName;
       return (
         <View style={styles.chapterOpenerWrap}>
-          <Text style={[styles.microMono, { color: theme.inkMuted }]}>
+          <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.microMono, { color: theme.inkMuted }]}>
             {meta?.subtitle ?? `${page.plateLabel} · MONOGRAPH CHAPTER`}
           </Text>
-          <Text style={[styles.chapterOrdinalSerif, { color: theme.inkPrimary }]}>
-            {meta?.ordinal ?? String(page.pageNumber).padStart(2, '0')}
+          <View style={styles.chapterOrdinalHost}>
+            <ZineInPlaceFoilText
+              baseColor={theme.inkPrimary}
+              finishCraft={activeFinishCraft}
+              fontSize={64}
+              isDarkPaper={theme.isDark}
+              style={styles.chapterOrdinalSerif}
+              text={meta?.ordinal ?? String(page.pageNumber).padStart(2, '0')}
+              tiltXSV={tiltXSV}
+              tiltYSV={tiltYSV}
+            />
+          </View>
+          <Text
+            allowFontScaling={false}
+            maxFontSizeMultiplier={1}
+            numberOfLines={2}
+            style={[
+              styles.chapterTitleAccent,
+              typography.resolveGalleryTitleFontStyle(chapterTitle, 26, { allowLatinSerif: true }),
+              { color: theme.inkPrimary },
+            ]}>
+            {chapterTitle}
           </Text>
-          <Text numberOfLines={2} style={[styles.chapterTitleAccent, { color: theme.inkPrimary }]}>
-            {meta?.title ?? book.ipName}
-          </Text>
-          <View style={[styles.chapterRule, { backgroundColor: theme.hairline }]} />
+          <View
+            style={[
+              styles.chapterRule,
+              { backgroundColor: finishSpec.id !== 'none' ? finishSpec.ruleStroke : theme.hairline },
+            ]}
+          />
           {swatches.length > 0 ? (
             <View style={styles.chapterSwatchBand}>
               {swatches.slice(0, 5).map((hex, i) => (
@@ -1179,10 +1431,14 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                   ]}
                 >
                   <ZineArtworkImage
+                    borderRadius={activeMount === 'none' ? 0 : ZINE_ARTWORK_PRINT_RADIUS}
                     contentFit="cover"
                     image={img}
                     onSettled={handleArtworkSettled}
                     priority={isCurrentPage ? 'high' : 'normal'}
+                    slotDistance={slotDistance}
+                    slotHeight={54}
+                    slotWidth={44}
                     space={space}
                     theme={theme}
                   />
@@ -1197,6 +1453,18 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
     // New Extension 2: Full-Bleed Edge spread (breaks white margins cleanly, corner floating placard)
     if (page.template === 'full-bleed-edge' && primary) {
       const box = fitArtworkBox(primary, stageWidth, Math.round(stageHeight * 0.78));
+      const fullBleedPlate =
+        page.textOverrides?.plateLabel !== undefined
+          ? page.textOverrides.plateLabel.trim()
+          : page.plateLabel;
+      const fullBleedTitle =
+        page.textOverrides?.title !== undefined
+          ? page.textOverrides.title.trim()
+          : (resolveDisplayTitle(primary) ?? '');
+      const fullBleedSub =
+        page.textOverrides?.subtitle !== undefined
+          ? page.textOverrides.subtitle.trim()
+          : '';
       return (
         <View style={styles.fullBleedEdgeWrap}>
           <Pressable
@@ -1208,28 +1476,67 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
             ]}
           >
             <ZineArtworkImage
+              borderRadius={activeMount === 'none' ? 0 : ZINE_ARTWORK_PRINT_RADIUS}
               image={primary}
               onSettled={handleArtworkSettled}
               priority={isCurrentPage ? 'high' : 'normal'}
               skeletonCode={page.plateLabel}
+              slotDistance={slotDistance}
+              slotHeight={box.height}
+              slotWidth={box.width}
               space={space}
               theme={theme}
             />
           </Pressable>
-          <View
-            pointerEvents="none"
-            style={[
-              styles.fullBleedCornerTag,
-              { backgroundColor: theme.bg, borderColor: theme.hairline },
-            ]}
-          >
-            <Text style={[styles.microMono, { color: theme.inkPrimary }]}>{page.plateLabel}</Text>
-            {resolveDisplayTitle(primary) ? (
-              <Text numberOfLines={1} style={[styles.fullBleedCornerTitle, { color: theme.inkSecondary }]}>
-                {resolveDisplayTitle(primary)}
-              </Text>
-            ) : null}
-          </View>
+          {fullBleedPlate || fullBleedTitle || fullBleedSub ? (
+            <View
+              pointerEvents="none"
+              style={[
+                styles.fullBleedCornerTag,
+                {
+                  backgroundColor: theme.bg,
+                  borderColor: theme.hairline,
+                  bottom: bottomInset + 64,
+                },
+              ]}
+            >
+              {fullBleedPlate ? (
+                <Text
+                  allowFontScaling={false}
+                  maxFontSizeMultiplier={1}
+                  style={[styles.microMono, { color: theme.inkPrimary }]}
+                >
+                  {fullBleedPlate}
+                </Text>
+              ) : null}
+              {fullBleedTitle ? (
+                <Text
+                  allowFontScaling={false}
+                  maxFontSizeMultiplier={1}
+                  numberOfLines={1}
+                  style={[
+                    styles.fullBleedCornerTitle,
+                    typography.resolveGalleryTitleFontStyle(fullBleedTitle, 11.5, {
+                      allowLatinSerif: true,
+                    }),
+                    { color: theme.inkSecondary },
+                  ]}
+                >
+                  {fullBleedTitle}
+                </Text>
+              ) : null}
+              {fullBleedSub ? (
+                <Text
+                  allowFontScaling={false}
+                  maxFontSizeMultiplier={1}
+                  numberOfLines={1}
+                  style={[styles.microMono, { color: theme.inkMuted, fontSize: 9.5 }]}
+                >
+                  {fullBleedSub}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
         </View>
       );
     }
@@ -1249,17 +1556,24 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
           <ZineMountedFrame
             backlitGlowHex={theme.isDark ? (primary.dominantHex ?? page.accentHexes[0] ?? null) : null}
             height={mainBox.height}
+            isDarkPaper={theme.isDark}
             mount={activeMount}
+            mountMode={activeMountMode}
             onPress={() => onFocusImage(primary)}
             onPressIn={onArtworkTouchStart}
+            paperTexture={effectivePaperTexture}
             theme={theme}
             width={mainBox.width}
           >
             <ZineArtworkImage
+              borderRadius={activeMount === 'none' ? 0 : ZINE_ARTWORK_PRINT_RADIUS}
               image={primary}
               onSettled={handleArtworkSettled}
               priority={isCurrentPage ? 'high' : 'normal'}
               skeletonCode={page.plateLabel}
+              slotDistance={slotDistance}
+              slotHeight={mainBox.height}
+              slotWidth={mainBox.width}
               space={space}
               theme={theme}
             />
@@ -1286,31 +1600,69 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                 }}
               >
                 <ZineArtworkImage
+                  borderRadius={activeMount === 'none' ? 0 : ZINE_ARTWORK_PRINT_RADIUS}
                   contentFit="cover"
                   image={primary}
                   priority={isCurrentPage ? 'high' : 'normal'}
+                  slotDistance={slotDistance}
+                  slotHeight={detailSize}
+                  slotWidth={detailSize}
                   space={space}
                   theme={theme}
+                  zoomFactor={anchor.zoom}
                 />
               </View>
-              <View
-                pointerEvents="none"
-                style={[styles.detailCornerMark, { borderColor: theme.inkPrimary }]}
-              />
             </Pressable>
 
             <View style={styles.detailMetaCol}>
-              <Text style={[styles.microMono, { color: theme.inkMuted }]}>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.microMono, { color: theme.inkMuted }]}>
                 DETAIL 1:1 · {anchor.zoom.toFixed(1)}×
               </Text>
-              {resolveDisplayTitle(primary) ? (
-                <Text numberOfLines={2} style={[styles.plateCaptionSans, { color: theme.inkPrimary }]}>
-                  {resolveDisplayTitle(primary)}
+              {(page.textOverrides?.title !== undefined
+                ? page.textOverrides.title.trim()
+                : (resolveDisplayTitle(primary) ?? '')) ? (
+                <Text
+                  allowFontScaling={false}
+                  maxFontSizeMultiplier={1}
+                  numberOfLines={2}
+                  style={[
+                    styles.plateCaptionSans,
+                    typography.resolveGalleryTitleFontStyle(
+                      page.textOverrides?.title !== undefined
+                        ? page.textOverrides.title.trim()
+                        : (resolveDisplayTitle(primary) ?? ''),
+                      12.5,
+                      { allowLatinSerif: true },
+                    ),
+                    { color: theme.inkPrimary },
+                  ]}
+                >
+                  {page.textOverrides?.title !== undefined
+                    ? page.textOverrides.title.trim()
+                    : resolveDisplayTitle(primary)}
                 </Text>
               ) : null}
-              <Text style={[styles.microMono, { color: theme.inkSecondary }]}>
-                {page.plateLabel} · {formatAspectCode(primary.width, primary.height)}
-              </Text>
+              {[
+                page.textOverrides?.plateLabel !== undefined
+                  ? page.textOverrides.plateLabel.trim()
+                  : page.plateLabel,
+                page.textOverrides?.subtitle !== undefined
+                  ? page.textOverrides.subtitle.trim()
+                  : formatAspectCode(primary.width, primary.height),
+              ].filter(Boolean).length > 0 ? (
+                <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.microMono, { color: theme.inkSecondary }]}>
+                  {[
+                    page.textOverrides?.plateLabel !== undefined
+                      ? page.textOverrides.plateLabel.trim()
+                      : page.plateLabel,
+                    page.textOverrides?.subtitle !== undefined
+                      ? page.textOverrides.subtitle.trim()
+                      : formatAspectCode(primary.width, primary.height),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </Text>
+              ) : null}
               <ZinePaletteWidget
                 hexes={page.accentHexes}
                 kind={composition?.paletteWidget === 'none' ? 'dot-matrix' : (composition?.paletteWidget ?? 'dot-matrix')}
@@ -1331,16 +1683,38 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
       const cellW = Math.floor((innerWidth - gap * (cols - 1)) / cols);
       const maxCellH = Math.floor((innerHeight * 0.72 - gap * (rows - 1)) / rows);
       const cellH = Math.max(82, Math.min(Math.round(cellW * 0.92), maxCellH));
+      const contactTitle =
+        page.textOverrides?.title !== undefined ? page.textOverrides.title.trim() : null;
+      const contactPlate =
+        page.textOverrides?.plateLabel !== undefined ? page.textOverrides.plateLabel.trim() : null;
+      const contactSub =
+        page.textOverrides?.subtitle !== undefined ? page.textOverrides.subtitle.trim() : null;
+      const contactLeftHeader =
+        contactTitle !== null || contactPlate !== null
+          ? [contactPlate !== null ? contactPlate : page.plateLabel, contactTitle]
+              .filter((v): v is string => Boolean(v))
+              .join(' · ')
+          : `CONTACT SHEET · ${book.ipName.toUpperCase()}`;
+      const contactRightHeader =
+        contactSub !== null ? contactSub : `${String(frames.length).padStart(2, '0')} FRAMES`;
       return (
         <View style={styles.contactSheetWrap}>
-          <View style={styles.contactSheetHeader}>
-            <Text style={[styles.microMono, { color: theme.inkMuted }]}>
-              CONTACT SHEET · {book.ipName.toUpperCase()}
-            </Text>
-            <Text style={[styles.microMono, { color: theme.inkMuted }]}>
-              {String(frames.length).padStart(2, '0')} FRAMES
-            </Text>
-          </View>
+          {contactLeftHeader || contactRightHeader ? (
+            <View style={styles.contactSheetHeader}>
+              {contactLeftHeader ? (
+                <Text numberOfLines={1} style={[styles.microMono, { color: theme.inkMuted, flexShrink: 1 }]}>
+                  {contactLeftHeader}
+                </Text>
+              ) : (
+                <View style={{ flex: 1 }} />
+              )}
+              {contactRightHeader ? (
+                <Text style={[styles.microMono, { color: theme.inkMuted }]}>
+                  {contactRightHeader}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
           <View style={[styles.contactSheetGrid, { gap }]}>
             {frames.map((img, idx) => (
               <Pressable
@@ -1353,13 +1727,17 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                   pressed && styles.pressed,
                 ]}
               >
-                <View style={{ width: cellW - 8, height: cellH - 18, overflow: 'hidden' }}>
+                <View style={{ width: cellW - 8, height: cellH - 18, overflow: 'hidden', position: 'relative' }}>
                   <ZineArtworkImage
+                    borderRadius={activeMount === 'none' ? 0 : ZINE_ARTWORK_PRINT_RADIUS}
                     contentFit="contain"
                     image={img}
                     onSettled={handleArtworkSettled}
                     priority={isCurrentPage ? 'high' : 'normal'}
                     skeletonCode={`${String(idx + 1).padStart(2, '0')}A`}
+                    slotDistance={slotDistance}
+                    slotHeight={Math.max(20, cellH - 18)}
+                    slotWidth={Math.max(20, cellW - 8)}
                     space={space}
                     theme={theme}
                   />
@@ -1376,35 +1754,78 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
 
     if (page.template === 'cover-centered' && primary) {
       const box = fitArtworkBox(primary, Math.round(innerWidth * 0.8), Math.round(innerHeight * 0.56));
+      const coverTitle =
+        page.textOverrides?.title !== undefined ? page.textOverrides.title.trim() : book.ipName;
+      const customCoverPlate =
+        page.textOverrides?.plateLabel !== undefined ? page.textOverrides.plateLabel.trim() : null;
+      const customCoverSub =
+        page.textOverrides?.subtitle !== undefined ? page.textOverrides.subtitle.trim() : null;
+      const coverEyebrow =
+        customCoverPlate !== null
+          ? [customCoverPlate, customCoverSub !== null ? customCoverSub : book.dateRangeLabel]
+              .filter((v): v is string => Boolean(v))
+              .join(' · ')
+          : [`PIXORY EDITION · VOL.${String(book.volumeIndex + 1).padStart(2, '0')}`, customCoverSub !== null ? customCoverSub : book.dateRangeLabel]
+              .filter((v): v is string => Boolean(v))
+              .join(' · ');
       return (
         <View style={styles.coverCenteredSpread}>
-          <Text style={[styles.microMono, { color: theme.inkMuted }]}>
-            PIXORY EDITION · VOL.{String(book.volumeIndex + 1).padStart(2, '0')} · {book.dateRangeLabel}
-          </Text>
+          {coverEyebrow ? (
+            <Text
+              allowFontScaling={false}
+              maxFontSizeMultiplier={1}
+              style={[
+                styles.microMono,
+                { color: finishSpec.isMetallic ? finishSpec.baseInk : theme.inkMuted },
+              ]}
+            >
+              {coverEyebrow}
+            </Text>
+          ) : null}
           <ZineMountedFrame
             height={box.height}
+            isDarkPaper={theme.isDark}
             mount={activeMount}
+            mountMode={activeMountMode}
             onPress={() => onFocusImage(primary)}
             onPressIn={onArtworkTouchStart}
+            paperTexture={effectivePaperTexture}
             theme={theme}
             width={box.width}
           >
             <ZineArtworkImage
+              borderRadius={activeMount === 'none' ? 0 : ZINE_ARTWORK_PRINT_RADIUS}
               image={primary}
               onSettled={handleArtworkSettled}
               priority={isCurrentPage ? 'high' : 'normal'}
               skeletonCode="COVER"
+              slotDistance={slotDistance}
+              slotHeight={box.height}
+              slotWidth={box.width}
               space={space}
               theme={theme}
             />
           </ZineMountedFrame>
           <View style={styles.coverCenteredFoot}>
-            <Text numberOfLines={2} style={[styles.coverCenteredTitle, { color: theme.inkPrimary }]}>
-              {book.ipName}
-            </Text>
+            {coverTitle ? (
+              <ZineInPlaceFoilText
+                baseColor={theme.inkPrimary}
+                finishCraft={activeFinishCraft}
+                fontSize={28}
+                isDarkPaper={theme.isDark}
+                numberOfLines={2}
+                style={[
+                  styles.coverCenteredTitle,
+                  typography.resolveGalleryTitleFontStyle(coverTitle, 28, { allowLatinSerif: true }),
+                ]}
+                text={coverTitle}
+                tiltXSV={tiltXSV}
+                tiltYSV={tiltYSV}
+              />
+            ) : null}
             <View style={styles.dotPaletteRow}>
               <ZinePaletteWidget hexes={page.accentHexes} kind="dot-matrix" theme={theme} />
-              <Text style={[styles.microMono, { color: theme.inkSecondary }]}>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.microMono, { color: theme.inkSecondary }]}>
                 {String(book.volumeImageCount).padStart(2, '0')} PLATES
               </Text>
             </View>
@@ -1417,29 +1838,59 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
       const heroW = Math.round(innerWidth * 0.78);
       const heroH = Math.round(innerHeight * 0.56);
       const box = fitArtworkBox(primary, heroW, heroH);
+      const coverTitle =
+        page.textOverrides?.title !== undefined ? page.textOverrides.title.trim() : book.ipName;
+      const coverLeftMeta =
+        page.textOverrides?.plateLabel !== undefined
+          ? page.textOverrides.plateLabel.trim()
+          : `PIXORY MONOGRAPH · VOL.${String(book.volumeIndex + 1).padStart(2, '0')}`;
+      const coverRightMeta =
+        page.textOverrides?.subtitle !== undefined
+          ? page.textOverrides.subtitle.trim()
+          : book.dateRangeLabel;
       return (
         <View style={styles.coverSpread}>
           <View style={styles.coverTopMetaRow}>
-            <Text style={[styles.microMono, { color: theme.inkMuted }]}>
-              PIXORY MONOGRAPH · VOL.{String(book.volumeIndex + 1).padStart(2, '0')}
+            <Text
+              allowFontScaling={false}
+              maxFontSizeMultiplier={1}
+              style={[
+                styles.microMono,
+                { color: finishSpec.isMetallic ? finishSpec.baseInk : theme.inkMuted },
+              ]}
+            >
+              {coverLeftMeta}
             </Text>
-            <Text style={[styles.microMono, { color: theme.inkMuted }]}>{book.dateRangeLabel}</Text>
+            <Text
+              allowFontScaling={false}
+              maxFontSizeMultiplier={1}
+              style={[styles.microMono, { color: theme.inkMuted }]}
+            >
+              {coverRightMeta}
+            </Text>
           </View>
 
           <View style={styles.coverImageRightWrap}>
             <ZineMountedFrame
               height={box.height}
+              isDarkPaper={theme.isDark}
               mount={activeMount}
+              mountMode={activeMountMode}
               onPress={() => onFocusImage(primary)}
               onPressIn={onArtworkTouchStart}
+              paperTexture={effectivePaperTexture}
               theme={theme}
               width={box.width}
             >
               <ZineArtworkImage
+                borderRadius={activeMount === 'none' ? 0 : ZINE_ARTWORK_PRINT_RADIUS}
                 image={primary}
                 onSettled={handleArtworkSettled}
                 priority={isCurrentPage ? 'high' : 'normal'}
                 skeletonCode="COVER"
+                slotDistance={slotDistance}
+                slotHeight={box.height}
+                slotWidth={box.width}
                 space={space}
                 theme={theme}
               />
@@ -1447,12 +1898,24 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
           </View>
 
           <View style={styles.coverTitleBlock}>
-            {/* ZCOOLXiaoWei editorialAccent permitted ONLY here on Zine cover display title */}
-            <Text numberOfLines={2} style={[styles.coverAccentTitle, { color: theme.inkPrimary }]}>
-              {book.ipName}
-            </Text>
+            {coverTitle ? (
+              <ZineInPlaceFoilText
+                baseColor={theme.inkPrimary}
+                finishCraft={activeFinishCraft}
+                fontSize={30}
+                isDarkPaper={theme.isDark}
+                numberOfLines={2}
+                style={[
+                  styles.coverAccentTitle,
+                  typography.resolveGalleryTitleFontStyle(coverTitle, 30, { allowLatinSerif: true }),
+                ]}
+                text={coverTitle}
+                tiltXSV={tiltXSV}
+                tiltYSV={tiltYSV}
+              />
+            ) : null}
             <View style={styles.coverMetaFootRow}>
-              <Text style={[styles.microMono, { color: theme.inkSecondary }]}>
+              <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.microMono, { color: theme.inkSecondary }]}>
                 {String(book.volumeImageCount).padStart(2, '0')} PLATES
               </Text>
               <ZinePaletteWidget hexes={page.accentHexes} kind="proportional-bar" theme={theme} />
@@ -1465,12 +1928,25 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
     if (page.template === 'colophon-end') {
       return (
         <View style={styles.colophonEndWrap}>
-          <Text style={[styles.microMono, { color: theme.inkMuted }]}>END OF EDITION</Text>
-          {/* ZCOOLXiaoWei editorialAccent permitted ONLY here on Zine closing colophon title */}
-          <Text numberOfLines={2} style={[styles.colophonEndTitle, { color: theme.inkPrimary }]}>
+          <Text allowFontScaling={false} maxFontSizeMultiplier={1} style={[styles.microMono, { color: theme.inkMuted }]}>END OF EDITION</Text>
+          <Text
+            allowFontScaling={false}
+            maxFontSizeMultiplier={1}
+            numberOfLines={2}
+            style={[
+              styles.colophonEndTitle,
+              typography.resolveGalleryTitleFontStyle(book.ipName, 26, { allowLatinSerif: true }),
+              { color: theme.inkPrimary },
+            ]}
+          >
             {book.ipName}
           </Text>
-          <View style={[styles.colophonRule, { backgroundColor: theme.hairline }]} />
+          <View
+            style={[
+              styles.colophonRule,
+              { backgroundColor: finishSpec.id !== 'none' ? finishSpec.ruleStroke : theme.hairline },
+            ]}
+          />
 
           {book.bookPaletteHexes.length > 0 ? (
             <View style={styles.colophonSpectrumStrip}>
@@ -1508,14 +1984,17 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
             </View>
           </View>
 
-          {book.volumeCount > 1 && (onNextVolume || onSwitchToMix) ? (
+          {(onNextVolume || onSwitchToMix || onOpenDirectory) ? (
             <View style={styles.colophonActionRow}>
               {onNextVolume ? (
                 <Pressable
                   accessibilityLabel={
-                    book.volumeIndex + 1 < book.volumeCount
-                      ? `翻开下一卷 VOL.${String(book.volumeIndex + 2).padStart(2, '0')}`
-                      : '回到第一卷 VOL.01'
+                    nextVolumeLabel ??
+                    (book.volumeCount > 1
+                      ? book.volumeIndex + 1 < book.volumeCount
+                        ? `翻开下一卷 VOL.${String(book.volumeIndex + 2).padStart(2, '0')}`
+                        : '回到第一卷 VOL.01'
+                      : '重新策展下一版')
                   }
                   onPress={onNextVolume}
                   onPressIn={onArtworkTouchStart}
@@ -1526,9 +2005,12 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                   ]}
                 >
                   <Text style={[styles.colophonPrimaryBtnText, { color: theme.bg }]}>
-                    {book.volumeIndex + 1 < book.volumeCount
-                      ? `翻开下一卷 VOL.${String(book.volumeIndex + 2).padStart(2, '0')}`
-                      : '回到第一卷 VOL.01'}
+                    {nextVolumeLabel ??
+                      (book.volumeCount > 1
+                        ? book.volumeIndex + 1 < book.volumeCount
+                          ? `翻开下一卷 VOL.${String(book.volumeIndex + 2).padStart(2, '0')}`
+                          : '回到第一卷 VOL.01'
+                        : '重新策展下一版')}
                   </Text>
                 </Pressable>
               ) : null}
@@ -1545,7 +2027,24 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                 >
                   <Ionicons color={theme.inkSecondary} name="shuffle-outline" size={13} />
                   <Text style={[styles.colophonSecondaryBtnText, { color: theme.inkSecondary }]}>
-                    随机混编特辑
+                    随机混编
+                  </Text>
+                </Pressable>
+              ) : null}
+              {onOpenDirectory ? (
+                <Pressable
+                  accessibilityLabel="打开画册版本目录"
+                  onPress={onOpenDirectory}
+                  onPressIn={onArtworkTouchStart}
+                  style={({ pressed }) => [
+                    styles.colophonSecondaryBtn,
+                    { borderColor: theme.hairline },
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Ionicons color={theme.inkSecondary} name="albums-outline" size={13} />
+                  <Text style={[styles.colophonSecondaryBtnText, { color: theme.inkSecondary }]}>
+                    版本目录
                   </Text>
                 </Pressable>
               ) : null}
@@ -1621,7 +2120,7 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                       }
                     : el.kind === 'thick-rule'
                       ? {
-                          backgroundColor: theme.inkPrimary,
+                          backgroundColor: finishSpec.isMetallic ? finishSpec.baseInk : theme.inkPrimary,
                           height: el.h,
                           left: el.x,
                           top: el.y,
@@ -1629,7 +2128,7 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                         }
                       : el.kind === 'inner-hairline'
                         ? {
-                            borderColor: theme.hairline,
+                            borderColor: finishSpec.id !== 'none' ? finishSpec.ruleStroke : theme.hairline,
                             borderWidth: StyleSheet.hairlineWidth,
                             height: el.h,
                             left: el.x,
@@ -1648,7 +2147,7 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                               width: el.w,
                             }
                           : {
-                              backgroundColor: theme.hairline,
+                              backgroundColor: finishSpec.id !== 'none' ? finishSpec.ruleStroke : theme.hairline,
                               height: el.h,
                               left: el.x,
                               top: el.y,
@@ -1657,6 +2156,32 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
               ]}
             />
           ))}
+
+          {/* Multi-image group copperplate impression: ONE unified deboss frame enclosing the whole artwork group */}
+          {activeMount === 'plate-mark' && activeMountMode === 'group-plate' ? (
+            <View
+              pointerEvents="none"
+              style={{
+                height: architecturalSpreadLayout.artBounds.h + PLATE_MARK_SPEC.groupPadDp * 2,
+                left: Math.max(2, architecturalSpreadLayout.artBounds.x - PLATE_MARK_SPEC.groupPadDp),
+                position: 'absolute',
+                top: Math.max(2, architecturalSpreadLayout.artBounds.y - PLATE_MARK_SPEC.groupPadDp),
+                width: Math.min(
+                  spreadWidth - 4,
+                  architecturalSpreadLayout.artBounds.w + PLATE_MARK_SPEC.groupPadDp * 2,
+                ),
+              }}
+            >
+              <CopperplateImpressionOverlay
+                height={architecturalSpreadLayout.artBounds.h + PLATE_MARK_SPEC.groupPadDp * 2}
+                isDarkPaper={theme.isDark}
+                width={Math.min(
+                  spreadWidth - 4,
+                  architecturalSpreadLayout.artBounds.w + PLATE_MARK_SPEC.groupPadDp * 2,
+                )}
+              />
+            </View>
+          ) : null}
 
           {/* Interactive zero-crop artworks mounted in exact pixel coordinates */}
           {architecturalSpreadLayout.slots.map((slot, slotIdx) => {
@@ -1676,19 +2201,26 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                 <ZineMountedFrame
                   backlitGlowHex={theme.isDark ? (img.dominantHex ?? page.accentHexes[0] ?? null) : null}
                   height={slot.h}
+                  isDarkPaper={theme.isDark}
                   mount={activeMount}
+                  mountMode={activeMountMode}
                   onPress={() => onFocusImage(img)}
                   onPressIn={onArtworkTouchStart}
+                  paperTexture={effectivePaperTexture}
                   theme={theme}
                   width={slot.w}
                 >
                   <ZineArtworkImage
+                    borderRadius={activeMount === 'none' ? 0 : ZINE_ARTWORK_PRINT_RADIUS}
                     image={img}
                     onSettled={handleArtworkSettled}
                     priority={isCurrentPage ? 'high' : 'normal'}
                     skeletonCode={
                       page.images.length > 1 ? `0${slot.imageIndex + 1}` : page.plateLabel
                     }
+                    slotDistance={slotDistance}
+                    slotHeight={slot.h}
+                    slotWidth={slot.w}
                     space={space}
                     theme={theme}
                   />
@@ -1697,34 +2229,65 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
             );
           })}
 
-          {/* Structured publication typography blocks (Playfair Serif display, NotoSansSC title, JetBrainsMono specs) */}
+          {/* Structured publication typography blocks (Playfair Serif display & optical Latin titles, system CJK '600', JetBrainsMono specs + in-place foil) */}
           {architecturalSpreadLayout.textBlocks.map((tb) => {
             const isSerif = tb.tier === 'serifDisplay';
             const isMono = tb.tier !== 'title' && !isSerif;
+            const isLatinTitle = !isSerif && !isMono && typography.isPureLatinText(tb.text);
+            const effFontSize = isLatinTitle
+              ? typography.resolveOpticalLatinTitleSize(tb.fontSize)
+              : tb.fontSize;
+            const minLineRatio = isSerif ? 1.34 : isMono ? 1.30 : 1.28;
+            const effLineHeight = Math.max(tb.lineHeight, Math.ceil(effFontSize * minLineRatio));
+            const effBoxHeight = Math.max(
+              tb.h,
+              tb.maxLines > 1 ? effLineHeight * tb.maxLines : effLineHeight,
+            );
+            const isEyebrowFoil = tb.tier === 'eyebrow' && finishSpec.isMetallic && tb.colorRole !== 'onBand';
+            const baseInk = isEyebrowFoil ? finishSpec.baseInk : resolveInk(tb.colorRole);
+            const blockStyle = [
+              styles.archTextBlock,
+              {
+                fontFamily: isSerif || isLatinTitle
+                  ? typography.family.serif
+                  : isMono
+                    ? typography.family.numeric
+                    : typography.family.sansMedium,
+                fontSize: effFontSize,
+                fontWeight: (!isSerif && !isMono && !isLatinTitle ? '600' : '400') as '600' | '400',
+                height: effBoxHeight,
+                left: tb.x,
+                letterSpacing: tb.letterSpacing,
+                lineHeight: effLineHeight,
+                textAlign: tb.align,
+                top: tb.y,
+                width: tb.w,
+              },
+            ];
+            if (isSerif && activeFinishCraft !== 'none' && tb.colorRole !== 'onBand') {
+              return (
+                <ZineInPlaceFoilText
+                  baseColor={baseInk}
+                  finishCraft={activeFinishCraft}
+                  fontSize={effFontSize}
+                  isDarkPaper={theme.isDark}
+                  key={tb.id}
+                  numberOfLines={tb.maxLines}
+                  style={blockStyle}
+                  text={tb.text}
+                  tiltXSV={tiltXSV}
+                  tiltYSV={tiltYSV}
+                />
+              );
+            }
             return (
               <Text
+                allowFontScaling={false}
                 key={tb.id}
+                maxFontSizeMultiplier={1}
                 numberOfLines={tb.maxLines}
                 pointerEvents="none"
-                style={[
-                  styles.archTextBlock,
-                  {
-                    color: resolveInk(tb.colorRole),
-                    fontFamily: isSerif
-                      ? typography.family.serif
-                      : isMono
-                        ? typography.family.numeric
-                        : typography.family.sansMedium,
-                    fontSize: tb.fontSize,
-                    height: tb.h,
-                    left: tb.x,
-                    letterSpacing: tb.letterSpacing,
-                    lineHeight: tb.lineHeight,
-                    textAlign: tb.align,
-                    top: tb.y,
-                    width: tb.w,
-                  },
-                ]}
+                style={[blockStyle, { color: baseInk }]}
               >
                 {tb.text}
               </Text>
@@ -1832,17 +2395,24 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
             >
               <ZineMountedFrame
                 height={slot.h}
+                isDarkPaper={theme.isDark}
                 mount={activeMount}
+                mountMode={activeMountMode}
                 onPress={() => onFocusImage(img)}
                 onPressIn={onArtworkTouchStart}
+                paperTexture={effectivePaperTexture}
                 theme={theme}
                 width={slot.w}
               >
                 <ZineArtworkImage
+                  borderRadius={activeMount === 'none' ? 0 : ZINE_ARTWORK_PRINT_RADIUS}
                   image={img}
                   onSettled={handleArtworkSettled}
                   priority={isCurrentPage ? 'high' : 'normal'}
                   skeletonCode={page.images.length > 1 ? `0${slot.imageIndex + 1}` : page.plateLabel}
+                  slotDistance={slotDistance}
+                  slotHeight={slot.h}
+                  slotWidth={slot.w}
                   space={space}
                   theme={theme}
                 />
@@ -1906,11 +2476,15 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
 
   return (
     <View style={[styles.pageRoot, { backgroundColor: theme.bg, width: stageWidth, height: stageHeight }]}>
-      <ZinePaperTextureLayer
-        color={theme.grainColor}
-        opacity={theme.grainOpacity}
-        texture={composition?.paperTexture ?? 'grain-subtle'}
-      />
+      {slotDistance <= 1 && effectivePaperTexture !== 'none' ? (
+        <ZinePaperTextureLayer
+          color={theme.grainColor}
+          height={stageHeight}
+          opacity={theme.grainOpacity}
+          texture={effectivePaperTexture}
+          width={stageWidth}
+        />
+      ) : null}
       <ZinePrintMarksLayer
         bottomInset={bottomInset}
         marks={
@@ -1941,9 +2515,37 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
             frontAnimatedStyle,
           ]}
         >
-          <View style={styles.spreadBody}>
+          <View
+            style={[
+              styles.spreadBody,
+              page.craftBorderId
+                ? {
+                    transform: [
+                      {
+                        scale: resolveCraftBorderContentScale(
+                          page.craftBorderId,
+                          stageWidth,
+                          stageHeight,
+                        ),
+                      },
+                    ],
+                  }
+                : null,
+            ]}
+          >
             {renderFrontSpread()}
           </View>
+          {page.craftBorderId ? (
+            <ZinePageCraftBorderOverlay
+              borderId={page.craftBorderId}
+              frameCodeLabel={`${String(page.pageNumber).padStart(2, '0')}A`}
+              height={stageHeight}
+              paletteHexes={page.accentHexes}
+              seed={page.images[0]?.id ?? page.pageNumber}
+              theme={theme}
+              width={stageWidth}
+            />
+          ) : null}
         </Animated.View>
       ) : (
         <View
@@ -1960,14 +2562,75 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
                 },
           ]}
         >
-          <View style={styles.spreadBody}>
+          <View
+            style={[
+              styles.spreadBody,
+              page.craftBorderId
+                ? {
+                    transform: [
+                      {
+                        scale: resolveCraftBorderContentScale(
+                          page.craftBorderId,
+                          stageWidth,
+                          stageHeight,
+                        ),
+                      },
+                    ],
+                  }
+                : null,
+            ]}
+          >
             {renderFrontSpread()}
           </View>
+          {page.craftBorderId ? (
+            <ZinePageCraftBorderOverlay
+              borderId={page.craftBorderId}
+              frameCodeLabel={`${String(page.pageNumber).padStart(2, '0')}A`}
+              height={stageHeight}
+              paletteHexes={page.accentHexes}
+              seed={page.images[0]?.id ?? page.pageNumber}
+              theme={theme}
+              width={stageWidth}
+            />
+          ) : null}
         </View>
       )}
 
-      {/* Back Face (only mounted on single-image pages) */}
-      {canFlipInPlace && singleImage ? (
+      {/* Phase 2: Restrained <=8% gallery ambient light overlay (Skia komorebi shader / OTA 35° warm window beam) */}
+      {slotDistance <= 1 && !effectiveFlipped && craftConfig && craftConfig.ambientLight !== 'none' ? (
+        <ZineAmbientLightOverlay
+          active={isCurrentPage && isReaderActive}
+          ambientLight={craftConfig.ambientLight}
+          height={stageHeight}
+          isDarkPaper={theme.isDark}
+          width={stageWidth}
+        />
+      ) : null}
+
+      {/* Phase 2: Cover Vellum Interleaf (tap or first left-swipe peels open cleanly with zero pager conflict) */}
+      {!effectiveFlipped &&
+      (page.template === 'colophon-cover' || page.template === 'cover-centered') &&
+      Boolean(craftConfig?.vellumInterleaf) &&
+      onPeelCoverVellum &&
+      onDrapeCoverVellum ? (
+        <ZineVellumInterleaf
+          bottomInset={bottomInset}
+          dateRangeLabel={book.dateRangeLabel}
+          ipName={book.ipName}
+          isDarkPaper={theme.isDark}
+          onDrapeClose={onDrapeCoverVellum}
+          onPeelOpen={onPeelCoverVellum}
+          revealed={coverVellumRevealed}
+          stageHeight={stageHeight}
+          stageWidth={stageWidth}
+          topInset={topInset}
+          visible
+          volumeLabel={`VOL.${String(book.volumeIndex + 1).padStart(2, '0')}`}
+        />
+      ) : null}
+
+      {/* Back Face: lazily mounted ONLY on active page when flipped; stays mounted 450ms during flip-back */}
+      {canFlipInPlace && singleImage && backMounted ? (
         <Animated.View
           pointerEvents={effectiveFlipped ? 'auto' : 'none'}
           style={[
@@ -1982,15 +2645,26 @@ export const ZinePageRenderer = memo(function ZinePageRenderer({
         >
           <ZinePostcardBackFace
             active={effectiveFlipped}
-            image={singleImage}
+            image={
+              page.textOverrides?.backNote !== undefined
+                ? { ...singleImage, note: page.textOverrides.backNote }
+                : singleImage
+            }
             ipName={book.ipName}
             onFlipBack={onToggleFlip}
             onNoteEditingChange={onNoteEditingChange}
             onNoteUpdated={onNoteUpdated}
             onOpenViewer={onOpenViewer}
             onToast={onToast}
-            plateLabel={page.plateLabel}
+            paperTexture={effectivePaperTexture}
+            plateLabel={
+              page.textOverrides?.plateLabel !== undefined
+                ? page.textOverrides.plateLabel
+                : page.plateLabel
+            }
             space={space}
+            stageHeight={stageHeight}
+            stageWidth={stageWidth}
             theme={theme}
           />
         </Animated.View>
@@ -2014,10 +2688,8 @@ const styles = StyleSheet.create({
     position: 'absolute',
   },
   artworkSlotRoot: {
-    height: '100%',
-    overflow: 'hidden',
-    position: 'relative',
-    width: '100%',
+    // Absolute fill (no % resolution / no parent overflow:hidden clip) avoids Android Fabric ExpoImage blanking
+    ...StyleSheet.absoluteFillObject,
   },
   artworkFill: {
     height: '100%',
@@ -2153,10 +2825,9 @@ const styles = StyleSheet.create({
     gap: spacing[2],
   },
   coverCenteredTitle: {
-    fontFamily: typography.family.editorialAccent,
-    fontSize: 30,
-    letterSpacing: 0.8,
-    lineHeight: 38,
+    fontSize: 28,
+    letterSpacing: 0.4,
+    lineHeight: 35,
     textAlign: 'center',
   },
   triptychStripWrap: {
@@ -2205,10 +2876,9 @@ const styles = StyleSheet.create({
     gap: spacing[2],
   },
   coverAccentTitle: {
-    fontFamily: typography.family.editorialAccent,
-    fontSize: 32,
-    letterSpacing: 0.6,
-    lineHeight: 40,
+    fontSize: 30,
+    letterSpacing: 0.4,
+    lineHeight: 38,
   },
   coverMetaFootRow: {
     alignItems: 'center',
@@ -2224,10 +2894,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing[3],
   },
   colophonEndTitle: {
-    fontFamily: typography.family.editorialAccent,
-    fontSize: 28,
-    letterSpacing: 0.6,
-    lineHeight: 36,
+    fontSize: 26,
+    letterSpacing: 0.4,
+    lineHeight: 33,
     textAlign: 'center',
   },
   colophonRule: {
@@ -2699,6 +3368,12 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: spacing[3],
   },
+  chapterOrdinalHost: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 72,
+    position: 'relative',
+  },
   chapterOrdinalSerif: {
     fontFamily: typography.family.serif,
     fontSize: 64,
@@ -2707,9 +3382,7 @@ const styles = StyleSheet.create({
     lineHeight: 70,
   },
   chapterTitleAccent: {
-    fontFamily: typography.family.editorialAccent,
     fontSize: 26,
-    letterSpacing: 1.2,
     textAlign: 'center',
   },
   chapterRule: {
@@ -2748,15 +3421,6 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
     position: 'relative',
-  },
-  detailCornerMark: {
-    borderRightWidth: 1.5,
-    borderTopWidth: 1.5,
-    height: 10,
-    position: 'absolute',
-    right: 6,
-    top: 6,
-    width: 10,
   },
   detailMetaCol: {
     flex: 1,

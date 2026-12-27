@@ -46,6 +46,7 @@ export interface ChatImageGalleryModalProps {
   initialIndex?: number;
   imageUri?: string | null;
   space?: PixorySpace;
+  onCropImage?: (item: ChatGalleryImageItem) => void;
   onClose: () => void;
 }
 
@@ -384,6 +385,7 @@ export function ChatImageGalleryModal({
   initialIndex = 0,
   imageUri,
   space = 'normal',
+  onCropImage,
   onClose,
 }: ChatImageGalleryModalProps) {
   const insets = useSafeAreaInsets();
@@ -598,17 +600,31 @@ export function ChatImageGalleryModal({
             <View />
           )}
 
-          <Pressable
-            accessibilityLabel="保存图片到系统相册"
-            accessibilityRole="button"
-            disabled={isSaving}
-            hitSlop={12}
-            onPress={handleSaveToAlbum}
-            style={[styles.actionBtn, isSaving && styles.btnDisabled]}
-          >
-            <Ionicons color={colors.text.inverse} name="download-outline" size={20} />
-            <Text style={styles.saveText}>{isSaving ? '保存中...' : '保存'}</Text>
-          </Pressable>
+          <View style={styles.topRightActions}>
+            {onCropImage && activeItem ? (
+              <Pressable
+                accessibilityLabel="裁剪当前图片"
+                accessibilityRole="button"
+                hitSlop={12}
+                onPress={() => onCropImage(activeItem)}
+                style={styles.actionBtn}
+              >
+                <Ionicons color={colors.text.inverse} name="crop-outline" size={19} />
+                <Text style={styles.saveText}>裁剪</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityLabel="保存图片到系统相册"
+              accessibilityRole="button"
+              disabled={isSaving}
+              hitSlop={12}
+              onPress={handleSaveToAlbum}
+              style={[styles.actionBtn, isSaving && styles.btnDisabled]}
+            >
+              <Ionicons color={colors.text.inverse} name="download-outline" size={20} />
+              <Text style={styles.saveText}>{isSaving ? '保存中...' : '保存'}</Text>
+            </Pressable>
+          </View>
         </View>
 
         <View
@@ -651,6 +667,11 @@ const styles = StyleSheet.create({
     position: 'absolute',
     right: spacing[4],
     zIndex: 20,
+  },
+  topRightActions: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: spacing[2],
   },
   actionBtn: {
     alignItems: 'center',

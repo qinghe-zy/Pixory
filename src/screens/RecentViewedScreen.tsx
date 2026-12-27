@@ -35,10 +35,17 @@ import {
 } from '../hooks/useGalleryVisualFilters';
 import { useImageMultiSelect } from '../hooks/useImageMultiSelect';
 import { useAssetListPreferences } from '../services/assetListPreferences';
-import { emitAssetPatched, subscribeAssetMutations } from '../services/assetMutationEvents';
+import {
+  emitAssetPatched,
+  getAssetMutationVersion,
+  getRecentViewedMutationVersion,
+  subscribeAssetMutations,
+} from '../services/assetMutationEvents';
+import { useOnRouteResume } from '../components/RootOverlayPortal';
 import { scheduleIdleColorBackfill } from '../services/colorExtractionService';
 import { useStableBottomInset } from '../hooks/useStableTopInset';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
+import { openViewerFromGallery, type OpenImageViewerFn } from '../navigation/openViewerFromGallery';
 
 const SELECTABLE_MEDIA_TYPES = ['image', 'video'] as const;
 
@@ -47,9 +54,8 @@ interface RecentViewedScreenProps {
   refreshToken: number;
   onBack: () => void;
   onRefreshed: () => void;
-  onOpenImage: (imageId: number, context: ImageViewerContext, heroOriginRect?: HeroSourceRect | null, heroScopeKey?: string) => void;
+  onOpenImage: OpenImageViewerFn;
   onOpenImageDetail: (imageId: number, context?: ImageViewerContext) => void;
-  onStartBatchManagement: (ipId: number, imageId: number) => void;
   onSendToAi?: (images: ImageListItem[]) => void;
 }
 
@@ -111,19 +117,51 @@ export function RecentViewedScreen({
       ),
     ['RecentViewedScreen', refreshToken, sortOrder, space],
     {
+      keepPreviousData: true,
+      scopeKey: space,
+      cacheVersion: getAssetMutationVersion(space) + getRecentViewedMutationVersion(space),
       formatError: (error) => `读取最近查看失败：${error instanceof Error ? error.message : '未知错误'}`,
       initialData: [],
       deferUntilInteractions: true,
     },
   );
 
+  useOnRouteResume(
+    true,
+    () => {
+      void reload();
+    },
+    () => getRecentViewedMutationVersion(space),
+  );
+
+  const deletedSnapshotsRef = useRef<Map<number, { item: ImageListItem; index: number }>>(new Map());
+  useEffect(() => {
+    deletedSnapshotsRef.current.clear();
+  }, [refreshToken, sortOrder, space]);
+
   useEffect(() => {
     return subscribeAssetMutations(space, (event) => {
       setImages((current) => {
         if (!current) return current;
         if (event.type === 'deleted') {
-          const next = current.filter((item) => item.id !== event.imageId);
-          return next.length === current.length ? current : next;
+          const idx = current.findIndex((item) => item.id === event.imageId);
+          if (idx === -1) return current;
+          const snapshots = deletedSnapshotsRef.current;
+          if (snapshots.size >= 24) {
+            const oldestKey = snapshots.keys().next().value;
+            if (oldestKey !== undefined) snapshots.delete(oldestKey);
+          }
+          snapshots.set(event.imageId, { item: current[idx], index: idx });
+          return current.filter((item) => item.id !== event.imageId);
+        }
+        if (event.type === 'restored') {
+          const snapshot = deletedSnapshotsRef.current.get(event.imageId);
+          if (!snapshot) return current;
+          deletedSnapshotsRef.current.delete(event.imageId);
+          if (current.some((item) => item.id === event.imageId)) return current;
+          const next = [...current];
+          next.splice(Math.min(snapshot.index, next.length), 0, snapshot.item);
+          return next;
         }
         let changed = false;
         const next = current.map((item) => {
@@ -220,33 +258,22 @@ export function RecentViewedScreen({
       return;
     }
 
-    void (collectionRef.current?.measureAssetRect(imageId) ?? Promise.resolve(null))
-      .catch(() => null)
-      .then((heroRect) => {
-        const thumbnailUri = asset?.coverThumbnailFileUri ?? asset?.thumbnailFileUri ?? null;
-        onOpenImage(
-          imageId,
-          similarSeedImage
-            ? {
-                type: 'image-scope',
-                imageIds: visibleImages.filter((item) => item.mediaType === 'image').map((item) => item.id),
-                label: '最近查看 · 同频筛选',
-                space,
-                orderBy: sortOrder,
-              }
-            : { type: 'recent-viewed', space, orderBy: sortOrder },
-          heroRect
-            ? {
-                ...heroRect,
-                thumbnailUri,
-                assetWidth: asset?.width,
-                assetHeight: asset?.height,
-                dominantHex: asset?.dominantHex,
-              }
-            : null,
-          heroScopeKey,
-        );
-      });
+    openViewerFromGallery({
+      imageId,
+      asset,
+      viewerContext: similarSeedImage
+        ? {
+            type: 'image-scope',
+            imageIds: visibleImages.filter((item) => item.mediaType === 'image').map((item) => item.id),
+            label: '最近查看 · 同频筛选',
+            space,
+            orderBy: sortOrder,
+          }
+        : { type: 'recent-viewed', space, orderBy: sortOrder },
+      collectionRef,
+      heroScopeKey,
+      onOpenImage,
+    });
   }
 
   function handleImageLongPress(imageId: number) {
@@ -285,7 +312,6 @@ export function RecentViewedScreen({
           prev && prev.id === target.id ? { ...prev, isFavorite: nextFavorite } : prev,
         );
         emitAssetPatched(space, target.id, { isFavorite: nextFavorite });
-        onRefreshed();
       } catch (error) {
         const message = error instanceof Error ? error.message : '未知错误';
         showToast(`收藏状态更新失败：${message}`);

@@ -1,10 +1,11 @@
 import React from 'react';
-import { Animated, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Animated, Pressable, StyleSheet, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
 import { useImTheme } from '../../theme/ImThemeProvider';
 import type { BubbleRendererProps } from '../../registry/bubbleRegistry';
 import { ImBubbleBeak } from '../common/ImBubbleBeak';
+import { CompanionAvatarPlaceholder } from '../../../components/common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../../../components/SecureImage';
 import { DocumentBubbleCard } from '../../../components/document/DocumentBubbleCard';
 import { exportDocumentToShare } from '../../utils/documentExport';
@@ -200,9 +201,12 @@ const MemoizedDocumentBubbleRenderer = React.memo(function DocumentBubbleRendere
               {userAvatarUri ? (
                 <SecureImage space={space} style={[styles.avatarImage, { borderRadius: theme.radii.avatarRadius }]} uri={userAvatarUri} />
               ) : (
-                <View style={[styles.userDefaultAvatar, { borderRadius: theme.radii.avatarRadius }]}>
-                  <Text style={styles.userDefaultAvatarText}>我</Text>
-                </View>
+                <CompanionAvatarPlaceholder
+                  iconSize={18}
+                  kind="user"
+                  style={{ borderRadius: theme.radii.avatarRadius }}
+                  tone="slate"
+                />
               )}
             </Pressable>
           </Animated.View>
@@ -212,9 +216,12 @@ const MemoizedDocumentBubbleRenderer = React.memo(function DocumentBubbleRendere
               {companionAvatarUri ? (
                 <SecureImage space={space} style={[styles.avatarImage, { borderRadius: theme.radii.avatarRadius }]} uri={companionAvatarUri} />
               ) : (
-                <View style={[styles.companionDefaultAvatar, { borderRadius: theme.radii.avatarRadius }]}>
-                  <Text style={styles.companionDefaultAvatarText}>{companionName.slice(0, 1)}</Text>
-                </View>
+                <CompanionAvatarPlaceholder
+                  iconSize={20}
+                  seed={companionName}
+                  style={{ borderRadius: theme.radii.avatarRadius }}
+                  tone="emerald"
+                />
               )}
             </Pressable>
           </Animated.View>

@@ -30,7 +30,7 @@ import type { ZineImageAsset, ZinePage } from './zineLayoutEngine';
 
 export const ZINE_PIXEL_MIN_CLEARANCE = 16;
 export const ZINE_PIXEL_MAX_DECORATED_COVERAGE = 0.68;
-export const ZINE_ARTWORK_PRINT_RADIUS = 1.5;
+export const ZINE_ARTWORK_PRINT_RADIUS = 2;
 
 export interface ZinePixelRect {
   x: number;

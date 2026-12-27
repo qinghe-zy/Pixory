@@ -30,9 +30,15 @@ import {
 } from '../../services/diptychCurationService';
 import { InWindowModal } from '../InWindowModal';
 import { useOnRouteResume } from '../RootOverlayPortal';
+import { getAssetMutationVersion } from '../../services/assetMutationEvents';
+import {
+  loadZineExportPreferences,
+  saveZineExportPreferences,
+} from '../../services/mediaExperiencePreferences';
 import { SecureImage } from '../SecureImage';
 import { LightboxCompareModal } from '../viewer/LightboxCompareModal';
 import { SilverDevelopImage } from './SilverDevelopImage';
+import { ZineBookGutterOverlay } from './ZinePaperMaterialLayers';
 
 const CHAPTER_TABS: ReadonlyArray<{ id: DiptychChapterMode; label: string }> = [
   { id: 'composition', label: '构图双联' },
@@ -76,7 +82,26 @@ export const DiptychReaderModal = memo(function DiptychReaderModal({
   const [isLoading, setIsLoading] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [comparePair, setComparePair] = useState<{ a: ImageListItem; b: ImageListItem } | null>(null);
+  const [bookGutterEnabled, setBookGutterEnabled] = useState(false);
+  const [spreadSize, setSpreadSize] = useState<{ w: number; h: number } | null>(null);
   const listRef = useRef<FlatList<SpreadEntry>>(null);
+
+  useEffect(() => {
+    if (!visible) {
+      setBookGutterEnabled(false);
+      return;
+    }
+    let cancelled = false;
+    setBookGutterEnabled(false);
+    void loadZineExportPreferences(space).then((prefs) => {
+      if (!cancelled) {
+        setBookGutterEnabled(prefs.physicalCraft.bookGutter);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [space, visible]);
 
   useEffect(() => {
     if (!visible) {
@@ -182,9 +207,25 @@ export const DiptychReaderModal = memo(function DiptychReaderModal({
     }
   }, [bundle, space]);
 
-  useOnRouteResume(visible, () => {
-    void reconcileOnResume();
-  });
+  useOnRouteResume(
+    visible,
+    () => {
+      void reconcileOnResume();
+    },
+    () => getAssetMutationVersion(space),
+  );
+
+  const handleToggleBookGutter = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => undefined);
+    const next = !bookGutterEnabled;
+    setBookGutterEnabled(next);
+    onToast?.(next ? '已开启精装书脊折痕' : '已关闭精装书脊折痕');
+    void loadZineExportPreferences(space).then((prefs) =>
+      saveZineExportPreferences(space, {
+        physicalCraft: { ...prefs.physicalCraft, bookGutter: next },
+      }),
+    );
+  }, [bookGutterEnabled, onToast, space]);
 
   const handleChangeChapter = (next: DiptychChapterMode) => {
     if (next === chapter) return;
@@ -243,6 +284,16 @@ export const DiptychReaderModal = memo(function DiptychReaderModal({
       return (
         <View style={[styles.page, { height: pageHeight, width: screenWidth }]}>
           <View
+            onLayout={(e) => {
+              const { width: w, height: h } = e.nativeEvent.layout;
+              if (w > 0 && h > 0) {
+                setSpreadSize((prev) =>
+                  prev && Math.abs(prev.w - w) < 1 && Math.abs(prev.h - h) < 1
+                    ? prev
+                    : { w, h },
+                );
+              }
+            }}
             style={[
               styles.diptychBook,
               { flexDirection: isLandscape ? 'row' : 'column' },
@@ -267,7 +318,18 @@ export const DiptychReaderModal = memo(function DiptychReaderModal({
               />
               {item.left.ipName ? (
                 <View pointerEvents="none" style={styles.cornerIpTag}>
-                  <Text numberOfLines={1} style={styles.cornerIpText}>
+                  <Text
+                    allowFontScaling={false}
+                    maxFontSizeMultiplier={1}
+                    numberOfLines={1}
+                    style={[
+                      styles.cornerIpText,
+                      typography.resolveGalleryTitleFontStyle(item.left.ipName, 10.5, {
+                        allowLatinSerif: true,
+                        disableOpticalBump: true,
+                      }),
+                    ]}
+                  >
                     {item.left.ipName}
                   </Text>
                 </View>
@@ -296,12 +358,32 @@ export const DiptychReaderModal = memo(function DiptychReaderModal({
               />
               {item.right.ipName ? (
                 <View pointerEvents="none" style={styles.cornerIpTag}>
-                  <Text numberOfLines={1} style={styles.cornerIpText}>
+                  <Text
+                    allowFontScaling={false}
+                    maxFontSizeMultiplier={1}
+                    numberOfLines={1}
+                    style={[
+                      styles.cornerIpText,
+                      typography.resolveGalleryTitleFontStyle(item.right.ipName, 10.5, {
+                        allowLatinSerif: true,
+                        disableOpticalBump: true,
+                      }),
+                    ]}
+                  >
                     {item.right.ipName}
                   </Text>
                 </View>
               ) : null}
             </Pressable>
+
+            {bookGutterEnabled ? (
+              <ZineBookGutterOverlay
+                height={spreadSize?.h ?? Math.max(200, pageHeight - 72)}
+                isDarkPaper
+                orientation={isLandscape ? 'horizontal' : 'vertical'}
+                width={spreadSize?.w ?? Math.max(200, screenWidth - spacing[4] * 2)}
+              />
+            ) : null}
           </View>
 
           <View style={styles.captionFooterRow}>
@@ -333,11 +415,13 @@ export const DiptychReaderModal = memo(function DiptychReaderModal({
     [
       activeIndex,
       activeSpreads.length,
+      bookGutterEnabled,
       isLandscape,
       onOpenImage,
       pageHeight,
       screenWidth,
       space,
+      spreadSize,
     ],
   );
 
@@ -389,7 +473,24 @@ export const DiptychReaderModal = memo(function DiptychReaderModal({
             })}
           </View>
 
-          <View style={styles.topBarRightSpacer} />
+          {chapter !== 'darkroom' ? (
+            <Pressable
+              accessibilityLabel={bookGutterEnabled ? '关闭精装书脊折痕' : '开启精装书脊折痕'}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: bookGutterEnabled }}
+              hitSlop={10}
+              onPress={handleToggleBookGutter}
+              style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}
+            >
+              <Ionicons
+                color={bookGutterEnabled ? colors.gallery.darkroomInk : 'rgba(244, 244, 242, 0.46)'}
+                name={bookGutterEnabled ? 'book' : 'book-outline'}
+                size={18}
+              />
+            </Pressable>
+          ) : (
+            <View style={styles.topBarRightSpacer} />
+          )}
         </View>
 
         {isLoading ? (

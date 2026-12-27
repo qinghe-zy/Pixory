@@ -2,7 +2,7 @@ import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 
 import { markInterruptedGenerationJobs } from '../ai/generation/aiGenerationRepository';
 import { registerDatabaseSpace } from './databaseSpaceRegistry';
-import { serializeSqliteDatabase } from './sqliteSerialization';
+import { serializeSqliteDatabase, withLowPrioritySqlite } from './sqliteSerialization';
 import { withTolerantMigrationExec } from './tolerantMigrationExec';
 
 import {
@@ -94,6 +94,9 @@ import {
   MIGRATION_STATEMENTS_V81,
   MIGRATION_STATEMENTS_V82,
   MIGRATION_STATEMENTS_V83,
+  MIGRATION_STATEMENTS_V84,
+  MIGRATION_STATEMENTS_V85,
+  MIGRATION_STATEMENTS_V86,
   PERSONAL_DATABASE_NAME,
 } from './schema';
 export { rebuildAiMemoryFtsIndex } from './aiMemoryFts';
@@ -103,6 +106,16 @@ export type PixorySpace = 'normal' | 'personal';
 const databasePromises: Partial<Record<PixorySpace, Promise<SQLiteDatabase>>> = {};
 const initializationPromises: Partial<Record<PixorySpace, Promise<SQLiteDatabase>>> = {};
 const MEMORY_SCOPE_GOVERNANCE_SETTING_KEY = 'ai_memory_scope_governance_applied';
+const SCHEMA_VERIFIED_VERSION_SETTING_KEY = 'schema_verified_version';
+export const SCHEMA_VERIFIED_FINGERPRINT = `${DATABASE_VERSION}:v86-zine-edits-20261227`;
+
+export async function clearSchemaVerifiedSentinel(db: SQLiteDatabase): Promise<void> {
+  try {
+    await db.runAsync('DELETE FROM app_settings WHERE key = ?', SCHEMA_VERIFIED_VERSION_SETTING_KEY);
+  } catch {
+    // Ignore when app_settings table does not exist yet
+  }
+}
 const MEDIA_PERFORMANCE_INDEX_STATEMENTS = `
   CREATE INDEX IF NOT EXISTS idx_image_assets_ip_media_live_created
     ON image_assets(ipId, mediaType, deletedAt, createdAt DESC, id DESC);
@@ -126,7 +139,7 @@ async function openPixoryDatabase(space: PixorySpace = 'normal'): Promise<SQLite
   if (!databasePromises[space]) {
     databasePromises[space] = openDatabaseAsync(getDatabaseNameForSpace(space))
       .then((database) => {
-        const serialized = serializeSqliteDatabase(database);
+        const serialized = serializeSqliteDatabase(database, { enablePreparedStatementCache: true });
         registerDatabaseSpace(serialized, space);
         return serialized;
       })
@@ -139,10 +152,14 @@ async function openPixoryDatabase(space: PixorySpace = 'normal'): Promise<SQLite
   return databasePromises[space];
 }
 
-async function configureDatabase(db: SQLiteDatabase): Promise<void> {
-  await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000; PRAGMA cache_size = -32000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;');
-
-
+async function configureDatabase(db: SQLiteDatabase, space: PixorySpace = 'normal'): Promise<void> {
+  // Keep native page cache and mmap budgets bounded per space so dual-space sessions stay
+  // well below Android LMKD RSS kill thresholds while preserving hot index cache hit rates.
+  const cacheSizeKb = space === 'personal' ? -8000 : -12000;
+  const mmapSizeBytes = space === 'personal' ? 33554432 : 67108864;
+  await db.execAsync(
+    `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000; PRAGMA cache_size = ${cacheSizeKb}; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = ${mmapSizeBytes};`
+  );
 }
 
 async function ensureImportTemplatesSchema(db: SQLiteDatabase): Promise<void> {
@@ -265,6 +282,9 @@ async function ensureAiPerformanceIndexes(db: SQLiteDatabase): Promise<void> {
 
 async function ensureMediaPerformanceIndexes(db: SQLiteDatabase): Promise<void> {
   await db.execAsync(MEDIA_PERFORMANCE_INDEX_STATEMENTS);
+  if ((await hasTable(db, 'image_assets')) && (await hasTable(db, 'ips'))) {
+    await db.execAsync(MIGRATION_STATEMENTS_V85);
+  }
 }
 
 async function ensureMediaColorSchema(db: SQLiteDatabase): Promise<void> {
@@ -338,6 +358,59 @@ async function ensureAssetStackSchema(db: SQLiteDatabase): Promise<void> {
   await db.execAsync(`
     CREATE INDEX IF NOT EXISTS idx_image_assets_stack
       ON image_assets(stackId, deletedAt, stackOrder ASC, id ASC);
+  `);
+}
+
+async function ensureZineEditionsSchema(db: SQLiteDatabase): Promise<void> {
+  if (!(await hasTable(db, 'ips'))) {
+    return;
+  }
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS zine_editions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scopeType TEXT NOT NULL CHECK (scopeType IN ('ip', 'global')),
+      ipId INTEGER REFERENCES ips(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      dedication TEXT,
+      coverAssetId INTEGER REFERENCES image_assets(id) ON DELETE SET NULL,
+      assetIdsJson TEXT NOT NULL DEFAULT '[]',
+      craftConfigJson TEXT,
+      paperSelection TEXT NOT NULL DEFAULT 'chromatic',
+      layoutSeed INTEGER NOT NULL DEFAULT 0,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_zine_editions_scope
+      ON zine_editions(scopeType, ipId, updatedAt DESC);
+  `);
+  if (!(await hasColumn(db, 'zine_editions', 'pageEditsJson'))) {
+    await db.execAsync('ALTER TABLE zine_editions ADD COLUMN pageEditsJson TEXT;');
+  }
+}
+
+async function ensureVideoLabSchema(db: SQLiteDatabase): Promise<void> {
+  if (!(await hasTable(db, 'image_assets'))) {
+    return;
+  }
+  if (!(await hasColumn(db, 'image_assets', 'sourceVideoAssetId'))) {
+    await db.execAsync(
+      'ALTER TABLE image_assets ADD COLUMN sourceVideoAssetId INTEGER REFERENCES image_assets(id) ON DELETE SET NULL;',
+    );
+  }
+  if (!(await hasColumn(db, 'image_assets', 'sourceVideoTimestampMs'))) {
+    await db.execAsync(
+      'ALTER TABLE image_assets ADD COLUMN sourceVideoTimestampMs INTEGER;',
+    );
+  }
+  if (!(await hasColumn(db, 'image_assets', 'videoBarcodeJson'))) {
+    await db.execAsync(
+      'ALTER TABLE image_assets ADD COLUMN videoBarcodeJson TEXT;',
+    );
+  }
+  await db.execAsync(`
+    CREATE INDEX IF NOT EXISTS idx_image_assets_source_video
+      ON image_assets(sourceVideoAssetId)
+      WHERE sourceVideoAssetId IS NOT NULL;
   `);
 }
 
@@ -579,6 +652,11 @@ async function ensureImThreadSettingsSchema(db: SQLiteDatabase): Promise<void> {
     "CREATE INDEX IF NOT EXISTS idx_ai_threads_im_folded ON ai_threads(space, im_is_folded, im_hidden_from_list);",
     'ensureImThreadSettingsSchema.indexImFolded',
   );
+  await execSchemaMigrationStatement(
+    db,
+    "CREATE INDEX IF NOT EXISTS idx_ai_messages_im_visible ON ai_messages(threadId, delivery_status, visible_at);",
+    'ensureImThreadSettingsSchema.indexImVisible',
+  );
 }
 
 export async function ensureAgentVfsSchema(db: SQLiteDatabase): Promise<void> {
@@ -733,9 +811,26 @@ async function cleanupInterruptedAiGenerations(db: SQLiteDatabase, space: Pixory
   );
 }
 
-export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'normal'): Promise<void> {
+export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'normal'): Promise<boolean> {
   // 迁移期间所有脚本逐条容错执行：对象已存在类漂移不再让启动初始化整体失败，真实错误仍会抛出。
   const database = withTolerantMigrationExec(db ?? (await openPixoryDatabase(space)));
+
+  // Fast path: when user_version and schema fingerprint both match the current app build,
+  // skip the 16 legacy ensure*Schema PRAGMA/DDL probes (cuts Personal unlock DB init dramatically).
+  const quickVersionRow = await database.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+  if ((quickVersionRow?.user_version ?? 0) === DATABASE_VERSION) {
+    try {
+      const sentinel = await database.getFirstAsync<{ value: string | null }>(
+        'SELECT value FROM app_settings WHERE key = ?',
+        SCHEMA_VERIFIED_VERSION_SETTING_KEY,
+      );
+      if (sentinel?.value === SCHEMA_VERIFIED_FINGERPRINT) {
+        return true;
+      }
+    } catch {
+      // Fall through to full migration/verification transaction if app_settings is missing
+    }
+  }
 
   await database.withTransactionAsync(async () => {
     const versionRow = await database.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
@@ -1105,6 +1200,28 @@ export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'n
       }
     }
 
+    if (currentVersion < 84) {
+      try {
+        await database.execAsync(MIGRATION_STATEMENTS_V84);
+      } catch (e: unknown) {
+        const msg = String((e as { message?: unknown })?.message || '').toLowerCase();
+        if (!msg.includes('duplicate column')) throw e;
+      }
+    }
+
+    if (currentVersion < 85) {
+      await database.execAsync(MIGRATION_STATEMENTS_V85);
+    }
+
+    if (currentVersion < 86) {
+      try {
+        await database.execAsync(MIGRATION_STATEMENTS_V86);
+      } catch (e: unknown) {
+        const msg = String((e as { message?: unknown })?.message || '').toLowerCase();
+        if (!msg.includes('duplicate column')) throw e;
+      }
+    }
+
     await ensureIpsSchema(database);
     await ensureImportTemplatesSchema(database);
     await ensureAiBranchSchema(database);
@@ -1114,6 +1231,8 @@ export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'n
     await ensureMediaPerformanceIndexes(database);
     await ensureMediaColorSchema(database);
     await ensureAssetStackSchema(database);
+    await ensureZineEditionsSchema(database);
+    await ensureVideoLabSchema(database);
     await ensureMemoryAggregateSchema(database);
     await ensureMemoryScopeGovernance(database);
     await ensureAiCompanionMemorySchema(database);
@@ -1127,15 +1246,30 @@ export async function runMigrations(db?: SQLiteDatabase, space: PixorySpace = 'n
       await database.execAsync(`PRAGMA user_version = ${DATABASE_VERSION}`);
     }
   });
+  return false;
 }
 
 export async function initDatabase(space: PixorySpace = 'normal'): Promise<SQLiteDatabase> {
   if (!initializationPromises[space]) {
     initializationPromises[space] = (async () => {
       const db = await openPixoryDatabase(space);
-      await configureDatabase(db);
-      await runMigrations(db, space);
-      await ensureAiDocumentSchema(db);
+      await configureDatabase(db, space);
+      const schemaAlreadyVerified = await runMigrations(db, space);
+      if (!schemaAlreadyVerified) {
+        await ensureAiDocumentSchema(db);
+        try {
+          await db.runAsync(
+            `INSERT INTO app_settings (key, value, updatedAt)
+             VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt`,
+            SCHEMA_VERIFIED_VERSION_SETTING_KEY,
+            SCHEMA_VERIFIED_FINGERPRINT,
+            new Date().toISOString(),
+          );
+        } catch {
+          // Non-fatal: next open will simply re-verify schema
+        }
+      }
       await cleanupInterruptedAiGenerations(db, space);
       return db;
     })().catch((error) => {
@@ -1192,6 +1326,20 @@ export function runWithDatabaseSpace<T>(
   maxRetries = 5,
 ): Promise<T> {
   return runTrackedSpaceTask(space, (db) => runWithSqliteRetry(() => task(db), maxRetries));
+}
+
+/**
+ * Low-priority lane for background maintenance (color backfill, idle trash cleanup, heartbeat polls).
+ * Always yields to foreground UI and chat send queries on the same serialized connection.
+ */
+export function runWithLowPriorityDatabaseSpace<T>(
+  space: PixorySpace,
+  task: (db: SQLiteDatabase) => Promise<T>,
+  maxRetries = 5,
+): Promise<T> {
+  return runTrackedSpaceTask(space, (db) =>
+    runWithSqliteRetry(() => withLowPrioritySqlite(db, task), maxRetries),
+  );
 }
 
 function isSqliteLockError(error: unknown): boolean {

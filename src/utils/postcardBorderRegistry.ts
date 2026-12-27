@@ -7,6 +7,7 @@
  *   `fixed-ratio-overlay` so future Figma SVG corners or transparent PNG overlays plug right in.
  */
 
+import { generateDeckleEdgeGeometry } from './deckleEdgeGeometry';
 import { oklabToOklch, oklabToSrgb, srgbToOklab } from './oklabColor';
 import { resolveSafeAspectRatio } from './zineCurationEngine';
 import type { ZineImageAsset, ZinePaperFinish } from './zineLayoutEngine';
@@ -83,12 +84,17 @@ export interface PostcardBorderGeometry {
     splitCoord: number;
     notchRadius: number;
   };
-  /** Deterministic parameters for Skia GPU cotton-fiber deckle-edge shader (`deckle-edge` only). */
+  /** Deterministic 3-frequency torn cotton deckle-edge data shared 1:1 by Skia, SVG OTA, and Canvas export. */
   deckleConfig?: {
     seed: number;
     baseFreq: number;
     ampPx: number;
     fiberHaloPx: number;
+    featherPx: number;
+    vertexCount: number;
+    pulpOuterPathD: string;
+    pulpShiftPathD: string;
+    topLeftHighlightPathD: string;
   };
   /** Minimal geometric signature used by the Blueprint Split-Screen Drawer. */
   skeletonGlyph: {
@@ -341,10 +347,11 @@ function clipDiagonalStripeToRect(
 
 /**
  * Returns the contrasting studio presentation matte color for non-rectangular paper crafts
- * (preview & export 1:1): light papers sit on deep darkroom charcoal, dark papers on museum warm stone.
+ * (preview & export 1:1): light papers sit on deep museum darkroom black `#0F1013`,
+ * dark papers on warm archival museum stone `#E6E1D7`.
  */
 export function resolveMatteFrameColor(isDarkPaper: boolean): string {
-  return isDarkPaper ? '#EAE6DF' : '#16161A';
+  return isDarkPaper ? '#E6E1D7' : '#0F1013';
 }
 
 function getPrimaryRatio(images: ReadonlyArray<ZineImageAsset>): number {
@@ -1284,8 +1291,8 @@ const DECKLE_EDGE_SKIA_PLUGIN: PostcardCraftPlugin = {
   id: 'deckle-edge',
   category: 'craft',
   label: '手撕棉纸',
-  renderMode: 'skia-shader',
-  requiresSkia: true,
+  renderMode: 'parametric-svg',
+  requiresSkia: false,
   eligibility: (images) => images.length >= 1,
   resolvePreferredAspect: (images) => {
     const r = getPrimaryRatio(images);
@@ -1299,31 +1306,37 @@ const DECKLE_EDGE_SKIA_PLUGIN: PostcardCraftPlugin = {
     topSafeInsetRatio = 0,
   }) => {
     const shortEdge = Math.min(W, H);
-    const ampPx = Math.max(3, Math.round(shortEdge * 0.016));
-    const fiberHaloPx = Math.max(1.5, Number((ampPx * 0.45).toFixed(2)));
-    const safeInset = Math.round(ampPx + Math.max(14, shortEdge * 0.056));
+    const deckle = generateDeckleEdgeGeometry({
+      width: W,
+      height: H,
+      seed,
+    });
     const topSafePx = topSafeInsetRatio > 0 ? Math.round(H * topSafeInsetRatio) : 0;
-    const outerPath = buildRoundedRectSubpath(ampPx, ampPx, W - ampPx * 2, H - ampPx * 2, 1);
 
     return {
       borderId: 'deckle-edge',
-      renderMode: 'skia-shader',
+      renderMode: 'parametric-svg',
       width: W,
       height: H,
-      outerClipPathD: outerPath,
+      outerClipPathD: deckle.mainPathD,
       fillRule: 'nonzero',
       decorLayers: [],
       contentSafeInsets: {
-        top: Math.max(safeInset, topSafePx),
-        right: safeInset,
-        bottom: safeInset,
-        left: safeInset,
+        top: Math.max(deckle.safeInsetPx, topSafePx),
+        right: deckle.safeInsetPx,
+        bottom: deckle.safeInsetPx,
+        left: deckle.safeInsetPx,
       },
       deckleConfig: {
-        seed: Math.abs(Math.floor(seed)) || 1,
+        seed: deckle.seed,
         baseFreq: Number((0.036 * (280 / Math.max(200, shortEdge))).toFixed(5)),
-        ampPx,
-        fiberHaloPx,
+        ampPx: deckle.ampPx,
+        fiberHaloPx: deckle.pulpOutsetPx,
+        featherPx: deckle.featherPx,
+        vertexCount: deckle.vertexCount,
+        pulpOuterPathD: deckle.pulpOuterPathD,
+        pulpShiftPathD: deckle.pulpShiftPathD,
+        topLeftHighlightPathD: deckle.topLeftHighlightPathD,
       },
       skeletonGlyph: { kind: 'deckle' },
       preferMatteExportFrame: true,

@@ -9,6 +9,7 @@
  * - Stable `pageId` keys for zero-remount single-.map() 3-slot page turns.
  */
 
+import type { PostcardCraftBorderId } from './postcardBorderRegistry';
 import {
   composePageVisualSpec,
   selectEditionForSession,
@@ -21,6 +22,7 @@ import {
 import {
   createSeededRng,
   curateBodySpreads,
+  evaluateColorHarmony,
   extractAssetHexPalette,
   extractCurationFeatures,
   orderBodyWithArcAndSoftmax,
@@ -388,6 +390,7 @@ export type ZineAspectClass = 'portrait' | 'square' | 'landscape' | 'panoramic';
 export interface ZineImageAsset {
   id: number;
   ipId: number;
+  ipName?: string | null;
   mediaType?: 'image' | 'video' | string | null;
   originalFilename?: string | null;
   originalFileUri: string;
@@ -399,12 +402,31 @@ export interface ZineImageAsset {
   mimeType?: string | null;
   dominantHex?: string | null;
   paletteJson?: string | null;
+  paletteVec?: string | null;
   cldL?: string | null;
+  visualCldL?: string | null;
+  visualCldAb?: string | null;
+  visualMiniEhd?: string | null;
+  visualPHash?: string | null;
+  visualPHashFlip?: string | null;
+  groupId?: number | null;
+  stackId?: number | null;
   note?: string | null;
   notes?: string | null;
   isFavorite?: boolean;
   createdAt?: string | null;
   sourceOrder?: number | null;
+}
+
+export interface ZinePageTextOverrides {
+  /** Custom primary title (`undefined` = default, `''` = hide title). */
+  title?: string;
+  /** Custom date / subtitle line (`undefined` = default, `''` = hide subtitle). */
+  subtitle?: string;
+  /** Custom plate label / eyebrow (`undefined` = default, `''` = hide plate label). */
+  plateLabel?: string;
+  /** Custom back-face text / curatorial note override. */
+  backNote?: string;
 }
 
 export interface ZinePage {
@@ -427,6 +449,10 @@ export interface ZinePage {
   accentHexes: string[];
   /** 4-axis compositional frame mount, negative-space blocks & vector ornaments. */
   composition?: ZinePageCompositionSpec;
+  /** Optional user-edited front/back typography overrides synced from postcard editor. */
+  textOverrides?: ZinePageTextOverrides;
+  /** Optional parametric paper-craft border sunk from postcard editor (rendered inside Zine & PDF). */
+  craftBorderId?: PostcardCraftBorderId | null;
 }
 
 export type ZineEditionMode = 'volume' | 'mix';
@@ -467,6 +493,8 @@ export interface BuildZineBookInput {
   /** When true on multi-volume IPs, samples a fresh seeded 54-image edition across all eligible works. */
   shuffleAcrossLibrary?: boolean;
   maxImagesPerVolume?: number;
+  /** When true (All-IP Global Zine), inserts minimal archival IP chapter-opener divider pages between distinct IPs. */
+  isGlobalAllIp?: boolean;
 }
 
 export function filterZineEligibleImages<T extends ZineImageAsset>(images: ReadonlyArray<T>): T[] {
@@ -489,7 +517,7 @@ export function classifyZineAspect(width?: number | null, height?: number | null
   return 'square';
 }
 
-function aggregateBookPalette(images: ReadonlyArray<ZineImageAsset>, maxColors = 5): string[] {
+export function aggregateBookPalette(images: ReadonlyArray<ZineImageAsset>, maxColors = 5): string[] {
   const counts = new Map<string, number>();
   for (const img of images) {
     for (const hex of extractAssetHexPalette(img, 3)) {
@@ -674,17 +702,48 @@ export function buildZineBook(input: BuildZineBookInput): ZineBook {
       }),
     });
   } else {
-    // Reserve one 4-6 image Contact Sheet spread on richer libraries (>= 14 body images)
+    // Reserve one 4-6 image Contact Sheet spread on richer libraries (>= 14 body images),
+    // choosing the most color-and-aspect-coherent contiguous window instead of a blind midpoint slice.
     let contactSheetAssets: ZineImageAsset[] = [];
     let bodyForCuration = orderedBodyFeatures;
     if (orderedBodyFeatures.length >= 14 && (editionId === 'swiss-archive' || editionId === 'poetic-magazine' || seed % 2 === 1)) {
       const sheetCount = orderedBodyFeatures.length >= 20 ? 6 : 4;
-      const startIdx = Math.max(3, Math.floor(orderedBodyFeatures.length * 0.52));
-      const sliceEnd = Math.min(orderedBodyFeatures.length, startIdx + sheetCount);
-      if (sliceEnd - startIdx >= 4) {
-        contactSheetAssets = orderedBodyFeatures.slice(startIdx, sliceEnd).map((f) => f.asset);
+      const maxStart = orderedBodyFeatures.length - sheetCount;
+      let bestStart = Math.max(3, Math.floor(orderedBodyFeatures.length * 0.52));
+      if (bestStart > maxStart) bestStart = Math.max(0, maxStart);
+      let bestWindowCost = Number.POSITIVE_INFINITY;
+      const scanStart = Math.min(3, maxStart);
+      for (let s = scanStart; s <= maxStart; s += 1) {
+        const win = orderedBodyFeatures.slice(s, s + sheetCount);
+        if (win.some((f) => f.isExtremeAspect)) continue;
+        let cost = 0;
+        let pairs = 0;
+        let hasVeto = false;
+        for (let i = 0; i < win.length && !hasVeto; i += 1) {
+          for (let j = i + 1; j < win.length; j += 1) {
+            const h = evaluateColorHarmony(win[i].color, win[j].color);
+            if (h.veto) {
+              hasVeto = true;
+              break;
+            }
+            const ratioDiff = Math.abs(Math.log(win[i].ratio / win[j].ratio));
+            cost += h.chamferDistance * 2.0 + ratioDiff * 0.55;
+            pairs += 1;
+          }
+        }
+        if (!hasVeto && pairs > 0) {
+          const avg = cost / pairs;
+          if (avg < bestWindowCost) {
+            bestWindowCost = avg;
+            bestStart = s;
+          }
+        }
+      }
+      const sliceEnd = Math.min(orderedBodyFeatures.length, bestStart + sheetCount);
+      if (sliceEnd - bestStart >= 4) {
+        contactSheetAssets = orderedBodyFeatures.slice(bestStart, sliceEnd).map((f) => f.asset);
         bodyForCuration = [
-          ...orderedBodyFeatures.slice(0, startIdx),
+          ...orderedBodyFeatures.slice(0, bestStart),
           ...orderedBodyFeatures.slice(sliceEnd),
         ];
       }
@@ -715,8 +774,12 @@ export function buildZineBook(input: BuildZineBookInput): ZineBook {
       }
     }
 
-    const pushChapterOpener = (chapterIdx: number, sampleAssets: ZineImageAsset[]) => {
-      const metaCopy = CHAPTER_TITLES[chapterIdx] ?? CHAPTER_TITLES[0];
+    const pushChapterOpener = (
+      chapterIdx: number,
+      sampleAssets: ZineImageAsset[],
+      overrideCopy?: { title: string; subtitle: string; pageKeySuffix?: string },
+    ) => {
+      const metaCopy = overrideCopy ?? CHAPTER_TITLES[chapterIdx] ?? CHAPTER_TITLES[0];
       const previews = sampleAssets.slice(0, 4);
       const swatches = aggregateBookPalette(previews.length > 0 ? previews : [coverFeature.asset], 5);
       const chapterMeta: ZineChapterOpenerMeta = {
@@ -728,7 +791,7 @@ export function buildZineBook(input: BuildZineBookInput): ZineBook {
         previewIds: previews.map((p) => p.id),
       };
       pages.push({
-        pageId: `zine-v${safeVolumeIndex}-s${seed}-chapter-${chapterIdx + 1}`,
+        pageId: `zine-v${safeVolumeIndex}-s${seed}-chapter-${overrideCopy?.pageKeySuffix ?? chapterIdx + 1}`,
         pageNumber: pages.length + 1,
         template: 'chapter-opener',
         images: previews,
@@ -747,8 +810,16 @@ export function buildZineBook(input: BuildZineBookInput): ZineBook {
       });
     };
 
-    // Open with Chapter I whenever spreads[0] + spreads[1] aren't both multi-image dense spreads
+    const distinctGlobalIpIds = input.isGlobalAllIp
+      ? new Set(spreads.flatMap((sp) => sp.items.map((it) => it.asset.ipId)))
+      : new Set<number>();
+    const useGlobalIpDividers = Boolean(input.isGlobalAllIp && distinctGlobalIpIds.size >= 2);
+    let lastGlobalIpId: number | null = null;
+    let globalIpChapterCount = 0;
+
+    // Open with Chapter I whenever single-IP book has >=12 images and spreads[0]+spreads[1] aren't both dense
     if (
+      !useGlobalIpDividers &&
       shouldInsertChapters &&
       !(spreads[0]?.items.length > 1 && (spreads[1]?.items.length ?? 0) > 1)
     ) {
@@ -763,7 +834,26 @@ export function buildZineBook(input: BuildZineBookInput): ZineBook {
     let insertedContactSheet = false;
 
     for (let sIdx = 0; sIdx < spreads.length; sIdx += 1) {
+      if (useGlobalIpDividers && globalIpChapterCount < 6) {
+        const leadAsset = spreads[sIdx].items[0]?.asset;
+        if (leadAsset && leadAsset.ipId !== lastGlobalIpId) {
+          lastGlobalIpId = leadAsset.ipId;
+          const ipClusterAssets = spreads
+            .slice(sIdx)
+            .flatMap((sp) => sp.items.map((it) => it.asset))
+            .filter((a) => a.ipId === leadAsset.ipId);
+          const chapterIdx = globalIpChapterCount;
+          globalIpChapterCount += 1;
+          const chapterTitle = leadAsset.ipName?.trim() || `ARCHIVE ${padTwo(chapterIdx + 1)}`;
+          pushChapterOpener(chapterIdx, ipClusterAssets.slice(0, 4), {
+            title: chapterTitle,
+            subtitle: `CHAPTER ${toRomanOrdinal(chapterIdx + 1)} · ${padTwo(ipClusterAssets.length)} PLATES`,
+            pageKeySuffix: `ip-${leadAsset.ipId}-${chapterIdx + 1}`,
+          });
+        }
+      }
       if (
+        !useGlobalIpDividers &&
         shouldInsertChapters &&
         !insertedChapter2 &&
         chapter2At > 0 &&
@@ -1384,4 +1474,415 @@ export function cycleZinePageTemplate(page: ZinePage): ZinePage {
     visitedTemplateSigs: allExplored ? [currentSig] : Array.from(visited),
     composition: buildComp(next.template),
   };
+}
+
+export interface ZinePageEditPatch {
+  images?: ReadonlyArray<ZineImageAsset>;
+  editorialArchitecture?: ZinePostcardArchitecture;
+  /** When true, promotes dedicated single-image templates (cover/detail-study/full-bleed) to a standard editorial spread so the chosen architecture renders visibly. */
+  promoteToEditorialSpread?: boolean;
+  textOverrides?: ZinePageTextOverrides;
+  /** `undefined` preserves current border; `null` clears border explicitly. */
+  craftBorderId?: PostcardCraftBorderId | null;
+}
+
+export interface ZineSavedPageEditSnapshot {
+  pageIndex: number;
+  pageId?: string;
+  template?: ZinePageTemplate;
+  orientationVariant?: 'horizontal' | 'vertical';
+  bspTopology?: BspTopologyId;
+  editorialArchitecture?: ZinePostcardArchitecture;
+  imageIds?: number[];
+  textOverrides?: ZinePageTextOverrides;
+  paperFinish?: ZinePaperFinish;
+  craftBorderId?: PostcardCraftBorderId | null;
+  plateLabel?: string;
+  /** Present on snapshots produced after ordered-manifest support so reorders/inserts/deletes restore 1:1. */
+  isManifestEntry?: boolean;
+}
+
+function normalizeTextOverrides(
+  raw: ZinePageTextOverrides | undefined,
+): ZinePageTextOverrides | undefined {
+  if (!raw) return undefined;
+  const cleaned: ZinePageTextOverrides = {};
+  if (raw.title !== undefined) cleaned.title = raw.title;
+  if (raw.subtitle !== undefined) cleaned.subtitle = raw.subtitle;
+  if (raw.plateLabel !== undefined) cleaned.plateLabel = raw.plateLabel;
+  if (raw.backNote !== undefined) cleaned.backNote = raw.backNote;
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
+
+const SOLO_COMPATIBLE_TEMPLATES = new Set<ZinePageTemplate>([
+  'colophon-cover',
+  'cover-centered',
+  'asymmetric-solo-left',
+  'asymmetric-solo-right',
+  'asymmetric-editorial',
+  'optical-mat-solo',
+  'plinth-landscape',
+  'margin-note-portrait',
+  'cinematic-letterbox',
+  'full-bleed-editorial',
+  'detail-study',
+  'full-bleed-edge',
+]);
+
+const PAIR_COMPATIBLE_TEMPLATES = new Set<ZinePageTemplate>([
+  'staggered-diptych',
+  'paired-dialogue',
+  'anchor-satellite',
+  'row-justified-23',
+  'gallery-baseline',
+]);
+
+const TRIO_COMPATIBLE_TEMPLATES = new Set<ZinePageTemplate>([
+  'row-justified-23',
+  'triptych-contact',
+  'triptych-strip',
+  'gallery-baseline',
+]);
+
+/**
+ * Applies user edits (image add/remove/replace, editorial layout architecture, text overrides)
+ * cleanly onto a ZinePage while preserving `pageId` & `pageNumber` and keeping template/BSP valid.
+ */
+export function applyZinePageEdits(page: ZinePage, patch: ZinePageEditPatch): ZinePage {
+  if (page.template === 'colophon-end' || page.template === 'chapter-opener') {
+    return page;
+  }
+
+  const nextImages =
+    patch.images && patch.images.length > 0
+      ? patch.images.slice(0, 6)
+      : page.images;
+  if (nextImages.length === 0) {
+    return page;
+  }
+
+  let nextTemplate: ZinePageTemplate = page.template;
+  let nextBsp: BspTopologyId | undefined = page.bspTopology;
+  let nextOrientation = page.orientationVariant;
+  let nextArch: ZinePostcardArchitecture | undefined =
+    patch.editorialArchitecture ?? page.editorialArchitecture;
+
+  if (nextImages.length === 1) {
+    if (!SOLO_COMPATIBLE_TEMPLATES.has(nextTemplate)) {
+      nextTemplate = 'optical-mat-solo';
+    }
+    if (
+      patch.promoteToEditorialSpread &&
+      (nextTemplate === 'detail-study' || nextTemplate === 'full-bleed-edge')
+    ) {
+      nextTemplate = 'optical-mat-solo';
+    }
+    nextBsp = 'solo';
+    nextOrientation = undefined;
+    if (nextArch === 'diptych-folio') {
+      nextArch = 'gallery-magazine';
+    }
+  } else if (nextImages.length === 2) {
+    if (!PAIR_COMPATIBLE_TEMPLATES.has(nextTemplate)) {
+      nextTemplate = 'paired-dialogue';
+    }
+    const ratios = nextImages.map((img) => resolveSafeAspectRatio(img.width, img.height));
+    nextBsp = rankFeasibleBspSolutions(ratios)[0]?.solution.topology ?? 'h-2';
+    nextOrientation = nextBsp === 'v-2' ? 'vertical' : 'horizontal';
+  } else if (nextImages.length === 3) {
+    if (!TRIO_COMPATIBLE_TEMPLATES.has(nextTemplate)) {
+      nextTemplate = 'triptych-contact';
+    }
+    const ratios = nextImages.map((img) => resolveSafeAspectRatio(img.width, img.height));
+    nextBsp = rankFeasibleBspSolutions(ratios)[0]?.solution.topology ?? 'h-l1-r2';
+    nextOrientation = undefined;
+  } else {
+    nextTemplate = 'contact-sheet';
+    nextBsp = undefined;
+    nextOrientation = undefined;
+    if (
+      nextArch &&
+      nextArch !== 'contact-film-strip' &&
+      nextArch !== 'diptych-folio' &&
+      nextArch !== 'silent-border'
+    ) {
+      nextArch = 'contact-film-strip';
+    }
+  }
+
+  const nextAccents = aggregateBookPalette(nextImages, 5);
+  const editionId = page.composition?.editionId ?? 'modern-museum';
+  const primaryAspect = resolveSafeAspectRatio(nextImages[0]?.width, nextImages[0]?.height);
+  const nextComposition = composePageVisualSpec({
+    editionId,
+    template: nextTemplate,
+    pageIndex: page.pageNumber,
+    primaryAspect,
+    imageCount: nextImages.length,
+    seed: nextImages[0].id * 31 + page.pageNumber * 17,
+    variantIndex: page.visitedTemplateSigs?.length ?? 0,
+  });
+
+  const nextTextOverrides =
+    patch.textOverrides !== undefined
+      ? normalizeTextOverrides(patch.textOverrides)
+      : page.textOverrides;
+
+  const nextCraftBorderId =
+    patch.craftBorderId !== undefined ? patch.craftBorderId : page.craftBorderId;
+
+  return {
+    ...page,
+    template: nextTemplate,
+    images: [...nextImages],
+    orientationVariant: nextOrientation,
+    bspTopology: nextBsp,
+    editorialArchitecture: nextArch,
+    accentHexes: nextAccents.length > 0 ? nextAccents : page.accentHexes,
+    composition: nextComposition,
+    textOverrides: nextTextOverrides,
+    craftBorderId: nextCraftBorderId ?? undefined,
+  };
+}
+
+/**
+ * Re-applies saved per-page edits (refreshed template/architecture, edited images, text overrides,
+ * and single-page paper finishes) onto a freshly built ZineBook when reopening a saved edition.
+ */
+export function applySavedPageEditsToBook(
+  book: ZineBook,
+  snapshots: ReadonlyArray<ZineSavedPageEditSnapshot>,
+  assetById: ReadonlyMap<number, ZineImageAsset>,
+): { book: ZineBook; pagePaperOverrides: Record<string, ZinePaperFinish> } {
+  const pagePaperOverrides: Record<string, ZinePaperFinish> = {};
+  if (snapshots.length === 0) {
+    return { book, pagePaperOverrides };
+  }
+
+  const hasManifest = snapshots.some((s) => s.isManifestEntry);
+  let nextPages: ZinePage[];
+
+  if (hasManifest) {
+    const baseById = new Map<string, ZinePage>();
+    for (const pg of book.pages) {
+      baseById.set(pg.pageId, pg);
+    }
+    const baseColophonEnd = book.pages.find((pg) => pg.template === 'colophon-end') ?? null;
+    const baseCover =
+      book.pages.find((pg) => pg.template === 'colophon-cover' || pg.template === 'cover-centered') ??
+      null;
+    const reconstructed: ZinePage[] = [];
+
+    for (const snap of snapshots) {
+      const tpl = snap.template ?? 'optical-mat-solo';
+      if (tpl === 'colophon-end') {
+        const endPage: ZinePage = baseColophonEnd
+          ? { ...baseColophonEnd, pageId: snap.pageId ?? baseColophonEnd.pageId }
+          : {
+              pageId: snap.pageId ?? `zine-end-${reconstructed.length}`,
+              pageNumber: reconstructed.length + 1,
+              template: 'colophon-end',
+              images: [],
+              plateLabel: 'END',
+              accentHexes: book.bookPaletteHexes.slice(0, 5),
+            };
+        reconstructed.push(endPage);
+        if (snap.paperFinish) {
+          pagePaperOverrides[endPage.pageId] = snap.paperFinish;
+        }
+        continue;
+      }
+
+      const resolvedImages = (snap.imageIds ?? [])
+        .map((id) => assetById.get(id))
+        .filter((img): img is ZineImageAsset => Boolean(img));
+
+      if (tpl !== 'chapter-opener' && resolvedImages.length === 0) {
+        continue;
+      }
+
+      const matchedBase =
+        (snap.pageId ? baseById.get(snap.pageId) : undefined) ??
+        ((tpl === 'colophon-cover' || tpl === 'cover-centered') && baseCover
+          ? baseCover
+          : undefined);
+      const pageId = snap.pageId ?? matchedBase?.pageId ?? `zine-restored-${reconstructed.length}`;
+
+      if (tpl === 'chapter-opener') {
+        const chapterPage: ZinePage = matchedBase
+          ? {
+              ...matchedBase,
+              pageId,
+              images: resolvedImages.length > 0 ? resolvedImages : matchedBase.images,
+              plateLabel: snap.plateLabel ?? matchedBase.plateLabel,
+              craftBorderId: snap.craftBorderId ?? undefined,
+            }
+          : {
+              pageId,
+              pageNumber: reconstructed.length + 1,
+              template: 'chapter-opener',
+              images: resolvedImages,
+              plateLabel: snap.plateLabel ?? `CH.${String(reconstructed.length + 1).padStart(2, '0')}`,
+              accentHexes: aggregateBookPalette(resolvedImages, 5),
+              craftBorderId: snap.craftBorderId ?? undefined,
+            };
+        reconstructed.push(chapterPage);
+        if (snap.paperFinish) {
+          pagePaperOverrides[pageId] = snap.paperFinish;
+        }
+        continue;
+      }
+
+      const primary = resolvedImages[0];
+      const primaryAspect = resolveSafeAspectRatio(primary.width, primary.height);
+      const seedPage: ZinePage = {
+        ...(matchedBase ?? {}),
+        pageId,
+        pageNumber: reconstructed.length + 1,
+        template: tpl,
+        images: resolvedImages,
+        orientationVariant: snap.orientationVariant ?? matchedBase?.orientationVariant,
+        bspTopology: snap.bspTopology ?? matchedBase?.bspTopology,
+        editorialArchitecture: snap.editorialArchitecture ?? matchedBase?.editorialArchitecture,
+        plateLabel:
+          snap.plateLabel ??
+          matchedBase?.plateLabel ??
+          `PLATE ${String(reconstructed.length + 1).padStart(2, '0')}`,
+        accentHexes: aggregateBookPalette(resolvedImages, 5),
+        composition:
+          matchedBase?.composition ??
+          composePageVisualSpec({
+            editionId: book.editionId,
+            template: tpl,
+            pageIndex: reconstructed.length,
+            primaryAspect,
+            imageCount: resolvedImages.length,
+            seed: primary.id * 31 + reconstructed.length * 17,
+            variantIndex: 0,
+          }),
+        textOverrides: normalizeTextOverrides(snap.textOverrides),
+        craftBorderId: snap.craftBorderId ?? undefined,
+      };
+      let updated = applyZinePageEdits(seedPage, {
+        images: resolvedImages,
+        editorialArchitecture: snap.editorialArchitecture,
+        textOverrides: snap.textOverrides,
+        craftBorderId: snap.craftBorderId,
+      });
+      const canUseTemplate =
+        (updated.images.length === 1 && SOLO_COMPATIBLE_TEMPLATES.has(tpl)) ||
+        (updated.images.length === 2 && PAIR_COMPATIBLE_TEMPLATES.has(tpl)) ||
+        (updated.images.length === 3 && TRIO_COMPATIBLE_TEMPLATES.has(tpl)) ||
+        (updated.images.length >= 4 && tpl === 'contact-sheet');
+      if (canUseTemplate) {
+        updated = {
+          ...updated,
+          template: tpl,
+          orientationVariant: snap.orientationVariant ?? updated.orientationVariant,
+          bspTopology: snap.bspTopology ?? updated.bspTopology,
+        };
+      }
+      reconstructed.push(updated);
+      if (snap.paperFinish) {
+        pagePaperOverrides[updated.pageId] = snap.paperFinish;
+      }
+    }
+
+    const hasContent = reconstructed.some(
+      (pg) => pg.template !== 'colophon-end' && pg.template !== 'chapter-opener' && pg.images.length > 0,
+    );
+    nextPages = hasContent ? reconstructed : [...book.pages];
+  } else {
+    nextPages = [...book.pages];
+    for (const snap of snapshots) {
+      const target = nextPages[snap.pageIndex];
+      if (!target || target.template === 'colophon-end' || target.template === 'chapter-opener') {
+        continue;
+      }
+      if (Array.isArray(snap.imageIds) && snap.imageIds.length === 0) {
+        continue;
+      }
+      const resolvedImages =
+        snap.imageIds && snap.imageIds.length > 0
+          ? snap.imageIds
+              .map((id) => assetById.get(id))
+              .filter((img): img is ZineImageAsset => Boolean(img))
+          : target.images;
+      if (resolvedImages.length === 0) {
+        continue;
+      }
+      let updated = applyZinePageEdits(target, {
+        images: resolvedImages,
+        editorialArchitecture: snap.editorialArchitecture,
+        textOverrides: snap.textOverrides,
+        craftBorderId: snap.craftBorderId,
+      });
+      if (snap.template && updated.images.length > 0) {
+        const canUseTemplate =
+          (updated.images.length === 1 && SOLO_COMPATIBLE_TEMPLATES.has(snap.template)) ||
+          (updated.images.length === 2 && PAIR_COMPATIBLE_TEMPLATES.has(snap.template)) ||
+          (updated.images.length === 3 && TRIO_COMPATIBLE_TEMPLATES.has(snap.template)) ||
+          (updated.images.length >= 4 && snap.template === 'contact-sheet');
+        if (canUseTemplate) {
+          updated = {
+            ...updated,
+            template: snap.template,
+            orientationVariant: snap.orientationVariant ?? updated.orientationVariant,
+            bspTopology: snap.bspTopology ?? updated.bspTopology,
+          };
+        }
+      }
+      nextPages[snap.pageIndex] = updated;
+      if (snap.paperFinish) {
+        pagePaperOverrides[updated.pageId] = snap.paperFinish;
+      }
+    }
+  }
+
+  const renumberedPages = nextPages.map((pg, idx) => ({ ...pg, pageNumber: idx + 1 }));
+  const uniqueImgs: ZineImageAsset[] = [];
+  const seenIds = new Set<number>();
+  for (const pg of renumberedPages) {
+    if (pg.template === 'colophon-end' || pg.template === 'chapter-opener') continue;
+    for (const img of pg.images) {
+      if (!seenIds.has(img.id)) {
+        seenIds.add(img.id);
+        uniqueImgs.push(img);
+      }
+    }
+  }
+
+  return {
+    book: {
+      ...book,
+      pages: renumberedPages,
+      volumeImageCount: uniqueImgs.length,
+      bookPaletteHexes: aggregateBookPalette(uniqueImgs, 6),
+    },
+    pagePaperOverrides,
+  };
+}
+
+/**
+ * Serializes current ordered page manifest (layouts, image lists, text overrides, craft borders,
+ * and per-page paper finishes including chapter/colophon pages) for `zine_editions.pageEditsJson`.
+ */
+export function buildSavedPageEditSnapshots(
+  book: ZineBook,
+  pagePaperOverrides: Readonly<Record<string, ZinePaperFinish>>,
+): ZineSavedPageEditSnapshot[] {
+  return book.pages.map((pg, pageIndex) => ({
+    pageIndex,
+    pageId: pg.pageId,
+    template: pg.template,
+    orientationVariant: pg.orientationVariant,
+    bspTopology: pg.bspTopology,
+    editorialArchitecture: pg.editorialArchitecture,
+    imageIds: pg.images.map((img) => img.id),
+    textOverrides: pg.textOverrides,
+    paperFinish: pagePaperOverrides[pg.pageId],
+    craftBorderId: pg.craftBorderId ?? undefined,
+    plateLabel: pg.plateLabel,
+    isManifestEntry: true,
+  }));
 }

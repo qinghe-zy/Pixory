@@ -1,4 +1,5 @@
 import type { PixorySpace } from '../database';
+import { registerPersonalSessionCleanup } from '../services/personalSessionCleanup';
 import { ScopedLruCache, type ScopedLruCacheOptions } from '../services/scopedLruCache';
 
 const DEFAULT_SESSION_CAPACITY = 8;
@@ -84,6 +85,27 @@ function sortObjectKeys(value: unknown): unknown {
 }
 
 export const mediaReaderSessionCache = new MediaReaderSessionCache();
+const mediaReaderOrderedIdsCache = new ScopedLruCache<readonly number[]>({
+  maxEntries: 12,
+  ttlMs: DEFAULT_SESSION_TTL_MS,
+});
+
+export function getMediaReaderOrderedIdsSession(
+  space: PixorySpace,
+  contextKey: string,
+  mutationVersion: number,
+): readonly number[] | undefined {
+  return mediaReaderOrderedIdsCache.get(space, createSessionKey(contextKey, mutationVersion));
+}
+
+export function setMediaReaderOrderedIdsSession(
+  space: PixorySpace,
+  contextKey: string,
+  mutationVersion: number,
+  orderedIds: readonly number[],
+): void {
+  mediaReaderOrderedIdsCache.set(space, createSessionKey(contextKey, mutationVersion), orderedIds);
+}
 
 export function getMediaReaderSession<T>(
   space: PixorySpace,
@@ -104,4 +126,7 @@ export function setMediaReaderSession<T>(
 
 export function clearPersonalMediaReaderSessions(): void {
   mediaReaderSessionCache.clearSpace('personal');
+  mediaReaderOrderedIdsCache.clearScope('personal');
 }
+
+registerPersonalSessionCleanup('mediaReaderSessionCache', clearPersonalMediaReaderSessions);

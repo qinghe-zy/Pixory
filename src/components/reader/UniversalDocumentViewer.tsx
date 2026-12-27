@@ -12,6 +12,8 @@ import React, {
 } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  Linking,
   Pressable,
   StyleProp,
   StyleSheet,
@@ -472,6 +474,24 @@ export const UniversalDocumentViewer = forwardRef<
     [format]
   );
 
+  const handleShouldStartLoadWithRequest = useCallback((request: { url: string }) => {
+    const url = request.url;
+    if (!url) return false;
+    if (url === 'about:blank' || url.startsWith('data:')) {
+      return true;
+    }
+    // Block non-HTTP(S) schemes (file://, intent://, javascript:, tel:, sms:, market:) inside document reader.
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      return false;
+    }
+    const displayUrl = url.length > 80 ? `${url.slice(0, 77)}...` : url;
+    Alert.alert('打开外部链接', `即将离开文档预览并在外部浏览器中访问：\n${displayUrl}`, [
+      { text: '取消', style: 'cancel' },
+      { text: '前往', onPress: () => { void Linking.openURL(url).catch(() => undefined); } },
+    ]);
+    return false;
+  }, []);
+
   if (loading) {
     return (
       <View style={[styles.centerState, style]}>
@@ -546,14 +566,19 @@ export const UniversalDocumentViewer = forwardRef<
       {renderedHtml ? (
         <WebView
           ref={webViewRef}
-          allowFileAccess={true}
-          allowFileAccessFromFileURLs={true}
+          allowFileAccess={false}
+          allowFileAccessFromFileURLs={false}
+          allowUniversalAccessFromFileURLs={false}
           domStorageEnabled={true}
+          javaScriptCanOpenWindowsAutomatically={false}
           javaScriptEnabled={true}
+          mixedContentMode="never"
           onError={(e) => setErrorMessage(e.nativeEvent.description)}
           onMessage={handleWebViewMessage}
-          originWhitelist={['*']}
+          onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
+          originWhitelist={['about:blank', 'data:*']}
           scalesPageToFit={false}
+          setSupportMultipleWindows={false}
           showsHorizontalScrollIndicator={false}
           showsVerticalScrollIndicator={false}
           source={{ html: renderedHtml, baseUrl: 'about:blank' }}

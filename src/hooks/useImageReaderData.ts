@@ -7,19 +7,26 @@ import {
   type ImageListItem,
 } from '../database';
 import { buildMediaReaderCursorRequest } from '../media/mediaReaderContextQuery';
+import {
+  createMediaReaderContextKey,
+  getMediaReaderOrderedIdsSession,
+  setMediaReaderOrderedIdsSession,
+} from '../media/mediaReaderSessionCache';
 import type { ImageViewerContext } from '../navigation/imageViewerContext';
 import {
+  getAssetMutationVersion,
   subscribeAssetMutations,
   type AssetMutationPatch,
 } from '../services/assetMutationEvents';
 import { getDataEpoch } from '../services/dataEpochService';
 
-const INITIAL_HYDRATE_RADIUS = 30;
+const INITIAL_HYDRATE_RADIUS = 6;
 const RANGE_HYDRATE_BATCH_SIZE = 60;
 
 export interface UseImageReaderDataOptions {
   context: ImageViewerContext;
   initialImageId: number;
+  initialImage?: ImageListItem | null;
   anchorImageIdRef?: MutableRefObject<number | null>;
   refreshToken?: number;
   onEmptyClose: () => void;
@@ -49,21 +56,53 @@ export interface UseImageReaderDataResult {
 export function useImageReaderData({
   context,
   initialImageId,
+  initialImage = null,
   anchorImageIdRef,
   refreshToken = 0,
   onEmptyClose,
 }: UseImageReaderDataOptions): UseImageReaderDataResult {
-  const [orderedIds, setOrderedIds] = useState<number[]>([]);
-  const [itemsById, setItemsById] = useState<Map<number, ImageListItem>>(() => new Map());
-  const [initialIndex, setInitialIndex] = useState(0);
-  const [isLoading, setIsLoading] = useState(true);
-  const [hasCompletedInitialLoad, setHasCompletedInitialLoad] = useState(false);
+  const canonicalContextKey = useMemo(() => createMediaReaderContextKey(context), [context]);
+  const initialMutationVersion =
+    getDataEpoch('media', context.space) * 1_000_000 + getAssetMutationVersion(context.space);
+  const initialCachedIds = getMediaReaderOrderedIdsSession(
+    context.space,
+    canonicalContextKey,
+    initialMutationVersion,
+  );
+  const validInitialImage = initialImage && initialImage.id === initialImageId ? initialImage : null;
+  const cachedContainsInitial = Boolean(initialCachedIds && initialCachedIds.includes(initialImageId));
+
+  const [orderedIds, setOrderedIds] = useState<number[]>(() => {
+    if (cachedContainsInitial && initialCachedIds) {
+      return [...initialCachedIds];
+    }
+    return validInitialImage ? [validInitialImage.id] : [];
+  });
+  const [itemsById, setItemsById] = useState<Map<number, ImageListItem>>(() => {
+    const map = new Map<number, ImageListItem>();
+    if (validInitialImage) {
+      map.set(validInitialImage.id, validInitialImage);
+    }
+    return map;
+  });
+  const [initialIndex, setInitialIndex] = useState<number>(() => {
+    if (cachedContainsInitial && initialCachedIds) {
+      return Math.max(0, initialCachedIds.indexOf(initialImageId));
+    }
+    return 0;
+  });
+  const [isLoading, setIsLoading] = useState(() => !(validInitialImage || cachedContainsInitial));
+  const [hasCompletedInitialLoad, setHasCompletedInitialLoad] = useState(() =>
+    Boolean(cachedContainsInitial && validInitialImage),
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const contextRef = useRef(context);
   contextRef.current = context;
-  const orderedIdsRef = useRef<number[]>([]);
+  const initialImageRef = useRef<ImageListItem | null>(validInitialImage);
+  initialImageRef.current = validInitialImage;
+  const orderedIdsRef = useRef<number[]>(orderedIds);
   orderedIdsRef.current = orderedIds;
   const itemsByIdRef = useRef<Map<number, ImageListItem>>(itemsById);
   itemsByIdRef.current = itemsById;
@@ -73,7 +112,7 @@ export function useImageReaderData({
   onEmptyCloseRef.current = onEmptyClose;
   const shouldCloseOnDeletedEmptyRef = useRef(false);
 
-  const contextKey = useMemo(() => JSON.stringify(context), [context]);
+  const contextKey = canonicalContextKey;
   const mediaEpoch = useMemo(
     () => getDataEpoch('media', context.space),
     [context.space, contextKey, initialImageId, reloadNonce, refreshToken],
@@ -154,8 +193,21 @@ export function useImageReaderData({
     shouldCloseOnDeletedEmptyRef.current = false;
 
     async function loadInitial() {
-      setIsLoading(true);
-      setHasCompletedInitialLoad(false);
+      const seedImg = initialImageRef.current;
+      const mutationVersion =
+        getDataEpoch('media', ctx.space) * 1_000_000 + getAssetMutationVersion(ctx.space);
+      const cachedIds =
+        reloadNonce === 0
+          ? getMediaReaderOrderedIdsSession(ctx.space, contextKey, mutationVersion)
+          : undefined;
+      const canUseCachedIds = Boolean(cachedIds && cachedIds.includes(anchorImageIdRef?.current ?? initialImageId));
+
+      if (!seedImg && !canUseCachedIds) {
+        setIsLoading(true);
+      }
+      if (!canUseCachedIds) {
+        setHasCompletedInitialLoad(false);
+      }
       setErrorMessage(null);
 
       try {
@@ -172,8 +224,13 @@ export function useImageReaderData({
 
         let nextIds: number[] = [];
         const seededMap = new Map<number, ImageListItem>();
+        if (seedImg) {
+          seededMap.set(seedImg.id, seedImg);
+        }
 
-        if (ctx.type === 'ip-recent') {
+        if (canUseCachedIds && cachedIds) {
+          nextIds = [...cachedIds];
+        } else if (ctx.type === 'ip-recent') {
           const items = await runWithDatabaseSpace(ctx.space, (db) =>
             imageRepository.findRecentByIpId(db, ctx.ipId, ctx.limit),
           );
@@ -202,14 +259,18 @@ export function useImageReaderData({
         const anchorId = anchorImageIdRef?.current ?? initialImageId;
         let targetIdx = Math.max(0, nextIds.indexOf(anchorId));
 
-        if (seededMap.size === 0 && nextIds.length > 0) {
-          const windowStart = Math.max(0, targetIdx - INITIAL_HYDRATE_RADIUS);
-          const windowEnd = Math.min(nextIds.length - 1, targetIdx + INITIAL_HYDRATE_RADIUS);
-          const initialSlice = nextIds.slice(windowStart, windowEnd + 1);
+        const windowStart = Math.max(0, targetIdx - INITIAL_HYDRATE_RADIUS);
+        const windowEnd = Math.min(nextIds.length - 1, targetIdx + INITIAL_HYDRATE_RADIUS);
+        const initialSlice = nextIds.length > 0 ? nextIds.slice(windowStart, windowEnd + 1) : [];
+        const missingFromSeed = initialSlice.filter(
+          (id) => !seededMap.has(id) && !itemsByIdRef.current.has(id),
+        );
+
+        if (missingFromSeed.length > 0) {
           const includeDeleted =
             ctx.type === 'media-query' && Boolean(ctx.request.deletedOnly);
           const hydrated = await runWithDatabaseSpace(ctx.space, (db) =>
-            imageRepository.findByIds(db, initialSlice, {
+            imageRepository.findByIds(db, missingFromSeed, {
               includeDeleted,
               mediaType: 'all',
             }),
@@ -223,15 +284,31 @@ export function useImageReaderData({
           // For explicit image-scope, always prune any IDs from initialSlice that no longer exist in DB
           if (ctx.type === 'image-scope') {
             const existingWindowIds = new Set(hydrated.map((item) => item.id));
-            const windowSet = new Set(initialSlice);
+            if (seedImg) {
+              existingWindowIds.add(seedImg.id);
+            }
+            const windowSet = new Set(missingFromSeed);
             nextIds = nextIds.filter((id) => !windowSet.has(id) || existingWindowIds.has(id));
             targetIdx = Math.max(0, nextIds.indexOf(anchorId));
           }
         }
 
+        if (nextIds.length > 0 && ctx.type !== 'image-scope') {
+          setMediaReaderOrderedIdsSession(ctx.space, contextKey, mutationVersion, nextIds);
+        }
+
         orderedIdsRef.current = nextIds;
         setOrderedIds(nextIds);
-        setItemsById(seededMap);
+        setItemsById((prev) => {
+          if (seededMap.size === 0) {
+            return prev;
+          }
+          const merged = new Map(prev);
+          for (const [id, item] of seededMap.entries()) {
+            merged.set(id, item);
+          }
+          return merged;
+        });
         setInitialIndex(targetIdx);
       } catch (error) {
         if (isMounted && generation === loadGenRef.current) {

@@ -1,4 +1,4 @@
-import { ActivityIndicator, AppState, Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, AppState, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { Ionicons, MaterialIcons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppDialog } from '../components/AppDialog';
 import { LightFormSection } from '../components/LightFormSection';
+import { UnprintedPlatePlaceholder } from '../components/gallery/UnprintedPlatePlaceholder';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { QuickCreateGroupDialog, SmartCompletionInput, UnifiedTagPicker } from '../components/taxonomy';
 import { DEFAULT_GROUP_TYPE } from '../constants/groups';
@@ -941,9 +942,17 @@ export function ImportImagesScreen({
             <View style={styles.targetHeroIdentity}>
               <View style={styles.targetHeroThumb}>
                 {allIps.find((item) => item.id === targetIpId)?.coverThumbnailFileUri ? (
-                  <Image resizeMode="cover" source={{ uri: allIps.find((item) => item.id === targetIpId)?.coverThumbnailFileUri ?? undefined }} style={styles.targetHeroImage} />
+                  <ExpoImage
+                    allowDownscaling
+                    cachePolicy={space === 'personal' ? 'memory' : 'memory-disk'}
+                    contentFit="cover"
+                    recyclingKey={allIps.find((item) => item.id === targetIpId)?.coverThumbnailFileUri ?? undefined}
+                    source={{ uri: allIps.find((item) => item.id === targetIpId)?.coverThumbnailFileUri ?? undefined }}
+                    style={styles.targetHeroImage}
+                    transition={0}
+                  />
                 ) : (
-                  <Text style={styles.targetHeroInitial}>{(ip?.name ?? 'IP').slice(0, 1)}</Text>
+                  <UnprintedPlatePlaceholder micro tone="subtle" variantSeed={targetIpId} />
                 )}
                 <View style={styles.targetHeroBadge}><Text style={styles.targetHeroBadgeText}>IP</Text></View>
               </View>
@@ -995,9 +1004,17 @@ export function ImportImagesScreen({
                   >
                     <View style={styles.ipPickerItemThumb}>
                       {item.coverThumbnailFileUri ? (
-                        <Image resizeMode="cover" source={{ uri: item.coverThumbnailFileUri }} style={styles.ipPickerItemThumbImage} />
+                        <ExpoImage
+                          allowDownscaling
+                          cachePolicy={space === 'personal' ? 'memory' : 'memory-disk'}
+                          contentFit="cover"
+                          recyclingKey={item.coverThumbnailFileUri}
+                          source={{ uri: item.coverThumbnailFileUri }}
+                          style={styles.ipPickerItemThumbImage}
+                          transition={0}
+                        />
                       ) : (
-                        <Text style={styles.ipPickerItemThumbInitial}>{item.name.slice(0, 1)}</Text>
+                        <UnprintedPlatePlaceholder micro tone="subtle" variantSeed={item.id} />
                       )}
                     </View>
                     <View style={styles.ipPickerItemCopy}>
@@ -1048,7 +1065,15 @@ export function ImportImagesScreen({
               <View style={styles.previewRow}>
                 {pickedAssets.map((asset, index) => (
                   <View key={`${getPickedImageKey(asset)}-${index}`} style={styles.previewCard}>
-                    <Image resizeMode="cover" source={{ uri: asset.uri }} style={styles.previewImage} />
+                    <ExpoImage
+                      allowDownscaling
+                      cachePolicy={space === 'personal' ? 'memory' : 'memory-disk'}
+                      contentFit="cover"
+                      recyclingKey={asset.uri}
+                      source={{ uri: asset.uri }}
+                      style={styles.previewImage}
+                      transition={0}
+                    />
                     <Pressable
                       accessibilityLabel={`移除第 ${index + 1} 张已选图片`}
                       accessibilityRole="button"
@@ -1310,7 +1335,7 @@ export function ImportImagesScreen({
         <View style={styles.queueSummary}>
           <View style={styles.queueSummaryTop}>
             <View style={styles.queueThumbStack}>
-              {queuePreviewItems.map((item, index) => item.uri ? <Image key={`${item.key}-${index}`} resizeMode="cover" source={{ uri: item.uri }} style={[styles.queueThumb, index > 0 && styles.queueThumbOffset]} /> : <View key={`${item.key}-${index}`} style={[styles.queueThumb, styles.queueThumbFallback, index > 0 && styles.queueThumbOffset]}><MaterialIcons color="#ffffff" name="movie" size={16} /></View>)}
+              {queuePreviewItems.map((item, index) => item.uri ? <ExpoImage key={`${item.key}-${index}`} allowDownscaling cachePolicy={space === 'personal' ? 'memory' : 'memory-disk'} contentFit="cover" recyclingKey={item.uri} source={{ uri: item.uri }} style={[styles.queueThumb, index > 0 && styles.queueThumbOffset]} transition={0} /> : <View key={`${item.key}-${index}`} style={[styles.queueThumb, styles.queueThumbFallback, index > 0 && styles.queueThumbOffset]}><MaterialIcons color="#ffffff" name="movie" size={16} /></View>)}
               {selectedAssetCount > 3 ? <View style={styles.queueCountBubble}><Text style={styles.queueCountText}>+{selectedAssetCount - 3}</Text></View> : null}
               {selectedAssetCount === 0 ? <View style={styles.queueEmptyThumb}><MaterialIcons color={colors.text.tertiary} name="photo-library" size={18} /></View> : null}
             </View>

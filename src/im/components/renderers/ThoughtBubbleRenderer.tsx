@@ -3,6 +3,7 @@ import { Animated, GestureResponderEvent, Pressable, StyleSheet, Text, View } fr
 import { Ionicons } from '@expo/vector-icons';
 import { useImTheme } from '../../theme/ImThemeProvider';
 import type { BubbleRendererProps } from '../../registry/bubbleRegistry';
+import { CompanionAvatarPlaceholder } from '../../../components/common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../../../components/SecureImage';
 import { ImBubbleBeak } from '../common/ImBubbleBeak';
 import { sanitizeThoughtForUi } from '../../engine/tagAwareStreamParser';
@@ -116,16 +117,12 @@ export const ThoughtBubbleRenderer = React.memo(function ThoughtBubbleRenderer({
                 uri={companionAvatarUri}
               />
             ) : (
-              <View
-                style={[
-                  styles.roleDefaultAvatar,
-                  { borderRadius: theme.radii.avatarRadius },
-                ]}
-              >
-                <Text style={styles.roleDefaultAvatarText}>
-                  {companionName.slice(0, 1)}
-                </Text>
-              </View>
+              <CompanionAvatarPlaceholder
+                iconSize={20}
+                seed={companionName}
+                style={{ borderRadius: theme.radii.avatarRadius }}
+                tone="soft"
+              />
             )}
           </Pressable>
         </Animated.View>

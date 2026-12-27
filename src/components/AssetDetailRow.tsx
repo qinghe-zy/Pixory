@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { memo } from 'react';
-import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
 import { GestureDetector } from 'react-native-gesture-handler';
 
 import type { ImageListItem, PixorySpace } from '../database';
@@ -175,10 +175,10 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   pressed: {
-    opacity: 0.84,
+    backgroundColor: '#F3F4F6',
   },
   row: {
-    ...shadows.sm,
+    ...(Platform.OS === 'ios' ? shadows.sm : null),
     alignItems: 'center',
     backgroundColor: colors.background.surface,
     borderColor: colors.border.default,

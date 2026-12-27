@@ -198,7 +198,7 @@ test('current-thread role export is scoped to the visible branch and lives in se
   assert.match(sessionConfigSource, /getExportableRoleCardIdForThread/);
   assert.match(sessionConfigSource, /currentRoleCardId/);
   assert.match(sessionConfigSource, /disabled=\{!threadId \|\| !currentRoleCardId \|\| exportingRolePackage\}/);
-  assert.match(sessionConfigSource, /Alert\.alert\('导出私密角色包'/);
+  assert.match(sessionConfigSource, /(?:Alert\.alert\(|title:\s*)'导出私密角色包'/);
   assert.match(sessionConfigSource, /导出当前角色包/);
 });
 

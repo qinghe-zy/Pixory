@@ -58,7 +58,7 @@ import { SecureImage } from '../components/SecureImage';
 import { GroupCategoryManagerSheet } from '../components/taxonomy';
 import { resolvePersonalCoverBlurRadius } from '../constants/privacy';
 import { groupRepository, ipRepository, runWithDatabaseSpace, type GlobalGroupListItem, type IpListItem, type PixorySpace } from '../database';
-import { radius, shadows, spacing, typography } from '../design/tokens';
+import { colors, radius, shadows, spacing, typography } from '../design/tokens';
 import { useOrganizeBackdrop } from '../hooks/useOrganizeBackdrop';
 import { usePagedScreenLoad } from '../hooks/usePagedScreenLoad';
 import { useCompactHeaderAnimation } from '../hooks/useCompactHeaderAnimation';
@@ -120,6 +120,7 @@ export function GlobalGroupsScreen({
     : insets.top;
   const { width: windowWidth } = useWindowDimensions();
   const isNarrowHeader = windowWidth < 400;
+  const isVeryNarrowHeader = windowWidth < 380;
   const floatingFooterHeight = useContext(FloatingFooterContext);
   const sectionListRef = useRef<SectionList<GroupSectionRow, GroupSection> | null>(null);
   const listViewportHeightRef = useRef(0);
@@ -142,6 +143,7 @@ export function GlobalGroupsScreen({
   const {
     items: groups,
     isLoading,
+    showSkeleton,
     isLoadingMore,
     errorMessage,
     loadMore,
@@ -158,8 +160,9 @@ export function GlobalGroupsScreen({
     }),
     {
       deferUntilInteractions: true,
-      deferDelayMs: space === 'personal' ? 220 : 0,
-      minSkeletonDurationMs: space === 'personal' ? 260 : 0,
+      deferDelayMs: space === 'personal' ? 60 : 0,
+      minSkeletonDurationMs: 0,
+      skeletonShowDelayMs: space === 'personal' ? 120 : 0,
       enabled: hasActivated,
       requestKey: JSON.stringify(['GlobalGroupsScreen:groups', space, selectedIpId, refreshToken]),
       getItemKey: (group) => group.id,
@@ -403,14 +406,17 @@ export function GlobalGroupsScreen({
             onPress={() => onCreateGroup?.(selectedIpId ?? undefined)}
             style={({ pressed }) => [
               isImmersive ? [styles.newBtnGlass, glassPillStyles.idlePill] : styles.newBtn,
+              isVeryNarrowHeader && styles.newBtnIconOnly,
               pressed && styles.pressed,
             ]}
           >
             {isImmersive ? <GlassPillOverlay /> : null}
             <MaterialIcons name="add" size={14} color={isImmersive ? glassSurfaceColors.idleIcon : protoColors.onPrimary} />
-            <Text style={[styles.newBtnText, isImmersive && [styles.newBtnTextGlass, glassTypographyShadow]]}>
-              {isNarrowHeader ? '新建' : '新建分组'}
-            </Text>
+            {!isVeryNarrowHeader ? (
+              <Text style={[styles.newBtnText, isImmersive && [styles.newBtnTextGlass, glassTypographyShadow]]}>
+                {isNarrowHeader ? '新建' : '新建分组'}
+              </Text>
+            ) : null}
           </Pressable>
         ) : onCreateFirstIp ? (
           <Pressable
@@ -432,7 +438,7 @@ export function GlobalGroupsScreen({
         ) : null}
       </View>
     ),
-    [canCreateGroupDirectly, groupLayout, handleToggleGroupLayout, isImmersive, isNarrowHeader, onCreateFirstIp, onCreateGroup, selectedIpId],
+    [canCreateGroupDirectly, groupLayout, handleToggleGroupLayout, isImmersive, isNarrowHeader, isVeryNarrowHeader, onCreateFirstIp, onCreateGroup, selectedIpId],
   );
 
   const compactRightAction = useMemo(
@@ -758,14 +764,14 @@ export function GlobalGroupsScreen({
 
   const listEmptyElement = useMemo(() => {
     if (isLoading) {
-      return (
+      return showSkeleton ? (
         <ListSkeleton
           active={isActive}
           showHeader={false}
           tone={isImmersive ? 'glass' : 'default'}
           variant={isImmersive ? groupLayout : 'list'}
         />
-      );
+      ) : null;
     }
     if (groups.length > 0) {
       return null;
@@ -1061,6 +1067,8 @@ const GlobalGroupCard = memo(function GlobalGroupCard({
 });
 
 const GroupCardCopy = memo(function GroupCardCopy({ group, onOpenMenu }: { group: GlobalGroupListItem; onOpenMenu: (group: GlobalGroupListItem, anchorX: number, anchorY: number) => void }) {
+  const formattedDate = formatDate(group.recentUpdatedAt);
+  const isPureNumericDate = /^[0-9\-/.\s:]+$/.test(formattedDate);
   return (
     <View style={styles.groupBody}>
       <View>
@@ -1089,8 +1097,14 @@ const GroupCardCopy = memo(function GroupCardCopy({ group, onOpenMenu }: { group
             textStyle={styles.groupFooterMeta}
             videoCount={group.videoCount}
           />
-          <Text numberOfLines={1} style={[styles.groupFooterMeta, styles.groupFooterDate]}>
-            {formatDate(group.recentUpdatedAt)}
+          <Text
+            numberOfLines={1}
+            style={[
+              isPureNumericDate ? styles.groupFooterMeta : styles.groupFooterMetaFallback,
+              styles.groupFooterDate,
+            ]}
+          >
+            {formattedDate}
           </Text>
         </View>
         <View style={styles.groupActions}>
@@ -1283,6 +1297,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 4,
   },
+  newBtnIconOnly: {
+    paddingHorizontal: 0,
+    width: 28,
+  },
   newBtnText: {
     fontFamily: typography.family.base,
     fontSize: 11,
@@ -1441,7 +1459,8 @@ const styles = StyleSheet.create({
     fontSize: 15,
     lineHeight: 20,
     fontWeight: '600',
-    color: protoColors.primary,
+    includeFontPadding: false,
+    color: colors.list.inkPrimary,
     letterSpacing: -0.075, // -0.005em
     flex: 1,
     paddingRight: 8,
@@ -1454,14 +1473,16 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 14,
     fontWeight: '600',
+    includeFontPadding: false,
     letterSpacing: 0.66,
-    color: protoColors.secondary,
+    color: colors.list.inkSecondary,
   },
   groupDescription: {
     fontFamily: typography.family.base,
     fontSize: 11,
     lineHeight: 14,
-    color: protoColors.secondary,
+    includeFontPadding: false,
+    color: colors.list.inkSecondary,
     marginTop: 2,
   },
   groupFooter: {
@@ -1483,10 +1504,22 @@ const styles = StyleSheet.create({
   groupFooterMeta: {
     fontFamily: typography.family.mono,
     fontSize: 10,
-    lineHeight: 13,
-    fontWeight: '500',
+    lineHeight: 14,
+    fontWeight: '400',
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+    textAlignVertical: 'center',
     letterSpacing: 0.15,
-    color: protoColors.outline,
+    color: colors.list.inkMuted,
+  },
+  groupFooterMetaFallback: {
+    fontFamily: typography.family.sans,
+    fontSize: 10,
+    lineHeight: 14,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+    textAlignVertical: 'center',
+    color: colors.list.inkMuted,
   },
   groupFooterDate: {
     flexShrink: 0,

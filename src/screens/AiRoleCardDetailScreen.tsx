@@ -12,6 +12,7 @@ import { AiLightScaffold } from '../components/ai/AiLightScaffold';
 import { AiRoleDetailSection } from '../components/ai/AiRoleDetailSection';
 import { aiLightColors, aiLightDisplayFont } from '../components/ai/aiLightTheme';
 import { AppDialog } from '../components/AppDialog';
+import { CompanionAvatarPlaceholder } from '../components/common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../components/SecureImage';
 import type { PixorySpace } from '../database';
 import { metrics, radius, rhythm, spacing, typography } from '../design/tokens';
@@ -247,11 +248,7 @@ export function AiRoleCardDetailScreen({
             </View>
           ) : (
             <View style={styles.heroFallback}>
-              <View style={styles.heroFallbackMoon}>
-                <Text style={styles.heroFallbackLetter}>
-                  {card.name.trim().slice(0, 1) || 'A'}
-                </Text>
-              </View>
+              <CompanionAvatarPlaceholder poster seed={card.id} tone="brand" />
             </View>
           )}
 

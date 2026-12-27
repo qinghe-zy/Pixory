@@ -108,7 +108,7 @@ export const SecureImage = memo(function SecureImage({
       accessibilityRole="image"
       allowDownscaling={allowDownscaling}
       blurRadius={blurRadius}
-      cachePolicy={space === 'personal' ? 'memory' : 'disk'}
+      cachePolicy={space === 'personal' ? 'memory' : 'memory-disk'}
       contentFit={contentFit}
       decodeFormat={decodeFormat}
       onDisplay={onDisplay}
@@ -117,7 +117,7 @@ export const SecureImage = memo(function SecureImage({
       placeholder={placeholder}
       placeholderContentFit={placeholderContentFit}
       priority={priority}
-      recyclingKey={recyclingKey}
+      recyclingKey={recyclingKey ?? trimmedUri}
       contentPosition={contentPosition}
       source={source}
       style={style}

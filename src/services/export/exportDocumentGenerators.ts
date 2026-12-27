@@ -1,6 +1,6 @@
 import type { ExportDocumentFormat, ExportDocumentInput } from './exportDocumentTypes';
 
-const ILLEGAL_FILENAME_REGEX = /[\\/:*?"<>|\r\n\t]/g;
+const ILLEGAL_FILENAME_REGEX = /[\\/:*?"<>|\r\n\t#?%;\u0000-\u001f]/g;
 
 /**
  * 格式智能预判：根据文本特征自动推荐最合适的导出格式

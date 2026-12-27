@@ -46,6 +46,7 @@ test('IP deletion supports recycle bin and permanent local cleanup paths', () =>
   const ipRepositorySource = readProjectFile('src/database/repositories/ipRepository.ts');
   const serviceSource = readProjectFile('src/services/ipDeletionService.ts');
   const homeSource = readProjectFile('src/screens/HomeLibraryScreen.tsx');
+  const trashScreenSource = readProjectFile('src/screens/TrashScreen.tsx');
   const imageRepositorySource = readProjectFile('src/database/repositories/imageRepository.ts');
   assert.match(schemaSource, /DATABASE_VERSION\s*=\s*(?:5[1-9]|6[0-9]|[78][0-9])/);
   assert.match(schemaSource, /ALTER TABLE ips ADD COLUMN deletedAt TEXT/);
@@ -58,8 +59,8 @@ test('IP deletion supports recycle bin and permanent local cleanup paths', () =>
   assert.match(serviceSource, /permanentlyDeleteIp/);
   assert.match(serviceSource, /deleteLocalFile/);
   assert.match(homeSource, /移入回收站/);
-  assert.match(homeSource, /永久删除/);
-  assert.match(homeSource, /setPermanentDeleteIp/);
+  assert.doesNotMatch(homeSource, /永久删除|彻底删除/);
+  assert.match(trashScreenSource, /permanentlyDeleteIp/);
   assert.match(imageRepositorySource, /restoreMany[\s\S]*ipRepository\.restoreById/);
 });
 test.skip('recent image preview stays six but viewer loads import batch context', () => {

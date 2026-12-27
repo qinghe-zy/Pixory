@@ -1,4 +1,4 @@
-import { imageRepository, isDatabaseSpaceActive, runWithDatabaseSpace, type ImageListItem, type PaletteSlotInput, type PixorySpace } from '../database';
+import { imageRepository, isDatabaseSpaceActive, runWithDatabaseSpace, runWithLowPriorityDatabaseSpace, type ImageListItem, type PaletteSlotInput, type PixorySpace } from '../database';
 import {
   computeImageDominantColor,
   computeImageVisualFeatures,
@@ -399,7 +399,8 @@ export async function backfillMissingImageColors(
         }
       }
       const fetchLimit = resolvedBatchSize + Math.min(40, activeDeferredCount);
-      const candidates = await runWithDatabaseSpace(space, (db) =>
+      const runBgDb = typeof runWithLowPriorityDatabaseSpace === 'function' ? runWithLowPriorityDatabaseSpace : runWithDatabaseSpace;
+      const candidates = await runBgDb(space, (db) =>
         imageRepository.findAssetsMissingDominantColor(db, fetchLimit),
       );
       if (!isSpaceExtractionAllowed(space, generation)) {
@@ -448,7 +449,7 @@ export async function backfillMissingImageColors(
 
         let wroteBatch = false;
         if (pendingLegacyUpdates.length > 0 && isSpaceExtractionAllowed(space, generation)) {
-          await runWithDatabaseSpace(space, (db) =>
+          await runBgDb(space, (db) =>
             imageRepository.updateDominantColorsBatch(db, pendingLegacyUpdates),
           );
           updatedCount += batchSuccessCount;

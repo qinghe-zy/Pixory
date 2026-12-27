@@ -15,7 +15,8 @@ import {
   glassSurfaceColors,
   glassTypographyShadow,
 } from '../../components/GlassPillSurface';
-import { radius, spacing } from '../../design/tokens';
+import { RoleDeckIcon } from '../../components/icons/GalleryArchitecturalIcons';
+import { radius, spacing, typography } from '../../design/tokens';
 
 export interface ImHomeActionCapsuleProps {
   headerTone: SharedValue<number>;
@@ -94,7 +95,7 @@ export const ImHomeActionCapsule = memo(function ImHomeActionCapsule({
         style={({ pressed }) => [styles.btn, pressed && styles.btnPressed]}
       >
         <View style={styles.iconBox}>
-          <Ionicons color={glassSurfaceColors.idleIcon} name="grid-outline" size={12} />
+          <RoleDeckIcon color={glassSurfaceColors.idleIcon} size={13} />
         </View>
         <Text style={styles.btnText}>角色库</Text>
       </Pressable>
@@ -133,8 +134,10 @@ const styles = StyleSheet.create({
   btnText: {
     ...glassTypographyShadow,
     color: glassSurfaceColors.idleText,
+    fontFamily: typography.family.sansMedium,
     fontSize: 11,
     fontWeight: '600',
+    includeFontPadding: false,
   },
   divider: {
     backgroundColor: glassSurfaceColors.divider,

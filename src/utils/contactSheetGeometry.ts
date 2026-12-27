@@ -29,7 +29,8 @@ export interface LoupeFramePosition {
 export const CONTACT_SHEET_LABEL_HEIGHT = 16;
 export const CONTACT_SHEET_GAP = 4;
 export const CONTACT_SHEET_ROW_GAP = 6;
-export const CONTACT_SHEET_HORIZONTAL_PADDING = 10;
+/** 22dp natural 35mm film sprocket margin doubles as Android edge-back gesture guard */
+export const CONTACT_SHEET_HORIZONTAL_PADDING = 22;
 export const CONTACT_SHEET_TOP_PADDING = 8;
 
 export function buildContactSheetMetrics(

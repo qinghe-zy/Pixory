@@ -7,6 +7,7 @@ import type {
   GalleryDensityState,
 } from '../database/repositories/settingsRepository';
 import { DEFAULT_GALLERY_DENSITY_STATE } from '../utils/galleryDensityPolicy';
+import { registerPersonalSessionCleanup } from './personalSessionCleanup';
 
 interface CachedSpaceAssetPreferences {
   viewMode: AssetListViewMode;
@@ -24,6 +25,10 @@ export function clearAssetListPreferencesCache(space?: PixorySpace): void {
   }
   spacePreferencesCache.clear();
 }
+
+registerPersonalSessionCleanup('assetListPreferencesCache', () =>
+  clearAssetListPreferencesCache('personal'),
+);
 
 export function useAssetListPreferences(space: PixorySpace = 'normal', fallbackSortOrder: ImageSortOrder = 'createdAtDesc') {
   const cached = spacePreferencesCache.get(space);

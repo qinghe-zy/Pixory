@@ -106,6 +106,7 @@ async function listV1MemoryBoardItems(
   options?: {
     limit?: number;
     offset?: number;
+    searchText?: string;
     status?: AiMemoryRecord['status'] | 'all';
     lane?: MemoryClaimRecord['lane'];
     branchScopes?: AiBranchScope[];
@@ -124,6 +125,8 @@ async function listV1MemoryBoardItems(
     ? `AND c.id NOT IN (${excluded.map(() => '?').join(', ')})`
     : '';
   const laneClause = options?.lane ? 'AND c.lane = ?' : '';
+  const normalizedSearch = options?.searchText?.trim();
+  const searchClause = normalizedSearch ? 'AND c.content LIKE ? COLLATE NOCASE' : '';
   const rows = await db.getAllAsync<Record<string, unknown>>(
     `SELECT c.*
      FROM memory_claims c
@@ -131,6 +134,7 @@ async function listV1MemoryBoardItems(
        AND COALESCE(c.stability, 'long') <> 'ephemeral'
        ${statusClause}
        ${laneClause}
+       ${searchClause}
        ${excludedClause}
        AND (
          (c.scopeType = 'thread' AND c.scopeId = ?)
@@ -144,6 +148,7 @@ async function listV1MemoryBoardItems(
      LIMIT ? OFFSET ?`,
     thread.space,
     ...(options?.lane ? [options.lane] : []),
+    ...(normalizedSearch ? [`%${normalizedSearch}%`] : []),
     ...excluded,
     thread.id,
     thread.roleCardId,
@@ -198,7 +203,7 @@ export function shouldRunImmediateMemoryCapture(text: string): boolean {
   return MEMORY_CAPTURE_PATTERNS.some((pattern) => pattern.test(text));
 }
 
-export async function listMemoryBoardItems(space: PixorySpace, thread: AiThreadRecord, options?: { limit?: number; offset?: number; status?: AiMemoryRecord['status'] | 'all' }): Promise<AiMemoryRecord[]> {
+export async function listMemoryBoardItems(space: PixorySpace, thread: AiThreadRecord, options?: { limit?: number; offset?: number; searchText?: string; status?: AiMemoryRecord['status'] | 'all' }): Promise<AiMemoryRecord[]> {
   const initialV1Items = await runWithDatabaseSpace(space, (db) => listV1MemoryBoardItems(db, thread, options));
   if (initialV1Items.length > 0 || options?.status === 'stale' || options?.status === 'all') {
     return initialV1Items;
@@ -215,6 +220,7 @@ export async function listMemoryBoardItems(space: PixorySpace, thread: AiThreadR
       ...scopedBoardInput(thread),
       limit: options?.limit,
       offset: options?.offset,
+      searchText: options?.searchText,
       status: options?.status,
     })
   );

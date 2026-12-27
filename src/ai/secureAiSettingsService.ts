@@ -1,6 +1,7 @@
 import * as SecureStore from 'expo-secure-store';
 
 import type { PixorySpace } from '../database';
+import { invalidateActiveProviderConfigCache } from '../core/llm-transport/secureApiKey';
 import { secureStoreKeyForProvider, secureStoreKeyForProviderInSpace } from './aiConstants';
 
 export async function setProviderApiKey(providerId: string, apiKey: string): Promise<void> {
@@ -10,6 +11,7 @@ export async function setProviderApiKey(providerId: string, apiKey: string): Pro
     return;
   }
   await SecureStore.setItemAsync(secureStoreKeyForProvider(providerId), trimmed);
+  invalidateActiveProviderConfigCache();
 }
 
 export async function getProviderApiKey(providerId: string): Promise<string | null> {
@@ -18,6 +20,7 @@ export async function getProviderApiKey(providerId: string): Promise<string | nu
 
 export async function deleteProviderApiKey(providerId: string): Promise<void> {
   await SecureStore.deleteItemAsync(secureStoreKeyForProvider(providerId));
+  invalidateActiveProviderConfigCache();
 }
 
 export async function hasProviderApiKey(providerId: string): Promise<boolean> {
@@ -29,9 +32,11 @@ export async function setProviderApiKeyForSpace(space: PixorySpace, providerId: 
   const key = secureStoreKeyForProviderInSpace(space, providerId);
   if (!trimmed) {
     await SecureStore.deleteItemAsync(key);
+    invalidateActiveProviderConfigCache(space);
     return;
   }
   await SecureStore.setItemAsync(key, trimmed);
+  invalidateActiveProviderConfigCache(space);
 }
 
 export async function getProviderApiKeyForSpace(space: PixorySpace, providerId: string): Promise<string | null> {
@@ -44,6 +49,7 @@ export async function getProviderApiKeyForSpace(space: PixorySpace, providerId: 
 
 export async function deleteProviderApiKeyForSpace(space: PixorySpace, providerId: string): Promise<void> {
   await SecureStore.deleteItemAsync(secureStoreKeyForProviderInSpace(space, providerId));
+  invalidateActiveProviderConfigCache(space);
 }
 
 export async function hasProviderApiKeyForSpace(space: PixorySpace, providerId: string): Promise<boolean> {

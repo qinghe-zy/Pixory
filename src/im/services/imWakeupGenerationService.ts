@@ -10,6 +10,7 @@
  */
 
 import { initDatabase, type PixorySpace } from '../../database';
+import { markImThreadsMutated } from '../../services/aiHomeMutationEvents';
 import { streamClient, isNativeReasoningModelId } from '../../core/llm-transport/streamClient';
 import { getActiveProviderConfig } from '../../core/llm-transport/secureApiKey';
 import type { CompanionMemoryRecord, MemoryRecallCandidate } from '../../core/memory/memoryTypes';
@@ -526,6 +527,7 @@ export async function executeWakeupGeneration(
      WHERE id = ?;`,
     [newUnrepliedCount, unreadDelta, new Date(baseMsgTime).toISOString(), threadId]
   );
+  markImThreadsMutated(space);
 
   // 9. 先清除已完成的本次闹钟，再按模型显式 [PING] 或三阶退避兜底规划器挂载下一轮闹钟
   await clearPendingPing(space, threadId);

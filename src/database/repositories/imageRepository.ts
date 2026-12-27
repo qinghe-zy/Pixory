@@ -43,6 +43,7 @@ import {
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { bumpDataEpoch } from '../../services/dataEpochService';
 import { getRegisteredDatabaseSpace } from '../databaseSpaceRegistry';
+import { emitRecentViewedMutated } from '../../services/assetMutationEvents';
 import { withScopedTransaction } from '../sqliteSerialization';
 import {
   circularHueDistance,
@@ -99,6 +100,46 @@ const V82_CHROMA_SORT_EXPRESSION = `COALESCE(
 
 const VISUAL_HASH_REVIEW_DISTANCE_THRESHOLD = 6;
 const WEAK_REPOSITORY_FILENAME_PREFIXES = new Set(['img', 'image', 'dsc', 'pxl', 'photo', 'video', 'vid']);
+
+const v86ColumnCache = new WeakMap<object, boolean>();
+
+async function hasV86VideoLabColumns(db: SQLiteDatabase): Promise<boolean> {
+  if (typeof db !== 'object' || db === null) return false;
+  if (v86ColumnCache.get(db) === true) return true;
+  try {
+    const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(image_assets)');
+    const names = new Set(columns.map((c) => c.name));
+    const ok =
+      names.has('sourceVideoAssetId') &&
+      names.has('sourceVideoTimestampMs') &&
+      names.has('videoBarcodeJson');
+    if (ok) {
+      v86ColumnCache.set(db, true);
+    }
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export interface ChromaticHarpSourceItem {
+  id: number;
+  ipId: number;
+  ipName: string;
+  originalFilename: string;
+  width: number;
+  height: number;
+  dominantHex: string | null;
+  dominantHue: number | null;
+  dominantOkHue: number | null;
+  dominantL: number | null;
+  dominantS: number | null;
+  thumbnailFileUri: string | null;
+  coverThumbnailFileUri: string | null;
+  originalFileUri: string;
+  isFavorite: boolean;
+  createdAt: string;
+}
 
 function getRepositoryFilenamePrefix(filename: string): string | null {
   const baseName = filename.replace(/\.[^.]+$/, '');
@@ -975,6 +1016,7 @@ export const imageRepository = {
     await ensureGroupsBelongToIp(db, groupIds, input.ipId);
     const primaryGroupId = groupIds[0] ?? null;
     const supportsV82 = await hasV82VisualColumns(db);
+    const supportsV86 = await hasV86VideoLabColumns(db);
 
     const columns = [
       'ipId',
@@ -1061,6 +1103,19 @@ export const imageRepository = {
         normalizeOptionalText(input.visualCldAb) ?? null,
         normalizeOptionalText(input.visualMiniEhd) ?? null,
         input.visualFeaturesVersion ?? null,
+      );
+    }
+
+    if (supportsV86) {
+      columns.push(
+        'sourceVideoAssetId',
+        'sourceVideoTimestampMs',
+        'videoBarcodeJson',
+      );
+      params.push(
+        input.sourceVideoAssetId ?? null,
+        input.sourceVideoTimestampMs != null ? Math.max(0, Math.round(input.sourceVideoTimestampMs)) : null,
+        normalizeOptionalText(input.videoBarcodeJson) ?? null,
       );
     }
 
@@ -1198,6 +1253,18 @@ export const imageRepository = {
             visualFeaturesVersion: input.visualFeaturesVersion,
           }
         : {}),
+      ...(await hasV86VideoLabColumns(db)
+        ? {
+            sourceVideoAssetId: input.sourceVideoAssetId,
+            sourceVideoTimestampMs:
+              input.sourceVideoTimestampMs !== undefined
+                ? input.sourceVideoTimestampMs != null
+                  ? Math.max(0, Math.round(input.sourceVideoTimestampMs))
+                  : null
+                : undefined,
+            videoBarcodeJson: normalizeOptionalText(input.videoBarcodeJson),
+          }
+        : {}),
       updatedAt: createTimestamp(),
     });
 
@@ -1279,12 +1346,15 @@ export const imageRepository = {
 
   async findByIpId(db: SQLiteDatabase, ipId: number, options?: ImageListQueryOptions): Promise<ImageListItem[]> {
     const queryParts = await resolveImageListQueryParts(db, ['image_assets.ipId = ?'], [ipId], options);
+    const limit = typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.floor(options.limit)
+      : null;
     const rows = await db.getAllAsync<ImageListItemRow>(
       `${IMAGE_LIST_SELECT}
        ${queryParts.whereClause}
        GROUP BY image_assets.id
-       ${queryParts.orderByClause}`,
-      ...queryParts.values
+       ${queryParts.orderByClause}${limit != null ? '\n       LIMIT ?' : ''}`,
+      ...(limit != null ? [...queryParts.values, limit] : queryParts.values)
     );
 
     return rows.map(mapImageListItemRow);
@@ -1305,12 +1375,15 @@ export const imageRepository = {
 
   async findFiltered(db: SQLiteDatabase, options?: ImageListQueryOptions): Promise<ImageListItem[]> {
     const queryParts = await resolveImageListQueryParts(db, [], [], options);
+    const limit = typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.floor(options.limit)
+      : null;
     const rows = await db.getAllAsync<ImageListItemRow>(
       `${IMAGE_LIST_SELECT}
        ${queryParts.whereClause}
        GROUP BY image_assets.id
-       ${queryParts.orderByClause}`,
-      ...queryParts.values
+       ${queryParts.orderByClause}${limit != null ? '\n       LIMIT ?' : ''}`,
+      ...(limit != null ? [...queryParts.values, limit] : queryParts.values)
     );
 
     return rows.map(mapImageListItemRow);
@@ -1525,12 +1598,19 @@ export const imageRepository = {
   async listChromaticConstellationPoints(
     db: SQLiteDatabase,
     limit = 1200,
+    options?: { ipId?: number },
   ): Promise<{ items: ConstellationSourcePoint[]; unindexedCount: number }> {
     const safeLimit = Math.max(1, Math.min(1200, Math.floor(limit)));
+    const targetIpId = options?.ipId != null ? options.ipId : null;
     const hasV82 = await hasV82VisualColumns(db);
     const okColumnsSql = hasV82
       ? 'image_assets.dominantOkHue, image_assets.dominantL'
       : 'NULL AS dominantOkHue, NULL AS dominantL';
+
+    const ipClause = targetIpId != null ? 'AND image_assets.ipId = ?' : '';
+    const ipUnindexedClause = targetIpId != null ? 'AND ipId = ?' : '';
+    const pointsParams = targetIpId != null ? [targetIpId, safeLimit] : [safeLimit];
+    const unindexedParams = targetIpId != null ? [targetIpId] : [];
 
     const [rows, unindexedRow] = await Promise.all([
       db.getAllAsync<{
@@ -1571,16 +1651,19 @@ export const imageRepository = {
            AND image_assets.mediaType = 'image'
            AND image_assets.dominantHex IS NOT NULL
            AND TRIM(image_assets.dominantHex) != ''
+           ${ipClause}
          ORDER BY image_assets.isFavorite DESC, image_assets.createdAt DESC, image_assets.id DESC
          LIMIT ?`,
-        safeLimit,
+        ...pointsParams,
       ),
       db.getFirstAsync<{ count: number }>(
         `SELECT COUNT(*) AS count
          FROM image_assets
          WHERE deletedAt IS NULL
            AND mediaType = 'image'
-           AND (dominantHex IS NULL OR TRIM(dominantHex) = '')`,
+           AND (dominantHex IS NULL OR TRIM(dominantHex) = '')
+           ${ipUnindexedClause}`,
+        ...unindexedParams,
       ),
     ]);
 
@@ -2257,9 +2340,16 @@ export const imageRepository = {
 
   async countNeedsOrganizing(db: SQLiteDatabase, scope?: number | NeedsOrganizingScope): Promise<number> {
     const normalizedScope = typeof scope === 'number' ? { ipId: scope } : scope;
+    const mode = normalizedScope?.mode ?? 'ungrouped';
+    const modeClause =
+      mode === 'untagged'
+        ? 'NOT EXISTS (SELECT 1 FROM image_tags WHERE image_tags.imageAssetId = image_assets.id)'
+        : mode === 'all-incomplete'
+          ? '(NOT EXISTS (SELECT 1 FROM image_groups WHERE image_groups.imageAssetId = image_assets.id) OR NOT EXISTS (SELECT 1 FROM image_tags WHERE image_tags.imageAssetId = image_assets.id))'
+          : 'NOT EXISTS (SELECT 1 FROM image_groups WHERE image_groups.imageAssetId = image_assets.id)';
     const clauses = [
       'image_assets.deletedAt IS NULL',
-      'NOT EXISTS (SELECT 1 FROM image_groups WHERE image_groups.imageAssetId = image_assets.id)',
+      modeClause,
     ];
     const values: number[] = [];
 
@@ -2327,11 +2417,75 @@ export const imageRepository = {
     };
   },
 
-  async findNeedsOrganizing(db: SQLiteDatabase, scope?: NeedsOrganizingScope | number): Promise<ImageListItem[]> {
-    const normalizedScope = typeof scope === 'number' ? { ipId: scope } : scope;
+  async countGlobalStaticImages(
+    db: SQLiteDatabase,
+    filter: 'curated' | 'favorites' | 'portrait' | 'landscape' = 'curated',
+  ): Promise<number> {
+    const clauses = ['deletedAt IS NULL', "mediaType = 'image'"];
+    if (filter === 'favorites') {
+      clauses.push('isFavorite = 1');
+    } else if (filter === 'portrait') {
+      clauses.push('height > width');
+    } else if (filter === 'landscape') {
+      clauses.push('width > height');
+    }
+    const row = await db.getFirstAsync<{ count: number }>(
+      `SELECT COUNT(*) AS count
+       FROM image_assets
+       WHERE ${clauses.join(' AND ')}`,
+    );
+    return row?.count ?? 0;
+  },
+
+  async listGlobalExhibitionStaticImages(
+    db: SQLiteDatabase,
+    options?: {
+      limit?: number;
+      filter?: 'curated' | 'favorites' | 'portrait' | 'landscape';
+    },
+  ): Promise<ImageListItem[]> {
+    const safeLimit = Math.max(12, Math.min(240, Math.floor(options?.limit ?? 180)));
+    const filter = options?.filter ?? 'curated';
     const clauses = [
       'image_assets.deletedAt IS NULL',
-      'NOT EXISTS (SELECT 1 FROM image_groups WHERE image_groups.imageAssetId = image_assets.id)',
+      "image_assets.mediaType = 'image'",
+    ];
+    if (filter === 'favorites') {
+      clauses.push('image_assets.isFavorite = 1');
+    } else if (filter === 'portrait') {
+      clauses.push('image_assets.height > image_assets.width');
+    } else if (filter === 'landscape') {
+      clauses.push('image_assets.width > image_assets.height');
+    }
+
+    const orderBy =
+      filter === 'curated'
+        ? 'ORDER BY image_assets.isFavorite DESC, image_assets.updatedAt DESC, image_assets.id DESC'
+        : 'ORDER BY image_assets.createdAt DESC, image_assets.id DESC';
+
+    const rows = await db.getAllAsync<ImageListItemRow>(
+      `${IMAGE_LIST_SELECT}
+       WHERE ${clauses.join(' AND ')}
+       GROUP BY image_assets.id
+       ${orderBy}
+       LIMIT ?`,
+      safeLimit,
+    );
+    return rows.map(mapImageListItemRow);
+  },
+
+  async findNeedsOrganizing(db: SQLiteDatabase, scope?: NeedsOrganizingScope | number): Promise<ImageListItem[]> {
+    const normalizedScope = typeof scope === 'number' ? { ipId: scope } : scope;
+    const mode = normalizedScope?.mode ?? 'ungrouped';
+    const modeClause =
+      mode === 'untagged'
+        ? 'NOT EXISTS (SELECT 1 FROM image_tags WHERE image_tags.imageAssetId = image_assets.id)'
+        : mode === 'all-incomplete'
+          ? '(NOT EXISTS (SELECT 1 FROM image_groups WHERE image_groups.imageAssetId = image_assets.id) OR NOT EXISTS (SELECT 1 FROM image_tags WHERE image_tags.imageAssetId = image_assets.id))'
+          : 'NOT EXISTS (SELECT 1 FROM image_groups WHERE image_groups.imageAssetId = image_assets.id)';
+    const clauses = [
+      'image_assets.deletedAt IS NULL',
+      modeClause,
     ];
     const values: number[] = [];
 
@@ -2630,6 +2784,125 @@ export const imageRepository = {
     );
   },
 
+  /**
+   * Persists the 48-slice movie color barcode JSON without bumping structural list ordering.
+   */
+  async updateVideoBarcodeJson(
+    db: SQLiteDatabase,
+    assetId: number,
+    barcodeJson: string | null,
+  ): Promise<void> {
+    if (!(await hasV86VideoLabColumns(db))) {
+      return;
+    }
+    await db.runAsync(
+      'UPDATE image_assets SET videoBarcodeJson = ? WHERE id = ?',
+      normalizeOptionalText(barcodeJson) ?? null,
+      assetId,
+    );
+  },
+
+  /**
+   * Lightweight indexed projection shared by Chromatic Harp (WP4) and Photomosaic Zoom (WP3).
+   */
+  async listChromaticHarpItems(
+    db: SQLiteDatabase,
+    options?: {
+      ipId?: number | null;
+      filter?: 'curated' | 'favorites' | 'portrait' | 'landscape';
+      limit?: number;
+    },
+  ): Promise<ChromaticHarpSourceItem[]> {
+    const safeLimit = Math.max(1, Math.min(3000, Math.floor(options?.limit ?? 1500)));
+    const hasV82 = await hasV82VisualColumns(db);
+    const okColumnsSql = hasV82
+      ? 'image_assets.dominantOkHue, image_assets.dominantL, image_assets.dominantS'
+      : 'NULL AS dominantOkHue, NULL AS dominantL, NULL AS dominantS';
+
+    const clauses = [
+      'image_assets.deletedAt IS NULL',
+      'ips.deletedAt IS NULL',
+      "image_assets.mediaType = 'image'",
+    ];
+    const params: Array<number | string> = [];
+
+    if (options?.ipId != null) {
+      clauses.push('image_assets.ipId = ?');
+      params.push(options.ipId);
+    }
+
+    const filter = options?.filter ?? 'curated';
+    if (filter === 'favorites') {
+      clauses.push('image_assets.isFavorite = 1');
+    } else if (filter === 'portrait') {
+      clauses.push('image_assets.height > image_assets.width');
+    } else if (filter === 'landscape') {
+      clauses.push('image_assets.width > image_assets.height');
+    }
+
+    params.push(safeLimit);
+
+    const rows = await db.getAllAsync<{
+      id: number;
+      ipId: number;
+      ipName: string;
+      originalFilename: string;
+      width: number | null;
+      height: number | null;
+      dominantHex: string | null;
+      dominantHue: number | null;
+      dominantOkHue: number | null;
+      dominantL: number | null;
+      dominantS: number | null;
+      thumbnailFileUri: string | null;
+      coverThumbnailFileUri: string | null;
+      originalFileUri: string;
+      isFavorite: number;
+      createdAt: string | null;
+    }>(
+      `SELECT
+         image_assets.id,
+         image_assets.ipId,
+         ips.name AS ipName,
+         image_assets.originalFilename,
+         image_assets.width,
+         image_assets.height,
+         image_assets.dominantHex,
+         image_assets.dominantHue,
+         ${okColumnsSql},
+         image_assets.thumbnailFileUri,
+         image_assets.coverThumbnailFileUri,
+         image_assets.originalFileUri,
+         image_assets.isFavorite,
+         image_assets.createdAt
+       FROM image_assets
+       INNER JOIN ips ON ips.id = image_assets.ipId
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY image_assets.createdAt ASC, image_assets.id ASC
+       LIMIT ?`,
+      ...params,
+    );
+
+    return rows.map((row) => ({
+      id: row.id,
+      ipId: row.ipId,
+      ipName: row.ipName,
+      originalFilename: row.originalFilename,
+      width: row.width ?? 0,
+      height: row.height ?? 0,
+      dominantHex: row.dominantHex ?? null,
+      dominantHue: row.dominantHue ?? null,
+      dominantOkHue: row.dominantOkHue ?? null,
+      dominantL: row.dominantL ?? null,
+      dominantS: row.dominantS ?? null,
+      thumbnailFileUri: row.thumbnailFileUri ?? null,
+      coverThumbnailFileUri: row.coverThumbnailFileUri ?? null,
+      originalFileUri: row.originalFileUri,
+      isFavorite: Boolean(row.isFavorite),
+      createdAt: row.createdAt ?? '',
+    }));
+  },
+
   async updateDominantColorsBatch(
     db: SQLiteDatabase,
     entries: ReadonlyArray<{
@@ -2919,6 +3192,7 @@ export const imageRepository = {
       return null;
     }
 
+    emitRecentViewedMutated(getRegisteredDatabaseSpace(db) ?? 'normal');
     return this.findById(db, id);
   },
 
@@ -2928,7 +3202,7 @@ export const imageRepository = {
       return 0;
     }
     const viewedAt = createTimestamp();
-    return withScopedTransaction(db, async (tx) => {
+    const changed = await withScopedTransaction(db, async (tx) => {
       let totalChanged = 0;
       for (const chunk of chunks) {
         const inClause = buildInClause(chunk);
@@ -2941,6 +3215,10 @@ export const imageRepository = {
       }
       return totalChanged;
     });
+    if (changed > 0) {
+      emitRecentViewedMutated(getRegisteredDatabaseSpace(db) ?? 'normal');
+    }
+    return changed;
   },
 
   async clearRecentViewed(db: SQLiteDatabase): Promise<number> {
@@ -2949,7 +3227,9 @@ export const imageRepository = {
     );
 
     if (result.changes > 0) {
-      bumpDataEpoch('media', getRegisteredDatabaseSpace(db));
+      const space = getRegisteredDatabaseSpace(db) ?? 'normal';
+      bumpDataEpoch('media', space);
+      emitRecentViewedMutated(space);
     }
     return result.changes;
   },
@@ -3411,6 +3691,44 @@ export const imageRepository = {
       `SELECT COALESCE(SUM(fileSize), 0) AS totalBytes FROM image_assets${deletedFilter ? ` WHERE ${deletedFilter}` : ''}`
     );
     return row?.totalBytes ?? 0;
+  },
+
+  /**
+   * Single-pass conditional aggregate for MeScreen stats (replaces 6 separate table scans).
+   */
+  async getMeScreenAssetSummary(db: SQLiteDatabase): Promise<{
+    activeAssetCount: number;
+    recentViewedCount: number;
+    favoriteImageCount: number;
+    deletedImageCount: number;
+    imageOriginalBytes: number;
+    videoOriginalBytes: number;
+  }> {
+    const row = await db.getFirstAsync<{
+      activeAssetCount: number;
+      recentViewedCount: number;
+      favoriteImageCount: number;
+      deletedImageCount: number;
+      imageOriginalBytes: number;
+      videoOriginalBytes: number;
+    }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN deletedAt IS NULL THEN 1 ELSE 0 END), 0) AS activeAssetCount,
+         COALESCE(SUM(CASE WHEN deletedAt IS NULL AND lastViewedAt IS NOT NULL THEN 1 ELSE 0 END), 0) AS recentViewedCount,
+         COALESCE(SUM(CASE WHEN deletedAt IS NULL AND isFavorite = 1 THEN 1 ELSE 0 END), 0) AS favoriteImageCount,
+         COALESCE(SUM(CASE WHEN deletedAt IS NOT NULL THEN 1 ELSE 0 END), 0) AS deletedImageCount,
+         COALESCE(SUM(CASE WHEN mediaType = 'image' THEN COALESCE(fileSize, 0) ELSE 0 END), 0) AS imageOriginalBytes,
+         COALESCE(SUM(CASE WHEN mediaType = 'video' THEN COALESCE(fileSize, 0) ELSE 0 END), 0) AS videoOriginalBytes
+       FROM image_assets`,
+    );
+    return {
+      activeAssetCount: row?.activeAssetCount ?? 0,
+      recentViewedCount: row?.recentViewedCount ?? 0,
+      favoriteImageCount: row?.favoriteImageCount ?? 0,
+      deletedImageCount: row?.deletedImageCount ?? 0,
+      imageOriginalBytes: row?.imageOriginalBytes ?? 0,
+      videoOriginalBytes: row?.videoOriginalBytes ?? 0,
+    };
   },
 };
 

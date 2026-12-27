@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { memo, useState, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, {
   Extrapolation,
   interpolate,
@@ -377,7 +377,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'transparent',
   },
   collageBox: {
-    ...shadows.xs,
+    ...(Platform.OS === 'ios' ? shadows.xs : null),
     borderColor: 'rgba(15, 17, 21, 0.08)',
     borderRadius: radius.md,
     borderWidth: StyleSheet.hairlineWidth,
@@ -390,6 +390,7 @@ const styles = StyleSheet.create({
   collageBoxGlass: {
     borderColor: 'rgba(255, 255, 255, 0.24)',
     borderWidth: StyleSheet.hairlineWidth * 1.5,
+    elevation: 0,
   },
   collageBoxPressed: {
     opacity: 0.94,

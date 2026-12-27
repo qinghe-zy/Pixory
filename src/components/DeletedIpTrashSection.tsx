@@ -5,7 +5,8 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-nati
 import { resolvePersonalCoverBlurRadius } from '../constants/privacy';
 import type { DeletedIpTrashItem, PixorySpace } from '../database';
 import { colors, layout, radius, rhythm, shadows, spacing, typography } from '../design/tokens';
-import { formatDateTime, formatFileSize, getIpInitials } from '../utils/formatters';
+import { formatDateTime, formatFileSize } from '../utils/formatters';
+import { UnprintedPlatePlaceholder } from './gallery/UnprintedPlatePlaceholder';
 import { MediaCountMeta } from './MediaCountMeta';
 import { SecureImage } from './SecureImage';
 
@@ -101,11 +102,7 @@ export const DeletedIpTrashSection = memo(function DeletedIpTrashSection({
                     uri={ip.coverThumbnailFileUri}
                   />
                 ) : (
-                  <View style={styles.coverMonogram}>
-                    <Text numberOfLines={1} style={styles.coverMonogramText}>
-                      {getIpInitials(ip.name)}
-                    </Text>
-                  </View>
+                  <UnprintedPlatePlaceholder micro variantSeed={ip.id} />
                 )}
               </View>
 
@@ -351,18 +348,6 @@ const styles = StyleSheet.create({
     height: 74,
     overflow: 'hidden',
     width: 56,
-  },
-  coverMonogram: {
-    alignItems: 'center',
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: spacing[1],
-  },
-  coverMonogramText: {
-    color: colors.text.secondary,
-    fontFamily: typography.family.serifItalic,
-    fontSize: 20,
-    lineHeight: 24,
   },
   infoColumn: {
     flex: 1,

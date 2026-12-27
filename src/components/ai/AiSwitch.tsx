@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Animated, Pressable, StyleSheet, ViewStyle } from 'react-native';
+import { Animated, Platform, Pressable, StyleSheet, ViewStyle } from 'react-native';
 
 import { aiLightColors } from './aiLightTheme';
 
@@ -59,23 +59,31 @@ const styles = StyleSheet.create({
     height: 31,
     borderRadius: 15.5,
     justifyContent: 'center',
+    overflow: 'hidden',
   },
   thumb: {
     width: 27,
     height: 27,
     borderRadius: 13.5,
     backgroundColor: '#FFFFFF',
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.15,
-    shadowRadius: 2,
-    elevation: 2,
+    ...(Platform.OS === 'ios'
+      ? {
+          shadowColor: '#000000',
+          shadowOffset: { width: 0, height: 1.5 },
+          shadowOpacity: 0.14,
+          shadowRadius: 2,
+        }
+      : {
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: 'rgba(15, 23, 42, 0.10)',
+          elevation: 0,
+        }),
   },
   thumbDisabled: {
     backgroundColor: '#F8FAFC',
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: '#CBD5E1',
-    shadowOpacity: 0.05,
-    elevation: 1,
+    shadowOpacity: 0,
+    elevation: 0,
   },
 });

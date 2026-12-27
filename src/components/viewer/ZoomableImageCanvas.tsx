@@ -56,7 +56,9 @@ import {
 import { SecureImage } from '../SecureImage';
 import { BacklitSlideGlow } from './BacklitSlideGlow';
 import { ViewerCompositionOverlay } from './ViewerCompositionOverlay';
-import { ViewerPrecisionLoupe } from './ViewerPrecisionLoupe';
+import { ViewerOpticalXRayCanvas } from './ViewerOpticalXRayCanvas';
+import { ViewerPrecisionLoupe, type ViewerLoupeEyedropperReadout } from './ViewerPrecisionLoupe';
+import type { OpticalXRayConfig } from '../../utils/opticalXRayShaders';
 
 const MIN_ZOOM_SCALE = 1;
 const MAX_ZOOM_SCALE = 4;
@@ -100,6 +102,10 @@ export interface ZoomableImageCanvasProps {
   spiralOrientation?: SpiralOrientation;
   isReferenceLocked?: boolean;
   backlitGlowEnabled?: boolean;
+  xRayConfig?: OpticalXRayConfig;
+  eyedropperEnabled?: boolean;
+  eyedropperReadout?: ViewerLoupeEyedropperReadout | null;
+  onLoupeSampleUV?: (u: number, v: number) => void;
   /** Exact thumbnail URI reused from ThumbnailTile for instant memory-cache first-frame paint. */
   heroPlaceholderUri?: string | null;
   /** Fires once the first image frame (cached placeholder or original) is painted. */
@@ -187,6 +193,10 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
   spiralOrientation = 0,
   isReferenceLocked = false,
   backlitGlowEnabled = true,
+  xRayConfig,
+  eyedropperEnabled = false,
+  eyedropperReadout = null,
+  onLoupeSampleUV,
   heroPlaceholderUri = null,
   onFirstFramePainted,
 }: ZoomableImageCanvasProps) {
@@ -203,9 +213,21 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
   const panTouchStartY = useSharedValue(0);
   const isPanActive = useSharedValue(false);
   const mirrorXShared = useSharedValue(mirrorX);
+  const eyedropperEnabledShared = useSharedValue(eyedropperEnabled);
   const onLoupeActiveChangeRef = useRef(onLoupeActiveChange);
   onLoupeActiveChangeRef.current = onLoupeActiveChange;
+  const onLoupeSampleUVRef = useRef<((u: number, v: number) => void) | undefined>(undefined);
   const loupeReportedActiveRef = useRef(false);
+  const lastEyedropSampleAtRef = useRef(0);
+
+  const reportLoupeSampleUVJS = useCallback((u: number, v: number) => {
+    const now = Date.now();
+    if (now - lastEyedropSampleAtRef.current < 32) {
+      return;
+    }
+    lastEyedropSampleAtRef.current = now;
+    onLoupeSampleUVRef.current?.(u, v);
+  }, []);
 
   const reportLoupeActiveJS = useCallback((active: boolean) => {
     if (loupeReportedActiveRef.current === active) {
@@ -214,10 +236,15 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
     loupeReportedActiveRef.current = active;
     onLoupeActiveChangeRef.current?.(active);
   }, []);
+  onLoupeSampleUVRef.current = eyedropperEnabled ? onLoupeSampleUV : undefined;
 
   useEffect(() => {
     mirrorXShared.value = mirrorX;
   }, [mirrorX, mirrorXShared]);
+
+  useEffect(() => {
+    eyedropperEnabledShared.value = eyedropperEnabled;
+  }, [eyedropperEnabled, eyedropperEnabledShared]);
 
   useEffect(() => {
     return () => {
@@ -785,6 +812,9 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
         }
         loupeU.value = sample.u;
         loupeV.value = sample.v;
+        if (eyedropperEnabledShared.value) {
+          runOnJS(reportLoupeSampleUVJS)(sample.u, sample.v);
+        }
         const pipHorizontalMargin = Math.max(
           VIEWER_PIP_LOUPE_MARGIN_H,
           safeLeftInset,
@@ -832,6 +862,9 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
         });
         loupeU.value = sample.u;
         loupeV.value = sample.v;
+        if (eyedropperEnabledShared.value) {
+          runOnJS(reportLoupeSampleUVJS)(sample.u, sample.v);
+        }
         const pipHorizontalMargin = Math.max(
           VIEWER_PIP_LOUPE_MARGIN_H,
           safeLeftInset,
@@ -1074,6 +1107,18 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
                   />
                 ) : null}
               </View>
+              {isActive && xRayConfig && xRayConfig.mode !== 'off' && (thumbUri || originalUri) ? (
+                <ViewerOpticalXRayCanvas
+                  config={xRayConfig}
+                  height={baseH}
+                  imageHeight={image?.height}
+                  imageUri={thumbUri || originalUri || ''}
+                  imageWidth={image?.width}
+                  isFallbackOriginal={!thumbUri}
+                  space={space}
+                  width={baseW}
+                />
+              ) : null}
               {compositionGrid !== 'off' ? (
                 <ViewerCompositionOverlay
                   height={baseH}
@@ -1091,6 +1136,7 @@ export const ZoomableImageCanvas = memo(function ZoomableImageCanvas({
               baseW={baseW}
               canvasScale={scale}
               decodeTargetSize={safeDecodeSize}
+              eyedropperReadout={eyedropperEnabled ? eyedropperReadout : null}
               imageUri={canShowFallbackThumb && thumbUri ? thumbUri : (originalUri ?? thumbUri ?? '')}
               loupeLeft={loupeLeft}
               loupeOpacity={loupeOpacity}

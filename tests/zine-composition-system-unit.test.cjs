@@ -191,7 +191,7 @@ test('P4 modal & renderer enforce 10s chrome auto-hide, 5-slot immediate fast-tu
 
   assert.match(modalSrc, /ZINE_IDLE_CHROME_AUTOHIDE_MS = 10_000/);
   assert.match(modalSrc, /chromeSlideSV/);
-  assert.match(modalSrc, /\[-2, -1, 0, 1, 2\]/);
+  assert.match(modalSrc, /\[-1, 0, 1\]/);
   assert.match(modalSrc, /commitPageIndexImmediate/);
   assert.match(modalSrc, /ZineArtworkPreviewCard/);
   assert.match(modalSrc, /name="sync-outline"/);

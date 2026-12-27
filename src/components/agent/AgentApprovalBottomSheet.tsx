@@ -274,7 +274,7 @@ const styles = StyleSheet.create({
   },
   argsText: {
     ...typography.textStyles.caption,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: typography.family.mono,
     fontSize: 12,
     lineHeight: 18,
     color: colors.text.primary,

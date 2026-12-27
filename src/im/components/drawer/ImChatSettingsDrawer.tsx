@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { PixorySpace } from '../../../database';
 import type { ImThreadSettings } from '../../repository/imSettingsRepository';
+import { CompanionAvatarPlaceholder } from '../../../components/common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../../../components/SecureImage';
 import { AppDialog } from '../../../components/AppDialog';
 import { ImPromptModal } from '../modals/ImPromptModal';
@@ -257,7 +258,11 @@ export function ImChatSettingsDrawer({
             {companionAvatarUri ? (
               <SecureImage space={space} style={styles.avatarImg} uri={companionAvatarUri} />
             ) : (
-              <View style={styles.avatarFallback}><Text style={styles.fallbackLetter}>{companionName.slice(0, 1)}</Text></View>
+              <CompanionAvatarPlaceholder
+                iconSize={26}
+                seed={roleCardId || companionName}
+                tone="soft"
+              />
             )}
           </Pressable>
           <Text numberOfLines={1} style={styles.nameText}>{companionName}</Text>
@@ -370,7 +375,9 @@ export function ImChatSettingsDrawer({
             <View style={styles.rowRight}>
               {telemetry ? (
                 <Text style={styles.cacheBadgeText}>
-                  总命中率 {((telemetry.overallCacheHitRatio ?? telemetry.lastCacheHitRatio) * 100).toFixed(0)}%
+                  {telemetry.totalPromptTokens > 0
+                    ? `总命中率 ${((telemetry.overallCacheHitRatio ?? telemetry.lastCacheHitRatio) * 100).toFixed(0)}%`
+                    : '未观测'}
                 </Text>
               ) : (
                 <Text style={styles.cacheBadgeText}>未开始对话</Text>
@@ -393,7 +400,11 @@ export function ImChatSettingsDrawer({
               <View style={styles.telemetryRow}>
                 <Text style={styles.telemetryLabel}>总缓存命中率</Text>
                 <Text style={[styles.telemetryValue, { color: '#059669', fontWeight: '700' }]}>
-                  {telemetry ? `${((telemetry.overallCacheHitRatio ?? telemetry.lastCacheHitRatio) * 100).toFixed(0)}%` : '-'}
+                  {telemetry
+                    ? telemetry.totalPromptTokens > 0
+                      ? `${((telemetry.overallCacheHitRatio ?? telemetry.lastCacheHitRatio) * 100).toFixed(0)}%`
+                      : '未观测'
+                    : '-'}
                 </Text>
               </View>
               <View style={styles.telemetryRow}>
@@ -410,7 +421,11 @@ export function ImChatSettingsDrawer({
               <View style={styles.telemetryRow}>
                 <Text style={styles.telemetryLabel}>上一轮命中率</Text>
                 <Text style={styles.telemetryValue}>
-                  {telemetry ? `${((telemetry.lastCacheHitRatio ?? 0) * 100).toFixed(0)}%` : '-'}
+                  {telemetry
+                    ? telemetry.lastPromptTokens > 0
+                      ? `${((telemetry.lastCacheHitRatio ?? 0) * 100).toFixed(0)}%`
+                      : '未观测'
+                    : '-'}
                 </Text>
               </View>
               <View style={styles.telemetryRow}>

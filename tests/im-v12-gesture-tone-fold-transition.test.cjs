@@ -9,8 +9,8 @@ const buildFeedFile = path.resolve(__dirname, '../src/im/utils/buildImThreadFeed
 assert(fs.existsSync(buildFeedFile), 'buildImThreadFeed.ts must exist');
 const buildFeedContent = fs.readFileSync(buildFeedFile, 'utf8');
 
-// 编译检查与静态断言
-assert(buildFeedContent.includes('__folded_group__'), 'must use __folded_group__ key');
+// 编译检查与静态断言：主角色队列纯化，折叠池独立导出供底部收纳条渲染
+assert(!buildFeedContent.includes('__folded_group__'), 'folded group must be separated out of main displayItems queue');
 assert(buildFeedContent.includes('foldedList'), 'must export foldedList');
 assert(buildFeedContent.includes('displayItems'), 'must export displayItems');
 

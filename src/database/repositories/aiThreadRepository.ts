@@ -19,8 +19,57 @@ import type {
   AiContinuitySyntheticMessageKind,
 } from '../../ai/aiContinuityImportTypes';
 import type { PixorySpace } from '../db';
+import { getRegisteredDatabaseSpace } from '../databaseSpaceRegistry';
+import { buildSafeSqliteInClause } from '../sqlChunkUtils';
+import { markAiThreadsMutated } from '../../services/aiHomeMutationEvents';
 import type { AiAgentRunRow, AiThreadStateCardRecord } from './agentRunRepository';
 import { booleanToSqlite, buildUpdateStatement, createTimestamp, normalizeOptionalText, sqliteToBoolean } from '../utils';
+
+/**
+ * Lightweight column projection for paginated chat history queries.
+ * Avoids bridging multi-kilobyte promptSnapshotJson diagnostics across JSI while preserving
+ * all UI fields (`resetContext`, `messageDisplayKind`, `contextTrimmed*`, `generationId`,
+ * `thinkingStartedAt`, `thinkingEndedAt`).
+ */
+export function buildLightweightAiMessageSelectColumns(tableAlias = 'ai_messages'): string {
+  const col = (name: string) => `${tableAlias}.${name}`;
+  return `
+    ${col('id')},
+    ${col('threadId')},
+    ${col('branchRootMessageId')},
+    ${col('branchVersionIndex')},
+    ${col('role')},
+    ${col('status')},
+    ${col('content')},
+    ${col('reasoningText')},
+    ${col('errorMessage')},
+    ${col('providerId')},
+    ${col('modelId')},
+    ${col('modelSnapshotJson')},
+    CASE
+      WHEN LENGTH(${col('promptSnapshotJson')}) <= 512 THEN ${col('promptSnapshotJson')}
+      ELSE json_object(
+        'resetContext', json_extract(${col('promptSnapshotJson')}, '$.resetContext'),
+        'messageDisplayKind', json_extract(${col('promptSnapshotJson')}, '$.messageDisplayKind'),
+        'contextTrimmed', json_extract(${col('promptSnapshotJson')}, '$.contextTrimmed'),
+        'contextTrimmedByBudget', json_extract(${col('promptSnapshotJson')}, '$.contextTrimmedByBudget'),
+        'contextTrimmedByCount', json_extract(${col('promptSnapshotJson')}, '$.contextTrimmedByCount'),
+        'generationMetrics', json_object(
+          'context', json_object('generationId', json_extract(${col('promptSnapshotJson')}, '$.generationMetrics.context.generationId')),
+          'timestamps', json_object(
+            'thinkingStartedAt', json_extract(${col('promptSnapshotJson')}, '$.generationMetrics.timestamps.thinkingStartedAt'),
+            'thinkingEndedAt', json_extract(${col('promptSnapshotJson')}, '$.generationMetrics.timestamps.thinkingEndedAt')
+          )
+        )
+      )
+    END AS promptSnapshotJson,
+    ${col('continuityImportSessionId')},
+    ${col('continuitySyntheticKind')},
+    ${col('createdAt')},
+    ${col('updatedAt')},
+    ${col('completedAt')}
+  `;
+}
 
 function sanitizeAgentStepsForSpaceMove(stepsJson: string): string {
   try {
@@ -1443,6 +1492,7 @@ export const aiThreadRepository = {
     if (!thread) {
       throw new Error(`AI thread ${input.id} was created but could not be reloaded.`);
     }
+    markAiThreadsMutated(thread.space);
     return mapThreadRow(thread);
   },
 
@@ -1487,6 +1537,9 @@ export const aiThreadRepository = {
     }
     await db.runAsync(`UPDATE ai_threads SET ${updates.setClause} WHERE id = ?`, ...updates.values, threadId);
     const row = await db.getFirstAsync<AiThreadRow>('SELECT * FROM ai_threads WHERE id = ?', threadId);
+    if (row) {
+      markAiThreadsMutated(row.space);
+    }
     return row ? mapThreadRow(row) : null;
   },
 
@@ -1555,6 +1608,75 @@ export const aiThreadRepository = {
       input.threadId,
       limit
     );
+  },
+
+  async listImTurnTelemetryUsageObservations(
+    db: SQLiteDatabase,
+    input: { space: PixorySpace; since?: string | null; limit?: number }
+  ): Promise<AiUsageObservationMessageRecord[]> {
+    const limit = input.limit ?? 500;
+    const sinceMs = input.since ? Date.parse(input.since) : NaN;
+    const hasSince = Number.isFinite(sinceMs);
+    try {
+      const rows = await db.getAllAsync<{
+        id: number;
+        threadId: string;
+        turnId: string;
+        modelId: string;
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens: number;
+        cacheWriteTokens: number;
+        createdAt: number;
+      }>(
+        `SELECT
+           id,
+           thread_id AS threadId,
+           turn_id AS turnId,
+           model_id AS modelId,
+           input_tokens AS inputTokens,
+           output_tokens AS outputTokens,
+           cache_read_tokens AS cacheReadTokens,
+           cache_write_tokens AS cacheWriteTokens,
+           created_at AS createdAt
+         FROM ai_im_turn_telemetry
+         WHERE space = ?
+           ${hasSince ? 'AND created_at >= ?' : ''}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`,
+        ...(hasSince ? [input.space, sinceMs, limit] : [input.space, limit])
+      );
+      return rows.map((row) => {
+        const createdIso = new Date(row.createdAt).toISOString();
+        const totalPromptTokens = Math.max(0, Number(row.inputTokens) || 0);
+        const completionTokens = Math.max(0, Number(row.outputTokens) || 0);
+        const cachedInputTokens = Math.min(Math.max(0, Number(row.cacheReadTokens) || 0), totalPromptTokens);
+        const cacheCreationInputTokens = Math.max(0, Number(row.cacheWriteTokens) || 0);
+        return {
+          id: `im_telemetry_${row.id}_${row.turnId}`,
+          threadId: row.threadId,
+          providerId: 'im',
+          modelId: row.modelId || 'Unknown',
+          promptSnapshotJson: JSON.stringify({
+            cacheObservation: {
+              providerCache: {
+                totalPromptTokens,
+                promptTokens: totalPromptTokens,
+                completionTokens,
+                cachedInputTokens,
+                cacheCreationInputTokens,
+                cacheReadInputTokens: cachedInputTokens,
+                cacheFieldsObserved: totalPromptTokens > 0,
+              },
+            },
+          }),
+          createdAt: createdIso,
+          completedAt: createdIso,
+        };
+      });
+    } catch {
+      return [];
+    }
   },
 
   async findThreadsByIds(db: SQLiteDatabase, space: PixorySpace, threadIds: string[]): Promise<AiThreadRecord[]> {
@@ -2724,6 +2846,9 @@ export const aiThreadRepository = {
       await this.deleteUserProfilesBoundToThreads(db, [threadId]);
       const result = await db.runAsync('DELETE FROM ai_threads WHERE id = ?', threadId);
       deletedCount += result.changes;
+      if (result.changes > 0) {
+        markAiThreadsMutated(thread?.space ?? getRegisteredDatabaseSpace(db) ?? 'normal');
+      }
     }
     return deletedCount;
   },
@@ -3019,6 +3144,7 @@ export const aiThreadRepository = {
       throw new Error(`AI message ${input.id} was created but could not be reloaded.`);
     }
     await aiThreadRepository.syncMessageFts(db, message);
+    markAiThreadsMutated(getRegisteredDatabaseSpace(db) ?? 'normal');
     return message;
   },
 
@@ -3047,6 +3173,9 @@ export const aiThreadRepository = {
     const message = await db.getFirstAsync<AiMessageRecord>('SELECT * FROM ai_messages WHERE id = ?', messageId);
     if (message) {
       await aiThreadRepository.syncMessageFts(db, message);
+      if (patch.status === 'completed' || patch.status === 'stopped' || patch.status === 'failed' || patch.content !== undefined) {
+        markAiThreadsMutated(getRegisteredDatabaseSpace(db) ?? 'normal');
+      }
     }
     return message;
   },
@@ -4305,10 +4434,11 @@ export const aiThreadRepository = {
 
   async listMessagesBase(db: SQLiteDatabase, threadId: string, limit?: number, branchScopes?: AiBranchScope[]): Promise<AiMessageRecord[]> {
     const visibleBranchClause = buildVisibleBranchClause('ai_messages', branchScopes);
+    const pageCols = buildLightweightAiMessageSelectColumns('ai_messages');
     if (limit && limit > 0) {
       return db.getAllAsync<AiMessageRecord>(
         `SELECT * FROM (
-           SELECT *, rowid AS _sortrowid
+           SELECT ${pageCols}, ai_messages.rowid AS _sortrowid
            FROM ai_messages
            WHERE threadId = ?
              ${visibleBranchClause.clause}
@@ -4323,7 +4453,7 @@ export const aiThreadRepository = {
       );
     }
     return db.getAllAsync<AiMessageRecord>(
-      `SELECT * FROM ai_messages
+      `SELECT ${pageCols} FROM ai_messages
        WHERE threadId = ?
          ${visibleBranchClause.clause}
          AND ${excludeRolledBackContinuityPayload('ai_messages')}
@@ -4341,9 +4471,10 @@ export const aiThreadRepository = {
     branchScopes?: AiBranchScope[],
   ): Promise<AiMessageRecord[]> {
     const visibleBranchClause = buildVisibleBranchClause('ai_messages', branchScopes);
+    const pageCols = buildLightweightAiMessageSelectColumns('ai_messages');
     return db.getAllAsync<AiMessageRecord>(
       `SELECT * FROM (
-         SELECT *, rowid AS _sortrowid FROM ai_messages
+         SELECT ${pageCols}, ai_messages.rowid AS _sortrowid FROM ai_messages
          WHERE threadId = ?
            ${visibleBranchClause.clause}
            AND ${excludeRolledBackContinuityPayload('ai_messages')}
@@ -4380,11 +4511,12 @@ export const aiThreadRepository = {
 
   async listMessagesBaseAroundAnchor(db: SQLiteDatabase, threadId: string, anchorMessageId: string, limit: number, branchScopes?: AiBranchScope[]): Promise<AiMessageRecord[]> {
     const visibleBranchClause = buildVisibleBranchClause('ai_messages', branchScopes);
+    const pageCols = buildLightweightAiMessageSelectColumns('ai_messages');
     const latestLimit = Math.max(1, limit);
     const sideLimit = Math.max(1, Math.ceil(limit / 2));
     return db.getAllAsync<AiMessageRecord>(
       `WITH anchor AS (
-         SELECT ai_messages.*, ai_messages.rowid AS _sortrowid
+         SELECT ${pageCols}, ai_messages.rowid AS _sortrowid
          FROM ai_messages
          WHERE ai_messages.id = ?
            AND ai_messages.threadId = ?
@@ -4392,7 +4524,7 @@ export const aiThreadRepository = {
            ${visibleBranchClause.clause}
        ),
        latest_rows AS (
-         SELECT ai_messages.*, ai_messages.rowid AS _sortrowid
+         SELECT ${pageCols}, ai_messages.rowid AS _sortrowid
          FROM ai_messages
          WHERE ai_messages.threadId = ?
            ${visibleBranchClause.clause}
@@ -4401,7 +4533,7 @@ export const aiThreadRepository = {
          LIMIT ?
        ),
        before_rows AS (
-         SELECT ai_messages.*, ai_messages.rowid AS _sortrowid
+         SELECT ${pageCols}, ai_messages.rowid AS _sortrowid
          FROM ai_messages
          CROSS JOIN anchor
          WHERE ai_messages.threadId = ?
@@ -4415,7 +4547,7 @@ export const aiThreadRepository = {
          LIMIT ?
        ),
        after_rows AS (
-         SELECT ai_messages.*, ai_messages.rowid AS _sortrowid
+         SELECT ${pageCols}, ai_messages.rowid AS _sortrowid
          FROM ai_messages
          CROSS JOIN anchor
          WHERE ai_messages.threadId = ?
@@ -4462,11 +4594,12 @@ export const aiThreadRepository = {
     if (messageIds.length === 0) {
       return [];
     }
+    const idIn = buildSafeSqliteInClause('id', messageIds);
     const rows = await db.getAllAsync<AiMessageRecord>(
       `SELECT * FROM ai_messages
-       WHERE id IN (${makeInClause(messageIds)})
+       WHERE ${idIn.clause}
        ORDER BY createdAt ASC, rowid ASC`,
-      ...messageIds
+      ...idIn.values
     );
     return materializeMessagesForBranchScopes(db, rows, branchScopes);
   },
@@ -5597,6 +5730,7 @@ export const aiThreadRepository = {
       branchScopes?: AiBranchScope[];
       limit?: number;
       offset?: number;
+      searchText?: string;
       status?: AiMemoryStatus | 'all';
     }
   ): Promise<AiMemoryRecord[]> {
@@ -5609,6 +5743,11 @@ export const aiThreadRepository = {
     }
     if (status === 'active') {
       clauses.push('supersededByMemoryId IS NULL');
+    }
+    const normalizedSearch = input.searchText?.trim();
+    if (normalizedSearch) {
+      clauses.push('content LIKE ? COLLATE NOCASE');
+      values.push(`%${normalizedSearch}%`);
     }
     const scopeClauses = ["scope = 'global'"];
     if (input.threadId) {

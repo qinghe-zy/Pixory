@@ -12,9 +12,11 @@ import {
   View,
 } from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
+import { useSharedValue } from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { InWindowModal as Modal } from '../../components/InWindowModal';
 import { AppDialog } from '../../components/AppDialog';
-import { ScreenScaffold } from '../../components/ScreenScaffold';
+import { SettingsScaffold } from '../../components/settings/SettingsScaffold';
 import { colors, radius, spacing, typography } from '../../design/tokens';
 import type { PixorySpace } from '../../database';
 import { getDatabase } from '../../database/db';
@@ -36,7 +38,13 @@ interface VoiceSettingsScreenProps {
 const SPEED_OPTIONS = [0.8, 0.9, 1.0, 1.1, 1.25];
 
 export function VoiceSettingsScreen({ space, onBack }: VoiceSettingsScreenProps) {
+  const insets = useSafeAreaInsets();
+  const scrollY = useSharedValue(0);
   const [dbInstance, setDbInstance] = useState<any>(null);
+
+  useEffect(() => {
+    scrollY.value = 0;
+  }, [scrollY, space]);
   const [currentPresetId, setCurrentPresetId] = useState<string | null>(null);
 
   // 自定义 API 表单参数
@@ -512,13 +520,27 @@ export function VoiceSettingsScreen({ space, onBack }: VoiceSettingsScreenProps)
   }
 
   return (
-    <ScreenScaffold title="声音与朗读" onBack={onBack} compactBack decorativeTitle="">
+    <SettingsScaffold
+      backgroundColor="#FFFFFF"
+      externalScrollY={scrollY}
+      onBack={onBack}
+      scrollable={false}
+      space={space}
+      title="声音与朗读"
+    >
       <KeyboardAwareScrollView
         bottomOffset={24}
         extraKeyboardSpace={16}
         keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+        onScroll={(event) => {
+          scrollY.value = event.nativeEvent.contentOffset.y;
+        }}
+        scrollEventThrottle={16}
         style={styles.container}
-        contentContainerStyle={styles.content}
+        contentContainerStyle={[
+          styles.content,
+          { paddingBottom: Math.max(48, insets.bottom + 32) },
+        ]}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
@@ -1010,7 +1032,7 @@ export function VoiceSettingsScreen({ space, onBack }: VoiceSettingsScreenProps)
         secondaryLabel={dialogState?.secondaryLabel !== undefined ? dialogState.secondaryLabel : (dialogState?.onSecondary ? '取消' : null)}
         danger={dialogState?.danger}
       />
-    </ScreenScaffold>
+    </SettingsScaffold>
   );
 }
 
@@ -1021,7 +1043,7 @@ const styles = StyleSheet.create({
   },
   content: {
     paddingHorizontal: 0,
-    paddingTop: 4,
+    paddingTop: 0,
     paddingBottom: 48,
   },
   sectionHeader: {

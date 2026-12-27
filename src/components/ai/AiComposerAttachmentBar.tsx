@@ -10,12 +10,14 @@ import type { AiComposerAttachment } from './AiChatComposer';
 
 interface AiComposerAttachmentBarProps {
   attachments: AiComposerAttachment[];
+  onPreviewAttachment?: (attachment: AiComposerAttachment) => void;
   onRemoveAttachment?: (id: string) => void;
   space?: PixorySpace;
 }
 
 export function AiComposerAttachmentBar({
   attachments,
+  onPreviewAttachment,
   onRemoveAttachment,
   space = 'normal',
 }: AiComposerAttachmentBarProps) {
@@ -41,14 +43,28 @@ export function AiComposerAttachmentBar({
               style={styles.tileWrap}
             >
               {isImage ? (
-                <SecureImage
-                  contentFit="cover"
-                  space={space}
-                  style={styles.imageTile}
-                  uri={attachment.uri}
-                />
+                <Pressable
+                  accessibilityLabel={`预览图片 ${attachment.name}`}
+                  accessibilityRole="button"
+                  disabled={!onPreviewAttachment}
+                  onPress={() => onPreviewAttachment?.(attachment)}
+                  style={({ pressed }) => [styles.imageTile, pressed && onPreviewAttachment && styles.pressed]}
+                >
+                  <SecureImage
+                    contentFit="cover"
+                    space={space}
+                    style={styles.imageTile}
+                    uri={attachment.uri}
+                  />
+                </Pressable>
               ) : (
-                <View style={styles.documentTileContent}>
+                <Pressable
+                  accessibilityLabel={`查看文档 ${attachment.name}`}
+                  accessibilityRole="button"
+                  disabled={!onPreviewAttachment}
+                  onPress={() => onPreviewAttachment?.(attachment)}
+                  style={({ pressed }) => [styles.documentTileContent, pressed && onPreviewAttachment && styles.pressed]}
+                >
                   <Ionicons
                     color={aiLightColors.primary}
                     name="document-text"
@@ -57,7 +73,7 @@ export function AiComposerAttachmentBar({
                   <Text numberOfLines={2} style={styles.documentTileName}>
                     {attachment.name}
                   </Text>
-                </View>
+                </Pressable>
               )}
               <Pressable
                 accessibilityLabel={

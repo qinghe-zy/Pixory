@@ -9,11 +9,14 @@
  * 5. 挂接头像轻敲双击拍一拍与长按弹出操作菜单。
  */
 
-import React, { useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
+import { CompanionAvatarPlaceholder } from '../common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../SecureImage';
+import { cacheRemoteStickerLocally } from './stickerLocalCache';
+import { isTrustedStickerCdnUri, resolveLocalStickerUri } from './stickerUriCache';
 
 export interface StickerBubbleProps {
   message: {
@@ -22,6 +25,13 @@ export interface StickerBubbleProps {
     content: string;
     imageUri?: string | null;
     status?: string;
+    metadata?: {
+      sticker?: {
+        id?: string;
+        name?: string;
+        animatedUri?: string;
+      } | null;
+    } | null;
   };
   companionAvatarUri?: string | null;
   companionName?: string;
@@ -48,7 +58,17 @@ export const StickerBubbleRenderer = React.memo(function StickerBubbleRenderer({
 }: StickerBubbleProps) {
   const isUser = message.role === 'user';
   const stickerUri = message.imageUri;
+  const stickerId = message.metadata?.sticker?.id ?? null;
+  const resolvedStickerUri = useMemo(
+    () => (stickerUri ? resolveLocalStickerUri(stickerUri, space, stickerId) : null),
+    [stickerId, stickerUri, space]
+  );
   const lastAvatarTapRef = useRef(0);
+
+  useEffect(() => {
+    if (!resolvedStickerUri || !isTrustedStickerCdnUri(resolvedStickerUri)) return;
+    cacheRemoteStickerLocally(stickerId, resolvedStickerUri, space);
+  }, [resolvedStickerUri, space, stickerId]);
 
   const handleAvatarPress = () => {
     const now = Date.now();
@@ -80,9 +100,7 @@ export const StickerBubbleRenderer = React.memo(function StickerBubbleRenderer({
             {userAvatarUri ? (
               <SecureImage space={space} style={styles.avatarImage} uri={userAvatarUri} />
             ) : (
-              <View style={styles.userDefaultAvatar}>
-                <Text style={styles.userDefaultAvatarText}>我</Text>
-              </View>
+              <CompanionAvatarPlaceholder iconSize={18} kind="user" tone="slate" />
             )}
           </Pressable>
         ) : (
@@ -90,9 +108,7 @@ export const StickerBubbleRenderer = React.memo(function StickerBubbleRenderer({
             {companionAvatarUri ? (
               <SecureImage space={space} style={styles.avatarImage} uri={companionAvatarUri} />
             ) : (
-              <View style={styles.companionDefaultAvatar}>
-                <Text style={styles.companionDefaultAvatarText}>{companionName.slice(0, 1)}</Text>
-              </View>
+              <CompanionAvatarPlaceholder iconSize={20} seed={companionName} tone="emerald" />
             )}
           </Pressable>
         )}
@@ -106,13 +122,13 @@ export const StickerBubbleRenderer = React.memo(function StickerBubbleRenderer({
           onPress={() => onPressMessage?.(message)}
           style={({ pressed }) => [styles.stickerCard, pressed && styles.pressed]}
         >
-          {stickerUri ? (
+          {resolvedStickerUri ? (
             <Image
               autoplay
               cachePolicy={space === 'personal' ? 'memory' : 'memory-disk'}
               contentFit="contain"
-              recyclingKey={stickerUri}
-              source={{ uri: stickerUri }}
+              recyclingKey={resolvedStickerUri}
+              source={{ uri: resolvedStickerUri }}
               style={styles.stickerImage}
             />
           ) : (

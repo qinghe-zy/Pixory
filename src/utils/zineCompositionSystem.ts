@@ -26,11 +26,14 @@ export type ZineGallerySkeletonExtension =
   | 'chapter-opener';
 
 export type ZineFrameMountStyle =
+  | 'none'
   | 'raw-bevel'
   | 'passe-partout'
   | 'darkroom-proof'
   | 'gallery-float'
-  | 'hairline-offset';
+  | 'hairline-offset'
+  | 'plate-mark'
+  | 'archival-corners';
 
 export type ZineTypographyBlockKind =
   | 'wall-label'
@@ -53,9 +56,12 @@ export type ZinePrintMarkKind =
   | 'spine-crease';
 
 export type ZinePaperTextureKind =
+  | 'none'
   | 'grain-subtle'
   | 'cotton-fiber'
-  | 'fine-tooth';
+  | 'fine-tooth'
+  | 'unryu-washi'
+  | 'baryta-silver';
 
 export type NegativeSpaceZoneId =
   | 'top-band'

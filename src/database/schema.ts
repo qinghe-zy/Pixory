@@ -1,6 +1,6 @@
 export const DATABASE_NAME = 'pixory.sqlite';
 export const PERSONAL_DATABASE_NAME = 'pixory_personal.sqlite';
-export const DATABASE_VERSION = 83;
+export const DATABASE_VERSION = 86;
 
 export const MIGRATION_STATEMENTS_V1 = `
 CREATE TABLE IF NOT EXISTS ips (
@@ -2792,4 +2792,41 @@ CREATE INDEX IF NOT EXISTS idx_asset_stacks_ip ON asset_stacks(ipId, updatedAt D
 ALTER TABLE image_assets ADD COLUMN stackId INTEGER REFERENCES asset_stacks(id) ON DELETE SET NULL;
 ALTER TABLE image_assets ADD COLUMN stackOrder INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_image_assets_stack ON image_assets(stackId, deletedAt, stackOrder ASC, id ASC);
+`;
+
+export const MIGRATION_STATEMENTS_V84 = `
+CREATE TABLE IF NOT EXISTS zine_editions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scopeType TEXT NOT NULL CHECK (scopeType IN ('ip', 'global')),
+  ipId INTEGER REFERENCES ips(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  dedication TEXT,
+  coverAssetId INTEGER REFERENCES image_assets(id) ON DELETE SET NULL,
+  assetIdsJson TEXT NOT NULL DEFAULT '[]',
+  craftConfigJson TEXT,
+  paperSelection TEXT NOT NULL DEFAULT 'chromatic',
+  layoutSeed INTEGER NOT NULL DEFAULT 0,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_zine_editions_scope
+  ON zine_editions(scopeType, ipId, updatedAt DESC);
+`;
+
+export const MIGRATION_STATEMENTS_V85 = `
+CREATE INDEX IF NOT EXISTS idx_image_assets_ip_live_stats
+  ON image_assets(ipId, deletedAt, mediaType, fileSize, updatedAt);
+CREATE INDEX IF NOT EXISTS idx_image_assets_live_updated
+  ON image_assets(deletedAt, updatedAt DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ips_live_pinned_sort
+  ON ips(deletedAt, isPinned DESC, sortOrder ASC, updatedAt DESC, id DESC);
+`;
+
+export const MIGRATION_STATEMENTS_V86 = `
+ALTER TABLE image_assets ADD COLUMN sourceVideoAssetId INTEGER REFERENCES image_assets(id) ON DELETE SET NULL;
+ALTER TABLE image_assets ADD COLUMN sourceVideoTimestampMs INTEGER;
+ALTER TABLE image_assets ADD COLUMN videoBarcodeJson TEXT;
+CREATE INDEX IF NOT EXISTS idx_image_assets_source_video
+  ON image_assets(sourceVideoAssetId)
+  WHERE sourceVideoAssetId IS NOT NULL;
 `;

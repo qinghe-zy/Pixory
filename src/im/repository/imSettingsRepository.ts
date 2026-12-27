@@ -1,5 +1,6 @@
 import { initDatabase, type PixorySpace } from '../../database';
 import { voiceRepository } from '../../database/repositories/voiceRepository';
+import { markImThreadsMutated } from '../../services/aiHomeMutationEvents';
 import type { ImMessage } from '../types';
 
 export type ImRelationshipPreset =
@@ -218,6 +219,7 @@ export async function updateImThreadSettings(
   if (fields.length > 0) {
     values.push(threadId);
     await db.runAsync(`UPDATE ai_threads SET ${fields.join(', ')} WHERE id = ?;`, values);
+    markImThreadsMutated(space);
   }
 
   // 同步更新 voice_bindings 表，彻底消除专属相处定制与侧栏设置的开关状态脱节

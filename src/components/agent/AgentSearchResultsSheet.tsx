@@ -8,7 +8,7 @@
  * 3. 点击条目安全跳转对应外链，搜索失败或无结果时展示清晰空状态。
  */
 import React, { memo, useMemo } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
 import type { AgentCitation, AgentStep } from '../../agent-core/kernel/types';
@@ -223,10 +223,10 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border.default,
     gap: rhythm.cardContentGap,
-    ...shadows.xs,
+    ...(Platform.OS === 'ios' ? shadows.xs : null),
   },
   itemPressed: {
-    opacity: 0.72,
+    backgroundColor: '#F4F4F5',
   },
   sourceMetaRow: {
     flexDirection: 'row',

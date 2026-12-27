@@ -1,4 +1,5 @@
 import { initDatabase, withScopedTransaction, type PixorySpace } from '../../database';
+import { markImThreadsMutated } from '../../services/aiHomeMutationEvents';
 import type { ImMessage, ImThread, ImThreadListItem, ImCompanionLivingState } from '../types';
 import { isGoodnightMessage, shouldExpireGoodnightEnvelope } from '../heartbeat/imDndGuard';
 import { formatMessagePreview } from '../../utils/formatMessagePreview';
@@ -77,6 +78,10 @@ export interface SerializedImDocumentPayload {
   content?: string;
 }
 
+const MAX_INLINE_IM_DOCUMENT_TEXT_CHARS = 3000;
+const MAX_INLINE_IM_DOCUMENT_TOC_ITEMS = 40;
+const MAX_INLINE_IM_DOCUMENT_TOC_PREVIEW_CHARS = 160;
+
 export function serializeImDocumentMessage(message: ImMessage): {
   rawContent: string;
   cleanPreview: string;
@@ -84,6 +89,34 @@ export function serializeImDocumentMessage(message: ImMessage): {
   const docMeta = message.metadata?.document ?? {};
   const title = docMeta.title || message.content || '未命名文档.md';
   const effectiveUri = docMeta.casUri || docMeta.uri || '';
+  const hasBackingFile = Boolean(effectiveUri || docMeta.casHash);
+
+  // R-24: Keep small documents (<= 3000 chars) inline for the IM fast-path context window,
+  // but avoid bloating ai_messages.content with megabytes of extracted/raw document text
+  // whenever the full document is already persisted on disk (casUri / uri / casHash).
+  const rawExtractedText = typeof docMeta.extractedText === 'string' ? docMeta.extractedText : undefined;
+  const boundedExtractedText =
+    rawExtractedText && hasBackingFile && rawExtractedText.length > MAX_INLINE_IM_DOCUMENT_TEXT_CHARS
+      ? rawExtractedText.slice(0, MAX_INLINE_IM_DOCUMENT_TEXT_CHARS)
+      : rawExtractedText;
+
+  const rawInlineContent = typeof docMeta.content === 'string' ? docMeta.content : undefined;
+  const boundedInlineContent =
+    rawInlineContent && hasBackingFile && rawInlineContent.length > MAX_INLINE_IM_DOCUMENT_TEXT_CHARS
+      ? undefined
+      : rawInlineContent;
+
+  const boundedTocSkeleton = Array.isArray(docMeta.tocSkeleton)
+    ? docMeta.tocSkeleton
+        .slice(0, MAX_INLINE_IM_DOCUMENT_TOC_ITEMS)
+        .map((item: { blockId: string; previewText: string }) => ({
+          blockId: item.blockId,
+          previewText:
+            typeof item.previewText === 'string' && item.previewText.length > MAX_INLINE_IM_DOCUMENT_TOC_PREVIEW_CHARS
+              ? item.previewText.slice(0, MAX_INLINE_IM_DOCUMENT_TOC_PREVIEW_CHARS)
+              : item.previewText,
+        }))
+    : undefined;
 
   const payload: SerializedImDocumentPayload = {
     type: 'document',
@@ -94,16 +127,16 @@ export function serializeImDocumentMessage(message: ImMessage): {
     size: typeof docMeta.sizeBytes === 'number' ? docMeta.sizeBytes : (typeof docMeta.size === 'number' ? docMeta.size : 0),
     charCount: typeof docMeta.charCount === 'number' ? docMeta.charCount : undefined,
     pageCount: typeof docMeta.pageCount === 'number' ? docMeta.pageCount : undefined,
-    extractedText: typeof docMeta.extractedText === 'string' ? docMeta.extractedText : undefined,
+    extractedText: boundedExtractedText,
     mimeType: docMeta.mimeType,
     format: docMeta.format || title.split('.').pop()?.toLowerCase(),
     hasRevisions: Boolean(docMeta.hasRevisions),
     baseMsgId: docMeta.baseMsgId,
     derivedFromMsgId: docMeta.derivedFromMsgId,
     diffSummary: docMeta.diffSummary,
-    tocSkeleton: docMeta.tocSkeleton,
+    tocSkeleton: boundedTocSkeleton,
     text: title,
-    content: typeof docMeta.content === 'string' ? docMeta.content : undefined,
+    content: boundedInlineContent,
   };
 
   return {
@@ -297,6 +330,7 @@ export async function getOrCreateImThread(
     if (roleName && (thread.title === '角色会话' || thread.title === '伴侣会话' || thread.title !== roleName)) {
       thread.title = roleName;
       void db.runAsync(`UPDATE ai_threads SET title = ? WHERE id = ?;`, [roleName, thread.id]);
+      markImThreadsMutated(space);
     }
     return { ...thread, avatarUri };
   }
@@ -323,6 +357,8 @@ export async function getOrCreateImThread(
         [msgId, threadId, initialGreeting, now]
       );
     }
+
+    markImThreadsMutated(space);
 
     return {
       id: threadId,
@@ -406,20 +442,7 @@ export async function listImThreads(
   // 3. 排序策略：置顶优先 > 聊过且最近聊过的优先（随着最接近聊天降序排列） > 未聊过的按添加/更新时间倒序
   // 4. 联合查询兜底孤儿会话，确保历史数据不丢失
   const rows = await db.getAllAsync<ImContactRow>(
-    `WITH im_msg_stats AS (
-       SELECT
-         m.threadId,
-         MAX(COALESCE(m.completedAt, m.createdAt)) AS lastImMsgAt
-       FROM ai_messages m
-       INNER JOIN ai_threads im_t
-         ON im_t.id = m.threadId
-         AND im_t.chat_mode = 'im'
-         AND im_t.space = ?
-       WHERE m.role IN ('user', 'assistant')
-         AND ((m.delivery_status = 'delivered') OR (m.delivery_status IS NULL AND m.visible_at IS NULL))
-       GROUP BY m.threadId
-     )
-     SELECT * FROM (
+    `SELECT * FROM (
        SELECT
          r.id AS roleCardId,
          r.name AS roleName,
@@ -436,26 +459,30 @@ export async function listImThreads(
          COALESCE(t.im_unread_count, 0) AS unreadCount,
          t.updatedAt AS threadUpdatedAt,
          COALESCE(
-           im_msg.lastImMsgAt,
+           (
+             SELECT COALESCE(m.completedAt, m.createdAt)
+             FROM ai_messages m
+             WHERE m.threadId = t.id
+               AND m.role IN ('user', 'assistant')
+               AND ((m.delivery_status = 'delivered') OR (m.delivery_status IS NULL AND m.visible_at IS NULL))
+             ORDER BY m.createdAt DESC, m.id DESC
+             LIMIT 1
+           ),
            CASE WHEN t.lastMessagePreview IS NOT NULL THEN t.updatedAt ELSE NULL END,
-           role_act.lastChatAt
+           (
+             SELECT th.updatedAt
+             FROM ai_threads th
+             WHERE th.space = ? AND th.archivedAt IS NULL AND th.roleCardId = r.id
+               AND th.lastMessagePreview IS NOT NULL
+             ORDER BY th.updatedAt DESC
+             LIMIT 1
+           )
          ) AS lastChatAt
        FROM ai_role_cards r
        LEFT JOIN ai_threads t
          ON t.roleCardId = r.id
          AND t.chat_mode = 'im'
          AND t.space = r.space
-       LEFT JOIN im_msg_stats im_msg ON im_msg.threadId = t.id
-       LEFT JOIN (
-         SELECT
-           th.roleCardId AS roleCardId,
-           MAX(COALESCE(m.completedAt, m.createdAt, th.updatedAt)) AS lastChatAt
-         FROM ai_threads th
-         INNER JOIN ai_messages m
-           ON m.threadId = th.id AND m.role IN ('user', 'assistant')
-         WHERE th.space = ? AND th.archivedAt IS NULL AND th.roleCardId IS NOT NULL
-         GROUP BY th.roleCardId
-       ) role_act ON role_act.roleCardId = r.id
        WHERE r.space = ? AND r.archivedAt IS NULL
 
        UNION ALL
@@ -475,9 +502,19 @@ export async function listImThreads(
          COALESCE(t.im_hidden_from_list, 0) AS isHiddenFromList,
          COALESCE(t.im_unread_count, 0) AS unreadCount,
          t.updatedAt AS threadUpdatedAt,
-         COALESCE(im_msg_orphan.lastImMsgAt, t.updatedAt) AS lastChatAt
+         COALESCE(
+           (
+             SELECT COALESCE(m.completedAt, m.createdAt)
+             FROM ai_messages m
+             WHERE m.threadId = t.id
+               AND m.role IN ('user', 'assistant')
+               AND ((m.delivery_status = 'delivered') OR (m.delivery_status IS NULL AND m.visible_at IS NULL))
+             ORDER BY m.createdAt DESC, m.id DESC
+             LIMIT 1
+           ),
+           t.updatedAt
+         ) AS lastChatAt
        FROM ai_threads t
-       LEFT JOIN im_msg_stats im_msg_orphan ON im_msg_orphan.threadId = t.id
        WHERE t.chat_mode = 'im' AND t.space = ?
          AND (t.roleCardId IS NULL OR t.roleCardId NOT IN (SELECT id FROM ai_role_cards WHERE space = ? AND archivedAt IS NULL))
      )
@@ -487,7 +524,7 @@ export async function listImThreads(
        lastChatAt DESC,
        roleUpdatedAt DESC,
        roleName ASC;`,
-    [space, space, space, space, space]
+    [space, space, space, space]
   );
 
   const items: ImThreadListItem[] = rows.map((row) => {
@@ -544,6 +581,8 @@ export async function clearImThreadHistory(space: PixorySpace, threadId: string)
     );
   });
 
+  markImThreadsMutated(space);
+
   try {
     const { abortActiveStream } = await import('../services/imBackgroundStreamService');
     abortActiveStream(space, threadId);
@@ -589,6 +628,8 @@ async function runPostPurgeCleanup(
       MemoryExtractionBatcher.shared.clearKey(buildMemoryBatcherKey(space, roleCardId, threadId));
     }
   } catch {}
+
+  markImThreadsMutated(space);
 
   if (roleCardId) {
     try {
@@ -1014,6 +1055,7 @@ export async function insertImMessage(
       } catch {}
     }
   });
+  markImThreadsMutated(space);
 }
 
 /**
@@ -1021,7 +1063,10 @@ export async function insertImMessage(
  */
 export async function deleteImMessage(space: PixorySpace, messageId: string): Promise<void> {
   const db = await initDatabase(space);
-  await db.runAsync(`DELETE FROM ai_messages WHERE id = ?;`, [messageId]);
+  const res = await db.runAsync(`DELETE FROM ai_messages WHERE id = ?;`, [messageId]);
+  if ((res.changes ?? 0) > 0) {
+    markImThreadsMutated(space);
+  }
 }
 
 /**
@@ -1033,10 +1078,13 @@ export async function truncateDownstreamMessages(
   fromCreatedAt: string
 ): Promise<void> {
   const db = await initDatabase(space);
-  await db.runAsync(
+  const res = await db.runAsync(
     `DELETE FROM ai_messages WHERE threadId = ? AND createdAt >= ?;`,
     [threadId, fromCreatedAt]
   );
+  if ((res.changes ?? 0) > 0) {
+    markImThreadsMutated(space);
+  }
 }
 
 /**
@@ -1072,6 +1120,7 @@ export async function updateThreadLivingState(
     `UPDATE ai_threads SET living_state_json = ?, updatedAt = ? WHERE id = ?;`,
     [jsonStr, new Date().toISOString(), threadId]
   );
+  markImThreadsMutated(space);
 }
 
 /**
@@ -1113,35 +1162,36 @@ export async function getActiveStagedThreadIds(
   return rows.map((r) => r.threadId);
 }
 
+export interface RevealPendingMessagesResult {
+  revealedCount: number;
+  revealedMessages: ImMessage[];
+}
+
 /**
- * 推进预埋或显影队列状态机为已送达 (revealing/staged -> delivered)
- * 具备显影时二次生活自知觉守卫、30分钟 TTL 过期熔断、以及显影时间戳对齐 (防穿越插队)
+ * 推进预埋或显影队列状态机为已送达 (revealing/staged -> delivered)，并返回本次新增显影的增量气泡。
+ * 供前台直接进行零重查增量 Patch，保持既有消息列表对象引用稳定。
  */
-export async function revealPendingMessages(
+export async function revealPendingMessagesDetailed(
   space: PixorySpace,
   threadId: string,
   nowMs: number = Date.now(),
   livingState?: ImCompanionLivingState | null,
   options?: { incrementUnread?: boolean }
-): Promise<number> {
+): Promise<RevealPendingMessagesResult> {
   const db = await initDatabase(space);
   const STAGED_STALE_TTL_MS = 12 * 3600 * 1000; // 仅跨半天(12小时)以上的陈旧短心跳作废，防杀后台后数小时内打开无损显影
 
-  const candidateRows = await db.getAllAsync<{
-    id: string;
-    content: string;
-    delivery_status: string | null;
-    visible_at: number;
-    createdAt: string;
-  }>(
-    `SELECT id, content, delivery_status, visible_at, createdAt
+  const candidateRows = await db.getAllAsync<RawMessageRow & { visible_at: number }>(
+    `SELECT id, threadId, burst_group_id, role, content, status, delivery_status, visible_at, createdAt
      FROM ai_messages
      WHERE threadId = ? AND visible_at <= ? AND delivery_status IN ('staged', 'revealing')
      ORDER BY visible_at ASC;`,
     [threadId, nowMs]
   );
 
-  if (candidateRows.length === 0) return 0;
+  if (candidateRows.length === 0) {
+    return { revealedCount: 0, revealedMessages: [] };
+  }
 
   // 查询用户最后一条真实发言时间，防止旧 staged 心跳穿越到用户新消息后面
   const latestUserRow = await db.getFirstAsync<{ createdAt: string }>(
@@ -1154,6 +1204,7 @@ export async function revealPendingMessages(
 
   let revealedCount = 0;
   let revealedStagedCount = 0;
+  const revealedMessages: ImMessage[] = [];
   const isCompanionSleeping =
     livingState?.activityLoad === 'sleeping' ||
     livingState?.deviceAccess === 'away';
@@ -1214,6 +1265,14 @@ export async function revealPendingMessages(
       );
       revealedCount += 1;
       if (isStaged) revealedStagedCount += 1;
+      revealedMessages.push(
+        mapMessageRow({
+          ...row,
+          status: 'completed',
+          delivery_status: 'delivered',
+          createdAt: alignedCreatedAt,
+        })
+      );
     }
 
     if (revealedStagedCount > 0) {
@@ -1241,7 +1300,26 @@ export async function revealPendingMessages(
     await runReveal(db);
   }
 
-  return revealedCount;
+  if (revealedCount > 0) {
+    markImThreadsMutated(space);
+  }
+
+  return { revealedCount, revealedMessages };
+}
+
+/**
+ * 推进预埋或显影队列状态机为已送达 (revealing/staged -> delivered)
+ * 具备显影时二次生活自知觉守卫、30分钟 TTL 过期熔断、以及显影时间戳对齐 (防穿越插队)
+ */
+export async function revealPendingMessages(
+  space: PixorySpace,
+  threadId: string,
+  nowMs: number = Date.now(),
+  livingState?: ImCompanionLivingState | null,
+  options?: { incrementUnread?: boolean }
+): Promise<number> {
+  const result = await revealPendingMessagesDetailed(space, threadId, nowMs, livingState, options);
+  return result.revealedCount;
 }
 
 export const revealDueStagedMessages = revealPendingMessages;
@@ -1351,6 +1429,10 @@ export async function flushRevealingAndCancelStagedBubbles(
     });
   } else {
     await runFlush(db);
+  }
+
+  if (flushedCount > 0 || cancelledStagedCount > 0) {
+    markImThreadsMutated(space);
   }
 
   return { flushedCount, cancelledStagedCount };
@@ -1598,10 +1680,14 @@ export async function markImThreadRead(
 ): Promise<void> {
   const db = await initDatabase(space);
   try {
-    await db.runAsync(
+    const res = await db.runAsync(
       `UPDATE ai_threads SET im_unread_count = 0 WHERE id = ? AND (im_unread_count IS NOT NULL AND im_unread_count > 0);`,
       [threadId]
     );
+    if ((res.changes ?? 0) <= 0) {
+      return;
+    }
+    markImThreadsMutated(space);
     if (space === 'normal') {
       const { cancelCompanionNotification } = await import('../../native/pixoryMediaModule');
       void cancelCompanionNotification(threadId);
@@ -1617,11 +1703,15 @@ export async function markImThreadRead(
 export async function clearAllImUnread(space: PixorySpace): Promise<void> {
   const db = await initDatabase(space);
   try {
-    await db.runAsync(
+    const res = await db.runAsync(
       `UPDATE ai_threads
        SET im_unread_count = 0
        WHERE chat_mode = 'im' AND (im_unread_count IS NOT NULL AND im_unread_count > 0);`
     );
+    if ((res.changes ?? 0) <= 0) {
+      return;
+    }
+    markImThreadsMutated(space);
     if (space === 'normal') {
       try {
         const { cancelCompanionNotification } = await import('../../native/pixoryMediaModule');
@@ -1649,10 +1739,13 @@ export async function incrementImThreadUnread(
   if (delta <= 0) return;
   const db = await initDatabase(space);
   try {
-    await db.runAsync(
+    const res = await db.runAsync(
       `UPDATE ai_threads SET im_unread_count = COALESCE(im_unread_count, 0) + ? WHERE id = ?;`,
       [delta, threadId]
     );
+    if ((res.changes ?? 0) > 0) {
+      markImThreadsMutated(space);
+    }
   } catch {}
 }
 
@@ -1817,6 +1910,7 @@ export async function updateImMessageVoice(
           `UPDATE ai_threads SET lastMessagePreview = ? WHERE id = ?;`,
           [`[语音] ${transcriptionText}`.slice(0, 80), threadRow.id]
         );
+        markImThreadsMutated(space);
       }
     } catch {
       // 容错静默
@@ -1871,6 +1965,7 @@ export async function setImThreadPinned(
 ): Promise<void> {
   const db = await initDatabase(space);
   await db.runAsync(`UPDATE ai_threads SET isPinned = ? WHERE id = ?;`, [isPinned ? 1 : 0, threadId]);
+  markImThreadsMutated(space);
 }
 
 /**
@@ -1883,6 +1978,7 @@ export async function setImThreadFolded(
 ): Promise<void> {
   const db = await initDatabase(space);
   await db.runAsync(`UPDATE ai_threads SET im_is_folded = ? WHERE id = ?;`, [isFolded ? 1 : 0, threadId]);
+  markImThreadsMutated(space);
 }
 
 /**
@@ -1895,4 +1991,5 @@ export async function setImThreadHidden(
 ): Promise<void> {
   const db = await initDatabase(space);
   await db.runAsync(`UPDATE ai_threads SET im_hidden_from_list = ? WHERE id = ?;`, [isHidden ? 1 : 0, threadId]);
+  markImThreadsMutated(space);
 }

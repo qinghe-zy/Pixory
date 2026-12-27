@@ -1,6 +1,7 @@
 import * as FileSystem from 'expo-file-system/legacy';
 
 import type { PixorySpace } from '../database';
+import { registerPersonalSessionCleanup } from './personalSessionCleanup';
 import {
   normalizeExhibitionHubModeId,
   type ExhibitionHubModeId,
@@ -16,6 +17,11 @@ import {
   normalizeZineChromaticPool,
   normalizeZinePaperSelection,
 } from '../utils/zinePaperChromatic';
+import {
+  DEFAULT_ZINE_PHYSICAL_CRAFT,
+  normalizeZinePhysicalCraft,
+  type ZinePhysicalCraftConfig,
+} from '../utils/zinePhysicalCraft';
 
 export type VideoOrientationPreference = 'portrait' | 'landscape' | 'system';
 export type VideoPlaybackOrder = 'sequence' | 'shuffle' | 'single';
@@ -74,6 +80,14 @@ export interface ZineExportPreferences {
   paperSelection: ZinePaperSelection;
   chromaticPaperPool: ZinePaperFinish[];
   lastExhibitionMode: ExhibitionHubModeId | null;
+  physicalCraft: ZinePhysicalCraftConfig;
+  hasCompletedContactSheetSweep: boolean;
+  hasCompletedScatterTrayHint: boolean;
+  liveGalleryMotionEnabled?: boolean;
+  /** Remembered Android SAF folder URI for PDF saves (strictly `normal` space only; never persisted for personal). */
+  lastPdfSafDirectoryUri?: string | null;
+  /** Preferred A5/A4 PDF export quality tier (`high` or compact `share`). */
+  lastPdfQualityTier?: 'high' | 'share';
 }
 
 export const DEFAULT_ZINE_EXPORT_PREFERENCES: ZineExportPreferences = {
@@ -82,13 +96,74 @@ export const DEFAULT_ZINE_EXPORT_PREFERENCES: ZineExportPreferences = {
   paperSelection: 'chromatic',
   chromaticPaperPool: [...DEFAULT_ZINE_CHROMATIC_POOL],
   lastExhibitionMode: null,
+  physicalCraft: { ...DEFAULT_ZINE_PHYSICAL_CRAFT },
+  hasCompletedContactSheetSweep: false,
+  hasCompletedScatterTrayHint: false,
+  liveGalleryMotionEnabled: true,
+  lastPdfSafDirectoryUri: null,
+  lastPdfQualityTier: 'high',
 };
 
 // Personal space ephemeral preferences live strictly in memory and never touch disk.
 let personalZineExportPreferences: ZineExportPreferences = {
   ...DEFAULT_ZINE_EXPORT_PREFERENCES,
   chromaticPaperPool: [...DEFAULT_ZINE_CHROMATIC_POOL],
+  physicalCraft: { ...DEFAULT_ZINE_PHYSICAL_CRAFT },
+  liveGalleryMotionEnabled: false,
 };
+
+let cachedNormalLiveMotionEnabled = true;
+const liveMotionListeners = new Set<() => void>();
+
+function notifyLiveMotionListeners(): void {
+  for (const listener of [...liveMotionListeners]) {
+    listener();
+  }
+}
+
+export function subscribeLiveGalleryMotionPreference(listener: () => void): () => void {
+  liveMotionListeners.add(listener);
+  return () => {
+    liveMotionListeners.delete(listener);
+  };
+}
+
+export function getLiveGalleryMotionEnabledSync(space: PixorySpace): boolean {
+  if (space === 'personal') {
+    return Boolean(personalZineExportPreferences.liveGalleryMotionEnabled);
+  }
+  return cachedNormalLiveMotionEnabled;
+}
+
+export async function loadLiveGalleryMotionEnabled(space: PixorySpace): Promise<boolean> {
+  if (space === 'personal') {
+    return Boolean(personalZineExportPreferences.liveGalleryMotionEnabled);
+  }
+  const prefs = await loadZineExportPreferences('normal');
+  const next = typeof prefs.liveGalleryMotionEnabled === 'boolean' ? prefs.liveGalleryMotionEnabled : true;
+  if (cachedNormalLiveMotionEnabled !== next) {
+    cachedNormalLiveMotionEnabled = next;
+    notifyLiveMotionListeners();
+  }
+  return next;
+}
+
+export async function saveLiveGalleryMotionEnabled(
+  space: PixorySpace,
+  enabled: boolean,
+): Promise<void> {
+  if (space === 'personal') {
+    personalZineExportPreferences = {
+      ...personalZineExportPreferences,
+      liveGalleryMotionEnabled: enabled,
+    };
+    notifyLiveMotionListeners();
+    return;
+  }
+  cachedNormalLiveMotionEnabled = enabled;
+  notifyLiveMotionListeners();
+  await saveZineExportPreferences('normal', { liveGalleryMotionEnabled: enabled });
+}
 
 export const DEFAULT_VIDEO_PLAYER_PREFERENCES: VideoPlayerPreferences = {
   speed: 1,
@@ -163,7 +238,16 @@ async function writePreferenceFile(uri: string, value: unknown) {
     return;
   }
   await ensurePreferenceDir();
-  await FileSystem.writeAsStringAsync(uri, JSON.stringify(value), { encoding: FileSystem.EncodingType.UTF8 });
+  const tmpUri = `${uri}.${Date.now()}.tmp`;
+  await FileSystem.writeAsStringAsync(tmpUri, JSON.stringify(value), {
+    encoding: FileSystem.EncodingType.UTF8,
+  });
+  try {
+    await FileSystem.moveAsync({ from: tmpUri, to: uri });
+  } catch (err) {
+    await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => undefined);
+    throw err;
+  }
 }
 
 export async function loadVideoPlayerPreferences(): Promise<VideoPlayerPreferences> {
@@ -177,30 +261,78 @@ export async function saveVideoPlayerPreferences(input: Partial<VideoPlayerPrefe
   });
 }
 
+let cachedImageViewerPreferences: ImageViewerPreferences | null = null;
+let imageViewerPrefsLoadPromise: Promise<ImageViewerPreferences> | null = null;
+
+/**
+ * Returns the latest in-memory ImageViewerPreferences synchronously (falling back to defaults
+ * before the first disk read completes) so ImageViewerScreen mounts with zero disk wait and
+ * zero mid-transition setState bursts.
+ */
+export function getCachedImageViewerPreferencesSync(): ImageViewerPreferences {
+  return cachedImageViewerPreferences ?? DEFAULT_IMAGE_VIEWER_PREFERENCES;
+}
+
+export async function preloadImageViewerPreferences(): Promise<ImageViewerPreferences> {
+  if (cachedImageViewerPreferences) {
+    return cachedImageViewerPreferences;
+  }
+  return loadImageViewerPreferences();
+}
+
 export async function loadImageViewerPreferences(): Promise<ImageViewerPreferences> {
-  const raw = await readPreferenceFile(IMAGE_VIEWER_PREFERENCES_URI, DEFAULT_IMAGE_VIEWER_PREFERENCES);
-  // Migrate devices that persisted legacy `tapEdgeToPage: false` back to default-on edge paging.
-  const resolvedTapEdgeToPage = typeof raw.tapEdgeToPageV2 === 'boolean' ? raw.tapEdgeToPageV2 : true;
-  return {
-    ...raw,
-    backlitSlideGlow: typeof raw.backlitSlideGlow === 'boolean' ? raw.backlitSlideGlow : true,
-    exhibition: {
-      ...DEFAULT_EXHIBITION_PREFERENCES,
-      ...(raw.exhibition ?? {}),
-    },
-    tapEdgeToPage: resolvedTapEdgeToPage,
-    tapEdgeToPageV2: resolvedTapEdgeToPage,
-  };
+  if (cachedImageViewerPreferences) {
+    return cachedImageViewerPreferences;
+  }
+  if (!imageViewerPrefsLoadPromise) {
+    imageViewerPrefsLoadPromise = (async () => {
+      const raw = await readPreferenceFile(IMAGE_VIEWER_PREFERENCES_URI, DEFAULT_IMAGE_VIEWER_PREFERENCES);
+      // Migrate devices that persisted legacy `tapEdgeToPage: false` back to default-on edge paging.
+      const resolvedTapEdgeToPage = typeof raw.tapEdgeToPageV2 === 'boolean' ? raw.tapEdgeToPageV2 : true;
+      const normalized: ImageViewerPreferences = {
+        ...raw,
+        backlitSlideGlow: typeof raw.backlitSlideGlow === 'boolean' ? raw.backlitSlideGlow : true,
+        exhibition: {
+          ...DEFAULT_EXHIBITION_PREFERENCES,
+          ...(raw.exhibition ?? {}),
+        },
+        tapEdgeToPage: resolvedTapEdgeToPage,
+        tapEdgeToPageV2: resolvedTapEdgeToPage,
+      };
+      cachedImageViewerPreferences = normalized;
+      return normalized;
+    })().finally(() => {
+      imageViewerPrefsLoadPromise = null;
+    });
+  }
+  return imageViewerPrefsLoadPromise;
 }
 
 export async function saveImageViewerPreferences(input: Partial<ImageViewerPreferences>): Promise<void> {
+  const nextPatch: Partial<ImageViewerPreferences> =
+    typeof input.tapEdgeToPage === 'boolean'
+      ? { ...input, tapEdgeToPageV2: input.tapEdgeToPage }
+      : input;
+  if (cachedImageViewerPreferences) {
+    cachedImageViewerPreferences = {
+      ...cachedImageViewerPreferences,
+      ...nextPatch,
+      exhibition: input.exhibition
+        ? { ...DEFAULT_EXHIBITION_PREFERENCES, ...(cachedImageViewerPreferences.exhibition ?? {}), ...input.exhibition }
+        : cachedImageViewerPreferences.exhibition,
+    };
+  }
   return enqueuePreferenceWrite(IMAGE_VIEWER_PREFERENCES_URI, async () => {
     const current = await loadImageViewerPreferences();
-    const nextPatch: Partial<ImageViewerPreferences> =
-      typeof input.tapEdgeToPage === 'boolean'
-        ? { ...input, tapEdgeToPageV2: input.tapEdgeToPage }
-        : input;
-    await writePreferenceFile(IMAGE_VIEWER_PREFERENCES_URI, { ...current, ...nextPatch });
+    const merged: ImageViewerPreferences = {
+      ...current,
+      ...nextPatch,
+      exhibition: input.exhibition
+        ? { ...DEFAULT_EXHIBITION_PREFERENCES, ...(current.exhibition ?? {}), ...input.exhibition }
+        : current.exhibition,
+    };
+    cachedImageViewerPreferences = merged;
+    await writePreferenceFile(IMAGE_VIEWER_PREFERENCES_URI, merged);
   });
 }
 
@@ -209,6 +341,7 @@ export async function loadZineExportPreferences(space: PixorySpace): Promise<Zin
     return {
       ...personalZineExportPreferences,
       chromaticPaperPool: [...personalZineExportPreferences.chromaticPaperPool],
+      physicalCraft: { ...personalZineExportPreferences.physicalCraft },
     };
   }
   const raw = await readPreferenceFile(ZINE_EXPORT_PREFERENCES_URI, DEFAULT_ZINE_EXPORT_PREFERENCES);
@@ -220,6 +353,17 @@ export async function loadZineExportPreferences(space: PixorySpace): Promise<Zin
     paperSelection,
     chromaticPaperPool,
     lastExhibitionMode: normalizeExhibitionHubModeId(raw.lastExhibitionMode),
+    physicalCraft: normalizeZinePhysicalCraft(raw.physicalCraft),
+    hasCompletedContactSheetSweep: Boolean(raw.hasCompletedContactSheetSweep),
+    hasCompletedScatterTrayHint: Boolean(raw.hasCompletedScatterTrayHint),
+    liveGalleryMotionEnabled:
+      typeof raw.liveGalleryMotionEnabled === 'boolean' ? raw.liveGalleryMotionEnabled : true,
+    lastPdfSafDirectoryUri:
+      typeof raw.lastPdfSafDirectoryUri === 'string' &&
+      raw.lastPdfSafDirectoryUri.trim().startsWith('content://')
+        ? raw.lastPdfSafDirectoryUri.trim()
+        : null,
+    lastPdfQualityTier: raw.lastPdfQualityTier === 'share' ? 'share' : 'high',
   };
 }
 
@@ -243,12 +387,47 @@ export async function saveZineExportPreferences(
       ...(input.lastExhibitionMode !== undefined
         ? { lastExhibitionMode: normalizeExhibitionHubModeId(input.lastExhibitionMode) }
         : {}),
+      ...(input.physicalCraft !== undefined
+        ? { physicalCraft: normalizeZinePhysicalCraft(input.physicalCraft) }
+        : {}),
+      ...(typeof input.hasCompletedContactSheetSweep === 'boolean'
+        ? { hasCompletedContactSheetSweep: input.hasCompletedContactSheetSweep }
+        : {}),
+      ...(typeof input.hasCompletedScatterTrayHint === 'boolean'
+        ? { hasCompletedScatterTrayHint: input.hasCompletedScatterTrayHint }
+        : {}),
+      ...(input.lastPdfQualityTier === 'high' || input.lastPdfQualityTier === 'share'
+        ? { lastPdfQualityTier: input.lastPdfQualityTier }
+        : {}),
+      // Never retain SAF directory URIs in personal-space memory or disk
     };
     return;
   }
   return enqueuePreferenceWrite(ZINE_EXPORT_PREFERENCES_URI, async () => {
     const current = await loadZineExportPreferences('normal');
-    await writePreferenceFile(ZINE_EXPORT_PREFERENCES_URI, { ...current, ...input });
+    const normalizedSafDir =
+      input.lastPdfSafDirectoryUri === undefined
+        ? current.lastPdfSafDirectoryUri
+        : typeof input.lastPdfSafDirectoryUri === 'string' &&
+            input.lastPdfSafDirectoryUri.trim().startsWith('content://')
+          ? input.lastPdfSafDirectoryUri.trim()
+          : null;
+    const normalizedQualityTier =
+      input.lastPdfQualityTier === 'high' || input.lastPdfQualityTier === 'share'
+        ? input.lastPdfQualityTier
+        : current.lastPdfQualityTier;
+    await writePreferenceFile(ZINE_EXPORT_PREFERENCES_URI, {
+      ...current,
+      ...input,
+      lastPdfSafDirectoryUri: normalizedSafDir,
+      lastPdfQualityTier: normalizedQualityTier,
+      ...(input.lastExhibitionMode !== undefined
+        ? { lastExhibitionMode: normalizeExhibitionHubModeId(input.lastExhibitionMode) }
+        : {}),
+      ...(input.physicalCraft !== undefined
+        ? { physicalCraft: normalizeZinePhysicalCraft(input.physicalCraft) }
+        : {}),
+    });
   });
 }
 
@@ -256,5 +435,12 @@ export function clearPersonalZineExportPreferences(): void {
   personalZineExportPreferences = {
     ...DEFAULT_ZINE_EXPORT_PREFERENCES,
     chromaticPaperPool: [...DEFAULT_ZINE_CHROMATIC_POOL],
+    physicalCraft: { ...DEFAULT_ZINE_PHYSICAL_CRAFT },
+    liveGalleryMotionEnabled: false,
+    lastPdfSafDirectoryUri: null,
+    lastPdfQualityTier: 'high',
   };
+  notifyLiveMotionListeners();
 }
+
+registerPersonalSessionCleanup('mediaExperiencePreferences', clearPersonalZineExportPreferences);

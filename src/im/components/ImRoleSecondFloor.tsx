@@ -54,6 +54,7 @@ import type { AiRoleCardRecord } from '../../ai/types';
 import { sanitizeRolePromptForDisplay, sanitizeRoleTags } from '../../ai/utils/rolePromptSanitizer';
 import type { PixorySpace } from '../../database';
 import { radius, spacing, typography } from '../../design/tokens';
+import { CompanionAvatarPlaceholder } from '../../components/common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../../components/SecureImage';
 import { imDarkFloorColors } from '../theme/imDarkFloorColors';
 import {
@@ -181,11 +182,7 @@ const DarkRoleCard = memo(function DarkRoleCard({
             uri={card.avatarUri}
           />
         ) : (
-          <View style={styles.cardFallback}>
-            <Text style={styles.cardFallbackLetter}>
-              {card.name.trim().slice(0, 1) || 'A'}
-            </Text>
-          </View>
+          <CompanionAvatarPlaceholder poster seed={card.id} tone="dark" />
         )}
 
         {/* 底部多层渐变暮色舱 (Scrim) */}

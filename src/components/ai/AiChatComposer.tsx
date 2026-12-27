@@ -45,6 +45,7 @@ interface AiChatComposerProps {
   generating: boolean;
   space?: PixorySpace;
   clearSignal?: number;
+  dismissPopoverSignal?: number;
   attachments?: AiComposerAttachment[];
   modelIconBrand?: AiModelIconBrand;
   hideModelIcon?: boolean;
@@ -58,10 +59,12 @@ interface AiChatComposerProps {
   voiceError?: string | null;
   voiceMode?: 'on_device' | 'system' | null;
   onAddImageAttachment: () => void;
+  onTakePhotoAttachment?: () => void;
   onAddDocumentAttachment: () => void;
   hasBoundIp?: boolean;
   onSelectIpImages?: () => void;
   onChangeText: (value: string) => void;
+  onPreviewAttachment?: (attachment: AiComposerAttachment) => void;
   onRemoveAttachment?: (id: string) => void;
   onFocus?: () => void;
   onBlur?: () => void;
@@ -87,6 +90,7 @@ export function AiChatComposer({
   generating,
   space = 'normal',
   clearSignal,
+  dismissPopoverSignal,
   attachments = [],
   modelIconBrand = 'default',
   hideModelIcon = false,
@@ -100,6 +104,7 @@ export function AiChatComposer({
   voiceError = null,
   voiceMode = null,
   onAddImageAttachment,
+  onTakePhotoAttachment,
   onAddDocumentAttachment,
   hasBoundIp = false,
   onSelectIpImages,
@@ -110,6 +115,7 @@ export function AiChatComposer({
   onInputGestureActiveChange,
   onComposerHeightChange,
   onComposerShellHeightChange,
+  onPreviewAttachment,
   onRemoveAttachment,
   onModelIconPress,
   onReplyAssist,
@@ -212,6 +218,12 @@ export function AiChatComposer({
   }, [generating]);
 
   useEffect(() => {
+    if (dismissPopoverSignal !== undefined && dismissPopoverSignal > 0) {
+      setAttachmentPopoverVisible(false);
+    }
+  }, [dismissPopoverSignal]);
+
+  useEffect(() => {
     if (attachmentCountRef.current === attachments.length) {
       return;
     }
@@ -272,6 +284,7 @@ export function AiChatComposer({
         {/* --- Attachment rail (inside the big card) --- */}
         <AiComposerAttachmentBar
           attachments={attachments}
+          onPreviewAttachment={onPreviewAttachment}
           onRemoveAttachment={onRemoveAttachment}
           space={space}
         />
@@ -325,7 +338,7 @@ export function AiChatComposer({
               <Pressable
                 accessibilityLabel="当前模型"
                 accessibilityRole="button"
-                hitSlop={spacing[2]}
+                hitSlop={{ top: spacing[2], bottom: spacing[2], left: spacing[2], right: 2 }}
                 onPress={onModelIconPress}
                 style={({ pressed }) => [styles.modelIconButton, pressed && styles.pressed]}
               >
@@ -338,20 +351,19 @@ export function AiChatComposer({
                 accessibilityRole="button"
                 accessibilityState={{ selected: Boolean(webSearchEnabled), disabled: generating }}
                 disabled={generating}
-                hitSlop={spacing[2]}
+                hitSlop={{ top: spacing[2], bottom: spacing[2], left: 2, right: spacing[1] }}
                 onPress={onToggleWebSearch}
                 style={({ pressed }) => [
                   styles.webSearchButton,
-                  webSearchEnabled && styles.webSearchButtonActive,
                   generating && styles.disabled,
                   pressed && !generating && styles.pressed,
                 ]}
               >
                 <AgentIcon
-                  color={webSearchEnabled ? aiLightColors.primaryActive : aiLightColors.mutedReadable}
+                  color={webSearchEnabled ? aiLightColors.primary : aiLightColors.muted}
                   name="globe"
-                  size={spacing[5]}
-                  strokeWidth={1.3}
+                  size={18}
+                  strokeWidth={webSearchEnabled ? 1.85 : 1.4}
                 />
               </Pressable>
             ) : null}
@@ -477,6 +489,25 @@ export function AiChatComposer({
                       </Text>
                     </Pressable>
                   ) : null}
+                  {onTakePhotoAttachment ? (
+                    <Pressable
+                      accessibilityLabel="拍照上传"
+                      accessibilityRole="menuitem"
+                      disabled={generating}
+                      onPress={() => {
+                        setAttachmentPopoverVisible(false);
+                        onTakePhotoAttachment();
+                      }}
+                      style={({ pressed }) => [
+                        styles.attachmentOptionRow,
+                        Boolean(onSelectIpImages) && styles.attachmentOptionDivider,
+                        pressed && !generating && styles.attachmentOptionRowPressed,
+                      ]}
+                    >
+                      <Ionicons color={colors.text.primary} name="camera-outline" size={18} />
+                      <Text numberOfLines={1} style={styles.attachmentOptionLabel}>拍照</Text>
+                    </Pressable>
+                  ) : null}
                   <Pressable
                     accessibilityLabel="上传图片"
                     accessibilityRole="menuitem"
@@ -487,7 +518,7 @@ export function AiChatComposer({
                     }}
                     style={({ pressed }) => [
                       styles.attachmentOptionRow,
-                      Boolean(onSelectIpImages) && styles.attachmentOptionDivider,
+                      (Boolean(onSelectIpImages) || Boolean(onTakePhotoAttachment)) && styles.attachmentOptionDivider,
                       pressed && !generating && styles.attachmentOptionRowPressed,
                     ]}
                   >
@@ -609,12 +640,10 @@ const styles = StyleSheet.create({
   webSearchButton: {
     alignItems: 'center',
     borderRadius: radius.pill,
+    flexShrink: 0,
     height: spacing[8],
     justifyContent: 'center',
     width: spacing[8],
-  },
-  webSearchButtonActive: {
-    backgroundColor: aiLightColors.primarySoft,
   },
   replyAssistButton: {
     alignItems: 'center',

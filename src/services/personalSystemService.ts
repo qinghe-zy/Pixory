@@ -7,7 +7,15 @@ import { deleteDatabaseAsync } from 'expo-sqlite';
 import { Platform } from 'react-native';
 
 import { PERSONAL_DATABASE_NAME, resetDatabaseSpaceCache } from '../database';
+import { clearPersonalImageCache } from '../components/SecureImage';
+import { clearPagedScreenCache } from '../hooks/usePagedScreenLoad';
+import { clearScreenLoadCache } from '../hooks/useScreenLoad';
+import { clearPersonalMediaReaderSessions } from '../media/mediaReaderSessionCache';
 import { clearPersonalImagePaletteCache } from './imagePaletteService';
+import {
+  clearAllPersonalSessionCaches,
+  registerPersonalSessionCleanup,
+} from './personalSessionCleanup';
 import { invalidateVisualFeatureIndex } from './visualFeatureIndexService';
 import {
   enrollNativeBiometricKey,
@@ -21,6 +29,7 @@ import {
   getStorageRootDir,
   getTempDir,
   getThumbnailsDir,
+  resetEnsuredAppDirectoriesCache,
 } from './fileStorageService';
 
 export const PERSONAL_CREDENTIAL_KEY = 'pixory.personal.credential.v1';
@@ -485,12 +494,14 @@ export async function verifyPersonalPassword(secret: string): Promise<PersonalVe
 
   if (secret === '__BIOMETRIC_PASSTHROUGH__') {
     if (credential.fingerprintEnabled) {
-      await writeCredential({
-        ...credential,
-        failedAttempts: 0,
-        lockedUntil: null,
-        updatedAt: nowIso(),
-      });
+      if (credential.failedAttempts > 0 || credential.lockedUntil !== null) {
+        await writeCredential({
+          ...credential,
+          failedAttempts: 0,
+          lockedUntil: null,
+          updatedAt: nowIso(),
+        });
+      }
       return {
         ok: true,
         lockedUntil: null,
@@ -510,12 +521,14 @@ export async function verifyPersonalPassword(secret: string): Promise<PersonalVe
   const nextHash = await hashPersonalSecret(secret.trim(), credential.salt);
   if ((credential.hash && nextHash === credential.hash) || 
       (credential.patternHash && nextHash === credential.patternHash)) {
-    await writeCredential({
-      ...credential,
-      failedAttempts: 0,
-      lockedUntil: null,
-      updatedAt: nowIso(),
-    });
+    if (credential.failedAttempts > 0 || credential.lockedUntil !== null) {
+      await writeCredential({
+        ...credential,
+        failedAttempts: 0,
+        lockedUntil: null,
+        updatedAt: nowIso(),
+      });
+    }
     return {
       ok: true,
       lockedUntil: null,
@@ -562,13 +575,30 @@ async function deleteDirectoryIfExists(directoryUri: string): Promise<void> {
   }
 }
 
+export function isPersonalScopedCacheKey(key: string): boolean {
+  return key.startsWith('personal::') || key.includes('"personal"');
+}
+
+registerPersonalSessionCleanup('personalImageManipulatorCache', () => {
+  if (FileSystem.cacheDirectory) {
+    void FileSystem.deleteAsync(`${FileSystem.cacheDirectory}ImageManipulator/`, {
+      idempotent: true,
+    }).catch(() => undefined);
+  }
+});
+
 export async function resetPersonalSystemData(): Promise<void> {
   await Promise.allSettled([
     SecureStore.deleteItemAsync(PERSONAL_CREDENTIAL_KEY),
     SecureStore.deleteItemAsync(PERSONAL_BACKGROUND_LOCK_TIMEOUT_KEY),
   ]);
   await resetDatabaseSpaceCache('personal');
+  clearPersonalMediaReaderSessions();
   clearPersonalImagePaletteCache();
+  clearPagedScreenCache(isPersonalScopedCacheKey);
+  clearScreenLoadCache(isPersonalScopedCacheKey);
+  clearAllPersonalSessionCaches();
+  resetEnsuredAppDirectoriesCache('personal');
   invalidateVisualFeatureIndex('personal');
 
   const cleanupPaths: string[] = [];
@@ -585,10 +615,14 @@ export async function resetPersonalSystemData(): Promise<void> {
     cleanupPaths.push(`${FileSystem.documentDirectory}voice_cache/personal/`);
     cleanupPaths.push(`${FileSystem.documentDirectory}pixory_global_search_history_personal.json`);
   }
+  if (FileSystem.cacheDirectory) {
+    cleanupPaths.push(`${FileSystem.cacheDirectory}ImageManipulator/`);
+  }
 
   await Promise.allSettled([
     ...cleanupPaths.map((targetPath) => deleteDirectoryIfExists(targetPath)),
     deleteDatabaseAsync(PERSONAL_DATABASE_NAME),
+    clearPersonalImageCache(),
     Image.clearMemoryCache(),
     Image.clearDiskCache(),
   ]);

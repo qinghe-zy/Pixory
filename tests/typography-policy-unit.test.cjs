@@ -19,15 +19,19 @@ const {
   subscribeFontPresetChange,
 } = loadTsModule('src/design/tokens/fontConfig.ts');
 
-test('fontConfig defines modern-editorial preset with bundled NotoSansSC + JetBrainsMono', () => {
+test('fontConfig defines v2 Three-Domain preset: system CJK + curated PlayfairDisplay / ZCOOLXiaoWei / MaShanZheng / JetBrainsMono', () => {
   assert.equal(DEFAULT_FONT_PRESET_ID, 'modern-editorial');
   const roles = resolveFontRoles('modern-editorial');
-  assert.equal(roles.sans, 'NotoSansSC_400Regular');
-  assert.equal(roles.sansMedium, 'NotoSansSC_500Medium');
+  assert.equal(roles.sans, undefined);
+  assert.equal(roles.sansMedium, undefined);
+  assert.equal(roles.chatBody, undefined);
   assert.equal(roles.numeric, 'JetBrainsMono_400Regular');
   assert.equal(roles.numericBold, 'JetBrainsMono_700Bold');
   assert.equal(roles.editorialAccent, 'ZCOOLXiaoWei_400Regular');
-  assert.equal(typeof roles.labelOffsetY, 'number');
+  assert.equal(roles.brandDisplay, 'PlayfairDisplay_400Regular_Italic');
+  assert.equal(roles.galleryDisplay, 'ZCOOLXiaoWei_400Regular');
+  assert.equal(roles.handwriting, 'MaShanZheng_400Regular');
+  assert.equal(roles.labelOffsetY, 0);
   assert.ok(FONT_PRESETS['system-fallback']);
 });
 
@@ -42,11 +46,17 @@ test('fontConfig supports runtime preset switching and subscriber notification',
   assert.deepEqual(seen, ['system-fallback', 'modern-editorial']);
 });
 
-test('App.tsx imports only 400Regular and 500Medium NotoSansSC subpaths (no 9-weight bloat)', () => {
+test('App.tsx eliminates 20.6 MB NotoSansSC cold-start loading and zero global Text hijack exists', () => {
   const appSrc = readProjectFile('App.tsx');
-  assert.match(appSrc, /@expo-google-fonts\/noto-sans-sc\/400Regular/);
-  assert.match(appSrc, /@expo-google-fonts\/noto-sans-sc\/500Medium/);
-  assert.doesNotMatch(appSrc, /from ['"]@expo-google-fonts\/noto-sans-sc['"]/);
+  assert.doesNotMatch(appSrc, /@expo-google-fonts\/noto-sans-sc/);
+  assert.doesNotMatch(appSrc, /NotoSansSC/);
+  assert.doesNotMatch(appSrc, /@expo-google-fonts\/zcool-xiaowei/);
+  assert.doesNotMatch(appSrc, /ZCOOLXiaoWei_400Regular/);
+  assert.match(appSrc, /useFonts\(\{[\s\S]*JetBrainsMono_400Regular,[\s\S]*PlayfairDisplay_400Regular,[\s\S]*PlayfairDisplay_400Regular_Italic/);
+  assert.match(appSrc, /markGalleryDisplayFontLoaded\(\)/);
+  assert.equal(fs.existsSync(path.join(rootDir, 'src/design/defaultTextFont.tsx')), false);
+  const indexSrc = readProjectFile('index.ts');
+  assert.doesNotMatch(indexSrc, /defaultTextFont/);
 });
 
 test('ZCOOLXiaoWei / editorialAccent is strictly forbidden in UI control screens and overlays', () => {
@@ -88,7 +98,7 @@ test('Zine, Constellation, Mixer, Hero & Return Stack enforce zero-flash and pri
   assert.match(zineModalSrc, /ZinePaperPoolPopover/);
   assert.match(zineModalSrc, /name="sync-outline"/);
   assert.match(zineModalSrc, /ZineArtworkPreviewCard/);
-  assert.match(zineModalSrc, /useOnRouteResume\(visible/);
+  assert.match(zineModalSrc, /useOnRouteResume\(\s*visible/);
   assert.match(zineModalSrc, /runWithDatabaseSpace\(space/);
   assert.match(zineModalSrc, /<PersonalStealthCurtain space=\{space\}/);
   assert.match(zineModalSrc, /timer-outline/);
@@ -120,8 +130,6 @@ test('Zine, Constellation, Mixer, Hero & Return Stack enforce zero-flash and pri
   for (const styleKey of [
     'coverActionPillText',
     'monographActionText',
-    'recentSectionActionText',
-    'viewAllPromptText',
     'blurSegmentLabel',
   ]) {
     assert.match(
@@ -130,6 +138,8 @@ test('Zine, Constellation, Mixer, Hero & Return Stack enforce zero-flash and pri
       `${styleKey} in IpDetailScreen must use typography.createControlLabelStyle for vertical optical centering`,
     );
   }
+  const bottomTabSrc = readProjectFile('src/components/BottomTabBar.tsx');
+  assert.match(bottomTabSrc, /createControlLabelStyle/);
 
   // P1 Guardrail #1: createSingleLineInputStyle omits explicit lineHeight and enforces includeFontPadding:false + center
   const singleLineBlock = typographySrc.match(
@@ -174,7 +184,7 @@ test('Zine, Constellation, Mixer, Hero & Return Stack enforce zero-flash and pri
   assert.match(tileSrc, /transition=\{0\}/);
 
   // Constellation: lossless return stack, privacy curtain, SVG fade on zoom, decoupled selection, fixed 36-slot UI-thread zoom cards
-  assert.match(constellationSrc, /useOnRouteResume\(visible/);
+  assert.match(constellationSrc, /useOnRouteResume\(\s*visible/);
   assert.match(constellationSrc, /useRouteFocus\(\)/);
   assert.match(constellationSrc, /runWithDatabaseSpace\(space/);
   assert.match(constellationSrc, /<PersonalStealthCurtain space=\{space\}/);
@@ -210,4 +220,159 @@ test('Zine, Constellation, Mixer, Hero & Return Stack enforce zero-flash and pri
   const viewerScreenSrc = readProjectFile('src/screens/ImageViewerScreen.tsx');
   assert.match(viewerScreenSrc, /ViewerHorizontalPager/);
   assert.match(viewerScreenSrc, /ViewerActionPopover/);
+});
+
+test('v2 Three-Domain typography guardrails: system weights, zero labelOffsetY hack, strict Latin/Kana routing, locked lineHeight, and zero CJK monospace mix', () => {
+  const {
+    markGalleryDisplayFontLoaded,
+  } = loadTsModule('src/design/tokens/fontConfig.ts');
+  const typographyMod = loadTsModule('src/design/tokens/typography.ts', {
+    'react-native': { Platform: { OS: 'android' } },
+  });
+
+  // Guardrail #1 & #2: createControlLabelStyle restores native '500' weight and drops NotoSansSC marginTop hack on system font
+  const ctrlLabel = typographyMod.createControlLabelStyle(12);
+  assert.equal(ctrlLabel.fontFamily, undefined);
+  assert.equal(ctrlLabel.fontWeight, '500');
+  assert.equal(ctrlLabel.marginTop, undefined);
+  assert.equal(typographyMod.typography.textStyles.bodyStrong.fontWeight, '600');
+  assert.equal(typographyMod.typography.textStyles.navTitle.fontWeight, '600');
+
+  // Guardrail #4: strict pure-Latin detection (with accents & editorial punctuation) & Japanese Kana whole-line system fallback
+  assert.equal(typographyMod.isPureLatinText('Pixory'), true);
+  assert.equal(typographyMod.isPureLatinText('Elysia 01'), true);
+  assert.equal(typographyMod.isPureLatinText('Nier: Automata — Vol. 02'), true);
+  assert.equal(typographyMod.isPureLatinText('Café Lumière'), true);
+  assert.equal(typographyMod.isPureLatinText('---'), false);
+  assert.equal(typographyMod.isPureLatinText('雾屿'), false);
+  assert.equal(typographyMod.isPureLatinText('雾屿 2025'), false);
+  assert.equal(typographyMod.hasJapaneseKana('初夏のかな'), true);
+  assert.equal(typographyMod.hasJapaneseKana('カタカナ'), true);
+  assert.equal(typographyMod.hasJapaneseKana('雾屿'), false);
+
+  const latinStyle = typographyMod.resolveGalleryTitleFontStyle('Elysia', 19, { forceReady: true });
+  assert.equal(latinStyle.fontFamily, 'PlayfairDisplay_400Regular');
+  assert.equal(latinStyle.fontWeight, '400');
+  assert.equal(latinStyle.fontSize, 20.5);
+  assert.ok(latinStyle.lineHeight >= Math.ceil(20.5 * 1.32));
+
+  const latinLargeStyle = typographyMod.resolveGalleryTitleFontStyle('Chuxia', 26);
+  assert.equal(latinLargeStyle.fontSize, 28);
+
+  const kanaStyle = typographyMod.resolveGalleryTitleFontStyle('初夏のかな', 20, { forceReady: true });
+  assert.equal(kanaStyle.fontFamily, undefined);
+  assert.equal(kanaStyle.fontWeight, '600');
+  assert.equal(kanaStyle.fontSize, 20);
+
+  const cjkSmallStyle = typographyMod.resolveGalleryTitleFontStyle('雾屿', 15, { forceReady: true });
+  assert.equal(cjkSmallStyle.fontFamily, undefined);
+  assert.equal(cjkSmallStyle.fontWeight, '600');
+
+  // Decision 1-A: Home cards & Zine unify pure-Latin titles on built-in PlayfairDisplay_400Regular;
+  // CJK/mixed/Kana stay whole-line on clean system font '600' (opt-out allowLatinSerif:false still supported).
+  const latinHomeStyle = typographyMod.resolveGalleryTitleFontStyle('Elysia', 19, { allowLatinSerif: true });
+  assert.equal(latinHomeStyle.fontFamily, 'PlayfairDisplay_400Regular');
+  assert.equal(latinHomeStyle.fontWeight, '400');
+  const latinOptOutStyle = typographyMod.resolveGalleryTitleFontStyle('Elysia', 19, { allowLatinSerif: false });
+  assert.equal(latinOptOutStyle.fontFamily, undefined);
+  assert.equal(latinOptOutStyle.fontWeight, '600');
+  const cjkUnreadyStyle = typographyMod.resolveGalleryTitleFontStyle('雾屿', 20, { forceReady: false });
+  markGalleryDisplayFontLoaded();
+  const cjkReadyStyle = typographyMod.resolveGalleryTitleFontStyle('雾屿', 20, { forceReady: true });
+  assert.equal(cjkUnreadyStyle.fontFamily, undefined);
+  assert.equal(cjkUnreadyStyle.fontWeight, '600');
+  assert.equal(cjkReadyStyle.fontFamily, undefined);
+  assert.equal(cjkReadyStyle.fontWeight, '600');
+  assert.equal(cjkUnreadyStyle.lineHeight, cjkReadyStyle.lineHeight);
+  assert.equal(cjkReadyStyle.includeFontPadding, false);
+
+  // brandWordmark guards italic 'y' overhang clipping on Android
+  const wordmark = typographyMod.typography.textStyles.brandWordmark;
+  assert.equal(wordmark.fontFamily, 'PlayfairDisplay_400Regular_Italic');
+  assert.equal(wordmark.paddingRight, 3);
+  assert.equal(wordmark.includeFontPadding, false);
+
+  // Soft ink & breathing rhythm for system-font chat reading
+  const chatProse = typographyMod.typography.textStyles.chatProse;
+  const imBubble = typographyMod.typography.textStyles.imBubbleText;
+  assert.equal(chatProse.fontFamily, undefined);
+  assert.equal(imBubble.fontFamily, undefined);
+  assert.equal(chatProse.color, '#26262B');
+  assert.equal(imBubble.color, '#26262B');
+  assert.ok(chatProse.lineHeight / chatProse.fontSize >= 1.6);
+  assert.equal(chatProse.letterSpacing, 0.2);
+
+  // Gallery spread (Decision 1-A + 2-B): brandWordmark retained; feature+pair both allowLatinSerif:true; pure ASCII PLATES mono metadata
+  const gallerySpreadSrc = readProjectFile('src/components/gallery/HomeGallerySpreadView.tsx');
+  const homeLibSrc = readProjectFile('src/screens/HomeLibraryScreen.tsx');
+  assert.match(gallerySpreadSrc, /typography\.textStyles\.brandWordmark/);
+  assert.match(gallerySpreadSrc, /resolveGalleryTitleFontStyle\(ip\.name,\s*19,\s*\{\s*allowLatinSerif:\s*true/);
+  assert.match(gallerySpreadSrc, /resolveGalleryTitleFontStyle\(ip\.name,\s*14\.5,\s*\{\s*allowLatinSerif:\s*true/);
+  assert.match(gallerySpreadSrc, /PLATES/);
+  assert.match(gallerySpreadSrc, /archivalMono:\s*\{[\s\S]{0,200}typography\.family\.mono/);
+  assert.match(homeLibSrc, /typography\.textStyles\.brandWordmark/);
+  const ipDetailScreenSrc = readProjectFile('src/screens/IpDetailScreen.tsx');
+  const stickyChromeSrc = readProjectFile('src/components/ImmersiveIpGalleryChrome.tsx');
+  const zinePageSrc2 = readProjectFile('src/components/gallery/ZinePageRenderer.tsx');
+  assert.match(ipDetailScreenSrc, /resolveGalleryTitleFontStyle\(ip\.name,\s*24/);
+  assert.match(ipDetailScreenSrc, /<ArchivalMetaText/);
+  assert.match(stickyChromeSrc, /resolveGalleryTitleFontStyle\(title,\s*14/);
+  assert.match(zinePageSrc2, /ArtworkLoadingSkeleton/);
+  assert.match(zinePageSrc2, /allowFontScaling=\{false\}/);
+
+  // ArchivalMetaText keeps numeric + unit atomic (never splits `1150.2` from `MB` or `0` from `B`)
+  const { splitArchivalMetaSegments, formatArchivalCompactSize } = loadTsModule('src/components/ArchivalMetaText.tsx', {
+    'react-native': { Platform: { OS: 'android' }, StyleSheet: { create: (s) => s }, Text: () => null },
+  });
+  const segs = splitArchivalMetaSegments('58 项 · 1150.2 MB · 0 B · 12/16 更新');
+  assert.deepEqual(
+    segs.filter((s) => s.isMono).map((s) => s.text),
+    ['58', '1150.2 MB', '0 B', '12/16'],
+  );
+  assert.equal(formatArchivalCompactSize(1.5 * 1024 * 1024 * 1024), '1.5 GB');
+
+  // Guardrail #3: zero dangling NotoSansSC references in Zine postcard export & hard-coded PingFang SC / Menlo removed
+  const postcardSrc = readProjectFile('src/components/gallery/ZinePostcardExportModal.tsx');
+  assert.doesNotMatch(postcardSrc, /Noto Sans SC|NotoSansSC/);
+  for (const file of [
+    'src/components/GalleryHeaders.tsx',
+    'src/components/ImmersiveIpGalleryChrome.tsx',
+    'src/components/RecoveryKeyModal.tsx',
+    'src/components/agent/AgentApprovalBottomSheet.tsx',
+    'src/components/agent/AgentStepDetailSheet.tsx',
+    'src/components/common/AiSandboxViewerModal.tsx',
+    'src/screens/AiProviderSettingsScreen.tsx',
+    'src/screens/FavoritesScreen.tsx',
+  ]) {
+    const src = readProjectFile(file);
+    assert.doesNotMatch(src, /'PingFang SC'|'Menlo'/, `${file} must not hard-code PingFang SC / Menlo`);
+  }
+
+  const aiLightSrc = readProjectFile('src/components/ai/aiLightTheme.ts');
+  assert.doesNotMatch(aiLightSrc, /'Georgia'/);
+
+  // System-font Markdown boldText uses native OS weight '700'
+  const msgContentSrc = readProjectFile('src/components/ai/AiMessageContent.tsx');
+  assert.match(msgContentSrc, /boldText:\s*\{[\s\S]{0,180}fontWeight:\s*'700'/);
+
+  // IM thread list keeps locked explicit lineHeights inside 72dp row and drops mono from CJK dates
+  const threadListSrc = readProjectFile('src/im/components/ImThreadList.tsx');
+  for (const key of ['titleText', 'timeText', 'previewText']) {
+    assert.match(
+      threadListSrc,
+      new RegExp(`${key}:\\s*\\{[\\s\\S]{0,420}lineHeight:\\s*\\d+`),
+      `${key} must declare explicit lineHeight inside fixed 72dp row`,
+    );
+  }
+  assert.doesNotMatch(threadListSrc, /timeText:\s*\{[\s\S]{0,140}typography\.family\.mono/);
+
+  // IPCard mixed CJK metadata & GalleryHeaders CJK count do not use JetBrainsMono
+  const ipCardSrc = readProjectFile('src/components/IPCard.tsx');
+  assert.doesNotMatch(ipCardSrc, /heroMetaText:\s*\{[\s\S]{0,120}typography\.family\.mono/);
+  assert.doesNotMatch(ipCardSrc, /gridTimeText:\s*\{[\s\S]{0,120}typography\.family\.mono/);
+  const galleryHeadersSrc = readProjectFile('src/components/GalleryHeaders.tsx');
+  assert.doesNotMatch(galleryHeadersSrc, /typography\.family\.mono[\s\S]{0,120}\{countUnit\}/);
+
+  const meSrc = readProjectFile('src/screens/MeScreen.tsx');
+  assert.doesNotMatch(meSrc, /UID:[\s\S]{0,180}fontFamily:\s*typography\.family\.brand/);
 });

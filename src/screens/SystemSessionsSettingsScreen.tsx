@@ -2,11 +2,11 @@ import { Image as ExpoImage } from 'expo-image';
 import React, { useEffect, useState } from 'react';
 import { StyleSheet, Switch, Text, View } from 'react-native';
 
-import { ScreenScaffold } from '../components/ScreenScaffold';
+import { SettingsScaffold } from '../components/settings/SettingsScaffold';
 import type { PixorySpace } from '../database';
 import { runWithDatabaseSpace } from '../database/db';
 import { settingsRepository } from '../database/repositories/settingsRepository';
-import { colors, radius, spacing, typography } from '../design/tokens';
+import { colors, radius, spacing } from '../design/tokens';
 
 const AI_SYSTEM_AVATAR = require('../../assets/ai_system_avatar.png');
 const FILE_TRANSFER_AVATAR = require('../../assets/file_transfer_avatar.png');
@@ -54,13 +54,11 @@ export function SystemSessionsSettingsScreen({ space, onBack }: SystemSessionsSe
   };
 
   return (
-    <ScreenScaffold
-      backgroundColor="#F6F6F7"
+    <SettingsScaffold
       contentContainerStyle={styles.scrollContent}
-      headerStyle={styles.header}
       onBack={onBack}
-      scrollable
-      title="系统会话"
+      space={space}
+      title="长聊内置会话"
     >
       <View style={styles.container}>
         <View style={styles.sectionNotice}>
@@ -133,7 +131,7 @@ export function SystemSessionsSettingsScreen({ space, onBack }: SystemSessionsSe
           </View>
         </View>
       </View>
-    </ScreenScaffold>
+    </SettingsScaffold>
   );
 }
 
@@ -142,14 +140,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 0,
     gap: 0,
   },
-  header: {
-    paddingHorizontal: spacing[4],
-    paddingBottom: spacing[1.5],
-  },
   container: {
     paddingTop: spacing[3],
     paddingBottom: spacing[8],
-    backgroundColor: colors.background.page,
+    backgroundColor: 'transparent',
     gap: spacing[3],
   },
   sectionNotice: {

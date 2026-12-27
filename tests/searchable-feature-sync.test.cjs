@@ -125,8 +125,15 @@ test('new settings entries (性能设置, 外观设置, 密码与安全, 更多�
   assert.ok(searchActions('推挤缩放').some((a) => a.route === 'appearance-settings'));
   assert.ok(searchActions('侧边栏').some((a) => a.route === 'appearance-settings'));
   assert.ok(searchActions('密码与安全').some((a) => a.route === 'password-security-settings'));
-  assert.ok(searchActions('更多设置').some((a) => a.route === 'advanced-settings'));
-  assert.ok(searchActions('数字身份').some((a) => a.route === 'advanced-settings'));
+  assert.ok(searchActions('安全与身份').some((a) => a.route === 'password-security-settings'));
+  assert.ok(searchActions('更多设置').some((a) => a.route === 'password-security-settings'));
+  assert.ok(searchActions('数字身份').some((a) => a.route === 'password-security-settings'));
+  assert.ok(searchActions('系统会话').some((a) => a.route === 'performance-settings'));
+  assert.ok(searchActions('长聊设置').some((a) => a.route === 'performance-settings'));
+  assert.ok(searchActions('伴聊设置').some((a) => a.route === 'im-companion-settings'));
+  assert.ok(searchActions('通知与免打扰').some((a) => a.route === 'notification-settings'));
+  assert.equal(searchActions('更多设置').some((a) => a.route === 'advanced-settings'), false);
+  assert.equal(searchActions('系统会话').some((a) => a.route === 'system-sessions-settings'), false);
   assert.ok(searchActions('聊天视觉').some((a) => a.route === 'chat-appearance-settings'));
   assert.ok(searchActions('微信绿').some((a) => a.route === 'chat-appearance-settings'));
   assert.ok(searchActions('字距').some((a) => a.route === 'chat-appearance-settings'));
@@ -153,8 +160,10 @@ test('new settings entries (性能设置, 外观设置, 密码与安全, 更多�
   assert.equal(recoverSystemAssistantActionFromIntent('打开密码与安全', '好的。')?.route, 'password-security-settings');
   assert.equal(recoverSystemAssistantActionFromIntent('修改隐私密码', '好的。')?.route, 'password-security-settings');
 
-  assert.equal(recoverSystemAssistantActionFromIntent('打开更多设置', '好的。')?.route, 'advanced-settings');
-  assert.equal(recoverSystemAssistantActionFromIntent('导出数字身份凭证', '好的。')?.route, 'advanced-settings');
+  assert.equal(recoverSystemAssistantActionFromIntent('打开更多设置', '好的。')?.route, 'password-security-settings');
+  assert.equal(recoverSystemAssistantActionFromIntent('导出数字身份凭证', '好的。')?.route, 'password-security-settings');
+  assert.equal(recoverSystemAssistantActionFromIntent('打开系统会话', '好的。')?.route, 'performance-settings');
+  assert.equal(recoverSystemAssistantActionFromIntent('打开伴聊设置', '好的。')?.route, 'im-companion-settings');
 
   // Generic settings still routes to 'settings'
   assert.equal(recoverSystemAssistantActionFromIntent('打开系统设置', '好的。')?.route, 'settings');
@@ -176,9 +185,11 @@ test('SettingsScreen user-facing rows and App.tsx routes stay aligned with SEARC
     );
   }
 
-  // Extract non-developer SettingsRow titles from SettingsScreen.tsx before "{developerMode &&"
-  const userFacingSettingsSection = settingsCode.split('{developerMode &&')[0];
-  const rowTitleMatches = [...userFacingSettingsSection.matchAll(/<SettingsRow[\s\S]*?title="([^"]+)"/g)].map((m) => m[1]);
+  // Extract non-developer row titles from SettingsScreen.tsx before "if (developerMode)"
+  const userFacingSettingsSection = settingsCode.split('if (developerMode)')[0];
+  const rowTitleMatches = [
+    ...userFacingSettingsSection.matchAll(/icon:\s*'[^']+',\s*\r?\n\s*title:\s*'([^']+)'/g),
+  ].map((m) => m[1]);
   assert.ok(rowTitleMatches.length >= 5, 'Should find user-facing SettingsRow entries in SettingsScreen.tsx');
 
   for (const rowTitle of rowTitleMatches) {

@@ -27,7 +27,7 @@ import {
   type PixorySpace,
 } from '../../database';
 import { colors, metrics, radius, spacing, typography } from '../../design/tokens';
-import { emitAssetDeleted } from '../../services/assetMutationEvents';
+import { emitAssetDeleted, getAssetMutationVersion } from '../../services/assetMutationEvents';
 import { AppActionSheet } from '../AppActionSheet';
 import { AppDialog } from '../AppDialog';
 import { InWindowModal } from '../InWindowModal';
@@ -183,9 +183,13 @@ export const AssetStackFlipbookModal = memo(function AssetStackFlipbookModal({
   }, [isPlaying, isRouteFocused]);
 
   // Reconcile member survival & favorite states silently when returning from full-screen viewer.
-  useOnRouteResume(visible && Boolean(stackId), () => {
-    void loadStack(activeMember?.id ?? null);
-  });
+  useOnRouteResume(
+    visible && Boolean(stackId),
+    () => {
+      void loadStack(activeMember?.id ?? null);
+    },
+    () => getAssetMutationVersion(space),
+  );
 
   // Auto-play flipbook evolution loop (~3fps)
   useEffect(() => {

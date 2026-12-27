@@ -159,10 +159,16 @@ export function ProportionalSecureImage({
     initialHeight,
   );
 
+  const boundedDecodeTargetSize = rest.decodeTargetSize ?? {
+    width: Math.min(1280, Math.max(128, Math.ceil(dimensions.width * 2.5))),
+    height: Math.min(1280, Math.max(128, Math.ceil(dimensions.height * 2.5))),
+  };
+
   return (
     <SecureImage
       {...rest}
       contentFit={contentFit}
+      decodeTargetSize={boundedDecodeTargetSize}
       onError={onError}
       onLoad={(event) => {
         handleImageLoad(event);

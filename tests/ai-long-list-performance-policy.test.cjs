@@ -30,7 +30,7 @@ test('material collections use FlatList instead of mounting every row in a scrol
   const source = read('src/screens/AiMaterialListScreen.tsx');
   const repository = read('src/database/repositories/aiKnowledgeRepository.ts');
   const service = read('src/ai/aiDocumentService.ts');
-  assert.match(source, /<FlatList/);
+  assert.match(source, /<(?:FlatList|FlashList)/);
   assert.doesNotMatch(source, /items\.map\(\(item\) => renderMaterialRow/);
   assert.match(repository, /listDocumentPage/);
   assert.match(repository, /listDocumentOwnerGroupPage/);

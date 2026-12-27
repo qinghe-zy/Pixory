@@ -6,6 +6,7 @@ import {
   DATABASE_NAME,
   PERSONAL_DATABASE_NAME,
   checkpointDatabase,
+  clearSchemaVerifiedSentinel,
   getDatabase,
   groupRepository,
   imageRepository,
@@ -15,7 +16,9 @@ import {
   runWithTransactionRetry,
   settingsRepository,
   tagRepository,
+  zineEditionRepository,
   type PixorySpace,
+  type ZineEditionRecord,
 } from '../database';
 import { formatImageAssetCode } from '../utils/imageAssetCode';
 import { buildPaletteSlots, parsePaletteJsonSwatches } from '../utils/oklabColor';
@@ -120,6 +123,7 @@ type ExportData = {
   importBatches: Awaited<ReturnType<typeof importBatchRepository.findByIpId>>;
   importBatchItemsByBatchId: Record<string, Awaited<ReturnType<typeof importBatchRepository.findItemsByBatchId>>>;
   moodboardConfigs?: Awaited<ReturnType<typeof settingsRepository.listAllCollectionMoodboardConfigs>>;
+  zineEditions?: ZineEditionRecord[];
 };
 
 function toBase64(bytes: Uint8Array): string {
@@ -267,6 +271,15 @@ async function buildExportData(db: SQLiteDatabase, ipId?: number): Promise<Expor
   const moodboardConfigs = allMoodboards.filter((entry) =>
     entry.targetType === 'group' ? filteredGroupIds.has(entry.targetId) : ipId == null
   );
+  let zineEditions: ZineEditionRecord[] = [];
+  try {
+    const allEditions = await zineEditionRepository.listAll(db);
+    zineEditions = allEditions.filter((ed) =>
+      ed.scopeType === 'ip' ? ed.ipId != null && filteredIpIds.has(ed.ipId) : ipId == null
+    );
+  } catch {
+    zineEditions = [];
+  }
 
   return {
     ips: filteredIps,
@@ -276,6 +289,7 @@ async function buildExportData(db: SQLiteDatabase, ipId?: number): Promise<Expor
     importBatches,
     importBatchItemsByBatchId,
     moodboardConfigs,
+    zineEditions,
   };
 }
 
@@ -342,8 +356,36 @@ async function writeDatabaseCopy(backupDir: string, space: PixorySpace = 'normal
   const db = await getDatabase(space);
   const databaseName = space === 'personal' ? PERSONAL_DATABASE_NAME : DATABASE_NAME;
   const databaseUri = joinStoragePath(`${joinStoragePath(backupDir, 'database')}/`, databaseName);
-  await writeBase64File(databaseUri, toBase64(await db.serializeAsync()));
-  return databaseUri;
+  const nativePath = databaseUri.startsWith('file://')
+    ? decodeURIComponent(databaseUri.slice('file://'.length))
+    : databaseUri;
+
+  // Fail closed on malformed/control-character paths before touching SQLite or filesystem.
+  if (!nativePath || /[\0\r\n]/.test(nativePath)) {
+    throw new Error('Invalid backup database path.');
+  }
+
+  await FileSystem.deleteAsync(databaseUri, { idempotent: true });
+
+  // Prefer parameterized SQLite VACUUM INTO ? (0 MB JS heap, zero SQL interpolation).
+  try {
+    if (typeof db.runAsync === 'function') {
+      await db.runAsync('VACUUM INTO ?', nativePath);
+    } else {
+      const escapedPath = nativePath.replace(/'/g, "''");
+      await db.execAsync(`VACUUM INTO '${escapedPath}';`);
+    }
+    return databaseUri;
+  } catch (vacuumError) {
+    const message = vacuumError instanceof Error ? vacuumError.message : String(vacuumError ?? '');
+    const isDiskOrLockFailure = /full|enospc|disk|permission|denied|eacces|busy|locked/i.test(message);
+    if (isDiskOrLockFailure) {
+      throw vacuumError;
+    }
+    // Fallback strictly for in-memory/mock SQLite adapters or builds without VACUUM INTO support.
+    await writeBase64File(databaseUri, toBase64(await db.serializeAsync()));
+    return databaseUri;
+  }
 }
 
 async function runBackupBuild<T>(backupDir: string, build: () => Promise<T>): Promise<T> {
@@ -906,6 +948,7 @@ export async function importPlainBackupPackage({
           visualCldAb: image.visualCldAb ?? null,
           visualMiniEhd: image.visualMiniEhd ?? null,
           visualFeaturesVersion: image.visualFeaturesVersion ?? null,
+          videoBarcodeJson: image.videoBarcodeJson ?? null,
           paletteSlots: image.paletteJson
             ? buildPaletteSlots(parsePaletteJsonSwatches(image.paletteJson))
             : undefined,
@@ -919,6 +962,18 @@ export async function importPlainBackupPackage({
         }
         await tagRepository.replaceImageTags(txn, createdImage.id, tagIds);
         importedImageCount += 1;
+      }
+
+      // Second pass: remap V86 sourceVideoAssetId links safely after all images receive new IDs.
+      for (const image of exportData?.images ?? []) {
+        if (image.sourceVideoAssetId == null) continue;
+        const nextImageId = imageIdMap.get(image.id);
+        const nextSourceVideoId = imageIdMap.get(image.sourceVideoAssetId) ?? null;
+        if (!nextImageId || nextSourceVideoId == null) continue;
+        await imageRepository.update(txn, nextImageId, {
+          sourceVideoAssetId: nextSourceVideoId,
+          sourceVideoTimestampMs: image.sourceVideoTimestampMs ?? null,
+        });
       }
 
       for (const ip of exportData?.ips ?? []) {
@@ -971,6 +1026,60 @@ export async function importPlainBackupPackage({
         }
       }
 
+      if ((exportData?.zineEditions?.length ?? 0) > 0) {
+        for (const edition of exportData?.zineEditions ?? []) {
+          assertPersonalTaskActive(taskToken);
+          const nextIpId =
+            edition.scopeType === 'ip' && edition.ipId != null ? ipIdMap.get(edition.ipId) ?? null : null;
+          if (edition.scopeType === 'ip' && nextIpId == null) {
+            continue;
+          }
+          const mappedAssetIds = edition.assetIds
+            .map((oldId) => imageIdMap.get(oldId))
+            .filter((newId): newId is number => newId != null);
+          const mappedCoverId =
+            edition.coverAssetId != null ? imageIdMap.get(edition.coverAssetId) ?? null : null;
+          let mappedPageEditsJson: string | null = null;
+          if (edition.pageEditsJson) {
+            try {
+              const parsedEdits = JSON.parse(edition.pageEditsJson);
+              if (Array.isArray(parsedEdits)) {
+                mappedPageEditsJson = JSON.stringify(
+                  parsedEdits.map((entry: Record<string, unknown>) =>
+                    entry && typeof entry === 'object' && Array.isArray(entry.imageIds)
+                      ? {
+                          ...entry,
+                          imageIds: entry.imageIds
+                            .map((oldId) => imageIdMap.get(Number(oldId)))
+                            .filter((id): id is number => id != null),
+                        }
+                      : entry,
+                  ),
+                );
+              }
+            } catch {
+              mappedPageEditsJson = null;
+            }
+          }
+          try {
+            await zineEditionRepository.create(txn, {
+              scopeType: edition.scopeType,
+              ipId: nextIpId,
+              title: edition.title,
+              dedication: edition.dedication,
+              coverAssetId: mappedCoverId,
+              assetIds: mappedAssetIds,
+              craftConfigJson: edition.craftConfigJson,
+              paperSelection: edition.paperSelection,
+              layoutSeed: edition.layoutSeed,
+              pageEditsJson: mappedPageEditsJson,
+            });
+          } catch {
+            // Gracefully skip if destination scope already reached the 36-edition cap
+          }
+        }
+      }
+
       for (const batch of exportData?.importBatches ?? []) {
         assertPersonalTaskActive(taskToken);
         const nextBatchId = importBatchIdMap.get(batch.id);
@@ -1007,6 +1116,9 @@ export async function importPlainBackupPackage({
 
     if (importedIpCount > 0 || importedImageCount > 0) {
       emitTaxonomyChanged(space, 'all');
+    }
+    if (restoredAiRecordCount > 0 || importedIpCount > 0 || importedImageCount > 0) {
+      await runWithDatabaseSpace(space, (db) => clearSchemaVerifiedSentinel(db)).catch(() => undefined);
     }
 
     return {

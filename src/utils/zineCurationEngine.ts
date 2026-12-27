@@ -9,6 +9,7 @@
  */
 
 import { deltaEOklab, oklabToOklch, srgbToOklab, type OklabColor, type OklchColor } from './oklabColor';
+import { parseHex64ToWords, popcount32 } from './visualSimilarity';
 import type { ZineAspectClass, ZineImageAsset, ZinePage, ZinePageTemplate } from './zineLayoutEngine';
 import { estimateHorizontalBalanceFromCldL } from './zineVisualSaliency';
 
@@ -50,6 +51,7 @@ export interface CurationColorSummary {
   primaryLch: OklchColor;
   medianL: number;
   isNeutral: boolean;
+  hasColorMetadata: boolean;
   hexes: string[];
 }
 
@@ -157,7 +159,8 @@ export function summarizeAssetColor(image: ZineImageAsset): CurationColorSummary
     primaryLab,
     primaryLch,
     medianL,
-    isNeutral: primaryLch.c < 0.035,
+    isNeutral: labs.length > 0 && primaryLch.c < 0.035,
+    hasColorMetadata: labs.length > 0,
     hexes,
   };
 }
@@ -251,9 +254,31 @@ export function evaluateColorHarmony(
   const bothVibrant = a.primaryLch.c > 0.12 && b.primaryLch.c > 0.12;
   const hueDiff = angularHueDiffDeg(a.primaryLch.h, b.primaryLch.h);
 
-  // Hard veto 1: clashing high-chroma muddy/garish angles (55deg..150deg)
+  // Hard veto 1: clashing high-chroma muddy/garish angles (55deg..150deg) on primary swatch
   if (bothVibrant && hueDiff > 55 && hueDiff < 150) {
     return { veto: true, score: 0, chamferDistance: chamfer, medianLightnessDiff: deltaMedL };
+  }
+
+  // Hard veto 1b: secondary vibrant swatch dissonance when overall palette chamfer is also wide
+  if (chamfer > 0.28 && a.oklabColors.length > 1 && b.oklabColors.length > 1) {
+    const lchA = a.oklabColors.slice(0, 3).map((c) => oklabToOklch(c.l, c.a, c.b)).filter((c) => c.c > 0.14);
+    const lchB = b.oklabColors.slice(0, 3).map((c) => oklabToOklch(c.l, c.a, c.b)).filter((c) => c.c > 0.14);
+    if (lchA.length > 0 && lchB.length > 0) {
+      let allClashing = true;
+      for (const ca of lchA) {
+        for (const cb of lchB) {
+          const dH = angularHueDiffDeg(ca.h, cb.h);
+          if (dH <= 60 || dH >= 145) {
+            allClashing = false;
+            break;
+          }
+        }
+        if (!allClashing) break;
+      }
+      if (allClashing) {
+        return { veto: true, score: 0, chamferDistance: chamfer, medianLightnessDiff: deltaMedL };
+      }
+    }
   }
 
   // Hard veto 2: extreme dark-night vs stark-white collage contrast unless one is neutral paper/ink tone
@@ -263,7 +288,7 @@ export function evaluateColorHarmony(
 
   let score = Math.max(0, 1 - chamfer * 2.1);
 
-  if (a.isNeutral || b.isNeutral) {
+  if ((a.isNeutral && a.hasColorMetadata) || (b.isNeutral && b.hasColorMetadata)) {
     score = Math.min(1, score + 0.18);
   } else if (hueDiff <= 40 && Math.abs(a.primaryLab.l - b.primaryLab.l) <= 0.34) {
     score = Math.min(1, score + 0.16);
@@ -479,6 +504,119 @@ const REF_STAGE_W = 340;
 const REF_STAGE_H = 520;
 const REF_STAGE_GAP = 10;
 const MIN_SHORT_EDGE_RATIO = 0.24; // ~82dp on a 340dp stage (min 84dp threshold on 350dp+)
+
+function parseHexBytes(hex?: string | null): Uint8Array | null {
+  if (!hex || typeof hex !== 'string' || hex.length < 4 || hex.length % 2 !== 0) return null;
+  if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
+  const len = hex.length >> 1;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function normalizedL1Similarity(a: Uint8Array, b: Uint8Array): number {
+  const len = Math.min(a.length, b.length);
+  if (len === 0) return 0.5;
+  let diff = 0;
+  for (let i = 0; i < len; i += 1) {
+    diff += Math.abs(a[i] - b[i]);
+  }
+  return Math.max(0, 1 - diff / (len * 255));
+}
+
+export interface VisualPairCompatibility {
+  veto: boolean;
+  compositionScore: number;
+  hasSpatialSignals: boolean;
+}
+
+/**
+ * Evaluates spatial composition & similarity compatibility between two assets using
+ * SQLite's precomputed `visualPHash`, `visualPHashFlip`, `visualCldL`, `visualCldAb`, `visualMiniEhd`,
+ * plus `stackId` / `groupId` / orientation compatibility.
+ * - Hard-vetoes near-duplicate burst frames (same stack or pHash Hamming <= 9) on the same spread.
+ * - Hard-vetoes jarring strong-portrait + wide-landscape collision on the same spread.
+ * - Rewards coherent composition/lighting/texture density & mirrored visual dialogue.
+ */
+export function evaluateVisualPairCompatibility(
+  a: CurationAssetFeatures,
+  b: CurationAssetFeatures,
+): VisualPairCompatibility {
+  // 1. Reject incompatible portrait vs wide-landscape mashups on the same page
+  const lowR = Math.min(a.ratio, b.ratio);
+  const highR = Math.max(a.ratio, b.ratio);
+  if (lowR <= 0.8 && highR >= 1.45) {
+    return { veto: true, compositionScore: 0, hasSpatialSignals: false };
+  }
+
+  // 2. Never put two frames from the exact same burst stack on one spread
+  if (a.asset.stackId != null && b.asset.stackId != null && a.asset.stackId === b.asset.stackId) {
+    return { veto: true, compositionScore: 0, hasSpatialSignals: true };
+  }
+
+  let signalSum = 0;
+  let signalWeight = 0;
+
+  // 3. pHash near-duplicate guard & mirrored-composition dialogue bonus
+  const phA = parseHex64ToWords(a.asset.visualPHash);
+  const phB = parseHex64ToWords(b.asset.visualPHash);
+  if (phA && phB) {
+    const hamming = popcount32(phA[0] ^ phB[0]) + popcount32(phA[1] ^ phB[1]);
+    if (hamming <= 9) {
+      return { veto: true, compositionScore: 0, hasSpatialSignals: true };
+    }
+    const phFlipB = parseHex64ToWords(b.asset.visualPHashFlip);
+    const flipHamming = phFlipB
+      ? popcount32(phA[0] ^ phFlipB[0]) + popcount32(phA[1] ^ phFlipB[1])
+      : 64;
+    const structuralSim =
+      hamming <= 24 ? Math.max(0.35, 1 - Math.abs(hamming - 16) / 28) : Math.max(0.15, 1 - hamming / 64);
+    const mirrorDialogue = flipHamming >= 10 && flipHamming <= 24 ? 0.14 : 0;
+    signalSum += Math.min(1, structuralSim + mirrorDialogue) * 0.34;
+    signalWeight += 0.34;
+  }
+
+  // 4. Mini-EHD texture/edge complexity coherence (prevents jarring busy-vs-empty clash)
+  const ehdA = parseHexBytes(a.asset.visualMiniEhd);
+  const ehdB = parseHexBytes(b.asset.visualMiniEhd);
+  if (ehdA && ehdB) {
+    const ehdSim = normalizedL1Similarity(ehdA, ehdB);
+    signalSum += ehdSim * 0.32;
+    signalWeight += 0.32;
+  }
+
+  // 5. CLD luminance & spatial chroma mood continuity
+  const cldLA = parseHexBytes(a.asset.visualCldL ?? a.asset.cldL);
+  const cldLB = parseHexBytes(b.asset.visualCldL ?? b.asset.cldL);
+  if (cldLA && cldLB) {
+    signalSum += normalizedL1Similarity(cldLA, cldLB) * 0.2;
+    signalWeight += 0.2;
+  }
+  const cldAbA = parseHexBytes(a.asset.visualCldAb);
+  const cldAbB = parseHexBytes(b.asset.visualCldAb);
+  if (cldAbA && cldAbB) {
+    signalSum += normalizedL1Similarity(cldAbA, cldAbB) * 0.14;
+    signalWeight += 0.14;
+  }
+
+  let compositionScore = signalWeight > 0 ? signalSum / signalWeight : 0.56;
+
+  // Curatorial affinity: same group bonus; cross-IP gentle penalty in global pools
+  if (a.asset.groupId != null && b.asset.groupId != null && a.asset.groupId === b.asset.groupId) {
+    compositionScore = Math.min(1, compositionScore + 0.08);
+  }
+  if (a.asset.ipId > 0 && b.asset.ipId > 0 && a.asset.ipId !== b.asset.ipId) {
+    compositionScore = Math.max(0, compositionScore - 0.06);
+  }
+
+  return {
+    veto: false,
+    compositionScore,
+    hasSpatialSignals: signalWeight > 0,
+  };
+}
 
 export interface BestBspMatch {
   solution: BspSolution;
@@ -875,6 +1013,8 @@ function buildDiptychDraft(
   if (a.isExtremeAspect || b.isExtremeAspect) return null;
   const harmony = evaluateColorHarmony(a.color, b.color);
   if (harmony.veto) return null;
+  const visualPair = evaluateVisualPairCompatibility(a, b);
+  if (visualPair.veto) return null;
 
   const lastGravity = history[history.length - 1]?.gravity;
   const ranked = rankFeasibleBspSolutions([a.ratio, b.ratio], REF_STAGE_W, REF_STAGE_H, REF_STAGE_GAP, lastGravity);
@@ -917,19 +1057,20 @@ function buildDiptychDraft(
 
   const aspectFit = Math.max(0, 1 - (best.solution.areaRatio - 1) * 0.35);
   const score =
-    0.34 * aspectFit +
-    0.3 * harmony.score +
-    0.16 * Math.min(1, best.solution.fillRatio / 0.72) +
-    0.12 * rhythmScore +
-    0.08 * favBonus -
+    0.26 * aspectFit +
+    0.26 * harmony.score +
+    0.20 * visualPair.compositionScore +
+    0.12 * Math.min(1, best.solution.fillRatio / 0.72) +
+    0.10 * rhythmScore +
+    0.06 * favBonus -
     repPenalty;
 
   // Dual-image inward visual weight balance (WP4):
-  // If image A leans strongly left while image B leans right, swap [B, A] so subjects face inward.
+  // Read live SQLite `visualCldL` (with legacy `cldL` fallback) so subjects face inward.
   let orderedPair: [CurationAssetFeatures, CurationAssetFeatures] = [a, b];
   if (best.solution.topology === 'h-2' || picked.template === 'staggered-diptych') {
-    const balA = estimateHorizontalBalanceFromCldL(a.asset.cldL);
-    const balB = estimateHorizontalBalanceFromCldL(b.asset.cldL);
+    const balA = estimateHorizontalBalanceFromCldL(a.asset.visualCldL ?? a.asset.cldL);
+    const balB = estimateHorizontalBalanceFromCldL(b.asset.visualCldL ?? b.asset.cldL);
     if (balA < balB - 0.15) {
       orderedPair = [b, a];
     }
@@ -959,6 +1100,10 @@ function buildTriptychDraft(
   const hBC = evaluateColorHarmony(b.color, c.color);
   const hAC = evaluateColorHarmony(a.color, c.color);
   if (hAB.veto || hBC.veto || hAC.veto) return null;
+  const vAB = evaluateVisualPairCompatibility(a, b);
+  const vBC = evaluateVisualPairCompatibility(b, c);
+  const vAC = evaluateVisualPairCompatibility(a, c);
+  if (vAB.veto || vBC.veto || vAC.veto) return null;
 
   const lastGravity = history[history.length - 1]?.gravity;
   const ranked = rankFeasibleBspSolutions(
@@ -980,16 +1125,18 @@ function buildTriptychDraft(
   const picked = (pool.length > 0 ? pool : candidates)[Math.floor(rng() * Math.max(1, pool.length))] ?? 'triptych-contact';
 
   const avgHarmony = (hAB.score + hBC.score + hAC.score) / 3;
+  const avgComposition = (vAB.compositionScore + vBC.compositionScore + vAC.compositionScore) / 3;
   const favBonus =
     ((a.asset.isFavorite ? 1 : 0) + (b.asset.isFavorite ? 1 : 0) + (c.asset.isFavorite ? 1 : 0)) / 3;
   const aspectFit = Math.max(0, 1 - (best.solution.areaRatio - 1) * 0.32);
 
   const score =
-    0.34 * aspectFit +
-    0.3 * avgHarmony +
-    0.16 * Math.min(1, best.solution.fillRatio / 0.78) +
-    0.12 * 0.92 +
-    0.08 * favBonus;
+    0.26 * aspectFit +
+    0.26 * avgHarmony +
+    0.20 * avgComposition +
+    0.12 * Math.min(1, best.solution.fillRatio / 0.78) +
+    0.10 * 0.92 +
+    0.06 * favBonus;
 
   return {
     template: picked,
@@ -1064,8 +1211,8 @@ export function curateBodySpreads(
         const dip = buildDiptychDraft(anchor, remaining[j], history, rng);
         if (!dip) continue;
         // Prefer pairing closer items slightly to preserve visual-flow ordering
-        const proximityBonus = (1 - j / LOOKAHEAD_K) * 0.05;
-        const multiSpreadBoost = rng() < 0.65 ? 0.14 : 0.04;
+        const proximityBonus = (1 - j / LOOKAHEAD_K) * 0.04;
+        const multiSpreadBoost = rng() < 0.55 ? 0.08 : 0.02;
         const total = dip.score + proximityBonus + multiSpreadBoost;
         if (total > bestChoice.draft.score) {
           bestChoice = { consumedIndices: [0, j], draft: { ...dip, score: total } };

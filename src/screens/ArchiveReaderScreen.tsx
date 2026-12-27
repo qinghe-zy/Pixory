@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import { Image as ExpoImage } from 'expo-image';
 import * as FileSystem from 'expo-file-system/legacy';
 import { useEffect, useMemo, useState } from 'react';
 import { Image, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
@@ -194,7 +195,15 @@ export function ArchiveReaderScreen({ archiveName, archiveUri, onBack }: Archive
 
       <Pressable delayLongPress={500} onLongPress={() => setMoreVisible(true)} style={styles.imageStage}>
         {currentImageUri ? (
-          <Image resizeMode="contain" source={{ uri: currentImageUri }} style={styles.image} />
+          <ExpoImage
+            allowDownscaling
+            cachePolicy="memory-disk"
+            contentFit="contain"
+            recyclingKey={currentImageUri}
+            source={{ uri: currentImageUri }}
+            style={styles.image}
+            transition={0}
+          />
         ) : (
           <Text style={styles.loadingText}>正在读取图片...</Text>
         )}

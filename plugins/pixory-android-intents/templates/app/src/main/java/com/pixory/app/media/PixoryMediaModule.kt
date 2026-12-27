@@ -3,6 +3,7 @@ package com.pixory.app.media
 import android.app.Activity
 import android.app.AlarmManager
 import android.app.PendingIntent
+import android.app.WallpaperManager
 import android.Manifest
 import android.content.Context
 import android.content.ComponentCallbacks2
@@ -2844,8 +2845,8 @@ class PixoryMediaModule(private val reactContext: ReactApplicationContext) : Rea
     ioExecutor.execute {
       try {
         block()
-      } catch (error: Exception) {
-        promise.reject(code, error.message, error)
+      } catch (error: Throwable) {
+        promise.reject(code, error.message ?: error.javaClass.simpleName, error)
       }
     }
   }
@@ -3062,6 +3063,70 @@ class PixoryMediaModule(private val reactContext: ReactApplicationContext) : Rea
       lower.endsWith(".webp") ||
       lower.endsWith(".gif") ||
       lower.endsWith(".bmp")
+  }
+
+  @ReactMethod
+  fun setSystemWallpaper(sourceUri: String, target: String, promise: Promise) {
+    runOnIo(promise, "PIXORY_WALLPAPER_FAILED") {
+      val parsedUri = Uri.parse(sourceUri)
+      if (parsedUri.scheme == ContentResolver.SCHEME_FILE || parsedUri.scheme == null) {
+        val file = fileFromUri(sourceUri)
+        if (!file.exists() || !file.isFile) {
+          throw IllegalArgumentException("Wallpaper source file does not exist.")
+        }
+        val canonicalPath = file.canonicalPath
+        val cacheRoot = reactContext.cacheDir.canonicalPath
+        val filesRoot = reactContext.filesDir.canonicalPath
+        val inAppStorage =
+          canonicalPath == cacheRoot ||
+          canonicalPath.startsWith(cacheRoot + File.separator) ||
+          canonicalPath == filesRoot ||
+          canonicalPath.startsWith(filesRoot + File.separator)
+        if (!inAppStorage) {
+          throw SecurityException("Wallpaper source path must reside inside app storage.")
+        }
+      }
+
+      val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      openInput(parsedUri).use { input ->
+        BitmapFactory.decodeStream(input, null, boundsOptions)
+      }
+      val rawMaxEdge = maxOf(boundsOptions.outWidth, boundsOptions.outHeight)
+      var sampleSize = 1
+      if (rawMaxEdge > 3200) {
+        while (rawMaxEdge / (sampleSize * 2) >= 3200) {
+          sampleSize *= 2
+        }
+        if (rawMaxEdge / sampleSize > 3200) {
+          sampleSize *= 2
+        }
+      }
+
+      var bitmap: Bitmap? = null
+      try {
+        val decodeOptions = BitmapFactory.Options().apply {
+          inSampleSize = sampleSize
+          inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        bitmap = openInput(parsedUri).use { input ->
+          BitmapFactory.decodeStream(input, null, decodeOptions)
+        } ?: throw IllegalStateException("Unable to decode wallpaper image.")
+        val manager = WallpaperManager.getInstance(reactContext)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+          val flags = when (target.lowercase(Locale.ROOT)) {
+            "lock" -> WallpaperManager.FLAG_LOCK
+            "home" -> WallpaperManager.FLAG_SYSTEM
+            else -> WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
+          }
+          manager.setBitmap(bitmap, null, true, flags)
+        } else {
+          manager.setBitmap(bitmap)
+        }
+        promise.resolve(true)
+      } finally {
+        bitmap?.recycle()
+      }
+    }
   }
 
   companion object {

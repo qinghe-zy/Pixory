@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { AppState, Image, LayoutAnimation, Share, Platform, ToastAndroid } from 'react-native';
 import { voiceService } from '../../voice/voiceService';
 import { asrService } from '../../voice/asrService';
@@ -48,6 +48,8 @@ import {
 } from '../repository/imSettingsRepository';
 import { useImGlobalSettings } from '../services/imCompanionPreferences';
 import { CustomStickerService } from '../../components/emoji/customStickerService';
+import { cacheRemoteStickerLocally } from '../../components/emoji/stickerLocalCache';
+import { isRemoteStickerUri, isTrustedStickerCdnUri, resolveLocalStickerUri } from '../../components/emoji/stickerUriCache';
 import { VisibilityTicker, BurstMessageDispatcher } from '../engine/burstDispatcher';
 import { GlobalHeartbeatEngine } from '../heartbeat/globalHeartbeatEngine';
 import { InputAggregator } from '../engine/inputAggregator';
@@ -83,6 +85,7 @@ import { detectRepetitiveStarters, detectExcessiveQuestions } from '../engine/hu
 import type { LlmTransportMessage } from '../../core/llm-transport/types';
 import type { MemoryRecallCandidate } from '../../core/memory/memoryTypes';
 import { streamClient, isNativeReasoningModelId } from '../../core/llm-transport/streamClient';
+import { prewarmHttpOrigin } from '../../core/llm-transport/connectionPrewarmer';
 import { getActiveProviderConfig } from '../../core/llm-transport/secureApiKey';
 import { extractMemoryMutationsWithMemoryModel } from '../../core/memory/memoryModelExtractor';
 import {
@@ -193,6 +196,92 @@ export function applyFlushedInterruptToMessages(
   return next;
 }
 
+/**
+ * 增量合并新显影气泡到现有消息列表，严格保持未变更历史气泡的对象引用不变，
+ * 避免 FlashList/FlatList 全量重绘。
+ */
+export function mergeRevealedImMessages(
+  current: ImMessage[],
+  revealed: ImMessage[],
+  inFlightThought?: ImMessage | null,
+): ImMessage[] {
+  if (revealed.length === 0) {
+    return current;
+  }
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < current.length; i += 1) {
+    indexById.set(current[i].id, i);
+  }
+  let changed = false;
+  const next = [...current];
+  const appended: ImMessage[] = [];
+  for (const msg of revealed) {
+    const existingIdx = indexById.get(msg.id);
+    if (existingIdx !== undefined) {
+      const prev = next[existingIdx];
+      if (
+        prev.deliveryStatus !== msg.deliveryStatus ||
+        prev.status !== msg.status ||
+        prev.content !== msg.content ||
+        prev.createdAt !== msg.createdAt
+      ) {
+        next[existingIdx] = msg;
+        changed = true;
+      }
+    } else {
+      appended.push(msg);
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return current;
+  }
+  if (appended.length > 0) {
+    const thoughtIdx = inFlightThought ? next.findIndex((m) => m.id === inFlightThought.id) : -1;
+    if (thoughtIdx >= 0) {
+      next.splice(thoughtIdx, 0, ...appended);
+    } else {
+      next.push(...appended);
+    }
+  }
+  return next;
+}
+
+export function findLatestAssistantBurstTurn(
+  messages: ImMessage[],
+  targetMessageId: string
+): { lastUserMessage: ImMessage; assistantTurnMessages: ImMessage[] } | null {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const candidate = messages[i];
+    if (
+      candidate.role === 'user' &&
+      (Boolean(candidate.content?.trim()) || Boolean(candidate.imageUri))
+    ) {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx === -1) {
+    return null;
+  }
+  const trailing = messages.slice(lastUserIdx + 1);
+  const target = trailing.find((m) => m.id === targetMessageId && m.role === 'assistant');
+  if (!target) {
+    return null;
+  }
+  const assistantTurnMessages = trailing.filter(
+    (m) => m.role === 'assistant' || m.type === 'system_notice'
+  );
+  if (assistantTurnMessages.length === 0) {
+    return null;
+  }
+  return {
+    lastUserMessage: messages[lastUserIdx],
+    assistantTurnMessages,
+  };
+}
+
 const VOICE_PREFIX_STRIP_REGEX =
   /^[\[【]\s*(?:VOICE|语音)\s*(?:[:：]|\]\s*[:：]?)\s*([^\]】\n]+?)(?:[\]】]|$)/i;
 
@@ -202,6 +291,7 @@ export interface UseImChatSessionOptions {
   roleCardId?: string;
   initialRoleName?: string;
   initialRoleAvatarUri?: string | null;
+  onOpenProviderSettings?: () => void;
 }
 
 // 记录今日已执行记忆代谢的角色卡与空间，避免组件频繁重挂载触发重复 SQL 运算
@@ -213,7 +303,10 @@ export function useImChatSession({
   roleCardId,
   initialRoleName,
   initialRoleAvatarUri,
+  onOpenProviderSettings,
 }: UseImChatSessionOptions) {
+  const onOpenProviderSettingsRef = useRef(onOpenProviderSettings);
+  onOpenProviderSettingsRef.current = onOpenProviderSettings;
   const [messages, setMessages] = useState<ImMessage[]>([]);
   const [isInitialLoading, setIsInitialLoading] = useState<boolean>(true);
   const [initialUnreadCount, setInitialUnreadCount] = useState<number>(0);
@@ -358,9 +451,24 @@ export function useImChatSession({
     }
   }, [space, threadId, roleCardId, initialRoleName]);
 
+  const prewarmProviderConnection = useCallback(() => {
+    void getActiveProviderConfig(
+      space,
+      threadSettingsRef.current.providerId,
+      threadSettingsRef.current.modelId
+    )
+      .then((cfg) => {
+        if (cfg?.baseUrl) {
+          prewarmHttpOrigin(cfg.baseUrl);
+        }
+      })
+      .catch(() => {});
+  }, [space]);
+
   useEffect(() => {
     isMountedRef.current = true;
     void hydrateSessionContext();
+    prewarmProviderConnection();
     void CustomStickerService.hydrateCustomStickers(space);
     if (roleCardId) {
       warmCompanionMemoryPrefetch(space, roleCardId);
@@ -471,7 +579,19 @@ export function useImChatSession({
     tickerRef.current = ticker;
     dispatcherRef.current = dispatcher;
 
-    const unsubscribeReveal = ticker.subscribe(() => {
+    const unsubscribeReveal = ticker.subscribe((revealedMessages) => {
+      if (!isMountedRef.current) {
+        GlobalHeartbeatEngine.shared.notifyListeners(threadId, space);
+        return;
+      }
+      if (revealedMessages && revealedMessages.length > 0) {
+        void markImThreadRead(space, threadId);
+        setMessages((prev) =>
+          mergeRevealedImMessages(prev, revealedMessages, inFlightThoughtMsgRef.current)
+        );
+        setIsInitialLoading(false);
+        return;
+      }
       void reloadMessages();
     });
     const unsubscribeIdle = ticker.subscribeIdle(() => {
@@ -620,7 +740,7 @@ export function useImChatSession({
       } else {
         activeThought.content = cleanThought;
         const now = Date.now();
-        if (now - activeThought.lastSyncTime >= 50) {
+        if (now - activeThought.lastSyncTime >= 96) {
           activeThought.lastSyncTime = now;
           const currentId = activeThought.id;
           if (inFlightThoughtMsgRef.current && inFlightThoughtMsgRef.current.id === currentId) {
@@ -1283,7 +1403,12 @@ export function useImChatSession({
 
   // 核心大模型流式回复分发器（支持切页/退后台脱钩连续落盘）
   const triggerAiResponse = useCallback(
-    async (userInput: string, imageBase64?: string | null, isRetryPrompt?: boolean) => {
+    async (
+      userInput: string,
+      imageBase64?: string | null,
+      isRetryPrompt?: boolean,
+      triggerOptions?: { skipDuplicateInterrupt?: boolean }
+    ) => {
       const dispatcher = dispatcherRef.current ?? new BurstMessageDispatcher(threadId, space);
       dispatcher.voiceReplyEnabled = threadSettingsRef.current?.voiceReplyEnabled !== false;
       const ticker = tickerRef.current;
@@ -1296,22 +1421,28 @@ export function useImChatSession({
       hasAutoRepliedInRoundRef.current = false;
 
       // 1. 打断上一轮流、冲刷历史显影气泡并取消预埋信封/唤醒锁 (Zero-fork Guarantee)
-      abortControllerRef.current?.abort();
-      abortActiveStream(space, threadId);
-      cancelInFlightWakeup(space, threadId);
-      dispatcherRef.current?.cancelPendingBurst();
-      await dispatcherRef.current?.waitForPendingDispatches?.();
-      const latestUserMsg = [...messagesRef.current].reverse().find((m) => m.role === 'user');
-      const latestUserCreatedAtMs = latestUserMsg?.createdAt ? Date.parse(latestUserMsg.createdAt) : NaN;
-      const interruptBeforeMs = Number.isFinite(latestUserCreatedAtMs)
-        ? Math.min(Date.now(), latestUserCreatedAtMs)
-        : Date.now();
-      await imMessageRollback.flushRevealingAndCancelStagedBubbles(threadId, space, interruptBeforeMs);
-      if (isMountedRef.current) {
-        setMessages((prev) => applyFlushedInterruptToMessages(prev, interruptBeforeMs));
+      // 若 handleSend 刚刚执行过完整打断与冲刷，跳过重复 SQLite 写库往返，直接开启新流
+      if (!triggerOptions?.skipDuplicateInterrupt) {
+        abortControllerRef.current?.abort();
+        abortActiveStream(space, threadId);
+        cancelInFlightWakeup(space, threadId);
+        dispatcherRef.current?.cancelPendingBurst();
+        await dispatcherRef.current?.waitForPendingDispatches?.();
+        const latestUserMsg = [...messagesRef.current].reverse().find((m) => m.role === 'user');
+        const latestUserCreatedAtMs = latestUserMsg?.createdAt ? Date.parse(latestUserMsg.createdAt) : NaN;
+        const interruptBeforeMs = Number.isFinite(latestUserCreatedAtMs)
+          ? Math.min(Date.now(), latestUserCreatedAtMs)
+          : Date.now();
+        await imMessageRollback.flushRevealingAndCancelStagedBubbles(threadId, space, interruptBeforeMs);
+        if (isMountedRef.current) {
+          setMessages((prev) => applyFlushedInterruptToMessages(prev, interruptBeforeMs));
+        }
+        await cancelStagedMessages(space, threadId);
+        void cancelStagedMessageAlarm(threadId);
+      } else {
+        abortControllerRef.current?.abort();
+        abortActiveStream(space, threadId);
       }
-      await cancelStagedMessages(space, threadId);
-      void cancelStagedMessageAlarm(threadId);
       const abortCtrl = new AbortController();
       abortControllerRef.current = abortCtrl;
       registerActiveStream(space, threadId, abortCtrl);
@@ -1359,16 +1490,52 @@ export function useImChatSession({
       };
 
       try {
-        const provider = await getActiveProviderConfig(
-          space,
-          threadSettingsRef.current.providerId,
-          threadSettingsRef.current.modelId
-        );
+        const windowN = threadSettingsRef.current.contextWindowN || 20;
+        const initialAnchorId = anchorMessageIdRef.current;
+        const historyFetchLimit = Math.max(200, windowN * 6);
+
+        // 2~3. 三路并行前置准备：模型配置(缓存直出) + 双路意图/记忆图谱召回 + 锚点历史拉取
+        const [provider, preparedTurn, preloadedAnchorHistory] = await Promise.all([
+          getActiveProviderConfig(
+            space,
+            threadSettingsRef.current.providerId,
+            threadSettingsRef.current.modelId
+          ),
+          prepareTurnMemoryContext({
+            space,
+            threadId,
+            roleCardId,
+            userInput,
+            recentMessages: messagesRef.current,
+            recentlyRecalledIds: recentlyRecalledMemoriesRef.current,
+            recallLimit: 4,
+          }),
+          getContextMessagesFromAnchor(
+            space,
+            threadId,
+            initialAnchorId,
+            historyFetchLimit
+          ).catch(() => messagesRef.current),
+        ]);
+
         if (!provider?.apiKey) {
-          // 无 Key 时的拟真温情兜底
+          // 无 Key 时的拟真温情兜底 + 一键直达配置卡片
+          if (isMountedRef.current && onOpenProviderSettingsRef.current) {
+            setSessionDialog({
+              visible: true,
+              title: '尚未配置 AI 模型密钥',
+              message: '配置 API Key 后即可开启完整大模型即时陪伴对话，密钥仅加密保存在本机安全存储中。',
+              primaryLabel: '前往配置',
+              secondaryLabel: '稍后再说',
+              onPrimary: () => {
+                setSessionDialog(null);
+                onOpenProviderSettingsRef.current?.();
+              },
+            });
+          }
           setTimeout(async () => {
             await dispatcher.dispatchSentence(
-              `我收到啦！[BR]你刚才说的“${userInput.slice(0, 15)}”真有意思~[BR]小贴士：在设置中配置 API Key 即可开启完整大模型即时对话`,
+              `我收到啦！[BR]你刚才说的“${userInput.slice(0, 15)}”真有意思~[BR]小贴士：点击前往配置 API Key 即可开启完整大模型即时对话`,
               isMountedRef.current ? (ticker || undefined) : undefined,
               { isOccupied }
             );
@@ -1380,16 +1547,6 @@ export function useImChatSession({
           return;
         }
 
-        // 2~3. 双路意图识别 + 主动遗忘清除 + 动态承诺入账 + 预热与 PPR 图谱多路并行召回
-        const preparedTurn = await prepareTurnMemoryContext({
-          space,
-          threadId,
-          roleCardId,
-          userInput,
-          recentMessages: messagesRef.current,
-          recentlyRecalledIds: recentlyRecalledMemoriesRef.current,
-          recallLimit: 4,
-        });
         const {
           intentProfile,
           recalled,
@@ -1412,19 +1569,22 @@ export function useImChatSession({
 
         const effectiveModelId = threadSettingsRef.current.modelId || provider.modelId;
         const effectiveProviderId = threadSettingsRef.current.providerId || provider.providerId;
-        const windowN = threadSettingsRef.current.contextWindowN || 20;
         const isNativeReasoningModel =
           typeof isNativeReasoningModelId === 'function'
             ? isNativeReasoningModelId(effectiveModelId, provider.supportsThinking)
             : Boolean(provider.supportsThinking);
 
-        // 读取锚点起全量已显影历史，防止连发 [BR] 多气泡把 active_anchor_msg_id 挤出 LIMIT 100 导致压缩失效
-        const anchorLoadedHistory = await getContextMessagesFromAnchor(
-          space,
-          threadId,
-          epochState?.active_anchor_msg_id || anchorMessageIdRef.current,
-          Math.max(200, windowN * 6)
-        ).catch(() => messagesRef.current);
+        // 若 Epoch 锚点未变化则直接复用并行拉取的历史，仅在锚点变更时补查一次
+        const resolvedAnchorId = epochState?.active_anchor_msg_id || initialAnchorId;
+        const anchorLoadedHistory =
+          resolvedAnchorId === initialAnchorId
+            ? preloadedAnchorHistory
+            : await getContextMessagesFromAnchor(
+                space,
+                threadId,
+                resolvedAnchorId,
+                historyFetchLimit
+              ).catch(() => preloadedAnchorHistory);
         const contextHistory = anchorLoadedHistory.length > 0 ? anchorLoadedHistory : messagesRef.current;
 
         // 4. 双阶段世代锁步评估 (带动态参数与 SQLite 世代快照隔离 + 全量四维记忆回写)
@@ -1609,7 +1769,8 @@ export function useImChatSession({
         ): Promise<void> => {
           const personaStyle = threadSettingsRef.current?.personalization?.replyStyleGear || undefined;
           const dispatchBatch = async (sentences: string[]) => {
-            let dispatchedAny = false;
+            const immediateVisible: ImMessage[] = [];
+            const nowMs = Date.now();
             for (const s of sentences) {
               if (abortCtrl.signal.aborted) break;
               const m = await dispatcher.dispatchSentence(
@@ -1619,11 +1780,16 @@ export function useImChatSession({
               );
               if (m) {
                 lastDispatchedMsg = m;
-                dispatchedAny = true;
+                if (m.visibleAt == null || m.visibleAt <= nowMs) {
+                  immediateVisible.push(m);
+                }
               }
             }
-            if (dispatchedAny && isMountedRef.current) {
-              await reloadMessages();
+            // 仅对立即显影气泡做零 SQL 重查增量合入；延迟 revealing 气泡交由 VisibilityTicker 到点增量显影
+            if (immediateVisible.length > 0 && isMountedRef.current) {
+              setMessages((prev) =>
+                mergeRevealedImMessages(prev, immediateVisible, inFlightThoughtMsgRef.current)
+              );
             }
           };
 
@@ -1796,7 +1962,7 @@ export function useImChatSession({
                   inputTokens: round1Usage.promptTokens ?? 0,
                   outputTokens: round1Usage.completionTokens ?? 0,
                   cacheReadTokens: round1Usage.cachedPromptTokens ?? 0,
-                  cacheWriteTokens: 0,
+                  cacheWriteTokens: round1Usage.cacheCreationTokens ?? 0,
                   totalTokens: (round1Usage.promptTokens ?? 0) + (round1Usage.completionTokens ?? 0),
                   latencyMs: streamLatencyMs,
                 }
@@ -2154,6 +2320,24 @@ export function useImChatSession({
               await discardIncompleteCurrentAttemptOnError();
             }
             await emitStreamErrorNotice(hasThought);
+            const rawErrMsg = String(err?.message ?? '');
+            if (
+              isMountedRef.current &&
+              onOpenProviderSettingsRef.current &&
+              /API Key 无效|未配置|unauthorized|401|authentication|密钥/i.test(rawErrMsg)
+            ) {
+              setSessionDialog({
+                visible: true,
+                title: '模型密钥验证未通过',
+                message: '当前 API Key 可能无效、已过期或权限不足，可前往全局默认模型页检查并一键测试连通性。',
+                primaryLabel: '检查模型配置',
+                secondaryLabel: '关闭',
+                onPrimary: () => {
+                  setSessionDialog(null);
+                  onOpenProviderSettingsRef.current?.();
+                },
+              });
+            }
           }
         }
       } finally {
@@ -2180,7 +2364,7 @@ export function useImChatSession({
     [threadId, space, roleCardId, rolePrompt, companionName, reloadMessages, scheduleInactivityAutoReply]
   );
 
-  const triggerByThreadKeyRef = useRef<Map<string, (userInput: string, imageBase64?: string | null, isRetryPrompt?: boolean) => Promise<void>>>(new Map());
+  const triggerByThreadKeyRef = useRef<Map<string, (userInput: string, imageBase64?: string | null, isRetryPrompt?: boolean, triggerOptions?: { skipDuplicateInterrupt?: boolean }) => Promise<void>>>(new Map());
   triggerByThreadKeyRef.current.set(`${space}:${threadId}`, triggerAiResponse);
 
   // 初始化输入聚合器 (卸载或切换伴侣会话时若存在刚发出尚在 2s 防抖窗内的用户消息，立即精准投递至原会话后台生成！)
@@ -2191,7 +2375,7 @@ export function useImChatSession({
       (combinedText) => {
         const targetTrigger = triggerByThreadKeyRef.current.get(boundKey);
         if (targetTrigger) {
-          void targetTrigger(combinedText);
+          void targetTrigger(combinedText, undefined, undefined, { skipDuplicateInterrupt: true });
         }
       },
       waitMs,
@@ -2509,18 +2693,24 @@ export function useImChatSession({
   const handleSendSticker = async (sticker: { id?: string; name: string; animatedUri: string }) => {
     await interruptCompanionActivity(true);
 
+    const stickerId = sticker.id || sticker.name;
+    const resolvedUri = resolveLocalStickerUri(sticker.animatedUri, space, sticker.id);
+    if (isRemoteStickerUri(resolvedUri) && isTrustedStickerCdnUri(resolvedUri)) {
+      cacheRemoteStickerLocally(sticker.id || null, resolvedUri, space);
+    }
+
     const msg: ImMessage = {
       id: `im_msg_${Date.now()}_u`,
       threadId,
       role: 'user',
       type: 'sticker',
-      imageUri: sticker.animatedUri,
+      imageUri: resolvedUri,
       content: sticker.name,
       metadata: {
         sticker: {
-          id: sticker.id || sticker.name,
+          id: stickerId,
           name: sticker.name,
-          animatedUri: sticker.animatedUri,
+          animatedUri: resolvedUri,
         },
       },
       status: 'sent',
@@ -2812,6 +3002,77 @@ export function useImChatSession({
     setFillDraftText(msg.content);
     setActionMenuVisible(false);
   };
+
+  const canRegenerateActiveMessage = useMemo(
+    () =>
+      Boolean(
+        activeMessageForMenu &&
+          activeMessageForMenu.role === 'assistant' &&
+          findLatestAssistantBurstTurn(messages, activeMessageForMenu.id)
+      ),
+    [activeMessageForMenu, messages]
+  );
+
+  const handleRegenerateAssistantTurn = useCallback(
+    async (msg: ImMessage) => {
+      const turn = findLatestAssistantBurstTurn(messagesRef.current, msg.id);
+      if (!turn) return;
+
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+
+      void voiceService.stop().catch(() => {});
+      aggregatorRef.current?.cancel();
+      abortControllerRef.current?.abort();
+      abortActiveStream(space, threadId);
+      cancelInFlightWakeup(space, threadId);
+      tickerRef.current?.stop();
+      dispatcherRef.current?.cancelPendingBurst();
+      void cancelStagedMessageAlarm(threadId);
+      inFlightThoughtMsgRef.current = null;
+
+      try {
+        await imMessageRollback.cancelFuturePendingBubbles(threadId, space, Date.now());
+      } catch {
+        // Ignore transient cleanup failure
+      }
+
+      const removeIds = new Set(turn.assistantTurnMessages.map((item) => item.id));
+      for (const item of turn.assistantTurnMessages) {
+        try {
+          await imMessageRollback.deleteMessage(item.id, space);
+        } catch {
+          // Continue deleting remaining bubbles in the same burst turn
+        }
+      }
+
+      anchorMessageIdRef.current =
+        (await imEpochRepository.verifyAndHealAnchor(space, threadId)) || undefined;
+      setMessages((prev) =>
+        prev.filter((item) => !removeIds.has(item.id) && item.deliveryStatus !== 'staged')
+      );
+
+      // 让出微任务时间片，确保旧流控制器完成 abort 清理后再发起新一轮回复
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      let base64: string | null = null;
+      if (turn.lastUserMessage.type === 'image' && turn.lastUserMessage.imageUri) {
+        try {
+          base64 = await FileSystem.readAsStringAsync(turn.lastUserMessage.imageUri, {
+            encoding: FileSystem.EncodingType.Base64,
+          });
+        } catch {
+          // Fallback to text description
+        }
+      }
+      void triggerAiResponse(
+        turn.lastUserMessage.content || '给你分享了一张图片',
+        base64,
+        true
+      );
+    },
+    [space, threadId, triggerAiResponse]
+  );
 
   const handleToggleVoiceTranscript = useCallback(async (msg: ImMessage) => {
     const isCurrentlyExpanded = Boolean(msg.metadata?.isTranscriptExpanded);
@@ -3206,6 +3467,7 @@ export function useImChatSession({
     inputDraftRef.current = text;
     // 草稿感知避让守卫：若用户正在打字，立即清除追聊定时器，绝不抢话，并静默预热角色记忆与共现图！
     if (text.trim().length > 0) {
+      prewarmProviderConnection();
       if (roleCardId) {
         warmCompanionMemoryPrefetch(space, roleCardId);
       }
@@ -3255,8 +3517,10 @@ export function useImChatSession({
     activeMessageForMenu,
     menuAnchor,
     handleActionMenuClose: () => setActionMenuVisible(false),
+    canRegenerateActiveMessage,
     handleDeleteMessage,
     handleEditResend,
+    handleRegenerateAssistantTurn,
     handleToggleVoiceTranscript,
     handleSpeakMessage,
     handleRetryMessage,

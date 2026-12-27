@@ -1,11 +1,11 @@
-import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import React, { useEffect, useRef } from 'react';
-import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { Animated, Easing, Pressable, StyleSheet, Switch, Text, View } from 'react-native';
 
-import { ScreenScaffold } from '../components/ScreenScaffold';
+import { BottomTabBarAppearanceSection } from '../components/appearance/BottomTabBarAppearanceSection';
+import { SettingsScaffold } from '../components/settings/SettingsScaffold';
 import type { AiSidebarSpatialPreset, PixorySpace } from '../database';
-import { colors, radius, rhythm, spacing, typography } from '../design/tokens';
+import { colors, radius, spacing, typography } from '../design/tokens';
 import {
   AI_SIDEBAR_SPATIAL_PRESET_CONFIGS,
   AI_SIDEBAR_SPATIAL_PRESET_LIST,
@@ -15,6 +15,11 @@ import {
   useOrganizePageStylePreference,
   useProfilePageStylePreference,
 } from '../services/aiChatPreferences';
+import {
+  getLiveGalleryMotionEnabledSync,
+  loadLiveGalleryMotionEnabled,
+  saveLiveGalleryMotionEnabled,
+} from '../services/mediaExperiencePreferences';
 
 interface AppearanceSettingsScreenProps {
   onBack: () => void;
@@ -472,8 +477,21 @@ function ProfileClassicPreview() {
 export function AppearanceSettingsScreen({
   onBack,
   space,
-  onOpenChatAppearance,
 }: AppearanceSettingsScreenProps) {
+  const [liveMotionEnabled, setLiveMotionEnabled] = useState<boolean>(() =>
+    getLiveGalleryMotionEnabledSync(space),
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    setLiveMotionEnabled(getLiveGalleryMotionEnabledSync(space));
+    void loadLiveGalleryMotionEnabled(space).then((val) => {
+      if (!cancelled) setLiveMotionEnabled(val);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [space]);
   const [sidebarStyleMode, setSidebarStyleMode] = useAiSidebarStylePreference(space);
   const [spatialPreset, setSpatialPreset] = useAiSidebarSpatialPresetPreference(space);
   const [profileStyleMode, setProfileStyleMode] = useProfilePageStylePreference(space);
@@ -485,156 +503,16 @@ export function AppearanceSettingsScreen({
     AI_SIDEBAR_SPATIAL_PRESET_CONFIGS.level_2;
 
   return (
-    <ScreenScaffold
+    <SettingsScaffold
       contentContainerStyle={styles.scrollContent}
       onBack={onBack}
-      scrollable
-      title="外观设置"
+      space={space}
+      title="页面外观"
     >
       <View style={styles.container}>
-        <Text style={styles.sectionHeader}>AI侧边栏样式切换</Text>
-
-        <View style={styles.selectorRow}>
-          {/* 左卡片：推挤缩放式侧边栏 */}
-          <Pressable
-            accessibilityLabel="推挤缩放式侧边栏"
-            accessibilityRole="radio"
-            accessibilityState={{ checked: isPushScale }}
-            onPress={() => setSidebarStyleMode('push_scale')}
-            style={[
-              styles.selectorTile,
-              isPushScale ? styles.selectorTileActive : styles.selectorTileInactive,
-            ]}
-          >
-            <PushScaleDrawerPreview spatialPreset={spatialPreset} />
-            <View style={styles.tileFooter}>
-              <View style={styles.tileHeaderRow}>
-                <Text style={styles.tileTitle}>推挤缩放卡片</Text>
-                <View
-                  style={[
-                    styles.radioCircle,
-                    isPushScale && styles.radioCircleActive,
-                  ]}
-                >
-                  {isPushScale && <View style={styles.radioDot} />}
-                </View>
-              </View>
-              <Text style={styles.tileSubtitle}>底层画布，主屏缩为悬浮卡片</Text>
-            </View>
-          </Pressable>
-
-          {/* 右卡片：经典覆盖式侧边栏 */}
-          <Pressable
-            accessibilityLabel="经典覆盖式侧边栏"
-            accessibilityRole="radio"
-            accessibilityState={{ checked: !isPushScale }}
-            onPress={() => setSidebarStyleMode('classic')}
-            style={[
-              styles.selectorTile,
-              !isPushScale ? styles.selectorTileActive : styles.selectorTileInactive,
-            ]}
-          >
-            <ClassicOverlayDrawerPreview />
-            <View style={styles.tileFooter}>
-              <View style={styles.tileHeaderRow}>
-                <Text style={styles.tileTitle}>经典覆盖抽屉</Text>
-                <View
-                  style={[
-                    styles.radioCircle,
-                    !isPushScale && styles.radioCircleActive,
-                  ]}
-                >
-                  {!isPushScale && <View style={styles.radioDot} />}
-                </View>
-              </View>
-              <Text style={styles.tileSubtitle}>传统黑幕，侧栏浮于主屏上方</Text>
-            </View>
-          </Pressable>
-        </View>
-
-        {isPushScale ? (
-          <View style={styles.spatialSection}>
-            <View style={styles.spatialHeaderRow}>
-              <Text style={styles.sectionHeader}>空间透视角度（五档调节）</Text>
-              <Text style={styles.spatialCurrentSpec}>
-                {`倾角 ${activePresetConfig.tiltDeg}° · 缩放 ${Math.round(activePresetConfig.scale * 100)}%`}
-              </Text>
-            </View>
-
-            <View style={styles.spatialCard}>
-              <View style={styles.spatialPillsRow}>
-                {AI_SIDEBAR_SPATIAL_PRESET_LIST.map((item) => {
-                  const selected = item.key === spatialPreset;
-                  return (
-                    <Pressable
-                      accessibilityLabel={`空间角度${item.shortLabel}`}
-                      accessibilityRole="radio"
-                      accessibilityState={{ checked: selected }}
-                      key={item.key}
-                      onPress={() => setSpatialPreset(item.key)}
-                      style={[
-                        styles.spatialPill,
-                        selected ? styles.spatialPillActive : styles.spatialPillInactive,
-                      ]}
-                    >
-                      <View style={styles.spatialPillTopRow}>
-                        <Text
-                          style={[
-                            styles.spatialPillAngle,
-                            selected && styles.spatialPillTextActive,
-                          ]}
-                        >
-                          {`${item.tiltDeg}°`}
-                        </Text>
-                      </View>
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.spatialPillLabel,
-                          selected && styles.spatialPillTextActive,
-                        ]}
-                      >
-                        {item.shortLabel}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          </View>
-        ) : null}
-
-        {/* 经典态下的视觉与排版定制入口保留在外观设置 */}
-        {profileStyleMode === 'classic' && onOpenChatAppearance ? (
-          <View style={styles.categorySection}>
-            <Text style={styles.sectionHeader}>聊天与气泡视觉</Text>
-            <View style={styles.insetGroup}>
-              <Pressable
-                accessibilityLabel="聊天视觉定制"
-                accessibilityRole="button"
-                onPress={onOpenChatAppearance}
-                style={({ pressed }) => [styles.entryRow, pressed && styles.entryRowPressed]}
-              >
-                <View style={styles.entryRowLeft}>
-                  <View style={styles.entryIconWrap}>
-                    <Ionicons color="#1A1C1C" name="chatbubble-ellipses-outline" size={20} />
-                  </View>
-                  <View style={styles.entryTextWrap}>
-                    <Text style={styles.entryTitle}>聊天视觉与排版定制</Text>
-                    <Text style={styles.entrySubtitle}>微信绿等7色色卡 · 双圆角滑杆 · 5档文本排版微调</Text>
-                  </View>
-                </View>
-                <View style={styles.entryRowRight}>
-                  <Ionicons color="#C4C7C7" name="chevron-forward" size={17} />
-                </View>
-              </Pressable>
-            </View>
-          </View>
-        ) : null}
-
-        {/* 首页视觉风格切换：画廊策展 / 既有简约 */}
-        <View style={styles.categorySection}>
-          <Text style={styles.sectionHeader}>「首页」页面风格</Text>
+        {/* 第一序列：主页面视觉风格 */}
+        <View style={styles.firstCategorySection}>
+          <Text style={styles.sectionHeader}>首页风格</Text>
           <View style={styles.selectorRow}>
             <Pressable
               accessibilityLabel="首页画廊模式"
@@ -696,9 +574,8 @@ export function AppearanceSettingsScreen({
           </View>
         </View>
 
-        {/* 整理页视觉风格切换：默认沉浸玻璃，支持切回简约列表 */}
         <View style={styles.categorySection}>
-          <Text style={styles.sectionHeader}>「整理」页面风格</Text>
+          <Text style={styles.sectionHeader}>整理页风格</Text>
           <View style={styles.selectorRow}>
             <Pressable
               accessibilityLabel="整理页沉浸玻璃模式"
@@ -760,9 +637,30 @@ export function AppearanceSettingsScreen({
           </View>
         </View>
 
-        {/* 「我的」页面风格切换：统一置底并配精致预览图 */}
         <View style={styles.categorySection}>
-          <Text style={styles.sectionHeader}>「我的」页面风格</Text>
+          <Text style={styles.sectionHeader}>画廊活体动态预览</Text>
+          <View style={styles.liveMotionCard}>
+            <View style={styles.liveMotionCopy}>
+              <Text style={styles.tileTitle}>视频静音微动瀑布流</Text>
+              <Text style={styles.tileSubtitle}>
+                {space === 'personal'
+                  ? '隐私空间默认关闭以防窥，按需仅在当前会话生效'
+                  : '停止滚动时视口中心最多 2 个视频自动静音循环预览'}
+              </Text>
+            </View>
+            <Switch
+              accessibilityLabel="开启视频静音微动瀑布流"
+              onValueChange={(next) => {
+                setLiveMotionEnabled(next);
+                void saveLiveGalleryMotionEnabled(space, next);
+              }}
+              value={liveMotionEnabled}
+            />
+          </View>
+        </View>
+
+        <View style={styles.categorySection}>
+          <Text style={styles.sectionHeader}>我的页风格</Text>
           <View style={styles.selectorRow}>
             <Pressable
               accessibilityLabel="我的页简约模式"
@@ -823,8 +721,126 @@ export function AppearanceSettingsScreen({
             </Pressable>
           </View>
         </View>
+
+        {/* 第二序列：底部导航栏样式（克制紧凑，不抢主页面首屏权重） */}
+        <BottomTabBarAppearanceSection space={space} />
+
+        {/* 第三序列：聊天与侧边栏交互 */}
+        <View style={styles.categorySection}>
+          <Text style={styles.sectionHeader}>AI侧边栏样式切换</Text>
+
+          <View style={styles.selectorRow}>
+            {/* 左卡片：推挤缩放式侧边栏 */}
+            <Pressable
+              accessibilityLabel="推挤缩放式侧边栏"
+              accessibilityRole="radio"
+              accessibilityState={{ checked: isPushScale }}
+              onPress={() => setSidebarStyleMode('push_scale')}
+              style={[
+                styles.selectorTile,
+                isPushScale ? styles.selectorTileActive : styles.selectorTileInactive,
+              ]}
+            >
+              <PushScaleDrawerPreview spatialPreset={spatialPreset} />
+              <View style={styles.tileFooter}>
+                <View style={styles.tileHeaderRow}>
+                  <Text style={styles.tileTitle}>推挤缩放卡片</Text>
+                  <View
+                    style={[
+                      styles.radioCircle,
+                      isPushScale && styles.radioCircleActive,
+                    ]}
+                  >
+                    {isPushScale && <View style={styles.radioDot} />}
+                  </View>
+                </View>
+                <Text style={styles.tileSubtitle}>底层画布，主屏缩为悬浮卡片</Text>
+              </View>
+            </Pressable>
+
+            {/* 右卡片：经典覆盖式侧边栏 */}
+            <Pressable
+              accessibilityLabel="经典覆盖式侧边栏"
+              accessibilityRole="radio"
+              accessibilityState={{ checked: !isPushScale }}
+              onPress={() => setSidebarStyleMode('classic')}
+              style={[
+                styles.selectorTile,
+                !isPushScale ? styles.selectorTileActive : styles.selectorTileInactive,
+              ]}
+            >
+              <ClassicOverlayDrawerPreview />
+              <View style={styles.tileFooter}>
+                <View style={styles.tileHeaderRow}>
+                  <Text style={styles.tileTitle}>经典覆盖抽屉</Text>
+                  <View
+                    style={[
+                      styles.radioCircle,
+                      !isPushScale && styles.radioCircleActive,
+                    ]}
+                  >
+                    {!isPushScale && <View style={styles.radioDot} />}
+                  </View>
+                </View>
+                <Text style={styles.tileSubtitle}>传统黑幕，侧栏浮于主屏上方</Text>
+              </View>
+            </Pressable>
+          </View>
+        </View>
+
+        {isPushScale ? (
+          <View style={styles.spatialSection}>
+            <View style={styles.spatialHeaderRow}>
+              <Text style={styles.sectionHeader}>空间透视角度（五档调节）</Text>
+              <Text style={styles.spatialCurrentSpec}>
+                {`倾角 ${activePresetConfig.tiltDeg}° · 缩放 ${Math.round(activePresetConfig.scale * 100)}%`}
+              </Text>
+            </View>
+
+            <View style={styles.spatialCard}>
+              <View style={styles.spatialPillsRow}>
+                {AI_SIDEBAR_SPATIAL_PRESET_LIST.map((item) => {
+                  const selected = item.key === spatialPreset;
+                  return (
+                    <Pressable
+                      accessibilityLabel={`空间角度${item.shortLabel}`}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: selected }}
+                      key={item.key}
+                      onPress={() => setSpatialPreset(item.key)}
+                      style={[
+                        styles.spatialPill,
+                        selected ? styles.spatialPillActive : styles.spatialPillInactive,
+                      ]}
+                    >
+                      <View style={styles.spatialPillTopRow}>
+                        <Text
+                          style={[
+                            styles.spatialPillAngle,
+                            selected && styles.spatialPillTextActive,
+                          ]}
+                        >
+                          {`${item.tiltDeg}°`}
+                        </Text>
+                      </View>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.spatialPillLabel,
+                          selected && styles.spatialPillTextActive,
+                        ]}
+                      >
+                        {item.shortLabel}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          </View>
+        ) : null}
       </View>
-    </ScreenScaffold>
+    </SettingsScaffold>
   );
 }
 
@@ -833,26 +849,49 @@ const styles = StyleSheet.create({
     paddingHorizontal: 0,
   },
   container: {
-    // 10px vertical padding and gap match PerformanceSettingsScreen
-    paddingVertical: 10,
-    backgroundColor: '#F9F9F9',
-    gap: rhythm.listCardGap,
+    paddingTop: spacing[2],
+    paddingBottom: spacing[8],
+    backgroundColor: 'transparent',
+    gap: 24,
+  },
+  firstCategorySection: {
+    gap: 10,
   },
   sectionHeader: {
-    ...typography.textStyles.caption,
+    color: '#17191C',
+    fontFamily: typography.family.sansMedium,
+    fontSize: 16,
     fontWeight: '600',
-    color: colors.text.secondary,
-    paddingHorizontal: spacing[3],
+    includeFontPadding: false,
+    letterSpacing: -0.25,
+    lineHeight: 22,
+    paddingHorizontal: spacing[4],
+  },
+  liveMotionCard: {
+    alignItems: 'center',
+    backgroundColor: '#FCFBF8',
+    borderColor: colors.list.borderSubtle,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: spacing[3],
+    justifyContent: 'space-between',
+    marginHorizontal: spacing[4],
+    paddingHorizontal: spacing[4],
+    paddingVertical: spacing[3],
+  },
+  liveMotionCopy: {
+    flex: 1,
+    gap: 3,
   },
   selectorRow: {
     flexDirection: 'row',
-    marginHorizontal: spacing[2],
-    // 10px gap matches PerformanceSettingsScreen dual-tile row
+    marginHorizontal: spacing[4],
     gap: 10,
   },
   selectorTile: {
     flex: 1,
-    backgroundColor: colors.background.surface,
+    backgroundColor: '#FCFBF8',
     borderRadius: radius.md,
     padding: spacing[2],
     gap: spacing[2],
@@ -1114,15 +1153,13 @@ const styles = StyleSheet.create({
     backgroundColor: colors.text.primary,
   },
   spatialSection: {
-    marginHorizontal: spacing[2],
-    gap: 8,
-    marginTop: 2,
+    gap: 10,
   },
   spatialHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingRight: spacing[2],
+    paddingRight: spacing[4],
   },
   spatialCurrentSpec: {
     ...typography.textStyles.micro,
@@ -1130,12 +1167,13 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   spatialCard: {
-    backgroundColor: colors.background.surface,
+    backgroundColor: '#FCFBF8',
     borderRadius: radius.md,
+    marginHorizontal: spacing[4],
     padding: spacing[3],
     gap: spacing[2],
-    borderWidth: 1,
-    borderColor: colors.border.subtle,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.list.borderSubtle,
   },
   spatialPillsRow: {
     flexDirection: 'row',
@@ -1152,12 +1190,12 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   spatialPillActive: {
-    backgroundColor: '#EEF2FF',
-    borderColor: '#3B82F6',
+    backgroundColor: '#17191C',
+    borderColor: '#17191C',
   },
   spatialPillInactive: {
-    backgroundColor: '#F8FAFC',
-    borderColor: '#E2E8F0',
+    backgroundColor: '#F5F4F0',
+    borderColor: colors.list.borderSubtle,
   },
   spatialPillTopRow: {
     flexDirection: 'row',
@@ -1176,57 +1214,10 @@ const styles = StyleSheet.create({
     color: colors.text.secondary,
   },
   spatialPillTextActive: {
-    color: '#2563EB',
+    color: '#FFFFFF',
   },
   categorySection: {
-    gap: rhythm.listCardGap,
-    marginTop: 6,
-  },
-  insetGroup: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 10,
-    marginHorizontal: 8,
-    overflow: 'hidden',
-  },
-  entryRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing[4],
-    minHeight: 56,
-    backgroundColor: '#FFFFFF',
-  },
-  entryRowPressed: {
-    backgroundColor: '#F3F3F4',
-  },
-  entryRowLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flex: 1,
-    gap: spacing[3],
-  },
-  entryIconWrap: {
-    width: 28,
-    alignItems: 'center',
-  },
-  entryTextWrap: {
-    flex: 1,
-    paddingVertical: 10,
-  },
-  entryTitle: {
-    ...typography.textStyles.body,
-    fontSize: 15,
-    fontWeight: '500',
-    color: '#1A1C1C',
-  },
-  entrySubtitle: {
-    ...typography.textStyles.caption,
-    fontSize: 12,
-    color: '#8E8E93',
-    marginTop: 2,
-  },
-  entryRowRight: {
-    marginLeft: spacing[2],
+    gap: 10,
   },
   profileMiniMinCanvas: {
     backgroundColor: '#F3F4F6',

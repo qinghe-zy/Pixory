@@ -48,10 +48,10 @@ test('Standalone form screens use KeyboardAwareScrollView for Android adjustNoth
   }
 });
 
-test('AiProviderSettingsScreen avoids double keyboard padding around scrollable AiLightScaffold', () => {
+test('AiProviderSettingsScreen avoids double keyboard padding around keyboard-aware scrollable scaffold', () => {
   const providerSettings = read('src/screens/AiProviderSettingsScreen.tsx');
   assert.doesNotMatch(providerSettings, /<KeyboardAvoidingView\b/);
-  assert.match(providerSettings, /<AiLightScaffold[\s\S]{0,200}scrollable/);
+  assert.match(providerSettings, /<SettingsScaffold[\s\S]{0,220}keyboardAware[\s\S]{0,220}scrollable/);
 });
 
 test('Dialogs and input modals use react-native-keyboard-controller KeyboardAvoidingView with padding on Android', () => {
@@ -85,7 +85,11 @@ test('CreateGroupScreen and EditGroupScreen provide input placeholder, keyboard 
     assert.match(source, /Keyboard\.dismiss\(\)/, `${name} should dismiss keyboard on submit`);
     assert.doesNotMatch(source, /placeholder=""/, `${name} custom type input should have a helpful placeholder`);
     assert.match(source, /keyboardDismissMode=/, `${name} should allow dismissing keyboard on drag`);
-    assert.match(source, /handleSelectType/, `${name} should clear submit error on type selection`);
+    assert.match(
+      source,
+      /handleSelectType|onChangeCategoryType=[\s\S]{0,160}clearSubmitError\(\)/,
+      `${name} should clear submit error on type selection`,
+    );
   }
 
   assert.match(editGroup, /isLoading && !group/, 'EditGroupScreen should render loading feedback');

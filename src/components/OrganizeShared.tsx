@@ -1,7 +1,17 @@
-import { MaterialIcons } from '@expo/vector-icons';
+import { Ionicons, MaterialIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps, type ReactNode } from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from 'react';
+import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import Animated, {
   Extrapolation,
   interpolate,
@@ -23,6 +33,96 @@ import {
 } from './GlassPillSurface';
 
 export type OrganizeMode = 'groups' | 'tags' | 'assets';
+
+export interface OrganizeInboxContextValue {
+  count: number;
+  onOpen?: () => void;
+}
+
+const OrganizeInboxContext = createContext<OrganizeInboxContextValue | null>(null);
+
+export function OrganizeInboxProvider({
+  count,
+  onOpen,
+  children,
+}: OrganizeInboxContextValue & { children: ReactNode }) {
+  const value = useMemo(() => ({ count, onOpen }), [count, onOpen]);
+  return <OrganizeInboxContext.Provider value={value}>{children}</OrganizeInboxContext.Provider>;
+}
+
+const OrganizeInboxPill = memo(function OrganizeInboxPill({
+  count,
+  onPress,
+  tone,
+  compact,
+}: {
+  count: number;
+  onPress: () => void;
+  tone: GallerySurfaceTone;
+  compact: boolean;
+}) {
+  const isGlass = tone === 'glass';
+  const hasPending = count > 0;
+  const formattedCount = count > 99 ? '99+' : String(count).padStart(2, '0');
+  const iconColor = isGlass
+    ? hasPending
+      ? 'rgba(244, 244, 242, 0.88)'
+      : 'rgba(244, 244, 242, 0.56)'
+    : hasPending
+      ? protoColors.primary
+      : protoColors.outline;
+
+  return (
+    <Pressable
+      accessibilityLabel={hasPending ? `进入待整理审片台，当前 ${count} 项未分组` : '进入待整理审片台，可继续整理无标签素材'}
+      accessibilityRole="button"
+      hitSlop={6}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.inboxPill,
+        compact && styles.inboxPillCompact,
+        isGlass ? styles.inboxPillGlass : styles.inboxPillDefault,
+        !hasPending && styles.inboxPillQuiet,
+        pressed && styles.inboxPillPressed,
+      ]}
+    >
+      <Ionicons color={iconColor} name="albums-outline" size={13} />
+      {!compact ? (
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.inboxPillLabel,
+            isGlass && styles.inboxPillLabelGlass,
+            !hasPending && (isGlass ? styles.inboxPillQuietTextGlass : styles.inboxPillQuietText),
+          ]}
+        >
+          待整理
+        </Text>
+      ) : null}
+      {hasPending ? (
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.inboxPillCount,
+            isGlass && styles.inboxPillCountGlass,
+          ]}
+        >
+          {formattedCount}
+        </Text>
+      ) : compact ? (
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.inboxPillCount,
+            isGlass ? styles.inboxPillQuietTextGlass : styles.inboxPillQuietText,
+          ]}
+        >
+          00
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+});
 
 interface OrganizeTabSpec {
   mode: OrganizeMode;
@@ -338,6 +438,8 @@ export const OrganizeSegmentedControl = memo(function OrganizeSegmentedControl({
   scrollY?: SharedValue<number>;
 }) {
   const isGlass = tone === 'glass';
+  const { width: screenWidth } = useWindowDimensions();
+  const inboxCtx = useContext(OrganizeInboxContext);
 
   if (collapsed && isGlass) {
     return (
@@ -349,9 +451,18 @@ export const OrganizeSegmentedControl = memo(function OrganizeSegmentedControl({
 
   const activeIconColor = isGlass ? glassSurfaceColors.activeText : protoColors.primary;
   const idleIconColor = isGlass ? glassSurfaceColors.idleIcon : protoColors.secondary;
+  const compactInbox = screenWidth < 380 || Boolean(rightAction);
+  const tightNarrowHeader = !collapsed && screenWidth < 400 && Boolean(rightAction);
+  const showInboxPill = !collapsed && Boolean(inboxCtx?.onOpen);
 
   return (
-    <View style={[styles.segmentContainer, collapsed && styles.segmentContainerCollapsed]}>
+    <View
+      style={[
+        styles.segmentContainer,
+        tightNarrowHeader && styles.segmentContainerTight,
+        collapsed && styles.segmentContainerCollapsed,
+      ]}
+    >
       <View
         accessibilityRole="tablist"
         style={[
@@ -370,12 +481,14 @@ export const OrganizeSegmentedControl = memo(function OrganizeSegmentedControl({
           style={[
             styles.segmentBtn,
             isGlass && styles.segmentBtnGlass,
+            tightNarrowHeader && styles.segmentBtnTight,
             collapsed && styles.segmentBtnCollapsed,
             mode === 'groups' && (isGlass ? styles.segmentBtnActiveGlass : styles.segmentBtnActive),
           ]}
         >
-          <MaterialIcons name="folder-copy" size={14} color={mode === 'groups' ? activeIconColor : idleIconColor} />
+          <MaterialIcons name="folder-copy" size={tightNarrowHeader ? 13 : 14} color={mode === 'groups' ? activeIconColor : idleIconColor} />
           <Text
+            numberOfLines={1}
             style={[
               styles.segmentText,
               isGlass && styles.segmentTextGlass,
@@ -395,12 +508,14 @@ export const OrganizeSegmentedControl = memo(function OrganizeSegmentedControl({
           style={[
             styles.segmentBtn,
             isGlass && styles.segmentBtnGlass,
+            tightNarrowHeader && styles.segmentBtnTight,
             collapsed && styles.segmentBtnCollapsed,
             mode === 'tags' && (isGlass ? styles.segmentBtnActiveGlass : styles.segmentBtnActive),
           ]}
         >
-          <MaterialIcons name="label" size={14} color={mode === 'tags' ? activeIconColor : idleIconColor} />
+          <MaterialIcons name="label" size={tightNarrowHeader ? 13 : 14} color={mode === 'tags' ? activeIconColor : idleIconColor} />
           <Text
+            numberOfLines={1}
             style={[
               styles.segmentText,
               isGlass && styles.segmentTextGlass,
@@ -420,12 +535,14 @@ export const OrganizeSegmentedControl = memo(function OrganizeSegmentedControl({
           style={[
             styles.segmentBtn,
             isGlass && styles.segmentBtnGlass,
+            tightNarrowHeader && styles.segmentBtnTight,
             collapsed && styles.segmentBtnCollapsed,
             mode === 'assets' && (isGlass ? styles.segmentBtnActiveGlass : styles.segmentBtnActive),
           ]}
         >
-          <MaterialIcons name="photo-library" size={14} color={mode === 'assets' ? activeIconColor : idleIconColor} />
+          <MaterialIcons name="photo-library" size={tightNarrowHeader ? 13 : 14} color={mode === 'assets' ? activeIconColor : idleIconColor} />
           <Text
+            numberOfLines={1}
             style={[
               styles.segmentText,
               isGlass && styles.segmentTextGlass,
@@ -437,9 +554,17 @@ export const OrganizeSegmentedControl = memo(function OrganizeSegmentedControl({
           </Text>
         </Pressable>
       </View>
-      {rightAction && !collapsed && (
-        <View style={styles.segmentRight}>
-          {rightAction}
+      {(showInboxPill || (rightAction && !collapsed)) && (
+        <View style={[styles.segmentRight, tightNarrowHeader && styles.segmentRightTight]}>
+          {showInboxPill && inboxCtx?.onOpen ? (
+            <OrganizeInboxPill
+              compact={compactInbox}
+              count={inboxCtx.count}
+              onPress={inboxCtx.onOpen}
+              tone={tone}
+            />
+          ) : null}
+          {rightAction && !collapsed ? rightAction : null}
         </View>
       )}
     </View>
@@ -453,6 +578,9 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
     width: '100%',
+  },
+  segmentContainerTight: {
+    gap: 5,
   },
   segmentContainerCollapsed: {
     width: 'auto',
@@ -523,7 +651,7 @@ const styles = StyleSheet.create({
   },
   segmentGroup: {
     flexDirection: 'row',
-    flexShrink: 1,
+    flexShrink: 0,
     alignItems: 'center',
     backgroundColor: protoColors.surfaceContainerLow,
     padding: 2,
@@ -537,17 +665,22 @@ const styles = StyleSheet.create({
   },
   segmentBtn: {
     flexDirection: 'row',
+    flexShrink: 0,
     alignItems: 'center',
     justifyContent: 'center',
     height: 28,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     borderRadius: 6,
-    gap: 6,
+    gap: 5,
   },
   segmentBtnGlass: {
     borderRadius: radius.pill,
     height: 28,
-    paddingHorizontal: 11, // Balances pill curvature with compact 3-tab width
+    paddingHorizontal: 9.5, // Balances pill curvature with compact 3-tab width on 360dp screens
+  },
+  segmentBtnTight: {
+    gap: 3, // Keeps all 3 Chinese segment titles untruncated alongside inbox pill + rightAction on 360dp phones
+    paddingHorizontal: 7,
   },
   segmentBtnCollapsed: {
     paddingHorizontal: 8,
@@ -578,7 +711,63 @@ const styles = StyleSheet.create({
   segmentRight: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexShrink: 1,
     gap: 6,
+  },
+  segmentRightTight: {
+    gap: 4,
+  },
+  inboxPill: {
+    alignItems: 'center',
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 4,
+    height: 28,
+    justifyContent: 'center',
+    paddingHorizontal: 9,
+  },
+  inboxPillCompact: {
+    gap: 2.5,
+    paddingHorizontal: 6,
+  },
+  inboxPillDefault: {
+    backgroundColor: 'rgba(24, 24, 27, 0.04)',
+    borderColor: 'rgba(24, 24, 27, 0.14)',
+  },
+  inboxPillGlass: {
+    backgroundColor: 'rgba(18, 20, 26, 0.42)',
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+  },
+  inboxPillQuiet: {
+    opacity: 0.72,
+  },
+  inboxPillPressed: {
+    opacity: 0.58,
+  },
+  inboxPillLabel: {
+    ...typography.createControlLabelStyle(11),
+    color: protoColors.onSurface,
+    fontFamily: typography.family.sansMedium,
+  },
+  inboxPillLabelGlass: {
+    color: 'rgba(244, 244, 242, 0.88)',
+  },
+  inboxPillCount: {
+    color: protoColors.primary,
+    fontFamily: typography.family.mono,
+    fontSize: 10.5,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '600',
+  },
+  inboxPillCountGlass: {
+    color: 'rgba(244, 244, 242, 0.92)',
+  },
+  inboxPillQuietText: {
+    color: protoColors.outline,
+  },
+  inboxPillQuietTextGlass: {
+    color: 'rgba(244, 244, 242, 0.54)',
   },
 });
 

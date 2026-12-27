@@ -6,6 +6,7 @@ import type { AiRoleCardRecord } from '../../ai/types';
 import { sanitizeRolePromptForDisplay, sanitizeRoleTags } from '../../ai/utils/rolePromptSanitizer';
 import type { PixorySpace } from '../../database';
 import { metrics, radius, rhythm, shadows, spacing, typography } from '../../design/tokens';
+import { CompanionAvatarPlaceholder } from '../common/CompanionAvatarPlaceholder';
 import { SecureImage } from '../SecureImage';
 import { aiLightColors } from './aiLightTheme';
 
@@ -68,11 +69,7 @@ export const AiRoleLibraryItem = memo(function AiRoleLibraryItem({
           {card.avatarEnabled && card.avatarUri ? (
             <SecureImage contentFit="cover" space={space} style={styles.coverImage} uri={card.avatarUri} />
           ) : (
-            <View style={styles.fallbackAvatar}>
-              <Text style={styles.fallbackLetter}>
-                {card.name.trim().slice(0, 1) || 'A'}
-              </Text>
-            </View>
+            <CompanionAvatarPlaceholder poster seed={card.id} tone="brand" />
           )}
 
           <View style={styles.waterfallBadgeWrap}>
@@ -132,11 +129,7 @@ export const AiRoleLibraryItem = memo(function AiRoleLibraryItem({
         {card.avatarEnabled && card.avatarUri ? (
           <SecureImage contentFit="cover" space={space} style={styles.coverImage} uri={card.avatarUri} />
         ) : (
-          <View style={styles.fallbackAvatarSmall}>
-            <Text style={styles.fallbackLetterSmall}>
-              {card.name.trim().slice(0, 1) || 'A'}
-            </Text>
-          </View>
+          <CompanionAvatarPlaceholder iconSize={24} seed={card.id} tone="brand" />
         )}
       </View>
       <View style={styles.copy}>
